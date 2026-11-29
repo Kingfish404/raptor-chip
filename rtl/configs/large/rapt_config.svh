@@ -135,8 +135,10 @@
 `define RAPT_L2TLB_ENTRIES 256
 
 // L2 unified cache: 64B line * 2048 sets * 1 way = 128 KiB
+`ifndef RAPT_NO_L2
 `ifndef RAPT_L2_EN
 `define RAPT_L2_EN
+`endif
 `endif
 `define RAPT_L2_LINE_LEN $clog2(`RAPT_CACHE_LINE_BYTES / (`RAPT_XLEN / 8))
 `define RAPT_L2_LEN 11

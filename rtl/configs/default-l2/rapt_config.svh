@@ -174,8 +174,10 @@
 
 // L2 unified cache (between rapt_bus and io_master).
 // Medium BOOM WithInclusiveCache(): 512 KiB = 1024 sets x 8 ways x 64 bytes.
+`ifndef RAPT_NO_L2
 `ifndef RAPT_L2_EN
 `define RAPT_L2_EN
+`endif
 `endif
 // Let the BOOM-style write-back L2 own cacheable store completion.
 `define RAPT_L2_STORE_WRITEBACK

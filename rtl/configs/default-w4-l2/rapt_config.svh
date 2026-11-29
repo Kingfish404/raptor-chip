@@ -224,8 +224,10 @@
 
 // L2 unified cache (between rapt_bus and io_master).
 // 512 KiB = 1024 sets x 8 ways x 64 bytes, inclusive write-back (16 URAM288 on FPGA).
+`ifndef RAPT_NO_L2
 `ifndef RAPT_L2_EN
 `define RAPT_L2_EN
+`endif
 `endif
 // Let the write-back L2 own cacheable store completion.
 `define RAPT_L2_STORE_WRITEBACK

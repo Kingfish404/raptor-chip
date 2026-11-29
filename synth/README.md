@@ -29,6 +29,8 @@ existing `syn`, `sta`, `ppa`, `fpga-syn`, and physical design entry points with
 | `backend` | `rapt_backend_syn_top` | Rename, scheduling, execution, retirement, LSU/SQ, CSR |
 | `memory` | `rapt_memory` | L1I/L1D, translation, PMP, bus interface unit; ends at `l2_client_if` |
 | `l2_subsystem` | `rapt_l2_subsystem` | AXI bridge, outstanding budgets, optional L2 cache, outer R buffer |
+| `cluster` | `rapt` | Complete processor cluster: core(s), L2 subsystem, PLIC, CLINT, DM |
+| `vpu` | `rapt_vpu_core` | Vector execution unit and dual-bank VRF (`rapt_sram_1rw`) |
 
 The backend adapter preserves independent native inputs and exports all fields
 of its four internally produced broadcast interfaces. Internal interface instances
@@ -182,7 +184,18 @@ Cache data arrays use `SRAM_MODE=macro` by default. This mode preserves supporte
 
 ```sh
 make -C synth ppa MODULE=l1d RAPT_CONFIG=small PDK=nangate45 SRAM_MODE=flops
+make -C synth ppa MODULE=vpu RAPT_CONFIG=default PDK=asap7 \
+  EXTRA_DEFINES=-DRAPT_RV64 SRAM_MODE=flops
+make -C synth ppa MODULE=cluster RAPT_CONFIG=chip64-rva23 PDK=asap7 \
+  EXTRA_DEFINES='-DRAPT_RV64 -DRAPT_NO_L2' SRAM_MODE=flops
 ```
+
+When foundry SRAM macros are not yet ready, `SRAM_MODE=flops` (in `synth/` and `layout/`) and
+`MEMORY=dff` (in root `make sta`) map every `rapt_sram_1rw` / `rapt_sram_2rw` array directly to
+standard-cell flip-flops with zero SRAM Liberty/LEF/Verilog prerequisites. On L2-enabled presets
+such as `chip64-rva23` or `default-w4-l2`, pass `-DRAPT_NO_L2` (and optional `-DRAPT_L1I_LEN` /
+`-DRAPT_L1D_LEN` / `-DRAPT_L2TLB_ENTRIES` overrides) to size pure-DFF builds without editing
+preset headers; `chip32-dff` and `small` provide compact flop-ready baselines directly.
 
 The generated `sram_model.txt` identifies which mode and model platform were used for an individual result. `SRAM_PLATFORM=sky130` currently selects the abstract model shape set; it does not imply that the selected standard-cell PDK contains characterized Sky130 SRAM macros.
 

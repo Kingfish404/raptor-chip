@@ -148,15 +148,23 @@
 // Set index plus line/word offset stays inside the 4 KiB page offset, so
 // virtual and physical indices coincide (VIPT-safe for RV32/RV64).
 `define RAPT_L1I_LINE_LEN $clog2(`RAPT_CACHE_LINE_BYTES / 4)
+`ifndef RAPT_L1I_LEN
 `define RAPT_L1I_LEN 6
+`endif
+`ifndef RAPT_L1I_N_WAYS
 `define RAPT_L1I_N_WAYS 4
+`endif
 // Refill 32 B per L1I miss (8 x RV32 words). This covers most sequential
 // fetch sectors while avoiding the request pressure of a full-line refill.
+`ifndef RAPT_L1I_REFILL_WORDS
 `define RAPT_L1I_REFILL_WORDS 8
+`endif
 
 // L1D (64 B line * 64 sets * 4-way = 16 KiB, VIPT-safe for RV32/RV64).
 `define RAPT_L1D_LINE_LEN $clog2(`RAPT_CACHE_LINE_BYTES / (`RAPT_XLEN / 8))
+`ifndef RAPT_L1D_LEN
 `define RAPT_L1D_LEN 6
+`endif
 `ifndef RAPT_L1D_N_WAYS
 `define RAPT_L1D_N_WAYS 4
 `endif
@@ -175,7 +183,9 @@
 `define RAPT_DTLB_ENTRIES 64
 `define RAPT_DTLB_WAYS 2
 // Shared instruction/data second-level translation cache; zero bypasses it.
+`ifndef RAPT_L2TLB_ENTRIES
 `define RAPT_L2TLB_ENTRIES 512
+`endif
 `define RAPT_L2TLB_WAYS 4
 
 // L2 unified cache (between rapt_bus and io_master).

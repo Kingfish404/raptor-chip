@@ -94,13 +94,21 @@
 
 // L1I (64 B line * 64 sets * 4-way = 16 KiB, VIPT-safe).
 `define RAPT_L1I_LINE_LEN $clog2(`RAPT_CACHE_LINE_BYTES / 4)
+`ifndef RAPT_L1I_LEN
 `define RAPT_L1I_LEN 6
+`endif
+`ifndef RAPT_L1I_N_WAYS
 `define RAPT_L1I_N_WAYS 4
+`endif
+`ifndef RAPT_L1I_REFILL_WORDS
 `define RAPT_L1I_REFILL_WORDS 8
+`endif
 
 // L1D (64 B line * 64 sets * 4-way = 16 KiB, VIPT-safe, write-back).
 `define RAPT_L1D_LINE_LEN $clog2(`RAPT_CACHE_LINE_BYTES / (`RAPT_XLEN / 8))
+`ifndef RAPT_L1D_LEN
 `define RAPT_L1D_LEN 6
+`endif
 `ifndef RAPT_L1D_N_WAYS
 `define RAPT_L1D_N_WAYS 4
 `endif
@@ -115,17 +123,25 @@
 `define RAPT_ITLB_ENTRIES 16
 `define RAPT_DTLB_ENTRIES 64
 `define RAPT_DTLB_WAYS 2
+`ifndef RAPT_L2TLB_ENTRIES
 `define RAPT_L2TLB_ENTRIES 512
+`endif
 `define RAPT_L2TLB_WAYS 4
 
 // L2 unified cache: 512 KiB = 1024 sets x 8 ways x 64 bytes, write-back.
+`ifndef RAPT_NO_L2
 `ifndef RAPT_L2_EN
 `define RAPT_L2_EN
 `endif
+`endif
 `define RAPT_L2_STORE_WRITEBACK
+`ifndef RAPT_L2_LEN
 `define RAPT_L2_LEN 10
+`endif
 `define RAPT_L2_LINE_LEN $clog2(`RAPT_CACHE_LINE_BYTES / (`RAPT_XLEN / 8))
+`ifndef RAPT_L2_N_WAYS
 `define RAPT_L2_N_WAYS 8
+`endif
 
 // Cache SRAM subarray width in bits.
 `define RAPT_CACHE_SRAMLEN 128
