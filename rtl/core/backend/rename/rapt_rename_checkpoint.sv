@@ -71,18 +71,10 @@ module rapt_rename_checkpoint #(
     end
   end
 
-  // At most one restore target is live; select its snapshot with AND-OR.
-  always_comb begin
-    restore_ghr = '0;
-    restore_phr = '0;
-    restore_conditional = 1'b0;
-    for (int e = 0; e < Entries; e++)
-    if (restore_target[e] && valid_q[e]) begin
-      restore_ghr |= ghr_q[e];
-      restore_phr |= phr_q[e];
-      restore_conditional |= conditional_q[e];
-    end
-  end
+  // History has one read address. A miss suppresses the entire selected word.
+  assign restore_ghr = ghr_q[restore_id] & {GhrBits{restore_hit}};
+  assign restore_phr = phr_q[restore_id] & {PhrBits{restore_hit}};
+  assign restore_conditional = restore_hit && conditional_q[restore_id];
 
   // Decode releases once. Invalidation also hides the released age pairs.
   always_comb begin

@@ -8,6 +8,7 @@ module rapt_cached_ptw #(
 ) (
     input clock,
     input reset,
+    input logic flush_pwc,
     input logic [8:0] asid,
     output rapt_pkg::l2tlb_req_t l2_req_o,
     input logic l2_ready_i,
@@ -130,6 +131,7 @@ module rapt_cached_ptw #(
     ) walker (
         .clock(clock),
         .reset(reset),
+        .flush_pwc(flush_pwc),
         .req_valid(state == START),
         .kill(kill),
         .vaddr({request_q.vtag, walker_va_low, 2'b00}),
@@ -244,7 +246,7 @@ module rapt_cached_ptw #(
 `endif
                 // Svade still applies when a read-filled entry is reused by
                 // a store. R/W/X/U/SUM/MXR and PMP remain requester checks.
-                if (!l2_rsp_i.pte[5] || (store_q && !l2_rsp_i.pte[6])) fault_q <= 1'b1;
+                if (!l2_rsp_i.pte.accessed || (store_q && !l2_rsp_i.pte.dirty)) fault_q <= 1'b1;
                 else done_q <= 1'b1;
                 state <= IDLE;
               end else state <= START;

@@ -74,6 +74,7 @@ module rapt_bus #(
   // L1I AR FIFO (one entry per refill word)
   logic [XLEN-1:0] l1i_q_addr                                     [L1iARDepth];
   logic            l1i_q_burst                                    [L1iARDepth];
+  logic            l1i_q_burst64                                  [L1iARDepth];
   logic [1:0]      l1i_q_pbmt [L1iARDepth];
   logic l1i_q_noallocate[L1iARDepth];
   logic            l1i_q_ptw                                      [L1iARDepth];
@@ -192,10 +193,12 @@ module rapt_bus #(
   assign l1i_new_request = !l1i_captured
                          || (l1i_bus.araddr != l1i_last_push_addr)
                          || (l1i_bus.ar_ptw != l1i_last_push_ptw);
+  wire ptw_coherent = coherent_ready
+      && (!TargetedCoherence || (l1i_arvalid_q && coherent_addr == l1i_bus.araddr));
   assign l1i_push       = l1i_bus.arvalid && !l1i_q_full && l1i_new_request
-      && (!l1i_bus.ar_ptw || (coherent_ready && (!TargetedCoherence
-          || (l1i_arvalid_q && coherent_addr == l1i_bus.araddr))));
+      && (!l1i_bus.ar_ptw || ptw_coherent);
   assign l1d_push       = l1d_bus.arvalid && !l1d_bus.ar_mshr && !l1d_slot_busy;
+  assign l1i_bus.burst_capable = (XLEN == 64);
   assign l1i_bus.rready = l1i_push;
   assign l1d_bus.rready = l1d_push || miss_push;
 
@@ -288,7 +291,8 @@ module rapt_bus #(
                                 : source_miss ? (MshrBase | {1'b0, miss_select})
                                 : (l1i_q_ptw[l1i_q_rdptr] ? TLBI : L1I);
   assign source_pbmt = source_l1d ? l1d_slot_pbmt : source_miss ? 2'b00 : l1i_q_pbmt[l1i_q_rdptr];
-  assign source_addr = source_l1d ? l1d_slot_addr : source_miss ? miss_addr[miss_select] : l1i_q_head_addr;
+  assign source_addr = source_l1d ? l1d_slot_addr
+      : source_miss ? miss_addr[miss_select] : l1i_q_head_addr;
   assign source_cacheable = rapt_pkg::addr_cacheable(source_addr);
   // RV64 page-table entries are 64 bits.  L1I/PTW requests share the L1I
   // queue, but only ordinary instruction refills are 32-bit reads. Sending
@@ -299,12 +303,16 @@ module rapt_bus #(
 `else
   localparam logic [2:0] PtwReadSize = 3'b010;
 `endif
+  wire l1i_head_burst = !l1i_q_ptw[l1i_q_rdptr] && l1i_q_head_burst;
+  wire l1i_wide_burst = (XLEN == 64) && l1i_head_burst && l1i_q_burst64[l1i_q_rdptr];
   assign source_size = source_l1d ? l1d_slot_size
-                                  : source_miss ? miss_size[miss_select] : (l1i_q_ptw[l1i_q_rdptr] ? PtwReadSize : 3'b010);
-  assign source_burst = (source_miss || (source_l1d && l1d_slot_len != 0) || (source_l1i
-      && l1i_q_head_burst)) ? 2'b01 : 2'b00;
-  assign source_len = source_l1d ? l1d_slot_len : source_miss ? miss_len[miss_select] : (source_l1i && l1i_q_head_burst)
-      ? 8'h01 : 8'h00;
+      : source_miss ? miss_size[miss_select]
+      : (l1i_q_ptw[l1i_q_rdptr] || l1i_wide_burst) ? PtwReadSize : 3'b010;
+  assign source_burst = (source_miss || (source_l1d && l1d_slot_len != 0)
+      || (source_l1i && l1i_head_burst)) ? 2'b01 : 2'b00;
+  assign source_len = source_l1d ? l1d_slot_len
+      : source_miss ? miss_len[miss_select]
+      : (source_l1i && l1i_head_burst) ? (l1i_wide_burst ? 8'h07 : 8'h01) : 8'h00;
 
   // Bypass when the skid entry is empty; use only registered payload while
   // stalled.  This is the only driver of the downstream AR channel.
@@ -354,6 +362,13 @@ module rapt_bus #(
     end
   end
 
+  function automatic logic ptw_line_allocatable(input logic [XLEN-1:0] addr);
+    logic [XLEN-1:0] first_addr, last_addr;
+    first_addr = addr & ~XLEN'(`RAPT_CACHE_LINE_BYTES - 1);
+    last_addr = addr | XLEN'(`RAPT_CACHE_LINE_BYTES - 1);
+    return rapt_pkg::refill_ram_span(first_addr, last_addr);
+  endfunction
+
   always_ff @(posedge clock) begin
     if (reset) begin
       l1i_q_rdptr <= '0;
@@ -374,10 +389,12 @@ module rapt_bus #(
       // L1I FIFO: push on capture, pop when ownership transfers to the
       // downstream channel or its skid entry.
       if (l1i_push) begin
-        l1i_q_addr[l1i_q_wrptr]  <= l1i_bus.araddr;
-        l1i_q_burst[l1i_q_wrptr] <= l1i_bus.arburst;
-        l1i_q_ptw[l1i_q_wrptr]   <= l1i_bus.ar_ptw;
-        l1i_q_noallocate[l1i_q_wrptr] <= l1i_bus.ar_ptw || l1i_bus.noallocate;
+        l1i_q_addr[l1i_q_wrptr]    <= l1i_bus.araddr;
+        l1i_q_burst[l1i_q_wrptr]   <= l1i_bus.arburst;
+        l1i_q_burst64[l1i_q_wrptr] <= l1i_bus.arburst64;
+        l1i_q_ptw[l1i_q_wrptr]     <= l1i_bus.ar_ptw;
+        l1i_q_noallocate[l1i_q_wrptr] <= l1i_bus.noallocate
+            || (l1i_bus.ar_ptw && !ptw_line_allocatable(l1i_bus.araddr));
         l1i_q_pbmt[l1i_q_wrptr] <= l1i_bus.ar_ptw ? 2'b00 : l1i_bus.rpbmt;
         l1i_q_wrptr              <= l1i_q_wrptr + 1'b1;
         l1i_captured             <= 1'b1;
@@ -408,7 +425,8 @@ module rapt_bus #(
         l1d_slot_addr   <= l1d_bus.araddr;
         l1d_slot_size   <= l1d_arsize_enc;
         l1d_slot_len <= l1d_bus.ar_ptw ? 8'd0 : l1d_bus.arlen;
-        l1d_slot_noallocate <= l1d_bus.ar_ptw || l1d_bus.noallocate;
+        l1d_slot_noallocate <= l1d_bus.noallocate
+            || (l1d_bus.ar_ptw && !ptw_line_allocatable(l1d_bus.araddr));
         l1d_slot_mmio   <= rapt_pkg::addr_mmio(l1d_bus.araddr);
         l1d_slot_ptw    <= l1d_bus.ar_ptw;
         l1d_slot_pbmt <= l1d_bus.ar_ptw ? 2'b00 : l1d_bus.rpbmt;
@@ -420,7 +438,7 @@ module rapt_bus #(
         l1d_slot_issued <= 1'b1;
       end
       if (l1d_slot_busy && l1d_slot_issued && mem.rd_rsp_valid && mem.rd_rsp_last
-          && (mem.rd_rsp_id == (l1d_slot_ptw ? 4'(TLBD) : 4'(L1D)))) begin
+          && mem.rd_rsp_id == (l1d_slot_ptw ? 4'(TLBD) : 4'(L1D))) begin
         l1d_slot_busy   <= 1'b0;
         l1d_slot_held   <= 1'b0;
         l1d_slot_issued <= 1'b0;
@@ -463,7 +481,8 @@ module rapt_bus #(
       && (PostedWrites == 0 || !l1d_bus.wbuffered || !presented_read_conflict)
       && (posted_eligible ? posted_count < PostedCountW'(PostedWrites) : posted_idle);
   assign posted_fire = mem.wr_req_valid && mem.wr_req_ready && posted_eligible;
-  assign posted_ack_now = posted_fire && !l1d_bus.wbuffered && (PostedAckDelay == 0 || l1d_bus.wmore);
+  assign posted_ack_now = posted_fire && !l1d_bus.wbuffered
+      && (PostedAckDelay == 0 || l1d_bus.wmore);
   // The L1D still presents the same store while WR_POSTED; acknowledge it
   // once the window ends or a follower queues, when the L1D can complete it.
   assign posted_ack_late = write_state == WR_POSTED && l1d_bus.wpost

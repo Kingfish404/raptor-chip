@@ -181,7 +181,7 @@ module formal_rtlcheck_lsu #(
           ref_any_match = 1'b1;
           full_match = (store_addr[slot][OffsetBits-1:0] == '0)
               && (8'(store_alu[slot]) == FullStoreMask);
-          narrow_match = NarrowForward && !mmu_enabled && narrow_allowed[p]
+          narrow_match = NarrowForward && narrow_allowed[p]
               && !store_fp64[slot] && (s_span == 2'd0)
               && (store_alu[slot] == `RAPT_SB_WSTRB || store_alu[slot] == `RAPT_SH_WSTRB
                   || store_alu[slot] == `RAPT_SW_WSTRB || store_alu[slot] == `RAPT_SD_WSTRB)

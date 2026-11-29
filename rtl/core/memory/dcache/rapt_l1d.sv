@@ -156,6 +156,8 @@ module rapt_l1d #(
   logic store_mshr_match, store_mshr_free, store_mshr_pending, store_mshr_fire;
   logic load_mshr_store_match, store_mergeable, store_to_mshr, store_resident_dirty;
   logic store_fill_window;
+  logic store_mshr_conflict, store_inv_pending_q, store_inv_defer;
+  logic [XLEN-1:0] store_inv_addr_q;
   logic [L1D_LINE_SIZE*XLEN-1:0] mshr_fill_data, line_update_data;
   logic line_update;
   logic [11:0] load_pc_hash_q;
@@ -172,13 +174,15 @@ module rapt_l1d #(
   logic [XLEN-1:0] pf_addr;
   logic [7:0] pf_version;
   logic [L1D_N_WAYS-1:0] tag_probe_way_hit, tag_probe_line_hit;
-  localparam bit L1dPrefetchEnable = (`RAPT_L1D_PREFETCH != 0) && (`RAPT_L1D_MSHRS >= 2)
-      && (L1dLineOffset <= 12);
+  localparam bit L1dPrefetchEnable = LineRefill && (`RAPT_L1D_PREFETCH != 0)
+      && (`RAPT_L1D_MSHRS >= 2) && (L1dLineOffset <= 12);
   assign legacy_rvalid = l1d_bus.rvalid && !l1d_bus.r_mshr;
   assign legacy_rready = l1d_bus.rready && !l1d_bus.ar_mshr;
   assign mshr_invalidate = cmu_bcast.flush_pipe || mshr_clear_all || external_write_valid_i;
   assign mshr_rsp_valid = l1d_bus.rvalid && l1d_bus.r_mshr;
-  assign mshr_invalidate_line = (!MergeStores && lsu_l1d.wvalid && !mshr_busy) || mshr_evict_valid;
+  assign store_inv_defer = !MergeStores && store_inv_pending_q && !store_rsp_valid_q;
+  assign mshr_invalidate_line = (!MergeStores
+      && ((lsu_l1d.wvalid && !mshr_busy) || store_inv_pending_q)) || mshr_evict_valid;
   // Only requests which can replay as a whole may release LSU ownership.
   // Permission has already been registered before LD_A looks up tags.
   assign mshr_eligible = (`RAPT_L1D_MSHRS > 0) && LineRefill && refill_safe && !vector_probe
@@ -198,6 +202,8 @@ module rapt_l1d #(
       && lsu_l1d.wvalid && !tag_hit && !load_miss_wb_hold && !mshr_invalidate;
   assign lsu_l1d.rmiss = (mshr_release || mshr_store_yield) && lsu_l1d.rvalid;
   assign lsu_l1d.miss_wake = mshr_wake || (lsu_l1d.wvalid && lsu_l1d.wready);
+  wire [XLEN-1:0] mshr_inv_addr = mshr_evict_valid ? mshr_evict_addr
+      : store_inv_pending_q ? store_inv_addr_q : lsu_l1d.waddr;
   if (`RAPT_L1D_MSHRS > 0) begin : g_mshr
     rapt_l1d_mshr #(
         .Xlen(XLEN),
@@ -211,7 +217,7 @@ module rapt_l1d #(
         .reset,
         .invalidate(mshr_invalidate),
         .invalidate_line(mshr_invalidate_line),
-        .invalidate_addr(mshr_evict_valid ? mshr_evict_addr : lsu_l1d.waddr),
+        .invalidate_addr(mshr_inv_addr),
         .fill_valid(mshr_fill_valid),
         .fill_ready(mshr_fill_ready),
         .fill_addr(mshr_fill_addr),
@@ -255,7 +261,72 @@ module rapt_l1d #(
         .prefetch_version(pf_version),
         .prefetch_accept(mshr_pf_accept)
     );
+    localparam int MshrIdW = `RAPT_L1D_MSHRS > 1 ? $clog2(`RAPT_L1D_MSHRS) : 1;
+    // Track issued reads until installation or invalidation. Unissued requests
+    // and a fill that already owns the port are checked separately below.
+    logic [`RAPT_L1D_MSHRS-1:0] mshr_track_valid, mshr_track_clear, store_line_match;
+    logic [XLEN-1:L1dLineOffset] mshr_track_line[`RAPT_L1D_MSHRS];
+    for (genvar i = 0; i < `RAPT_L1D_MSHRS; i++) begin : g_mshr_track_clear
+      wire track_fill_hit = mshr_fill_valid && mshr_fill_ready
+          && mshr_track_line[i] == mshr_fill_addr[XLEN-1:L1dLineOffset];
+      wire track_inv_hit = mshr_invalidate_line
+          && mshr_track_line[i] == mshr_inv_addr[XLEN-1:L1dLineOffset];
+      assign store_line_match[i] = mshr_track_line[i] == lsu_l1d.waddr[XLEN-1:L1dLineOffset];
+      wire track_store_hit = !MergeStores && !mshr_busy && lsu_l1d.wvalid && store_line_match[i];
+      assign mshr_track_clear[i] = track_fill_hit || track_inv_hit || track_store_hit;
+    end
+    always_ff @(posedge clock) begin
+      if (reset || mshr_invalidate || (!mshr_busy && !mshr_fill_owned)) begin
+        mshr_track_valid <= '0;
+      end else begin
+        for (int i = 0; i < `RAPT_L1D_MSHRS; i++) begin
+          if (mshr_track_valid[i] && mshr_track_clear[i]) mshr_track_valid[i] <= 1'b0;
+        end
+        if (mshr_req_valid && mshr_req_ready) begin
+          mshr_track_valid[MshrIdW'(mshr_req_id)] <= 1'b1;
+          mshr_track_line[MshrIdW'(mshr_req_id)] <= mshr_req_addr[XLEN-1:L1dLineOffset];
+        end
+      end
+    end
+    always_ff @(posedge clock) begin
+      if (reset || MergeStores || mshr_invalidate) begin
+        store_inv_pending_q <= 1'b0;
+      end else if (lsu_l1d.wvalid && store_accept && mshr_busy) begin
+        store_inv_pending_q <= 1'b1;
+        store_inv_addr_q <= lsu_l1d.waddr;
+      end else if (store_inv_pending_q && !mshr_evict_valid) begin
+        store_inv_pending_q <= 1'b0;
+      end
+    end
+    wire fill_matches_store = mshr_fill_owned
+        && mshr_fill_addr[XLEN-1:L1dLineOffset] == lsu_l1d.waddr[XLEN-1:L1dLineOffset];
+    assign store_mshr_conflict = |(mshr_track_valid & store_line_match) || fill_matches_store
+        || (mshr_busy && (mshr_req_valid || mshr_invalidate || mshr_invalidate_line));
+`ifdef RAPT_SVA_ACTIVE
+    logic sva_uninstalled_store_hit;
+    always_comb begin
+      sva_uninstalled_store_hit = 1'b0;
+      for (int i = 0; i < `RAPT_L1D_MSHRS; i++) begin
+        if (misses.valid[i] && !misses.killed[i] && !misses.installed[i]
+            && misses.tag[i] == lsu_l1d.waddr[XLEN-1:L1dLineOffset]) begin
+          sva_uninstalled_store_hit = 1'b1;
+        end
+      end
+    end
+    wire sva_nonmerge_store_issues = !MergeStores && WriteBack && cacheable_w
+        && !lsu_l1d.wzero && !vector_write_precise && !lsu_bus_write_pending_q
+        && (local_store_ready || (l1d_bus.awvalid && !wb_valid));
+    wire [`RAPT_L1D_MSHRS-1:0] sva_mshr_live_sent =
+        misses.valid & misses.sent & ~misses.killed & ~misses.installed;
+    wire sva_mshr_track_live = MergeStores || ((mshr_track_valid & ~sva_mshr_live_sent) == '0);
+    `RAPT_SVA_IMPLY(clock, reset, L1D_NONMERGE_STORE_MSHR_SAFE, sva_nonmerge_store_issues,
+                    !sva_uninstalled_store_hit)
+    `RAPT_SVA(clock, reset, L1D_MSHR_TRACK_NO_GHOST, sva_mshr_track_live)
+`endif
   end else begin : g_no_mshr
+    assign store_mshr_conflict = 1'b0;
+    assign store_inv_pending_q = 1'b0;
+    assign store_inv_addr_q = '0;
     assign mshr_pf_accept = 1'b0;
     assign mshr_fill_dirty = '0;
     assign mshr_fill_store_lost = 0;
@@ -392,15 +463,21 @@ module rapt_l1d #(
     for (int way = L1D_N_WAYS - 1; way >= 0; way--)
     if (probe_dirty_way[way]) probe_dirty_selected_way = L1dWayW'(way);
   end
+  localparam bit TargetedZero = WriteBack && TargetedCoherence && (L1dLineOffset == 6);
+  localparam int ZeroSetShift = L1dLineOffset < 6 ? 6 - L1dLineOffset : 0;
   localparam logic [11:0] CboIndexMask = 12'((L1D_SIZE - 1) << L1dLineOffset) & 12'hfc0;
+  wire compat_uncached_store_clear = WriteBack && !TargetedCoherence
+      && (coherent_write || (lsu_l1d.wvalid && store_accept && !cacheable_w
+          && rapt_pkg::addr_cacheable(
+      lsu_l1d.waddr
+  )));
   for (genvar s = 0; s < L1D_SIZE; s++) begin : g_maintenance_set
-    assign maintenance_set[s] = (WriteBack && (L2Inclusive || !TargetedCoherence) && (coherent_write
-        || (lsu_l1d.wvalid && store_accept && !cacheable_w)))
+    assign maintenance_set[s] = compat_uncached_store_clear
       || ((!WriteBack || (!L2Inclusive && !TargetedCoherence)) && cmu_bcast.cbo_inval
         && (12'(s << L1dLineOffset) & CboIndexMask)
             == (cbo_addr[11:0] & CboIndexMask))
-        || (zero_complete && ((s >> (L1dLineOffset < 6 ? 6-L1dLineOffset : 0))
-            == (int'(waddr_idx) >> (L1dLineOffset < 6 ? 6-L1dLineOffset : 0))))
+        || (!TargetedZero && zero_complete
+            && ((s >> ZeroSetShift) == (int'(waddr_idx) >> ZeroSetShift)))
         // A failed posted store already updated a resident copy at acceptance.
         // Drop that set; write-through lines hold no other dirty state.
         || (!WriteBack && l1d_bus.posted_error
@@ -410,7 +487,8 @@ module rapt_l1d #(
                 != external_write_last_i[XLEN-1:L1dLineOffset]
             || 32'(s) == 32'(external_write_first_i[L1D_LEN+L1dLineOffset-1:L1dLineOffset])));
   end
-  assign fence_clear_busy = cmu_bcast.cbo_inval || probe_valid_i || |fence_clear_set;
+  assign fence_clear_busy = cmu_bcast.cbo_inval || probe_valid_i || |fence_clear_set
+      || store_inv_defer;
   assign mshr_clear_all = cmu_bcast.cbo_inval || (L2Inclusive && probe_valid_i)
       || |fence_clear_set;
   // The L2 holds its probe until the exact physical line has been cleared by
@@ -425,6 +503,7 @@ module rapt_l1d #(
   logic demand_beat, line_read_request;
   logic [XLEN-1:0] refill_base, refill_last;
   assign refill_base = {l1d_addr[XLEN-1:L1dLineOffset], {L1dLineOffset{1'b0}}};
+  wire refill_in_ram = rapt_pkg::refill_ram_span(refill_base, refill_last);
   assign refill_last = refill_base | XLEN'((1 << L1dLineOffset) - 1);
   assign line_read_request = LineRefill && refill_safe;
   assign demand_beat = !refill_line || refill_word == addr_offset;
@@ -440,17 +519,6 @@ module rapt_l1d #(
         .uniform_o(refill_pmp_uniform)
     );
   end
-  // Keep narrow ROM/SRAM/device bridges on their established word protocol.
-  // A RAM burst stays in one physical PMA range and one translated page.
-  function automatic logic refill_ram(input logic [XLEN-1:0] first, input logic [XLEN-1:0] last);
-    return (rapt_pkg::addr_in_pmem(first) && rapt_pkg::addr_in_pmem(last) &&
-            rapt_pkg::canonical_addr(first) <= rapt_pkg::canonical_addr(last)) ||
-        (rapt_pkg::PmemBytes < 64'h80000000 && rapt_pkg::addr_upper_valid(first) &&
-         rapt_pkg::addr_upper_valid(last) && rapt_pkg::canonical_addr(first) >= XLEN'('ha0000000) &&
-         rapt_pkg::canonical_addr(first) <= rapt_pkg::canonical_addr(last) &&
-         rapt_pkg::canonical_addr(last) < XLEN'('ha2000000));
-  endfunction
-
   logic [7:0] rstrb;
 
   logic [L1dTagW-1:0] addr_tag;
@@ -501,17 +569,22 @@ module rapt_l1d #(
   function automatic logic probe_overlap(input logic [XLEN-1:0] first);
     return probe_valid_i && (probe_addr_i[XLEN-1:ProbeLineOffW] == first[XLEN-1:ProbeLineOffW]);
   endfunction
-  assign external_hits_reservation = reservation_valid && (
-      external_overlap(reservation, reservation_size_m1)
-      || probe_overlap(reservation)
-  );
+  assign external_hits_reservation = reservation_valid && (external_overlap(
+      reservation, reservation_size_m1
+  ) || probe_overlap(
+      reservation
+  ));
   // Translation has not produced a PA during PTWAIT. Poison that in-flight
   // LR conservatively; subsequent hot-TLB attempts use physical overlap.
+  wire lr_physical_overlap = external_overlap(
+      l1d_addr, l1d_ralu[1:0] == 2'b11 ? 4'd7 : 4'd3
+  ) || probe_overlap(
+      l1d_addr
+  );
   assign external_hits_lr = l1d_atomic_lock
       && ((l1d_state == PTWAIT && (external_write_valid_i || probe_valid_i))
         || ((l1d_state == LD_CHECK || l1d_state == LD_A || l1d_state == LD_D)
-          && (external_overlap(l1d_addr, l1d_ralu[1:0] == 2'b11 ? 4'd7 : 4'd3)
-              || probe_overlap(l1d_addr))));
+          && lr_physical_overlap));
 
 
   // PTW instance signals
@@ -623,7 +696,7 @@ module rapt_l1d #(
   // RAM lines refill as a burst, so any cacheable store there can miss into an
   // MSHR. A full word to an untouched line needs no read and allocates in place.
   assign store_mergeable = MergeStores && !vector_write_precise && cacheable_w
-      && !lsu_l1d.wzero && refill_ram(
+      && !lsu_l1d.wzero && rapt_pkg::refill_ram_span(
       {lsu_l1d.waddr[XLEN-1:L1dLineOffset], {L1dLineOffset{1'b0}}},
       lsu_l1d.waddr | XLEN'((1 << L1dLineOffset) - 1)
   );
@@ -658,23 +731,26 @@ module rapt_l1d #(
   // The L1D is this hart's point of coherence. Only instruction publication
   // needs a global clean; walkers and mismatched attributes select one line.
   // Keep the inclusive L2's established probe/release protocol unchanged.
-  wire wb_global_compat_store = lsu_l1d.wvalid && (!cacheable_w || lsu_l1d.wzero);
+  wire wb_global_compat_store = lsu_l1d.wvalid
+      && ((!cacheable_w && rapt_pkg::addr_cacheable(lsu_l1d.waddr)) || lsu_l1d.wzero);
   wire wb_global_compat_load = l1d_state == LD_A && !load_perm_denied_q
       && (!cacheable_r || l1d_atomic_lock);
   wire wb_global_pending = writeback_drain || |fence_clear_set
-      || (lsu_l1d.wvalid && lsu_l1d.wzero)
+      || (!TargetedZero && lsu_l1d.wvalid && lsu_l1d.wzero)
       || (!TargetedCoherence && !L2Inclusive && cmu_bcast.cbo_inval)
-      || ((L2Inclusive || !TargetedCoherence)
+      || (!TargetedCoherence
           && (writeback_cbo || coherent_request || coherent_write
               || ptw_arvalid || wb_global_compat_store || wb_global_compat_load));
   assign wb_global_request = !probe_valid_i && wb_global_pending;
   assign target_cbo = TargetedCoherence && writeback_cbo && !cbo_done_q;
-  assign target_store = lsu_l1d.wvalid && !cacheable_w && rapt_pkg::addr_cacheable(lsu_l1d.waddr);
+  assign target_store = lsu_l1d.wvalid
+      && (!cacheable_w || (TargetedZero && lsu_l1d.wzero))
+      && rapt_pkg::addr_cacheable(lsu_l1d.waddr);
   assign target_load = l1d_state == LD_A && !load_perm_denied_q && !vector_probe
       && ((!cacheable_r && lsu_l1d.ordered && rapt_pkg::addr_cacheable(
       l1d_addr
   )) || l1d_atomic_lock);
-  assign target_request = WriteBack && TargetedCoherence && !L2Inclusive
+  assign target_request = WriteBack && TargetedCoherence
       && (target_cbo || ptw_arvalid || coherent_request || target_store || target_load);
   assign target_addr = target_cbo
       ? ({writeback_block, 6'b0} | (XLEN'(cbo_line_q) << L1dLineOffset))
@@ -688,16 +764,15 @@ module rapt_l1d #(
   // still wait for B. Clean invalidations cannot race an array installation.
   assign target_clear = target_request && target_invalidate && !probe_valid_i
       && !(|probe_dirty_way) && wb_state == WB_IDLE && !wb_busy
-      && !writeback_error && !l1d_update && !store_mshr_pending;
-  assign writeback_cbo_done = !WriteBack
-      || ((L2Inclusive || !TargetedCoherence) ? writeback_idle : cbo_done_q);
+      && !writeback_error && !l1d_update && !store_mshr_pending && !store_inv_pending_q;
+  assign writeback_cbo_done = !WriteBack || (!TargetedCoherence ? writeback_idle : cbo_done_q);
   always_ff @(posedge clock) begin
     if (reset || !writeback_cbo) begin
       cbo_line_q <= '0;
       cbo_done_q <= 1'b0;
     end else if (target_cbo && !probe_valid_i && !(|probe_dirty_way)
         && wb_state == WB_IDLE && !wb_busy && !writeback_error && !l1d_update
-        && !store_mshr_pending) begin
+        && !store_mshr_pending && !store_inv_pending_q) begin
       if (cbo_line_q == CboLineBits'(CboLines - 1)) cbo_done_q <= 1'b1;
       else cbo_line_q <= cbo_line_q + 1'b1;
     end
@@ -713,9 +788,9 @@ module rapt_l1d #(
       && ((MergeStores && mshr_eligible) ? load_victim_same_line
           : (line_read_request || !load_victim_same_line));
   assign wb_victim_request = load_victim_request;
-  assign wb_drain_request = probe_valid_i ? probe_dirty_request
-      : wb_global_request || target_dirty_request || wb_victim_request || wb_store_victim
-          || store_resident_dirty || wb_fill_victim;
+  wire ordinary_request = wb_global_pending || target_dirty_request || wb_victim_request
+      || wb_store_victim || store_resident_dirty || wb_fill_victim;
+  assign wb_drain_request = probe_valid_i ? probe_dirty_request : ordinary_request;
   // A global drain with no dirty words must not displace a clean victim
   // release. Otherwise WB_SCAN immediately returns to IDLE and retries the
   // same scan forever while the waiting load remains held in LD_A.
@@ -726,18 +801,20 @@ module rapt_l1d #(
   // would keep the very transaction it waits for from completing. Without
   // inclusive L2, capture can overlap reads and older queued writebacks;
   // an outstanding SQ write still retains exclusive response ownership.
-  assign wb_start = wb_state == WB_IDLE && wb_drain_request
-      && (dirty_any || (L2Release && (wb_victim_request || wb_store_victim || wb_fill_victim)))
-      && (probe_dirty_request || !probe_window_i)
-      && (L2Inclusive ? (l1d_bus.idle || probe_dirty_request)
-          : (!lsu_bus_write_pending_q && !l1d_bus.posted_busy
-              && l1d_state != LD_D))
-      && (!probe_dirty_request || !wb_busy)
-      && !l1d_update && !local_store_ready && !bus_store_hit_update
-      && (probe_dirty_request || l1d_state == IDLE || l1d_state == LD_A
-          || l1d_state == PTWAIT || l1d_state == LD_CHECK);
+  wire release_victim = L2Release && (wb_victim_request || wb_store_victim || wb_fill_victim);
+  wire capture_available = wb_state == WB_IDLE && !l1d_update
+      && !local_store_ready && !bus_store_hit_update;
+  wire local_bus_available = !lsu_bus_write_pending_q && !l1d_bus.posted_busy && l1d_state != LD_D;
+  wire ordinary_state = l1d_state == IDLE || l1d_state == LD_A || l1d_state == PTWAIT
+      || l1d_state == LD_CHECK;
+  wire ordinary_start = capture_available && ordinary_state && !probe_window_i
+      && (L2Inclusive ? l1d_bus.idle : local_bus_available)
+      && ordinary_request && (dirty_any || release_victim);
+  wire probe_start = capture_available && probe_dirty_request && !wb_busy
+      && (L2Inclusive || local_bus_available) && (dirty_any || release_victim);
+  assign wb_start = probe_valid_i ? probe_start : ordinary_start;
   assign writeback_bus_pending_o = WriteBack && !probe_valid_i
-      && ((wb_state != WB_IDLE && !wb_probe_mode) || wb_start || wb_busy);
+      && (ordinary_start || (wb_state != WB_IDLE && !wb_probe_mode) || wb_busy);
   // A Probe can clear a clean copy before an unstarted voluntary Release.
   // Keep that Release hold on ordinary requests: a Probe of another line
   // must not let a waiting miss overwrite its own dirty victim.
@@ -776,9 +853,9 @@ module rapt_l1d #(
   // Buffered writebacks retain wb_busy until every B has completed.
   assign writeback_idle = (!WriteBack || (!dirty_any && !wb_busy && wb_state == WB_IDLE
       && !writeback_error && !l1d_update && !store_mshr_pending)) && !l1d_bus.posted_busy;
-  assign coherent_ready = !WriteBack || (((L2Inclusive || !TargetedCoherence) ? !dirty_any
-      : coherent_request && !ptw_arvalid && !target_cbo && !probe_valid_i
-          && !(|probe_dirty_way)) && !wb_busy && wb_state == WB_IDLE
+  wire coherent_target_clean = !TargetedCoherence ? !dirty_any
+      : (coherent_request && !ptw_arvalid && !target_cbo && !probe_valid_i && !(|probe_dirty_way));
+  assign coherent_ready = !WriteBack || (coherent_target_clean && !wb_busy && wb_state == WB_IDLE
       && !writeback_error && !l1d_update
       && l1d_state == IDLE && !ptw_busy && !lsu_bus_write_pending_q && !store_mshr_pending);
   // Once a store is offered to the bus, its response retains ownership even
@@ -791,8 +868,11 @@ module rapt_l1d #(
   // PTW coherence also covers nonallocating partial store misses. Keep an
   // already offered store live until B; coherence waits for that owner above.
   // New SQ stores wait until the I-side request or D-side walk completes.
+  wire target_store_hold = TargetedCoherence && target_store
+      && (target_cbo || ptw_arvalid || target_load || probe_valid_i
+          || local_cbo_line_clear || l1d_update || store_mshr_pending);
   assign lsu_bus_write_allowed = !WriteBack || lsu_bus_write_pending_q
-      || (!coherent_request && !ptw_busy && !(TargetedCoherence && target_load && target_store && !L2Inclusive));
+      || (!coherent_request && !ptw_busy && !target_store_hold);
   // A maintenance request may arrive while this response is in flight.
   // The bus identifies its owner; invalidating a clean copy must not discard
   // the one-cycle SQ acknowledgement or turn it into a writeback response.
@@ -807,8 +887,10 @@ module rapt_l1d #(
       && (store_mergeable || hit_w || (!L2Inclusive && store_allocate && !wb_store_victim));
   // Refills and queued writebacks only constrain a store of their own line:
   // it joins the refill, and a read of the line already waits for the queue.
+  wire store_mshr_blocked = (!WriteBack || !cacheable_w || lsu_l1d.wzero || vector_write_precise)
+      ? mshr_busy : store_mshr_conflict;
   logic store_lookup_ready;
-  assign store_lookup_ready = !MergeStores ? !mshr_busy && !wb_busy
+  assign store_lookup_ready = !MergeStores ? !store_mshr_blocked && !wb_busy
       : !tag_probe_fill && !wb_store_victim && !store_resident_dirty
           && (!(store_to_mshr || store_mshr_match) || !mshr_rsp_valid)
           && (!store_to_mshr || store_mshr_match || store_mshr_free);
@@ -1158,12 +1240,12 @@ module rapt_l1d #(
     // Only a non-page-aligned PMA endpoint can split this aligned page.
     // Constant aligned endpoints disappear instead of building range adders.
     for (int r = 0; r < rapt_pkg::PmaRegionCount; r++) begin
-      if (rapt_pkg::PmaRegions[r].enabled
-          && ((rapt_pkg::PmaRegions[r].base_addr[11:0] != 0
-               && rapt_pkg::PmaRegions[r].base_addr[63:12] == 52'(verdict_page[31:12]))
-              || (rapt_pkg::PmaRegions[r].end_addr[11:0] != 0
-                  && rapt_pkg::PmaRegions[r].end_addr[63:12] == 52'(verdict_page[31:12]))))
-        verdict_pma_uniform = 1'b0;
+      automatic logic split_base, split_end;
+      split_base = rapt_pkg::PmaRegions[r].base_addr[11:0] != 0
+               && rapt_pkg::PmaRegions[r].base_addr[63:12] == 52'(verdict_page[31:12]);
+      split_end = rapt_pkg::PmaRegions[r].end_addr[11:0] != 0
+                  && rapt_pkg::PmaRegions[r].end_addr[63:12] == 52'(verdict_page[31:12]);
+      if (rapt_pkg::PmaRegions[r].enabled && (split_base || split_end)) verdict_pma_uniform = 1'b0;
     end
     fill_verdict = '0;
     fill_verdict[VUniform] = verdict_uniform && verdict_pma_uniform;
@@ -1176,7 +1258,7 @@ module rapt_l1d #(
     fill_verdict[VAtomic] = rapt_pkg::addr_atomic_capable(verdict_page, 4'd3);
     fill_verdict[VWidth32] = !rapt_pkg::addr_device_width_capable(verdict_page, 4'd0);
     fill_verdict[VRefill] = L1dLineOffset <= 12 && GuardOffset <= 12 &&
-        refill_ram(verdict_page, verdict_page | XLEN'(4095));
+        rapt_pkg::refill_ram_span(verdict_page, verdict_page | XLEN'(4095));
   end
   logic cached_load_check, cached_load_denied;
   logic [12:0] cached_first, cached_last;
@@ -1333,6 +1415,7 @@ module rapt_l1d #(
       .l2_rsp_i(l2tlb_rsp_i),
       .clock(clock),
       .reset(reset),
+      .flush_pwc(cmu_bcast.fence_time || cmu_bcast.sfence_valid || pmp_flush || hgatp_dtlb_flush),
       .req_valid(ptw_req),
       // Discard errored or PMP-denied PTE walks through the same cancellation path.
       // The requester below reports an access fault only for a live walk.
@@ -1556,7 +1639,7 @@ module rapt_l1d #(
       && !mshr_invalidate_line && tag_probe_fill && !l1d_update
       && !wb_hold && !probe_valid_i && !line_clearing
       && (l1d_state == IDLE || l1d_state == LD_CHECK || store_fill_window);
-  assign mshr_fill_idx = mshr_fill_addr[L1D_LEN+L1D_LINE_LEN+L1dOffsetBits-1:L1D_LINE_LEN+L1dOffsetBits];
+  assign mshr_fill_idx = mshr_fill_addr[L1dLineOffset+:L1D_LEN];
   assign mshr_fill_tag = mshr_fill_addr[PADDR_BITS-1:L1D_LEN+L1D_LINE_LEN+L1dOffsetBits];
   // A valid store always owns this probe; a refill is consumed only when
   // mshr_fill_ready holds, which already excludes stores. Choose the inactive
@@ -1790,7 +1873,7 @@ module rapt_l1d #(
   assign capture_load_denied = pmp_load_fault || load_unmapped_fault || capture_io_size_fault;
   assign capture_refill_safe = rapt_pkg::addr_cacheable(
       perm_base_addr
-  ) && perm_pbmt == 2'b00 && refill_pmp_uniform && L1dLineOffset <= 12 && refill_ram(
+  ) && perm_pbmt == 2'b00 && refill_pmp_uniform && L1dLineOffset <= 12 && rapt_pkg::refill_ram_span(
       {perm_base_addr[XLEN-1:L1dLineOffset], {L1dLineOffset{1'b0}}},
       {perm_base_addr[XLEN-1:L1dLineOffset], {L1dLineOffset{1'b0}}}
               | XLEN'((1 << L1dLineOffset) - 1)
@@ -1949,10 +2032,28 @@ module rapt_l1d #(
   // An inclusive L2 must record the D client before a buffered refill can
   // become resident/dirty in L1. No-allocate would bypass that directory mark.
   // Write-through L1Ds hold no dirty state and still allocate in a shared L2.
+  logic ptw_pmp_uniform, ptw_alloc_safe;
+  if (!L2Cache || L2LineOffset <= `RAPT_PMP_GRANULARITY_LOG2) begin : g_ptw_pmp_page
+    assign ptw_pmp_uniform = 1'b1;
+  end else begin : g_ptw_pmp_fine
+    rapt_pmp_line_uniform #(
+        .XLEN(XLEN),
+        .LineOffset(L2LineOffset)
+    ) u_ptw_l2_pmp (
+        .addr(ptw_araddr),
+        .state(pmp_state),
+        .uniform_o(ptw_pmp_uniform)
+    );
+  end
+  wire [XLEN-1:0] ptw_line_first = ptw_araddr & ~XLEN'((1 << L2LineOffset) - 1);
+  wire [XLEN-1:0] ptw_line_last = ptw_araddr | XLEN'((1 << L2LineOffset) - 1);
+  assign ptw_alloc_safe = L2Cache && ptw_pmp_uniform
+      && rapt_pkg::refill_ram_span(ptw_line_first, ptw_line_last);
   assign l1d_bus.noallocate = mshr_select
       ? !(L2Inclusive || (L2Cache && !WriteBack))
-      : ptw_arvalid || !refill_safe;
-  assign l1d_bus.arlen = (mshr_select || (!ptw_arvalid && line_read_request)) ? 8'(L1D_LINE_SIZE-1) : 8'd0;
+      : ptw_arvalid ? !ptw_alloc_safe : !refill_safe;
+  wire burst_read = mshr_select || (!ptw_arvalid && line_read_request);
+  assign l1d_bus.arlen = burst_read ? 8'(L1D_LINE_SIZE - 1) : 8'd0;
   // A line install (the last legacy refill beat or an MSHR fill) becomes
   // visible to hit_w one cycle after its update is queued. A store to that
   // line offered meanwhile would complete as write-through by its B response,
@@ -1968,17 +2069,17 @@ module rapt_l1d #(
   logic store_bus_waits_mshr;
   assign store_bus_waits_mshr = MergeStores && !lsu_bus_write_pending_q
       && (store_mshr_pending || tag_probe_fill);
-  assign l1d_bus.awvalid = (wb_valid && !wb_probe_mode) || (!wb_hold
-      && lsu_l1d.wvalid && !store_rsp_valid_q && lsu_bus_write_allowed && !local_store && !mshr_busy
+  wire bus_store_mshr_blocked = MergeStores ? mshr_busy
+      : (!lsu_bus_write_pending_q && store_mshr_blocked);
+  wire bus_store_offer = !wb_hold && lsu_l1d.wvalid && !store_rsp_valid_q && !store_inv_defer
+      && lsu_bus_write_allowed && !local_store && !bus_store_mshr_blocked
       && !wb_busy && !store_line_installing && !store_bus_waits_mshr
-      && !(l1d_state == LD_D && refill_line));
+      && !(l1d_state == LD_D && refill_line);
+  assign l1d_bus.awvalid = (wb_valid && !wb_probe_mode) || bus_store_offer;
   assign l1d_bus.awaddr = wb_valid ? wb_addr : lsu_l1d.waddr;
   assign l1d_bus.wpbmt = wb_valid ? 2'b00 : lsu_l1d.wpbmt;
   assign l1d_bus.wstrb = wb_valid ? FullStoreWstrb : lsu_l1d.walu;
-  assign l1d_bus.wvalid = (wb_valid && !wb_probe_mode) || (!wb_hold
-      && lsu_l1d.wvalid && !store_rsp_valid_q && lsu_bus_write_allowed && !local_store && !mshr_busy
-      && !wb_busy && !store_line_installing && !store_bus_waits_mshr
-      && !(l1d_state == LD_D && refill_line));
+  assign l1d_bus.wvalid = (wb_valid && !wb_probe_mode) || bus_store_offer;
   assign l1d_bus.wdata = wb_valid ? wb_data : lsu_l1d.wdata;
 
   // A dirty update can become visible after a write-through request has
@@ -1986,11 +2087,13 @@ module rapt_l1d #(
   // requests, but the matching response still belongs to the SQ request.
   // Let that response retire while WB is idle. A pending SQ bus write
   // excludes victim capture, and queued writebacks cannot acknowledge SQ.
-  assign store_accept = !store_rsp_valid_q && (local_store_ready || lsu_bus_write_response || ((!wb_hold
+  wire bus_store_ready = (!wb_hold
       || (!wb_valid && wb_state == WB_IDLE && !l1d_bus.idle && l1d_bus.wready))
       && !local_store
-      && !wb_busy && l1d_bus.wready && !mshr_busy && !fence_clear_busy
-      && !(l1d_state == LD_D && refill_line)));
+      && !wb_busy && l1d_bus.wready && !bus_store_mshr_blocked && !fence_clear_busy
+      && !(l1d_state == LD_D && refill_line);
+  assign store_accept = !store_rsp_valid_q
+      && (local_store_ready || lsu_bus_write_response || bus_store_ready);
   assign store_error = store_accept && !local_store_ready && l1d_bus.werr;
   // The cache consumes a committed store on store_accept. Keep its SQ owner
   // until the registered acknowledgement; suppress a duplicate bus offer
@@ -2031,7 +2134,8 @@ module rapt_l1d #(
           || (exu_l1d.cmo_mgmt ? !store_verdict[VMapped] : !store_verdict[VWritable]))
       : (pmp_store_fault_mmu || store_unmapped_fault_mmu)) || store_io_size_fault;
   assign exu_l1d.trap = ((l1d_state == TRAP) && rec_store
-      && (rec_addr == exu_l1d.vaddr)) || (store_check_valid && (store_page_fault || store_access_fault));
+      && rec_addr == exu_l1d.vaddr)
+      || (store_check_valid && (store_page_fault || store_access_fault));
   assign exu_l1d.cause = store_check_valid
       ? (store_page_fault ? XLEN'(`RAPT_CAUSE_STORE_PAGE_FAULT)
                           : XLEN'(`RAPT_CAUSE_STORE_ACC_FAULT)) : cause;
@@ -2330,9 +2434,7 @@ module rapt_l1d #(
           l1d_state <= IDLE;
         end
         LD_CHECK: begin
-          refill_safe <= cacheable_r && refill_pmp_uniform && L1dLineOffset <= 12 && refill_ram(
-              refill_base, refill_last
-          );
+          refill_safe <= cacheable_r && refill_pmp_uniform && L1dLineOffset <= 12 && refill_in_ram;
           if (cmu_bcast.flush_pipe) begin
             l1d_addr  <= '0;
             l1d_state <= IDLE;
@@ -2595,10 +2697,11 @@ module rapt_l1d #(
   `RAPT_SVA_IMPLY(clock, reset, L1D_FLUSH_BLOCKS_NEW_READ, cmu_bcast.flush_pipe, !l1d_bus.arvalid)
   `RAPT_SVA_IMPLY(clock, reset, L1D_PTW_PERMISSION_BLOCKS_READ, legacy_arvalid && ptw_arvalid,
                   ptw_permission_valid_q && !ptw_permission_fault_q)
-  `RAPT_SVA_NEXT(
-      clock, reset, L1D_PTW_PERMISSION_DENIED,
-      l1d_state == PTWAIT && ptw_arvalid && ptw_permission_valid_q && ptw_permission_fault_q && !cmu_bcast.flush_pipe,
-      l1d_state == TRAP)
+`ifdef RAPT_SVA_ACTIVE
+  wire sva_ptw_denied = l1d_state == PTWAIT && ptw_arvalid && ptw_permission_valid_q
+      && ptw_permission_fault_q && !cmu_bcast.flush_pipe;
+`endif
+  `RAPT_SVA_NEXT(clock, reset, L1D_PTW_PERMISSION_DENIED, sva_ptw_denied, l1d_state == TRAP)
   `RAPT_SVA_IMPLY(clock, reset, L1D_PERMISSION_STAGE_BLOCKS_ACCESS,
                   (l1d_state == LD_CHECK) || (l1d_state == LD_A && load_perm_denied_q),
                   !lsu_l1d.rready && !(legacy_arvalid && !l1d_bus.ar_ptw))

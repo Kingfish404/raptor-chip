@@ -6,11 +6,7 @@ module tb_cbo_set;
   localparam int WayBytes = LineBytes * (1 << `RAPT_L1D_LEN);
   localparam int Capacity = WayBytes * `RAPT_L1D_N_WAYS;
   localparam int XLEN = `RAPT_XLEN;
-`ifdef RAPT_L2_EN
-  localparam bit Targeted = 0;
-`else
   localparam bit Targeted = `RAPT_L1D_WRITEBACK && `RAPT_L1D_TARGETED_COHERENCE;
-`endif
   logic writeback_cbo = 0, writeback_cbo_invalidate = 0;
   logic writeback_cbo_done;
   logic [XLEN-1:6] writeback_block = '0;

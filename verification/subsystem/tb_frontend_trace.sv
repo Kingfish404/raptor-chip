@@ -247,7 +247,8 @@ module tb_frontend_trace;
                 || idu_rnu.slot[s].uop.execute.branch.indirect;
             serial = idu_rnu.slot[s].uop.execute.sys.valid
                 || idu_rnu.slot[s].uop.execute.sys.fence_i
-                || idu_rnu.slot[s].uop.execute.sys.fence;
+                || (idu_rnu.slot[s].uop.execute.sys.fence
+                    && idu_rnu.slot[s].uop.execute.sys.kind != rapt_pkg::SYS_CBO_ZERO);
             mismatch = idu_rnu.slot[s].pnpc != trace_npc[idx];
             if (raw_pnpc != idu_rnu.slot[s].pnpc) begin
               bp_decode_repairs++;

@@ -133,7 +133,27 @@ if {[llength [get_timing_paths -quiet -delay_type max -max_paths 1 -slack_lesser
         raptor_fix_phy_min_skew {ddr_subsystem/mig/*} 25
     }
 }
+for {set retry_iter 0} {$retry_iter < 3} {incr retry_iter} {
+    set retry_fail [get_timing_paths -quiet -delay_type max -max_paths 500 -slack_lesser_than 0]
+    if {[llength $retry_fail] == 0} {break}
+    set retry_nets [get_nets -quiet -of_objects $retry_fail \
+        -filter {TYPE == SIGNAL && ROUTE_STATUS != INTRASITE}]
+    if {[llength $retry_nets] > 0} {
+        route_design -unroute -nets $retry_nets
+        route_design -directive AggressiveExplore
+    }
+    phys_opt_design -directive AggressiveExplore
+    route_design -tns_cleanup
+    if {$with_ddr} {
+        raptor_fix_phy_min_skew {ddr_subsystem/mig/*} 8
+    }
+    if {[llength [get_timing_paths -quiet -delay_type min -max_paths 1 -slack_lesser_than 0]]} {
+        phys_opt_design -hold_fix
+        route_design -tns_cleanup
+    }
+}
 write_checkpoint -force [file join $out routed.dcp]
+report_timing_summary -datasheet -max_paths 10 -file [file join $out timing.rpt]
 report_utilization -hierarchical -file [file join $out utilization.rpt]
 report_utilization -file [file join $out utilization_summary.rpt]
 report_timing_summary -check_timing_verbose -report_unconstrained -file [file join $out timing_summary.rpt]

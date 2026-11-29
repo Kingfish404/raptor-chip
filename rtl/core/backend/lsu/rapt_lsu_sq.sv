@@ -433,32 +433,25 @@ module rapt_lsu_sq #(
   logic [ForwardPorts-1:0] narrow_allowed;
   for (genvar p = 0; p < ForwardPorts; p++) begin : g_narrow_context
     if (p == 0) begin : g_primary
-      assign narrow_allowed[p] = !exu_lsu.rcontext.mmu_en;
+      assign narrow_allowed[p] = 1'b1;
     end else begin : g_secondary
       assign narrow_allowed[p] = !exu_lsu.rcontext_b.mmu_en;
     end
   end
   // Only block same-cycle loads when the impending SQ handoff could touch one
   // of the active load query page-offset spans (or CBO.ZERO / multi-word).
-  logic sq_alloc_alias_pending;
-  always_comb begin
-    automatic logic [3:0] handoff_sz_m1;
-    automatic logic [1:0] handoff_span;
-    handoff_sz_m1 = exu_ioq_bcast.sq_fp64
-        ? 4'd7 : (rapt_pkg::store_bytes(sq_handoff_alu, 4'd4) - 4'd1);
-    handoff_span = 2'((4'(alloc_compare_addr[WordOffBits-1:0]) + handoff_sz_m1) >> WordOffBits);
-    if (sq_handoff_alu == `RAPT_CBO_ZERO_WALU || handoff_span != 2'd0) begin
-      sq_alloc_alias_pending = sq_forward_pending;
-    end else begin
-      sq_alloc_alias_pending = 1'b0;
-      for (int p = 0; p < ForwardPorts; p++) begin
-        automatic logic [1:0] p_span;
-        p_span = 2'((4'(forward_addr[p][WordOffBits-1:0]) + forward_size_m1[p]) >> WordOffBits);
-        if (p_span != 2'd0 || alloc_compare_addr[11:WordOffBits] == forward_addr[p][11:WordOffBits])
-          sq_alloc_alias_pending = sq_forward_pending;
-      end
-    end
+  logic [ForwardPorts-1:0] handoff_alias;
+  wire [3:0] handoff_size_m1 = exu_ioq_bcast.sq_fp64
+      ? 4'd7 : rapt_pkg::store_bytes(sq_handoff_alu, 4'd4) - 4'd1;
+  wire [3:0] handoff_last_byte = 4'(alloc_compare_addr[WordOffBits-1:0]) + handoff_size_m1;
+  for (genvar p = 0; p < ForwardPorts; p++) begin : g_handoff_alias
+    wire [3:0] load_last_byte = 4'(forward_addr[p][WordOffBits-1:0]) + forward_size_m1[p];
+    assign handoff_alias[p] = |load_last_byte[3:WordOffBits]
+        || alloc_compare_addr[11:WordOffBits] == forward_addr[p][11:WordOffBits];
   end
+  wire handoff_is_cbo_zero = (sq_handoff_alu == `RAPT_CBO_ZERO_WALU);
+  wire sq_alloc_alias_pending = sq_forward_pending
+      && (handoff_is_cbo_zero || (|handoff_last_byte[3:WordOffBits]) || (|handoff_alias));
   rapt_sq_forward #(
       .Xlen(XLEN),
       .Entries(SQ_SIZE),
@@ -648,11 +641,11 @@ module rapt_lsu_sq #(
   assign b_size_m1 = (4'd1 << ralu_b[1:0]) - 4'd1;
   assign forward_size_m1[1] = b_size_m1;
   logic b_pmp_fault_eff;
-  assign b_pmp_fault_eff = !(exu_lsu.rcontext_b.eff_priv == `RAPT_PRIV_M
-      && (&pmp_state.pmp_mode_off));
-  assign b_bare_fault = !exu_lsu.rcontext_b.mmu_en && (b_pmp_fault_eff || !rapt_pkg::addr_data_span_capable(
-      raddr_b, b_size_m1, 1'b0
-  ));
+  wire b_m_mode_unprotected = (exu_lsu.rcontext_b.eff_priv == `RAPT_PRIV_M)
+      && (&pmp_state.pmp_mode_off);
+  assign b_pmp_fault_eff = !b_m_mode_unprotected;
+  wire b_span_capable = rapt_pkg::addr_data_span_capable(raddr_b, b_size_m1, 1'b0);
+  assign b_bare_fault = !exu_lsu.rcontext_b.mmu_en && (b_pmp_fault_eff || !b_span_capable);
 
   logic fwd_hit_b;
   assign fwd_hit_b = exu_lsu.rvalid_b && !sq_has_acquire && !ma_span_b && !mmio_ordered_b

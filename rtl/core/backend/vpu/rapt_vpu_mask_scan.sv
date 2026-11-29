@@ -30,9 +30,10 @@ module rapt_vpu_mask_scan #(
     output logic vr_rsp_ready,
     input logic [7:0] vr_rdata
 );
+  localparam int ByteIndexBits = $clog2(VLEN / 8);
+
   typedef enum logic [2:0] {
     IDLE,
-    CHECK,
     SOURCE_REQ,
     SOURCE_RSP,
     MASK_REQ,
@@ -41,88 +42,95 @@ module rapt_vpu_mask_scan #(
     DONE
   } state_t;
   state_t state;
-  logic first_q, masked_q, bad_q;
+  logic first_q, masked_q, invalid_cmd;
   logic [4:0] src_q;
-  logic [XLEN-1:0] vl_q;
-  logic [IndexBits-1:0] index_q;
-  logic [7:0] source_q, mask_q;
-  logic [3:0] count;
-  logic found;
+  logic [ByteIndexBits-1:0] byte_index_q;
+  logic [$clog2(VLEN)-1:0] last_index_q;
+  logic [IndexBits-1:0] result_q;
+  logic [7:0] source_q, mask_q, active_bits;
+  logic last_byte;
   logic [2:0] first_bit;
+
+  assign invalid_cmd = cmd_vill || cmd_vstart != 0 || cmd_vl > XLEN'(VLEN);
+  assign last_byte = byte_index_q == last_index_q[$clog2(VLEN)-1:3];
+  // Only the final byte can contain tail bits. Earlier bytes need no per-bit VL compare.
+  assign active_bits[0] = source_q[0] && mask_q[0];
+  for (genvar b = 1; b < 8; b++) begin : g_active
+    assign active_bits[b] = source_q[b] && mask_q[b] && (!last_byte || last_index_q[2:0] >= 3'(b));
+  end
   always_comb begin
-    count = 0;
-    found = 0;
-    first_bit = 0;
-    for (int b = 0; b < 8; b++) begin
-      if (source_q[b] && mask_q[b] && XLEN'(index_q) + XLEN'(b) < vl_q) begin
-        count = count + 1'b1;
-        if (!found) first_bit = 3'(b);
-        found = 1;
-      end
+    first_bit = '0;
+    for (int b = 7; b >= 0; b--) begin
+      if (active_bits[b]) first_bit = 3'(b);
     end
   end
+
   assign cmd_ready = !reset && state == IDLE;
   assign done_valid = !reset && state == DONE;
+  // A population count is at most VLEN. All ones in IndexBits is reserved for vfirst's -1.
+  assign done_value = first_q && (&result_q) ? '1 : XLEN'(result_q);
   assign vr_valid = !reset && (state == SOURCE_REQ || state == MASK_REQ);
-  assign vr_addr = AddrBits'((state == MASK_REQ ? 0 : int'(src_q)*(VLEN/8))+(int'(index_q) >> 3));
+  assign vr_addr = {state == MASK_REQ ? 5'd0 : src_q, byte_index_q};
   assign vr_rsp_ready = state == SOURCE_RSP || state == MASK_RSP;
+
   always_ff @(posedge clock) begin
     if (reset) begin
       state <= IDLE;
       first_q <= 0;
       masked_q <= 0;
-      bad_q <= 0;
-      src_q <= 0;
-      vl_q <= 0;
-      index_q <= 0;
-      source_q <= 0;
-      mask_q <= 0;
-      done_value <= 0;
+      src_q <= '0;
+      byte_index_q <= '0;
+      last_index_q <= '0;
+      source_q <= '0;
+      mask_q <= '0;
+      result_q <= '0;
       done_trap <= 0;
-    end else
+    end else begin
       case (state)
         IDLE:
         if (cmd_valid && cmd_ready) begin
           first_q <= cmd_first;
           masked_q <= cmd_masked;
           src_q <= cmd_src;
-          vl_q <= cmd_vl;
-          bad_q <= cmd_vill || cmd_vstart != 0 || cmd_vl > XLEN'(VLEN);
-          index_q <= 0;
-          done_trap <= 0;
-          done_value <= cmd_first ? '1 : '0;
-          state <= CHECK;
+          byte_index_q <= '0;
+          last_index_q <= $clog2(VLEN)'(cmd_vl) - 1'b1;
+          result_q <= cmd_first ? '1 : '0;
+          done_trap <= invalid_cmd;
+          state <= invalid_cmd || cmd_vl == 0 ? DONE : SOURCE_REQ;
         end
-        CHECK:
-        if (bad_q) begin
-          done_trap <= 1;
-          state <= DONE;
-        end else state <= vl_q == 0 ? DONE : SOURCE_REQ;
         SOURCE_REQ: if (vr_valid && vr_ready) state <= SOURCE_RSP;
-        SOURCE_RSP: if (vr_rsp_valid && vr_rsp_ready) begin
-        source_q <= vr_rdata;
-        // When vs2=v0, predicate AND source equals source without another read.
-        mask_q <= '1;
-        state <= masked_q && src_q != 0 ? MASK_REQ : FOLD;
-      end
-        MASK_REQ: if (vr_valid && vr_ready) state <= MASK_RSP;
-        MASK_RSP: if (vr_rsp_valid && vr_rsp_ready) begin mask_q <= vr_rdata; state <= FOLD; end
-        FOLD: begin
-        if (first_q && found) begin
-          done_value <= XLEN'(index_q)+XLEN'(first_bit); state <= DONE;
-        end else begin
-          if (!first_q) done_value <= done_value+XLEN'(count);
-          index_q <= index_q+IndexBits'(8);
-          state <= XLEN'(index_q)+XLEN'(8) >= vl_q ? DONE : SOURCE_REQ;
+        SOURCE_RSP:
+        if (vr_rsp_valid) begin
+          source_q <= vr_rdata;
+          // When vs2=v0, predicate AND source equals source without another read.
+          mask_q <= '1;
+          state <= masked_q && src_q != 0 ? MASK_REQ : FOLD;
         end
-      end
+        MASK_REQ: if (vr_valid && vr_ready) state <= MASK_RSP;
+        MASK_RSP:
+        if (vr_rsp_valid) begin
+          mask_q <= vr_rdata;
+          state <= FOLD;
+        end
+        FOLD: begin
+          if (first_q && (|active_bits)) begin
+            result_q <= IndexBits'({byte_index_q, first_bit});
+            state <= DONE;
+          end else begin
+            if (!first_q) result_q <= result_q + IndexBits'($countones(active_bits));
+            byte_index_q <= byte_index_q + 1'b1;
+            state <= last_byte ? DONE : SOURCE_REQ;
+          end
+        end
         DONE: if (done_valid && done_ready) state <= IDLE;
         default: state <= IDLE;
       endcase
+    end
   end
   `RAPT_SVA_NEXT(clock, reset, VPU_SCAN_REQUEST_HOLD, vr_valid && !vr_ready, vr_valid && $stable
                  (vr_addr))
   `RAPT_SVA_NEXT(clock, reset, VPU_SCAN_DONE_HOLD, done_valid && !done_ready, done_valid && $stable
                  ({done_trap, done_value}))
-  `RAPT_SVA_IMPLY(clock, reset, VPU_SCAN_REQUEST_RANGE, vr_valid, !bad_q && XLEN'(index_q) < vl_q)
+  `RAPT_SVA_IMPLY(clock, reset, VPU_SCAN_REQUEST_RANGE, vr_valid,
+                  !done_trap && byte_index_q <= last_index_q[$clog2(VLEN)-1:3])
 endmodule

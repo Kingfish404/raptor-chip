@@ -24,6 +24,7 @@ module tb_cache_stream #(
   localparam int XLEN = `RAPT_XLEN;
   localparam int WordBytes = XLEN / 8;
   localparam int LineBytes = `RAPT_CACHE_LINE_BYTES;
+  localparam int LineOffset = $clog2(LineBytes);
   localparam int DemandIndex = LineBytes / WordBytes > 3 ? 3 : LineBytes / WordBytes - 1;
   localparam int CapacityBytes = (1 << `RAPT_L1D_LEN) * LineBytes * `RAPT_L1D_N_WAYS;
   // The full-capacity sweep and the cold store just beyond it need backing RAM.
@@ -314,7 +315,8 @@ module tb_cache_stream #(
       read_beats = 0,
       write_beats = 0,
       responses = 0,
-      l1_requests = 0;
+      l1_requests = 0,
+      load_line_requests = 0;
   int error_beat=-1;
   bit check_narrow=0;
   logic [7:0] last_l1_len;
@@ -342,6 +344,9 @@ module tb_cache_stream #(
       rng <= {rng[30:0], rng[31] ^ rng[21] ^ rng[1] ^ rng[0]};
       if (l1d_bus.arvalid && l1d_bus.rready && !l1d_bus.ar_ptw) begin
         l1_requests++;
+        // A hot load can train prefetches to other lines while the test drains the bus.
+        if (l1d_bus.araddr[XLEN-1:LineOffset] == lsu_l1d.raddr[XLEN-1:LineOffset])
+          load_line_requests++;
         last_l1_len = l1d_bus.arlen;
         if (check_narrow && l1d_bus.arlen != 0)
           $fatal(1, "PMP-constrained demand became a line request");
@@ -523,16 +528,20 @@ module tb_cache_stream #(
     repeat (3) @(negedge clock);
   endtask
   task automatic clean_probe_with_other_dirty_victim;
-    logic [XLEN-1:0] probe_line, victim_line;
+    localparam int SetStride = (1 << `RAPT_L1D_LEN) * LineBytes;
+    logic [XLEN-1:0] probe_line, victim_base, miss_line;
     probe_line = XLEN'('h8007d100);
-    victim_line = XLEN'('h8007d200);
+    victim_base = XLEN'('h8007d200);
+    miss_line = victim_base + XLEN'(`RAPT_L1D_N_WAYS * SetStride);
     store_word_for_probe_test(probe_line, XLEN'('h11223344));
-    idle();
-    store_word_for_probe_test(victim_line, XLEN'('h22334455));
-    idle();
-    store_word_for_probe_test(victim_line, XLEN'('h55667788), 1);
-    idle();
-    if (!dut.dirty_any) $fatal(1, "other-victim setup did not dirty its L1D copy");
+    load(probe_line, XLEN'('h11223344));
+    // Cold stores may bypass the inclusive L1D. Acquire and dirty every way in
+    // another set so the concurrent demand must replace a genuinely dirty line.
+    for (int way = 0; way < `RAPT_L1D_N_WAYS; way++) begin
+      automatic logic [XLEN-1:0] addr = victim_base + XLEN'(way * SetStride);
+      load(addr, ram[index_of(addr)]);
+      store_word_for_probe_test(addr, XLEN'('h55667788 + way), 1);
+    end
     hold_probe_ack = 1;
     fork
       begin
@@ -543,7 +552,15 @@ module tb_cache_stream #(
           probe_seen = l2_probe_valid;
         end
         if (!probe_seen) $fatal(1, "other-victim test did not issue its Probe");
-        repeat (12) @(posedge clock);
+        begin
+          bit saw_victim;
+          saw_victim = 0;
+          repeat (12) begin
+            @(posedge clock);
+            if (l2_probe_valid && dut.wb_victim_request && dut.load_victim_dirty) saw_victim = 1;
+          end
+          if (!saw_victim) $fatal(1, "held clean Probe failed to overlap a dirty L1D victim");
+        end
         @(negedge clock);
         hold_probe_ack = 0;
       end
@@ -556,10 +573,11 @@ module tb_cache_stream #(
           instruction_accepted = cpu_axi.arvalid && cpu_axi.arready && cpu_axi.arid == 1;
         end
         if (!instruction_accepted) $fatal(1, "other-victim test did not issue its I-side request");
-        load(victim_line + XLEN'(WordBytes), ram[index_of(victim_line+XLEN'(WordBytes))]);
+        load(miss_line, ram[index_of(miss_line)]);
       end
     join
-    load(victim_line, XLEN'('h55667788));
+    for (int way = 0; way < `RAPT_L1D_N_WAYS; way++)
+      load(victim_base + XLEN'(way * SetStride), XLEN'('h55667788 + way));
     load(probe_line, XLEN'('h11223344));
     $display("PASS: clean Probe preserves a different dirty victim's Release ordering RV%0d", XLEN);
   endtask
@@ -832,9 +850,9 @@ module tb_cache_stream #(
   task automatic load(input logic [XLEN-1:0] addr, input logic [XLEN-1:0] expected,
                       input bit hot = 0, input bit early = 0);
     int before_requests;
-    before_requests = l1_requests;
     @(negedge clock);
     lsu_l1d.raddr=addr;
+    before_requests = load_line_requests;
     lsu_l1d.ralu=XLEN==64 ? 5'b00011 : 5'b00010;
     lsu_l1d.rvalid=1;
     for (int n = 0; n < 10000; n++) begin
@@ -850,13 +868,21 @@ module tb_cache_stream #(
         @(negedge clock);
         lsu_l1d.rvalid = 0;
         idle();
-        if (hot && l1_requests != before_requests)
+        if (hot && load_line_requests != before_requests)
           $fatal(1, "resident word missed %h phase=%s", addr, phase);
         return;
       end
       @(negedge clock);
     end
     $fatal(1, "load timed out addr=%h", addr);
+  endtask
+  task automatic acquire_after_store_miss(input logic [XLEN-1:0] addr, expected);
+    int requests_before;
+    requests_before = load_line_requests;
+    load(addr, expected);
+    if (load_line_requests != requests_before + 1)
+      $fatal(1, "inclusive store miss did not leave line acquisition to the load at %h", addr);
+    load(addr, expected, 1);
   endtask
   task automatic instruction_read(input logic [XLEN-1:0] addr);
     bit accepted;
@@ -949,7 +975,8 @@ module tb_cache_stream #(
               || responses - b0 != 1)
             $fatal(1, "BOOM L2 ZERO CBO did not write back one line");
           idle();
-        end else if(write_requests-aw0!=(Rnp ? 64/WordBytes : 1) || responses-b0!=(Rnp ? 64/WordBytes : 1))
+        end else if (write_requests - aw0 != (Rnp ? 64 / WordBytes : 1)
+                     || responses - b0 != (Rnp ? 64 / WordBytes : 1))
           $fatal(1, "ZERO not one AW/B transaction");
         return;
       end
@@ -1377,8 +1404,8 @@ module tb_cache_stream #(
       before_probe_req = l1_requests;
       load(XLEN'('h80000000), XLEN'('h13572468));
       if (l1_requests != before_probe_req + 1) $fatal(1, "L2 CBO retained a dirty L1D copy");
-      // A full-word L1D store miss first obtains L2 ownership, then installs
-      // the word locally. Its next local hit can become dirty safely.
+      // A cold inclusive store forwards to L2. The first demand read acquires
+      // a full line before a subsequent local store can dirty it.
       @(negedge clock);
       lsu_l1d.waddr = XLEN'('h80020040);
       lsu_l1d.wdata = XLEN'('h11223344);
@@ -1387,7 +1414,7 @@ module tb_cache_stream #(
       if (!lsu_l1d.wready) $fatal(1, "L1D store miss was not admitted by L2");
       @(negedge clock);
       lsu_l1d.wvalid = 0;
-      load(XLEN'('h80020040), XLEN'('h11223344), 1);
+      acquire_after_store_miss(XLEN'('h80020040), XLEN'('h11223344));
       @(negedge clock);
       lsu_l1d.wdata = XLEN'('h44332211);
       lsu_l1d.wvalid = 1;
@@ -1444,7 +1471,7 @@ module tb_cache_stream #(
       if (!lsu_l1d.wready) $fatal(1, "L1D store miss to resident L2 line stalled");
       @(negedge clock);
       lsu_l1d.wvalid = 0;
-      load(XLEN'('h80030080), XLEN'('h12345678), 1);
+      acquire_after_store_miss(XLEN'('h80030080), XLEN'('h12345678));
       @(negedge clock);
       lsu_l1d.wdata = XLEN'('h87654321);
       lsu_l1d.wvalid = 1;
@@ -1581,14 +1608,10 @@ module tb_cache_stream #(
     end
     $display("PASS: capacity %0d bytes, every refilled word hot; RNP=%0d", CapacityBytes, Rnp);
     if (L2WriteBack)
-      $display(
-          "PASS: cache stream RV%0d full-line refill, hot words, ZERO local allocate/CBO writeback, fill kill/error, PMP boundary fallback",
-          XLEN
-      );
+      $display("PASS: RV%0d cache stream, WB ZERO/CBO, fill kill/error and PMP fallback", XLEN);
     else
       $display(
-          "PASS: cache stream RV%0d full-line refill, hot words, set CBO across L2, ZERO one AW/B, delayed/error B, fill kill/error, PMP boundary protection",
-          XLEN
+          "PASS: RV%0d cache stream, L2 CBO, ZERO AW/B, fill kill/error and PMP protection", XLEN
       );
     $finish;
   end

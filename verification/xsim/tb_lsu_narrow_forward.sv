@@ -62,6 +62,13 @@ module tb_lsu_narrow_forward;
       b_mmu = 1;
       #1;
       check(exu_lsu.rready && !exu_lsu.rready_b, "B narrow VA forwarded under MMU");
+      // Primary port A forwards same-context narrow VA stores under MMU,
+      // while untranslated channel B declines and retries via A.
+      csr_bcast.dmmu_en = 1;
+      #1;
+      check(exu_lsu.rready && exu_lsu.rdata == expected && !lsu_l1d.rvalid && !exu_lsu.rready_b,
+            "A narrow VA forwarding failed under MMU");
+      csr_bcast.dmmu_en = 0;
       b_mmu = 0;
       #1;
       check(exu_lsu.rready_b, "bare B narrow forwarding did not recover");

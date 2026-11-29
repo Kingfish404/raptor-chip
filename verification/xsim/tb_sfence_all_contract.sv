@@ -44,6 +44,7 @@ module sfence_walk_case #(
       .XLEN  (XLEN),
       .Enable(Enable)
   ) walker (
+      .flush_pwc(flush || sfence_valid),
       .access_fault(),
 `ifdef RAPT_H_EXTENSION
       .guest_en(1'b0),
@@ -143,9 +144,10 @@ module sfence_walk_case #(
           why
       );
   endtask
-  task automatic walk(input bit cached);
-    int prior_reads;
+  task automatic walk(input bit cached, input bit pwc_cached = 0);
+    int prior_reads, expected_reads;
     prior_reads = reads;
+    expected_reads = cached ? 0 : (pwc_cached ? 1 : Levels - leaf_level);
     @(negedge clock);
     req_valid = 1;
     tick();
@@ -155,7 +157,7 @@ module sfence_walk_case #(
     check(done && !fault, "translation failed");
     check(result_level == 2'(leaf_level), "leaf level lost through PTW/L2 replay");
     check(result_pte[4] == global_path, "ancestor global flag lost through PTW/L2 replay");
-    check(reads - prior_reads == (cached ? 0 : Levels - leaf_level), "unexpected PTE read count");
+    check(reads - prior_reads == expected_reads, "unexpected PTE read count");
     tick();
     tick();
     check(hit && pte_flags[4] == global_path, "L1 did not cache walk result");
@@ -196,7 +198,7 @@ module sfence_walk_case #(
         @(negedge clock);
         l1_flush = 0;
         // Refill L1 from the L2 entry carrying inherited G and leaf level.
-        walk(Enable);
+        walk(Enable, !Enable && XLEN == 64 && leaf_level == 0);
         fence(0, int'(vaddr >> 12) + (level == 0 ? 0 : 6));
         check(hit == global_path, "ASID-specific fence mishandled inherited G/leaf size");
         if (global_path) begin
@@ -347,6 +349,34 @@ module sfence_tlb_case #(
     @(negedge clock);
     sfence_valid = 0;
   endtask
+
+  function automatic bit expect_survive(input int unsigned entry_vpn, input int entry_asid,
+                                        input bit entry_global, input int entry_level,
+                                        input bit all_vpn, input bit all_asid,
+                                        input int unsigned target_vpn, input int target_asid);
+    if (!DataTlb) begin
+      return !rapt_pkg::tlb_sfence_match(
+          27'(tag(
+              entry_vpn
+          )),
+          2'(entry_level),
+          9'(entry_asid),
+          entry_global,
+          27'(target_vpn),
+          9'(target_asid),
+          all_vpn,
+          all_asid,
+          XLEN == 64
+      );
+    end else if (Ways == 0) begin
+      return entry_global && !all_asid;
+    end else begin
+      int unsigned sets;
+      sets = 16 / Ways;
+      return (entry_global && !all_asid)
+          || (!all_vpn && entry_level == 0 && (entry_vpn % sets) != (target_vpn % sets));
+    end
+  endfunction
 
   `include "tb_sfence_selective_cases.svh"
   initial begin
@@ -501,6 +531,25 @@ module tb_sfence_selective_l2;
     @(negedge clock);
     sfence_valid = 0;
   endtask
+
+  bit fence_set_only_q = 0, fence_wrapped_q = 0;
+  always @(posedge clock) begin
+    if (!reset && sfence_valid && !flush && !dut.clearing) begin
+      fence_set_only_q <= dut.sfence_set_clear;
+      fence_wrapped_q <= !dut.sfence_set_clear
+          && ((&dut.local_gen) || (sfence_all_asid && (&dut.global_gen)));
+    end
+  end
+  function automatic bit expect_survive(input int unsigned entry_vpn, input int entry_asid,
+                                        input bit entry_global, input int entry_level,
+                                        input bit all_vpn, input bit all_asid,
+                                        input int unsigned target_vpn, input int target_asid);
+    bit _unused;
+    _unused = (entry_asid == target_asid) ^ (entry_level != 0) ^ all_vpn;
+    if (fence_wrapped_q) return 1'b0;
+    if (fence_set_only_q) return (entry_vpn % 16) != (target_vpn % 16);
+    return entry_global && !all_asid;
+  endfunction
 
   `include "tb_sfence_selective_cases.svh"
   initial begin

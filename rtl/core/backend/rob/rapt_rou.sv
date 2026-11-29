@@ -249,9 +249,10 @@ module rapt_rou #(
 `ifdef RAPT_SVA_ACTIVE
   logic [11:0] retire_imm_shadow[ROB_SIZE];
 `endif
-  // Round up for widths such as three: wraparound must not send two writes
-  // to the same bank. Unusual ROB sizes retain the ordinary flop storage.
-  localparam int RetireBanks = 1 << $clog2(NumSlots);
+  // Distinct allocation lanes write distinct banks. A commit group plus its
+  // lookahead can then read every word from the head row and the next row.
+  localparam int RetireBankWidth = NumSlots > CommitWidth ? NumSlots : CommitWidth;
+  localparam int RetireBanks = 1 << $clog2(RetireBankWidth);
   localparam bit BankRetireData = ROB_SIZE % RetireBanks == 0;
 `ifdef SYNTHESIS
   localparam bit RetireShadow = !BankRetireData;
@@ -586,7 +587,8 @@ module rapt_rou #(
       : clint_sw_trap ? XLEN'(`RAPT_CAUSE_MSI) | (XLEN'(1) << (XLEN-1))
       : clint_timer_trap ? XLEN'(`RAPT_CAUSE_MTI) | (XLEN'(1) << (XLEN-1)) : s_int_cause;
   function automatic logic serializing(input UopT u);
-    return u.execute.sys.valid || u.execute.sys.fence_i || u.execute.sys.fence;
+    return u.execute.sys.valid || u.execute.sys.fence_i
+        || (u.execute.sys.fence && u.execute.sys.kind != rapt_pkg::SYS_CBO_ZERO);
   endfunction
   function automatic logic drains_sq_before_commit(input UopT u);
     // CBO.ZERO uses the serialization flag but owns a speculative SQ entry.
@@ -2538,10 +2540,12 @@ module rapt_rou #(
                       endpoint_fire[s] && endpoint_fire[t], dispatch_index[s] != dispatch_index[t])
     end
   end
-  `RAPT_SVA_IMPLY(
-      clock, reset, ROB_SYS_SERIALIZING_FLUSH,
-      commit_fire[0] && (commit_uop[0].execute.sys.valid || commit_uop[0].execute.sys.fence),
-      flush_pipe)
+`ifdef RAPT_SVA_ACTIVE
+  wire sva_sys_serializing_commit = commit_fire[0] && (commit_uop[0].execute.sys.valid
+      || (commit_uop[0].execute.sys.fence
+          && commit_uop[0].execute.sys.kind != rapt_pkg::SYS_CBO_ZERO));
+`endif
+  `RAPT_SVA_IMPLY(clock, reset, ROB_SYS_SERIALIZING_FLUSH, sva_sys_serializing_commit, flush_pipe)
   `RAPT_SVA_NEXT(clock, reset, ROB_COMMIT_NPC_IS_ARCHITECTURAL, commit_count != 0,
                  commit_npc_q == $past(rou_cmu.next_pc))
   `RAPT_SVA_NEXT(clock, reset, ROB_IDLE_INTERRUPT_CAPTURE,

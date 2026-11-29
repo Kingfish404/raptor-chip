@@ -63,8 +63,10 @@ localparam Xlen = {xlen};
 localparam OffsetBits = $clog2(Xlen/8);
 {REFERENCE}
 {helper}
+wire [Xlen-OffsetBits-3:0] block_number = store_va[Xlen-1:OffsetBits+2];
 assign equivalent = reference_span(store_va, load_va, span, load_span, page_only)
-                 == word_in_store(store_va, load_va, span, load_span, page_only);
+                 == word_in_store(store_va, block_number + 1'b1, block_number - 1'b1,
+                                  load_va, span, load_span, page_only);
 endmodule
 """)
         quoted_source = str(source).replace("\\", "\\\\").replace('"', '\\"')
@@ -75,7 +77,8 @@ endmodule
         with log_path.open("w") as log:
             result = subprocess.run([args.yosys, "-Q", "-T", "-p", commands],
                                     stdout=log, stderr=subprocess.STDOUT, check=False)
-        if result.returncode or "SAT proof finished - no model found: SUCCESS!" not in log_path.read_text():
+        success = "SAT proof finished - no model found: SUCCESS!" in log_path.read_text()
+        if result.returncode or not success:
             raise SystemExit(f"FAIL: RV{xlen} span equivalence; see {log_path}")
         print(f"PASS: RV{xlen} SQ span equivalence, unconstrained inputs ({log_path})",
               flush=True)

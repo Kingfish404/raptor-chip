@@ -82,7 +82,7 @@ module rapt_native_io_bus #(
     RIssue,
     RIoWait,
     RReply,
-    RDdr
+    RDrainDdr
   } read_state_t;
 
   typedef enum logic [2:0] {
@@ -127,6 +127,10 @@ module rapt_native_io_bus #(
   logic [XLEN-1:0] rdata_mux, rom_q, sram_q, ram_q, uart_q, rtc_q, io_rdata_q;
   logic [1:0] rresp_q, bresp_q;
   logic io_req_pulsed_q;
+  localparam int CpuReadDepth = 8;
+  localparam int CpuCountBits = $clog2(CpuReadDepth + 1);
+  logic [CpuCountBits-1:0] cpu_ddr_rd_cnt_q;
+  target_t ar_next_rt;
 
   logic [XLEN-1:0] dma_ra_q, dma_wa_q, dma_ram_q;
   logic [3:0] dma_rid_q, dma_wid_q;
@@ -145,7 +149,7 @@ module rapt_native_io_bus #(
     if (RomFile != "") $readmemh(RomFile, rom);
   end
 
-  assign idle_o = (rs_q == RIdle) && (ws_q == WIdle)
+  assign idle_o = (rs_q == RIdle) && (cpu_ddr_rd_cnt_q == 0) && (ws_q == WIdle)
                && (dma_rs_q == DmaRIdle) && (dma_ws_q == DmaWIdle);
 
   function automatic target_t decode(input logic [XLEN-1:0] addr);
@@ -199,15 +203,25 @@ module rapt_native_io_bus #(
   endfunction
 
   // Order CPU reads behind CPU writes, while keeping DMA independent of CPU IoBridge stalls!
-  wire cpu_read_blocked  = (ws_q != WIdle) || cpu.awvalid;
-  wire cpu_write_blocked = (rs_q != RIdle);
+  assign ar_next_rt = request_target(cpu.araddr, cpu.arlen, cpu.arsize, cpu.arburst);
+  wire dma_owns_ddr_ar = (dma_rs_q == DmaRDdrAr);
+  wire dma_owns_ddr_r  = (dma_rs_q == DmaRDdrR);
+  wire cpu_wants_ddr_ar = (rs_q == RIssue) && (rt_q == Ddr) && !dma_owns_ddr_ar && !dma_owns_ddr_r;
+  wire cpu_ddr_r_active = (cpu_ddr_rd_cnt_q != 0) && !dma_owns_ddr_r;
+  wire cpu_ddr_ar_fire = cpu_wants_ddr_ar && ddr.arready;
+  wire cpu_ddr_rlast_fire = cpu_ddr_r_active && ddr.rvalid && ddr.rready && ddr.rlast;
+  // A queued local access may issue on the cycle after the final accepted RLAST.
+  wire reads_draining = cpu_ddr_rd_cnt_q != 0 && !(cpu_ddr_rd_cnt_q == 1 && cpu_ddr_rlast_fire);
+  wire cpu_read_full = cpu_ddr_rd_cnt_q == CpuCountBits'(CpuReadDepth);
+  wire cpu_read_blocked = ws_q != WIdle || cpu.awvalid || cpu_read_full;
+  wire cpu_write_blocked = (rs_q != RIdle) || (cpu_ddr_rd_cnt_q != 0);
 
   assign cpu.arready = !reset && (rs_q == RIdle) && !cpu_read_blocked;
-  assign cpu.rid     = (rt_q == Ddr) ? ddr.rid : rid_q;
-  assign cpu.rdata   = (rt_q == Ddr) ? ddr.rdata : rdata_mux;
-  assign cpu.rresp   = (rt_q == Ddr) ? ddr.rresp : rresp_q;
-  assign cpu.rlast   = (rt_q == Ddr) ? ddr.rlast : (rleft_q == 8'd0);
-  assign cpu.rvalid  = (rs_q == RReply) || (rs_q == RDdr && ddr.rvalid);
+  assign cpu.rid     = (rs_q == RReply) ? rid_q : ddr.rid;
+  assign cpu.rdata   = (rs_q == RReply) ? rdata_mux : ddr.rdata;
+  assign cpu.rresp   = (rs_q == RReply) ? rresp_q : ddr.rresp;
+  assign cpu.rlast   = (rs_q == RReply) ? (rleft_q == 8'd0) : ddr.rlast;
+  assign cpu.rvalid  = (rs_q == RReply) || (cpu_ddr_r_active && ddr.rvalid);
 
   assign cpu.awready = !reset && (ws_q == WIdle) && !cpu_write_blocked;
   wire uart_rd = (rs_q == RIssue) && (rt_q == Uart);
@@ -228,12 +242,7 @@ module rapt_native_io_bus #(
                     && !dma_commit_beat && (ext_wr_cooldown_q == 3'd0);
 
   // Arbitrate DDR4 port between CPU (when rt_q/wt_q == Ddr) and DMA (dma_rs_q/dma_ws_q)
-  // Note: when CPU is parked in RIoWait or WIoWait, rs_q != RIssue/RDdr and ws_q != WAddr/WData,
-  // so DMA has 100% unobstructed access to DDR4!
-  wire dma_owns_ddr_ar = (dma_rs_q == DmaRDdrAr);
-  wire dma_owns_ddr_r  = (dma_rs_q == DmaRDdrR);
-  wire cpu_wants_ddr_ar = (rs_q == RIssue) && (rt_q == Ddr) && !dma_owns_ddr_ar && !dma_owns_ddr_r;
-
+  // A CPU waiting for a bridge MMIO response leaves both DDR channels available to DMA.
   assign ddr.arvalid = dma_owns_ddr_ar || cpu_wants_ddr_ar;
   assign ddr.araddr  = (dma_owns_ddr_ar ? dma_ra_q : ra_q) - XLEN'(RamBase);
   assign ddr.arid    = dma_owns_ddr_ar ? dma_rid_q : rid_q;
@@ -241,7 +250,7 @@ module rapt_native_io_bus #(
   assign ddr.arsize  = dma_owns_ddr_ar ? dma_rsize_q : rsize_q;
   assign ddr.arburst = dma_owns_ddr_ar ? dma_rburst_q : rburst_q;
   assign ddr.arcache = dma_owns_ddr_ar ? dma_rcache_q : rcache_q;
-  assign ddr.rready  = dma_owns_ddr_r ? dma.rready : ((rs_q == RDdr) && cpu.rready);
+  assign ddr.rready  = dma_owns_ddr_r ? dma.rready : (cpu_ddr_r_active && cpu.rready);
 
   wire dma_owns_ddr_aw = (dma_ws_q == DmaWDdrAw);
   wire dma_owns_ddr_w  = (dma_ws_q == DmaWDdrW);
@@ -266,7 +275,8 @@ module rapt_native_io_bus #(
 
   // DMA slave interface responses
   assign dma.arready = !reset && (dma_rs_q == DmaRIdle)
-                    && !(rs_q == RDdr || ((rs_q == RIssue) && (rt_q == Ddr)));
+                    && (cpu_ddr_rd_cnt_q == 0)
+                    && !((rs_q == RIssue) && (rt_q == Ddr));
   assign dma.rid     = (WithDdr && dma_r_valid_t_q) ? ddr.rid : dma_rid_q;
   assign dma.rdata   = (WithDdr && dma_r_valid_t_q) ? ddr.rdata : dma_ram_q;
   assign dma.rresp   = (WithDdr && dma_r_valid_t_q) ? ddr.rresp : dma_rresp_q;
@@ -476,6 +486,7 @@ module rapt_native_io_bus #(
       rresp_q <= '0;
       bresp_q <= '0;
       io_req_pulsed_q <= 1'b0;
+      cpu_ddr_rd_cnt_q <= '0;
       dma_ra_q <= '0;
       dma_wa_q <= '0;
       dma_rid_q <= '0;
@@ -495,6 +506,14 @@ module rapt_native_io_bus #(
       dma_r_valid_t_q <= 1'b0;
       dma_w_valid_t_q <= 1'b0;
     end else begin
+      case ({
+        cpu_ddr_ar_fire, cpu_ddr_rlast_fire
+      })
+        2'b10:   cpu_ddr_rd_cnt_q <= cpu_ddr_rd_cnt_q + 1'b1;
+        2'b01:   cpu_ddr_rd_cnt_q <= cpu_ddr_rd_cnt_q - 1'b1;
+        default: ;
+      endcase
+
       // CPU Read FSM
       case (rs_q)
         RIdle: begin
@@ -506,14 +525,14 @@ module rapt_native_io_bus #(
             rsize_q <= cpu.arsize;
             rburst_q <= cpu.arburst;
             rcache_q <= cpu.arcache;
-            rt_q <= request_target(cpu.araddr, cpu.arlen, cpu.arsize, cpu.arburst);
+            rt_q <= ar_next_rt;
             io_req_pulsed_q <= 1'b0;
-            rs_q <= RIssue;
+            rs_q <= ((ar_next_rt != Ddr) && reads_draining) ? RDrainDdr : RIssue;
           end
         end
         RIssue: begin
           if (rt_q == Ddr) begin
-            if (cpu_wants_ddr_ar && ddr.arready) rs_q <= RDdr;
+            if (cpu_ddr_ar_fire) rs_q <= RIdle;
           end else if (rt_q == Ram && (dma_rs_q == DmaRRam || dma_ws_q == DmaWRamW)) begin
             rs_q <= RIssue;
           end else if (rt_q == VirtioNet || rt_q == IoBridge) begin
@@ -551,8 +570,8 @@ module rapt_native_io_bus #(
             end
           end
         end
-        RDdr: begin
-          if (!dma_owns_ddr_r && ddr.rvalid && cpu.rready && ddr.rlast) rs_q <= RIdle;
+        RDrainDdr: begin
+          if (!reads_draining) rs_q <= RIssue;
         end
         default: rs_q <= RIdle;
       endcase
@@ -723,4 +742,12 @@ module rapt_native_io_bus #(
       endcase
     end
   end
+`ifdef RAPT_SVA_ACTIVE
+  always_ff @(posedge clk) begin
+    if (!reset) begin
+      if (cpu_ddr_ar_fire) assert (int'(cpu_ddr_rd_cnt_q) < CpuReadDepth);
+      if (dma_owns_ddr_r || rs_q == RReply) assert (cpu_ddr_rd_cnt_q == 0);
+    end
+  end
+`endif
 endmodule

@@ -54,6 +54,12 @@ package rapt_pkg;
     endcase
   endfunction
 
+  // Walk results omit the architectural V bit. Keep the cached D..R layout
+  // common to PTW responses, TLB rows and permission checks.
+  typedef struct packed {
+    logic dirty, accessed, global_mapping, user_page, execute, writable, readable;
+  } tlb_flags_t;
+
   // One arbitrated L2 translation-cache port per walker. Requests remain
   // stable until ready; only lookups receive a registered response.
   typedef struct packed {
@@ -65,7 +71,7 @@ package rapt_pkg;
     logic pbmte;
     logic sbe;
     logic [`RAPT_XLEN-1:10] ptag;
-    logic [6:0] pte;
+    tlb_flags_t pte;
     logic [1:0] pbmt;
     logic [1:0] level;
   } l2tlb_req_t;
@@ -74,7 +80,7 @@ package rapt_pkg;
     logic valid;
     logic hit;
     logic [`RAPT_XLEN-1:10] ptag;
-    logic [6:0] pte;
+    tlb_flags_t pte;
     logic [1:0] pbmt;
     logic [1:0] level;
   } l2tlb_rsp_t;
@@ -1068,6 +1074,19 @@ package rapt_pkg;
 
   function automatic logic addr_in_pmem(input logic [XLENPkg-1:0] addr);
     return addr_upper_valid(addr) && pma_has_attr(addr[PmaAddrW-1:0], PmaPmem, 1'b1);
+  endfunction
+
+  // Both ends of an inclusive burst must belong to the same backing RAM.
+  function automatic logic refill_ram_span(input logic [XLENPkg-1:0] first,
+                                           input logic [XLENPkg-1:0] last);
+    logic [XLENPkg-1:0] first_pa, last_pa;
+    logic pmem, sdram;
+    first_pa = canonical_addr(first);
+    last_pa = canonical_addr(last);
+    pmem = addr_in_pmem(first) && addr_in_pmem(last);
+    sdram = LegacySdramEnabled && addr_upper_valid(first) && addr_upper_valid(last)
+        && first_pa >= XLENPkg'('ha0000000) && last_pa < XLENPkg'('ha2000000);
+    return first_pa <= last_pa && (pmem || sdram);
   endfunction
 
   function automatic logic addr_cacheable(input logic [XLENPkg-1:0] addr);

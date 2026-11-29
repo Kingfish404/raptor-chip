@@ -10,6 +10,7 @@ module rapt_ptw #(
 ) (
     input clock,
     input reset,
+    input logic flush_pwc,
 
     input logic req_valid,
     input logic kill,
@@ -115,9 +116,25 @@ module rapt_ptw #(
   // page number and PTE index here; the requester rejects addresses outside
   // the implemented platform PA range before issuing a bus transaction.
   logic [55:3] pte_word_addr;
+  logic [`RAPT_CSR_SATP_PPN_W-1:0] satp_ppn_q;
   logic req_store_q;
   logic pbmte_q;
   logic killed;
+
+  // Compact 8-entry Sv39 non-leaf LVL1 PDE Page Walk Cache (PWC).
+  localparam int unsigned PwcEntries = 8;
+  localparam int unsigned PwcIdxW = $clog2(PwcEntries);
+  localparam int unsigned PwcTagW = `RAPT_CSR_SATP_PPN_W + 18;
+  logic [PwcEntries-1:0] pwc_valid;
+  logic [PwcTagW-1:0] pwc_tag[PwcEntries];
+  logic [43:0] pwc_ppn[PwcEntries];
+  logic [PwcEntries-1:0] pwc_global;
+  logic [PwcIdxW-1:0] pwc_rr_ptr;
+  logic [PwcEntries-1:0] pwc_match_vec, pwc_fill_match_vec;
+  logic pwc_hit, pwc_fill_hit, pwc_has_invalid;
+  logic [43:0] pwc_hit_ppn;
+  logic pwc_hit_global;
+  logic [PwcIdxW-1:0] pwc_fill_match_idx, pwc_first_invalid_idx, pwc_fill_idx;
 
 `ifdef RAPT_H_EXTENSION
   logic guest_en_q;
@@ -141,10 +158,14 @@ module rapt_ptw #(
   wire in_g_wait = state == G_LVL2_WAIT || state == G_LVL1_WAIT || state == G_LVL0_WAIT;
   wire in_g_lvl0_wait = state == G_LVL0_WAIT;
   wire active_pbmte = (guest_en_q && !in_g_wait) ? vs_pbmte_q : pbmte_q;
+  wire pwc_lookup_allow = !guest_en && !flush_pwc;
+  wire pwc_fill_allow = !guest_en_q && !flush_pwc;
 `else
   wire in_g_req = 1'b0;
   wire in_g_lvl0_wait = 1'b0;
   wire active_pbmte = pbmte_q;
+  wire pwc_lookup_allow = !flush_pwc;
+  wire pwc_fill_allow = !flush_pwc;
 `endif
   wire is_lvl0_wait = state == LVL0_WAIT || in_g_lvl0_wait;
   wire va_valid = vaddr[63:39] == {25{vaddr[38]}};
@@ -157,6 +178,8 @@ module rapt_ptw #(
   logic pte_u;
   logic pte_a;
   logic pte_d;
+  wire nonleaf_reserved_flags = pte_d || pte_a || pte_data[4];
+  wire pte_global = pte_data[5];
   logic pte_leaf;
   logic pte_napot;
   logic pte_reserved;
@@ -246,6 +269,57 @@ module rapt_ptw #(
   assign _unused_sbe = sbe | pte_u;
   /* verilator lint_on UNUSEDSIGNAL */
 
+  // A cached pointer skips the two upper VPN components. Tag each pointer
+  // with its walk root and carry G inherited from either non-leaf PTE.
+  wire [PwcTagW-1:0] lookup_key = {satp_ppn, vaddr[38:21]};
+  wire [PwcTagW-1:0] fill_key = {satp_ppn_q, vtag_q[38:21]};
+  always_comb begin
+    pwc_hit = 1'b0;
+    pwc_hit_ppn = '0;
+    pwc_hit_global = 1'b0;
+    pwc_fill_hit = 1'b0;
+    pwc_fill_match_idx = '0;
+    pwc_first_invalid_idx = '0;
+    pwc_has_invalid = 1'b0;
+    for (int i = 0; i < PwcEntries; i++) begin
+      pwc_match_vec[i] = pwc_valid[i] && pwc_lookup_allow && pwc_tag[i] == lookup_key;
+      if (pwc_match_vec[i]) begin
+        pwc_hit = 1'b1;
+        pwc_hit_ppn = pwc_ppn[i];
+        pwc_hit_global = pwc_global[i];
+      end
+      pwc_fill_match_vec[i] = pwc_valid[i] && pwc_tag[i] == fill_key;
+      if (pwc_fill_match_vec[i]) begin
+        pwc_fill_hit = 1'b1;
+        pwc_fill_match_idx = PwcIdxW'(i);
+      end
+      if (!pwc_valid[i] && !pwc_has_invalid) begin
+        pwc_first_invalid_idx = PwcIdxW'(i);
+        pwc_has_invalid = 1'b1;
+      end
+    end
+  end
+  assign pwc_fill_idx = pwc_fill_hit ? pwc_fill_match_idx
+      : pwc_has_invalid ? pwc_first_invalid_idx : pwc_rr_ptr;
+  wire pwc_fill_en = (state == LVL1_WAIT) && bus_rvalid && !killed && !kill
+      && pwc_fill_allow && pte_v && !pte_reserved && !pte_leaf
+      && !nonleaf_reserved_flags;
+
+  always_ff @(posedge clock) begin
+    if (reset || flush_pwc) begin
+      pwc_valid  <= '0;
+      pwc_rr_ptr <= '0;
+    end else if (pwc_fill_en) begin
+      pwc_valid[pwc_fill_idx]  <= 1'b1;
+      pwc_tag[pwc_fill_idx]    <= fill_key;
+      pwc_ppn[pwc_fill_idx]    <= pte_data[53:10];
+      pwc_global[pwc_fill_idx] <= global_q | pte_global;
+      if (!pwc_fill_hit && !pwc_has_invalid) begin
+        pwc_rr_ptr <= pwc_rr_ptr + 1'b1;
+      end
+    end
+  end
+
   always_ff @(posedge clock) begin
     if (reset) begin
       state <= IDLE;
@@ -281,6 +355,7 @@ module rapt_ptw #(
           if (req_valid && mmu_en && !kill) begin
             req_store_q <= req_store;
             pbmte_q <= pbmte;
+            satp_ppn_q <= satp_ppn;
 `ifdef RAPT_H_EXTENSION
             guest_en_q <= guest_en;
             vs_en_q <= guest_en && vs_en;
@@ -330,6 +405,10 @@ module rapt_ptw #(
                   pte_word_addr <= {hgatp_ppn[43:2], vs_step_gpa[40:30]};
                   state <= G_LVL2_REQ;
                 end
+              end else if (!guest_en && pwc_hit) begin
+                global_q <= pwc_hit_global;
+                pte_word_addr <= {pwc_hit_ppn, vaddr[20:12]};
+                state <= LVL0_REQ;
               end else begin
                 pte_word_addr <= {guest_en ? vsatp_ppn : satp_ppn, vaddr[38:30]};
                 state <= LVL2_REQ;
@@ -343,8 +422,14 @@ module rapt_ptw #(
               fault <= 1'b1;
             end else begin
               vtag_q <= vaddr[38:12];
-              pte_word_addr <= {satp_ppn, vaddr[38:30]};
-              state <= LVL2_REQ;
+              if (pwc_hit) begin
+                global_q <= pwc_hit_global;
+                pte_word_addr <= {pwc_hit_ppn, vaddr[20:12]};
+                state <= LVL0_REQ;
+              end else begin
+                pte_word_addr <= {satp_ppn, vaddr[38:30]};
+                state <= LVL2_REQ;
+              end
             end
 `endif
           end
@@ -417,11 +502,11 @@ module rapt_ptw #(
 `endif
               end
             end else begin
-              if ({pte_data[7:6], pte_data[4]} != 3'b0) begin
+              if (nonleaf_reserved_flags) begin
                 fault <= 1'b1;
                 state <= IDLE;
               end else begin
-                global_q <= global_q | pte_data[5];
+                global_q <= global_q | pte_global;
 `ifdef RAPT_H_EXTENSION
                 if (g_en_q) begin
                   if (vs_step_gpa_overflow) begin
@@ -517,11 +602,11 @@ module rapt_ptw #(
 `endif
               end
             end else begin
-              if ({pte_data[7:6], pte_data[4]} != 3'b0) begin
+              if (nonleaf_reserved_flags) begin
                 fault <= 1'b1;
                 state <= IDLE;
               end else begin
-                global_q <= global_q | pte_data[5];
+                global_q <= global_q | pte_global;
 `ifdef RAPT_H_EXTENSION
                 if (g_en_q) begin
                   if (vs_step_gpa_overflow) begin
@@ -655,7 +740,7 @@ module rapt_ptw #(
                 done <= 1'b1;
                 state <= IDLE;
               end
-            end else if ({pte_data[7:6], pte_data[4]} != 3'b0) begin
+            end else if (nonleaf_reserved_flags) begin
               fault <= 1'b1;
               guest_fault <= 1'b1;
               fault_ptw <= g_implicit_q;
@@ -707,7 +792,7 @@ module rapt_ptw #(
                 done <= 1'b1;
                 state <= IDLE;
               end
-            end else if ({pte_data[7:6], pte_data[4]} != 3'b0) begin
+            end else if (nonleaf_reserved_flags) begin
               fault <= 1'b1;
               guest_fault <= 1'b1;
               fault_ptw <= g_implicit_q;
@@ -780,6 +865,7 @@ module rapt_ptw #(
   end
 
   `RAPT_SVA_NEXT(clock, reset, PTW_KILLED_DRAIN_NO_COMPLETE, ptw_killed_drain, !done && !fault)
+  `RAPT_SVA_NEXT(clock, reset, PTW_FLUSH_CLEARS_PWC, flush_pwc, pwc_valid == '0)
 `else
   assign result_pbmt = 2'b00;
 `ifdef RAPT_H_EXTENSION
@@ -795,7 +881,7 @@ module rapt_ptw #(
 `endif
   /* verilator lint_off UNUSEDSIGNAL */
   logic _unused_pbmte;
-  assign _unused_pbmte = pbmte;
+  assign _unused_pbmte = pbmte | flush_pwc;
   /* verilator lint_on UNUSEDSIGNAL */
   typedef enum logic [2:0] {
     IDLE      = 3'b000,
@@ -838,6 +924,8 @@ module rapt_ptw #(
   logic pte_x;
   logic pte_a;
   logic pte_d;
+  wire nonleaf_reserved_flags = pte_d || pte_a || pte_data[4];
+  wire pte_global = pte_data[5];
   logic pte_leaf;
   logic pte_reserved;
   logic pte_needs_ad_update;
@@ -915,11 +1003,11 @@ module rapt_ptw #(
                 end
               end
             end else begin
-              if ({pte_data[7:6], pte_data[4]} != 3'b0) begin
+              if (nonleaf_reserved_flags) begin
                 fault <= 1'b1;
                 state <= IDLE;
               end else begin
-                global_q <= global_q | pte_data[5];
+                global_q <= global_q | pte_global;
                 pte_word_addr <= {pte_data[31:10], vpn0};
                 state <= LVL0_REQ;
               end

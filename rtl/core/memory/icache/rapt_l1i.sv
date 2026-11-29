@@ -238,6 +238,7 @@ module rapt_l1i #(
   end else begin : g_quad_end_narrow
     assign quad_end = &addr_offset;
   end
+  localparam bit Burst64Capable = (XLEN == 64) && (L1I_LINE_LEN >= 4);
   localparam bit L1iPrefetchEnable = (`RAPT_L1I_PREFETCH != 0) && (L1I_LINE_LEN >= 3);
   // --- Lightweight 8-entry pure-DFF FDIP Target Prefetch Queue ---
   // Captures predicted cross-line branch/jump targets from IFU and probes L1I
@@ -246,20 +247,29 @@ module rapt_l1i #(
   localparam int FdipDepth = 8;
   localparam int FdipBits = $clog2(FdipDepth);
   localparam int LineOffBits = L1I_LINE_LEN + 2;
-  logic [PcW-1:LineOffBits] fdip_q_line[FdipDepth];
+  localparam int SectorOffBits = (RefillBytes < (4 * L1I_LINE_SIZE)) ? $clog2(
+      RefillBytes
+  ) : LineOffBits;
+  localparam int FdipTagW = PcW - SectorOffBits;
+  logic [PcW-1:SectorOffBits] fdip_q_line[FdipDepth];
   logic [FdipBits-1:0] fdip_head, fdip_tail;
   logic [FdipBits:0] fdip_count;
-  logic [PcW-1:LineOffBits] fdip_last_line_q;
+  logic [PcW-1:SectorOffBits] fdip_last_line_q;
   logic fdip_last_valid_q;
 
-  wire [PcW-1:LineOffBits] fdip_in_line = ifu_l1i.prefetch_pc[PcW-1:LineOffBits];
-  wire [PcW-1:LineOffBits] curr_v_line = ifu_l1i.pc[PcW-1:LineOffBits];
+  wire fdip_burst_align = Burst64Capable && l1i_bus.burst_capable && (SectorOffBits < LineOffBits);
+  wire [PcW-1:SectorOffBits] fdip_unit_mask = ~FdipTagW'(fdip_burst_align);
+  wire [PcW-1:SectorOffBits] fdip_in_line =
+      ifu_l1i.prefetch_pc[PcW-1:SectorOffBits] & fdip_unit_mask;
+  wire [PcW-1:SectorOffBits] curr_v_line = ifu_l1i.pc[PcW-1:SectorOffBits] & fdip_unit_mask;
   wire fdip_enq = L1iPrefetchEnable && ifu_l1i.prefetch_valid
       && (fdip_in_line != curr_v_line)
-      && (!fdip_last_valid_q || fdip_in_line != fdip_last_line_q)
+      && (!fdip_last_valid_q || (fdip_in_line != (fdip_last_line_q & fdip_unit_mask)))
       && (fdip_count < (FdipBits + 1)'(FdipDepth));
   wire fdip_head_valid = (fdip_count != '0);
-  wire [XLEN-1:0] fdip_head_va = `RAPT_PC_SEXT(XLEN, {fdip_q_line[fdip_head], {LineOffBits{1'b0}}});
+  wire [PcW-1:SectorOffBits] fdip_head_sec = fdip_q_line[fdip_head] & fdip_unit_mask;
+  wire [XLEN-1:0] fdip_head_va =
+      `RAPT_PC_SEXT(XLEN, {fdip_head_sec, {SectorOffBits{1'b0}}});
   wire fdip_same_page = (fdip_head_va[XLEN-1:12] == fetch_pc[XLEN-1:12]);
   wire [XLEN-1:0] fdip_head_pa = mmu_en
       ? {pc_ifu[XLEN-1:12], fdip_head_va[11:0]}
@@ -297,7 +307,8 @@ module rapt_l1i #(
   // PC's SRAM banks are already warmed in IDLE (registered state only).
   wire [L1I_LEN-1:0] sram_base_idx = sram_base_addr[L1I_LEN+L1I_LINE_LEN+2-1:L1I_LINE_LEN+2];
   wire [L1I_LINE_LEN-1:0] sram_base_offset = sram_base_addr[L1I_LINE_LEN+1:2];
-  wire [L1I_LINE_LEN-1:0] sram_base_offset_next = sram_base_offset + L1I_LINE_LEN'(sram_base_addr[1]);
+  wire [L1I_LINE_LEN-1:0] sram_base_offset_next =
+      sram_base_offset + L1I_LINE_LEN'(sram_base_addr[1]);
   wire [L1I_LEN-1:0] sram_base_idx_next = sram_base_idx
       + L1I_LEN'(sram_base_addr[1] && (&sram_base_offset));
   logic addr_valid_r;
@@ -450,9 +461,21 @@ module rapt_l1i #(
   logic [3:0] slow_pmp_size_m1;
   logic [1:0] slow_pmp_priv;
   logic slow_pmp_read, slow_pmp_fault, slow_pmp_read_fault;
-  localparam int PendingBits = $clog2(IFQ_SIZE + 1) + 1;
+  localparam int MaxPending  = (IFQ_SIZE > 8) ? int'(IFQ_SIZE) : 8;
+  localparam int PendingBits = $clog2(MaxPending + 1) + 1;
   logic [PendingBits-1:0] cache_pending;
   logic cache_issue, cache_return, cache_orphan, cache_cancel;
+  logic burst64_mode;
+  logic burst_inflight_q;
+  logic burst_finishing;
+  logic burst_install_en;
+  logic [PADDR_BITS-1:2] burst_install_paddr;
+  logic [31:0] burst_install_data;
+  logic burst_first_q;
+  logic [L1iWayW-1:0] burst_way_q;
+  logic burst_resp_owned;
+  logic burst_req_match_curr;
+  logic burst_req_match_next;
   // Same-context flush_redirect repeats the flush_pipe prefetch PC. Keep that
   // read. Privilege, SATP, PMP, fence.i, and sfence still cancel here.
   wire flush_redirect_kills_fetch = cmu_bcast.flush_redirect && !cmu_bcast.fetch_context_stable;
@@ -467,12 +490,15 @@ module rapt_l1i #(
 
   assign cache_issue = !slow_active && l1i_bus.arvalid && l1i_bus.rready && !l1i_bus.ar_ptw;
   assign cache_return = !slow_active && l1i_bus.rvalid;
-  assign cache_orphan = cache_detached_q && (cache_pending != 0);
+  assign cache_orphan = (cache_detached_q && (cache_pending != 0))
+      || ((l1i_state == IDLE) && burst_inflight_q);
+  wire [PendingBits-1:0] issue_beats =
+      l1i_bus.arburst ? PendingBits'((XLEN == 64) ? 8 : 2) : PendingBits'(1);
   always_ff @(posedge clock) begin
     if (reset) cache_pending <= 0;
     else
       cache_pending <= cache_pending
-        + (cache_issue ? PendingBits'(l1i_bus.arburst ? 2 : 1) : PendingBits'(0))
+        + (cache_issue ? issue_beats : PendingBits'(0))
         - (cache_return ? PendingBits'(1) : PendingBits'(0));
   end
   // Bare page ends also need instruction-length discovery before accessing
@@ -482,7 +508,7 @@ module rapt_l1i #(
       || flush_redirect_kills_fetch || cmu_bcast.fence_time
       || (slow_active && io_owner_pc != ifu_l1i.pc);
   assign slow_request = slow_select && !slow_active && l1i_state == IDLE
-      && !ptw_busy && cache_pending == 0 && ifq_valid == 0
+      && !ptw_busy && cache_pending == 0 && ifq_valid == 0 && !burst_inflight_q
       && !wait_invalid && !slow_cancel;
   always_ff @(posedge clock) begin
     if (reset) slow_active <= 0;
@@ -602,11 +628,14 @@ module rapt_l1i #(
         .uniform_o(downstream_pmp_uniform)
     );
   end
-  assign l1i_bus.noallocate = l1i_bus.ar_ptw || !downstream_pmp_uniform;
-  assign cache_refill_addr = (RefillWords == 2)
-      ? ((l1i_state == RD_0) ? (l1i_addr & ~'h4) : (l1i_addr | 'h4))
-      : ((l1i_addr & ~XLEN'(RefillBytes - 1))
-         + (XLEN'(l1i_fill_issue_idx) << 2));
+  wire [XLEN-1:0] i_ptw_first = l1i_bus.araddr & ~XLEN'((1 << L2LineOffset) - 1);
+  wire [XLEN-1:0] i_ptw_last = l1i_bus.araddr | XLEN'((1 << L2LineOffset) - 1);
+  wire i_ptw_alloc_safe = L2Cache && rapt_pkg::refill_ram_span(i_ptw_first, i_ptw_last);
+  assign l1i_bus.noallocate = (l1i_bus.ar_ptw && !i_ptw_alloc_safe) || !downstream_pmp_uniform;
+  assign cache_refill_addr = burst64_mode ? {l1i_addr[XLEN-1:6], 6'b0}
+      : (RefillWords == 2)
+        ? ((l1i_state == RD_0) ? (l1i_addr & ~'h4) : (l1i_addr | 'h4))
+        : ((l1i_addr & ~XLEN'(RefillBytes - 1)) + (XLEN'(l1i_fill_issue_idx) << 2));
   assign l1i_bus.araddr = slow_active ? (slow_ptw ? slow_ptw_addr : slow_read_addr) : ptw_arvalid
     ? ptw_araddr
     : cache_refill_addr;
@@ -618,8 +647,123 @@ module rapt_l1i #(
   assign l1i_bus.ar_ptw = slow_active ? slow_ptw : ptw_arvalid;
 
   assign l1i_bus.rpbmt = slow_active && !slow_ptw ? slow_read_pbmt : 2'b00;
-  // Cache refill words and PTW reads use individual AXI requests.
-  assign l1i_bus.arburst = 1'b0;
+  assign l1i_bus.arburst = !slow_active && !ptw_arvalid && burst64_mode;
+  assign l1i_bus.arburst64 = l1i_bus.arburst;
+
+  if (Burst64Capable) begin : g_burst64
+    localparam int BurstLineGuard = (L2Cache && (L2LineOffset > 6)) ? L2LineOffset : 6;
+    logic b64_pmp_uniform;
+    if (BurstLineGuard <= `RAPT_PMP_GRANULARITY_LOG2) begin : g_b64_pmp_page
+      assign b64_pmp_uniform = 1'b1;
+    end else begin : g_b64_pmp_fine
+      rapt_pmp_line_uniform #(
+          .XLEN(XLEN),
+          .LineOffset(BurstLineGuard)
+      ) u_b64_pmp (
+          .addr({l1i_addr[XLEN-1:6], 6'b0}),
+          .state(pmp_state),
+          .uniform_o(b64_pmp_uniform)
+      );
+    end
+    wire [XLEN-1:0] b64_base = {l1i_addr[XLEN-1:6], 6'b0};
+    wire [XLEN-1:0] b64_last = {l1i_addr[XLEN-1:6], 6'h3f};
+    wire b64_in_ram = rapt_pkg::refill_ram_span(b64_base, b64_last);
+    assign burst64_mode = l1i_bus.burst_capable && b64_in_ram && b64_pmp_uniform;
+
+    logic b64_inflight_q, b64_first_q;
+    logic [XLEN-1:6] b64_base_q;
+    logic [L1iWayW-1:0] b64_way_q;
+    logic [3:0] b64_rx_cnt_q;
+    logic [15:0] b64_word_rdy_q;
+    logic [31:0] b64_buf_q[16];
+
+    logic b64_buf_has_word;
+    logic [3:0] b64_buf_sel;
+    always_comb begin
+      b64_buf_has_word = 1'b0;
+      b64_buf_sel = 4'd0;
+      for (int k = 15; k >= 0; k--) begin
+        if (b64_word_rdy_q[k]) begin
+          b64_buf_has_word = 1'b1;
+          b64_buf_sel = 4'(k);
+        end
+      end
+    end
+
+    wire b64_start = cache_ar_accept && l1i_bus.arburst;
+    wire b64_beat_fire = cache_return && b64_inflight_q && (b64_rx_cnt_q < 4'd8);
+    wire [2:0] b64_beat_idx = b64_rx_cnt_q[2:0];
+    wire [3:0] b64_even_idx = {b64_beat_idx, 1'b0};
+    wire [3:0] b64_odd_idx  = {b64_beat_idx, 1'b1};
+    wire b64_kill_install = invalid_l1i || install_stale_q;
+    wire b64_beat_ok = b64_beat_fire && !l1i_bus.rerr && !b64_kill_install;
+    wire b64_use_buf = b64_inflight_q && !b64_kill_install && b64_buf_has_word;
+    wire b64_use_bypass = b64_inflight_q && !b64_kill_install && !b64_buf_has_word && b64_beat_ok;
+    wire [3:0] b64_inst_word = b64_use_buf ? b64_buf_sel : b64_even_idx;
+
+    assign burst_inflight_q = b64_inflight_q;
+    assign burst_finishing = !b64_inflight_q
+        || ((b64_rx_cnt_q == 4'd8) && ((b64_word_rdy_q == 16'd0) || b64_kill_install));
+    assign burst_install_en = b64_use_buf || b64_use_bypass;
+    assign burst_install_paddr = {b64_base_q[PADDR_BITS-1:6], b64_inst_word};
+    assign burst_install_data = b64_use_buf ? b64_buf_q[b64_buf_sel] : l1i_bus.rdata[31:0];
+    assign burst_first_q = b64_first_q;
+    assign burst_way_q = b64_way_q;
+    assign burst_resp_owned = !slow_active && b64_inflight_q && !cache_cancel
+        && !cache_detached_q && l1i_bus.rvalid && (b64_rx_cnt_q < 4'd8);
+    assign burst_req_match_curr = ({b64_base_q, b64_beat_idx} == pc_ifu[XLEN-1:3]);
+    assign burst_req_match_next = ({b64_base_q, b64_beat_idx} == pc_ifu_next[XLEN-1:3]);
+
+    always_ff @(posedge clock) begin
+      if (reset) begin
+        b64_inflight_q <= 1'b0;
+        b64_first_q    <= 1'b0;
+        b64_base_q     <= '0;
+        b64_way_q      <= '0;
+        b64_rx_cnt_q   <= 4'd0;
+        b64_word_rdy_q <= 16'd0;
+      end else if (b64_start) begin
+        b64_inflight_q <= 1'b1;
+        b64_first_q    <= 1'b1;
+        b64_base_q     <= l1i_addr[XLEN-1:6];
+        b64_way_q      <= fill_way_r;
+        b64_rx_cnt_q   <= 4'd0;
+        b64_word_rdy_q <= 16'd0;
+      end else if (b64_inflight_q) begin
+        if (b64_beat_fire) b64_rx_cnt_q <= b64_rx_cnt_q + 4'd1;
+        if (burst_install_en) b64_first_q <= 1'b0;
+        if (b64_kill_install) begin
+          b64_word_rdy_q <= 16'd0;
+          if ((b64_rx_cnt_q == 4'd8) || (b64_beat_fire && (b64_rx_cnt_q == 4'd7)))
+            b64_inflight_q <= 1'b0;
+        end else begin
+          for (int w = 0; w < 16; w++) begin
+            automatic logic set_even = b64_beat_ok && b64_buf_has_word && (b64_even_idx == 4'(w));
+            automatic logic set_odd  = b64_beat_ok && (b64_odd_idx == 4'(w));
+            if (set_even) b64_buf_q[w] <= l1i_bus.rdata[31:0];
+            if (set_odd) b64_buf_q[w] <= l1i_bus.rdata[63:32];
+            if (set_even || set_odd) b64_word_rdy_q[w] <= 1'b1;
+            else if (b64_use_buf && (b64_buf_sel == 4'(w))) b64_word_rdy_q[w] <= 1'b0;
+          end
+          if ((b64_rx_cnt_q == 4'd8) && (b64_word_rdy_q == 16'd0)) begin
+            b64_inflight_q <= 1'b0;
+          end
+        end
+      end
+    end
+  end else begin : g_no_burst64
+    assign burst64_mode         = 1'b0;
+    assign burst_inflight_q     = 1'b0;
+    assign burst_finishing      = 1'b1;
+    assign burst_install_en     = 1'b0;
+    assign burst_install_paddr  = '0;
+    assign burst_install_data   = '0;
+    assign burst_first_q        = 1'b0;
+    assign burst_way_q          = '0;
+    assign burst_resp_owned     = 1'b0;
+    assign burst_req_match_curr = 1'b0;
+    assign burst_req_match_next = 1'b0;
+  end
 
   // Cache refills and IPTW reads have distinct AXI IDs. A cache response may
   // therefore complete while the walker is busy and must still be consumed.
@@ -627,8 +771,13 @@ module rapt_l1i #(
   logic cache_response_owned, cache_error_current, cache_error_second;
   logic first_half_ready, second_error_seen, second_error_pending;
   logic [PcW-1:0] second_error_pc;
-  assign cache_response_owned = !slow_active && !cache_cancel && !cache_detached_q
-      && l1i_bus.rvalid && ifq_valid[ifq_tail];
+  wire scalar_resp_owned = !slow_active && !burst_inflight_q && !cache_cancel
+      && !cache_detached_q && l1i_bus.rvalid && ifq_valid[ifq_tail];
+  wire req_match_curr = burst_inflight_q
+      ? burst_req_match_curr : (fetch_addr[XLEN-1:2] == pc_ifu[XLEN-1:2]);
+  wire req_match_next = burst_inflight_q
+      ? burst_req_match_next : (fetch_addr[XLEN-1:2] == pc_ifu_next[XLEN-1:2]);
+  assign cache_response_owned = scalar_resp_owned || burst_resp_owned;
   // A failed prefetched word is consumed but never installed. Only bytes
   // needed by the current instruction can raise its fetch exception.
   // Instruction length needs only the first halfword, not the errored second
@@ -636,12 +785,12 @@ module rapt_l1i #(
   // ownership until length is known instead of dropping the one-cycle error.
   assign second_error_seen = cache_response_owned && l1i_bus.rerr
       && (!mmu_en || tlb_hit) && pc_ifu[1]
-      && fetch_addr[XLEN-1:2] == pc_ifu_next[XLEN-1:2];
+      && req_match_next && !req_match_curr;
   assign cache_error_second = !cache_cancel && first_half_ready && !is_c
       && (second_error_seen || (second_error_pending && second_error_pc == ifu_l1i.pc));
   assign cache_error_current = !l1i_prefetch_active && ((cache_response_owned && l1i_bus.rerr
       && (!mmu_en || tlb_hit)
-      && fetch_addr[XLEN-1:2] == pc_ifu[XLEN-1:2]) || cache_error_second);
+      && req_match_curr) || cache_error_second);
   always_ff @(posedge clock) begin
     if (reset) begin
       second_error_pending <= 1'b0;
@@ -670,16 +819,20 @@ module rapt_l1i #(
   // after its IFU consumer is killed, but no pre-fence beat may become live.
   // The registered install select drives the single-port data RAM address mux;
   // a current invalidate clears tag/word validity, not the RAM address.
+  wire [PADDR_BITS-1:2] next_install_addr =
+      burst_install_en ? burst_install_paddr : fetch_addr[PADDR_BITS-1:2];
+  wire scalar_install_en =
+      !burst_inflight_q && cache_return && ifq_valid[ifq_tail] && !l1i_bus.rerr;
   always_ff @(posedge clock) begin
-    install_addr_q <= fetch_addr[PADDR_BITS-1:2];
-    install_valid_idx_q <= fetch_addr[L1I_LEN+L1I_LINE_LEN+2-1:L1I_LINE_LEN+2];
-    install_valid_off_q <= fetch_addr[L1I_LINE_LEN+2-1:2];
-    install_way_q <= fill_way_r;
-    install_data_q <= l1i_fill_data;
-    install_replace_q <= ifq_valid[0] == 0;
-    install_valid_q <= cache_return && ifq_valid[ifq_tail] && !l1i_bus.rerr
+    install_addr_q <= next_install_addr;
+    install_valid_idx_q <= next_install_addr[L1I_LEN+L1I_LINE_LEN+2-1:L1I_LINE_LEN+2];
+    install_valid_off_q <= next_install_addr[L1I_LINE_LEN+2-1:2];
+    install_way_q <= burst_inflight_q ? burst_way_q : fill_way_r;
+    install_data_q <= burst_install_en ? burst_install_data : l1i_fill_data;
+    install_replace_q <= burst_install_en ? burst_first_q : (ifq_valid[0] == 0);
+    install_valid_q <= (burst_install_en || scalar_install_en)
         && !install_stale_q && !invalid_l1i && !reset;
-    if (cache_pending == 0) begin
+    if ((cache_pending == 0) && !burst_inflight_q) begin
       cache_detached_q <= 1'b0;
       install_stale_q <= 1'b0;
     end
@@ -692,10 +845,10 @@ module rapt_l1i #(
   end
   assign l1i_fill_en = install_valid_q && !invalid_l1i;
   assign l1i_tag_valid_set = l1i_fill_en && install_replace_q;
-  assign l1i_tag_inv = invalid_l1i || (wait_invalid && (l1i_state == IDLE));
+  assign l1i_tag_inv = invalid_l1i || (wait_invalid && (l1i_state == IDLE) && !burst_inflight_q);
   assign fill_word_mask = {{L1I_LINE_SIZE - 1{1'b0}}, 1'b1} << offset_fetch;
   assign cache_ar_accept = cache_issue;
-  assign ifq_push_en = cache_ar_accept;
+  assign ifq_push_en = cache_ar_accept && !l1i_bus.arburst;
 
   logic [1:0] ptw_result_pbmt;
   logic [1:0] ptw_result_level;
@@ -750,6 +903,7 @@ module rapt_l1i #(
       .l2_rsp_i(l2tlb_rsp_i),
       .clock(clock),
       .reset(reset),
+      .flush_pwc(cmu_bcast.fence_time || cmu_bcast.sfence_valid || hgatp_itlb_flush),
       .req_valid(ptw_req),
       .kill(cmu_bcast.fence_time || cmu_bcast.flush_pipe || (!slow_active && l1i_bus.ptw_rerr)),
       .vaddr(fetch_pc),
@@ -979,8 +1133,8 @@ module rapt_l1i #(
   logic read_line_hint_valid, read_line_hint;
   logic [L1iWayW-1:0] read_line_hint_way;
   always_ff @(posedge clock) begin
-    read_line_hint_valid <= hit && sram_data_ready && l1i_state == IDLE && !cache_orphan && !cache_cancel
-        && !l1i_fill_en && !cmu_bcast.fence_time;
+    read_line_hint_valid <= hit && sram_data_ready && l1i_state == IDLE
+        && !cache_orphan && !cache_cancel && !l1i_fill_en && !cmu_bcast.fence_time;
     if (hit && l1i_state == IDLE) read_line_hint_way <= hit_way_sel;
     if (reset) read_line_hint_valid <= 1'b0;
   end
@@ -1074,7 +1228,7 @@ module rapt_l1i #(
   // one-cycle SRAM latency, as the banks were reading a different index.
   //
   // inst_lo comes from bank[addr_offset]  -> check data_bank_raddr_d1[addr_offset] == addr_idx
-  // inst_hi comes from bank[addr_offset_next] -> check data_bank_raddr_d1[addr_offset_next] == addr_idx_next
+  // The upper half comes from the next bank, whose saved index must equal addr_idx_next.
   //   (skipped when is_c=1, since only inst_lo is needed for 16-bit instructions)
   assign first_half_ready = hit && addr_valid_r
     && window_read_valid[addr_offset]
@@ -1325,22 +1479,27 @@ module rapt_l1i #(
         .uniform_o(l1i_pf_page_pmp_uniform)
     );
   end
+  logic [L1I_N_WAYS-1:0] way_pf_hit;
+  wire [L1I_LINE_LEN-1:0] pf_probe_word = pf_probe_pa[L1I_LINE_LEN+1:2];
+  for (genvar w = 0; w < L1I_N_WAYS; w++) begin : g_way_pf_hit
+    assign way_pf_hit[w] = way_tag_match_next4[w] && valid_next4[w][pf_probe_word];
+  end
   wire l1i_pf_same_page = (pc_ifu_next4[XLEN-1:12] == pc_ifu[XLEN-1:12]);
-  wire l1i_pf_trigger = L1iPrefetchEnable && quad_end && !(|way_tag_match_next4)
+  wire l1i_pf_trigger = L1iPrefetchEnable && quad_end && !(|way_pf_hit)
       && l1i_pf_same_page && l1i_pf_page_pmp_uniform
       && rapt_pkg::addr_cacheable(pc_ifu_next4)
       && rapt_pkg::addr_executable(pc_ifu_next4, 4'd3)
       && (!mmu_en || (tlb_hit && itlb_pbmt == 2'b00 && !(!vs_bare_fetch && pf_fetch_tlb)))
       && !pmp_fetch_fault && !ifu_l1i.cancel && !cmu_bcast.flush_pipe;
-  wire l1i_fdip_trigger = fdip_probe_active && !(|way_tag_match_next4)
+  wire l1i_fdip_trigger = fdip_probe_active && !(|way_pf_hit)
       && l1i_pf_page_pmp_uniform
       && rapt_pkg::addr_cacheable(fdip_head_pa)
       && rapt_pkg::addr_executable(fdip_head_pa, 4'd3)
       && (!mmu_en || (tlb_hit && itlb_pbmt == 2'b00 && !(!vs_bare_fetch && pf_fetch_tlb)))
       && !pmp_fetch_fault && !ifu_l1i.cancel && !cmu_bcast.flush_pipe;
   wire fdip_pop = fdip_head_valid && (
-      (fdip_q_line[fdip_head] == curr_v_line)
-      || (fdip_probe_active && (|way_tag_match_next4))
+      (fdip_head_sec == curr_v_line)
+      || (fdip_probe_active && (|way_pf_hit))
       || (mmu_en && tlb_hit && !fdip_same_page)
       || (l1i_state == IDLE && sram_data_ready && hit && hit_next
           && !l1i_pf_trigger && l1i_fdip_trigger)
@@ -1527,13 +1686,17 @@ module rapt_l1i #(
             l1i_state <= IDLE;
             l1i_prefetch_active <= 1'b0;
           end else if (cache_ar_accept) begin
-            ifq_head <= ifq_head + 1;
-            if (RefillWords == 2) begin
-              l1i_state <= RD_1;
-            end else if (l1i_fill_issue_idx == RefillIdxW'(RefillWords - 1)) begin
+            if (l1i_bus.arburst) begin
               l1i_state <= FINA;
             end else begin
-              l1i_fill_issue_idx <= l1i_fill_issue_idx + 1'b1;
+              ifq_head <= ifq_head + 1;
+              if (RefillWords == 2) begin
+                l1i_state <= RD_1;
+              end else if (l1i_fill_issue_idx == RefillIdxW'(RefillWords - 1)) begin
+                l1i_state <= FINA;
+              end else begin
+                l1i_fill_issue_idx <= l1i_fill_issue_idx + 1'b1;
+              end
             end
           end
         end
@@ -1550,7 +1713,7 @@ module rapt_l1i #(
           if (!raddr_valid) begin
             l1i_state <= IDLE;
             l1i_prefetch_active <= 1'b0;
-          end else if (ifq_valid == 0) begin
+          end else if ((ifq_valid == 0) && burst_finishing) begin
             l1i_state <= IDLE;
             l1i_prefetch_active <= 1'b0;
           end
@@ -1563,7 +1726,7 @@ module rapt_l1i #(
 
     // Reset must dominate an invalidation left pending by the previous fetch.
     if (!reset && (invalid_l1i || wait_invalid)) begin
-      if (l1i_state == IDLE) begin
+      if ((l1i_state == IDLE) && !burst_inflight_q) begin
         wait_invalid <= 0;
       end else begin
         wait_invalid <= 1;

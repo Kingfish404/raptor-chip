@@ -58,9 +58,15 @@ module tb_bus_pbmt;
   task automatic read_case(input bit instruction, input bit ptw, input int attr,
                            input bit noallocate = 0, input logic [XLEN-1:0] address = 'h80000000);
     logic [3:0] expected, owner;
+    logic [XLEN-1:0] line_first, line_last;
+    bit ptw_non_pmem;
+    line_first = address & ~XLEN'(`RAPT_CACHE_LINE_BYTES - 1);
+    line_last = address | XLEN'(`RAPT_CACHE_LINE_BYTES - 1);
+    ptw_non_pmem = ptw && !(rapt_pkg::addr_in_pmem(line_first)
+        && rapt_pkg::addr_in_pmem(line_last));
     expected = (ptw || attr == 0 ? (rapt_pkg::addr_cacheable(address) ? 4'hf : 4'h0)
         : attr == 1 ? 4'h2 : 4'h0)
-        & (ptw || noallocate ? 4'h3 : 4'hf);
+        & (ptw_non_pmem || noallocate ? 4'h3 : 4'hf);
     l1i_bus.noallocate=noallocate;
     l1d_bus.noallocate=noallocate;
     owner = instruction ? (ptw ? 3 : 1) : (ptw ? 4 : 2);
@@ -222,6 +228,8 @@ module tb_bus_pbmt;
     end
     read_case(0, 1, 2);
     read_case(1, 1, 2);
+    read_case(0, 1, 2, 1);
+    read_case(0, 1, 2, 0, 'h20000000);
     read_case(0, 0, 0, 0, 'h10000000);
     $display("PASS: bus/AXI PBMT ownership, skid holding, AW/W backpressure and PTW PMA override");
     $finish;

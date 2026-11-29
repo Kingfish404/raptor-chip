@@ -74,7 +74,7 @@ module rapt_vpu_memory #(
   typedef enum logic [4:0] {
     IDLE,
     CHECK,
-    NEXT,
+    STRIDE_RESTART,
     MASK_REQ,
     MASK_RSP,
     INDEX_REQ,
@@ -86,21 +86,28 @@ module rapt_vpu_memory #(
     RESPONSE,
     LOAD_REQ,
     LOAD_RSP,
-    ADVANCE,
     COMPLETE
   } state_t;
-  state_t state;
+  state_t state, element_entry;
   logic [31:0] insn_q;
   logic [TagBits-1:0] tag_q;
-  logic [XLEN-1:0] base_q, stride_q, vl_q, segment_base;
+  logic [XLEN-1:0] base_q, stride_q, segment_base;
   // This sequencer preserves inactive/tail data for either policy.
   /* verilator lint_off UNUSEDSIGNAL */
   logic [XLEN-1:0] type_q;
   /* verilator lint_on UNUSEDSIGNAL */
   logic [IndexBits-1:0] index_q, limit_q;
+  // CHECK consumes VL before a restart can begin. The two uses of this
+  // register are disjoint, and both values fit in IndexBits.
+  typedef union packed {
+    logic [IndexBits-1:0] length;
+    logic [IndexBits-1:0] restart_bits;
+  } length_or_restart_t;
+  length_or_restart_t vl_q;
   logic [2:0] field_q;
   logic [3:0] fields_q;
-  logic [1:0] group_shift_q, data_size_q, index_size_q;
+  // Log2 of the register spacing between successive segment fields.
+  logic [1:0] group_q, data_size_q, index_size_q;
   logic probe_q;
   logic [63:0] data_q;
   logic load, indexed, strided, whole, mask_transfer, fof;
@@ -111,7 +118,9 @@ module rapt_vpu_memory #(
   int unsigned dest_begin, dest_end, source_begin, source_end;
   logic [IndexBits-1:0] effective_vl;
   logic [OffsetBits-1:0] unit_elem_offset;
-  logic [XLEN-1:0] step_bytes;
+  logic [XLEN-1:0] address_increment;
+  logic [IndexBits-1:0] next_index;
+  logic last_field, field_complete, skip_element;
   logic accepted_response;
   wire [5:0] mask_bit_idx = {3'b0, index_q[2:0]};
 
@@ -147,7 +156,7 @@ module rapt_vpu_memory #(
     source_begin = int'(insn_q[24:20]);
     source_end = source_begin + index_group;
     overlap = dest_begin < source_end && source_begin < dest_end;
-    effective_vl = IndexBits'(vl_q);
+    effective_vl = vl_q.length;
     next_group_shift = 2'd0;
     legal = (load || insn_q[6:0] == 7'h27) && !insn_q[28] && valid_width
         && (8 << width_size) <= ELEN;
@@ -163,10 +172,10 @@ module rapt_vpu_memory #(
       legal &= !(|type_q[XLEN-1:8]) && type_q[2:0] != 3'd4
           && (8 << type_q[5:3]) <= ELEN
           && (lm >= 0 || (8 << type_q[5:3]) <= (ELEN >> (-lm)))
-          && vl_q <= XLEN'(VLEN);
+          && vl_q.length <= IndexBits'(VLEN);
       if (mask_transfer) begin
         legal &= fields == 1 && insn_q[25] && width_size == 2'd0;
-        effective_vl = IndexBits'((vl_q + XLEN'(7)) >> 3);
+        effective_vl = (vl_q.length + IndexBits'(7)) >> 3;
       end else begin
         next_group_shift = data_emul > 0 ? 2'(data_emul) : 2'd0;
         legal &= data_emul >= -3 && data_emul <= 3 && data_span <= 8
@@ -189,7 +198,17 @@ module rapt_vpu_memory #(
     unit_elem_offset = OffsetBits'(index_q) * OffsetBits'(fields);
   end
 
-  assign step_bytes = strided ? stride_q : (XLEN'(fields_q) << data_size_q);
+  // The next element may issue immediately once its predecessor is irrevocable.
+  // Segments always visit PREPARE with their probe phase initialized.
+  always_comb begin
+    if (!insn_q[25]) element_entry = MASK_REQ;
+    else if (indexed) element_entry = INDEX_REQ;
+    else if (MisalignedMemory && insn_q[31:29] == 0) element_entry = load ? REQUEST : STORE_REQ;
+    else element_entry = PREPARE;
+  end
+  assign next_index = index_q + 1'b1;
+  assign last_field = 4'(field_q) + 4'd1 == fields_q;
+  assign address_increment = state == STRIDE_RESTART ? base_q : stride_q;
   assign mem_addr = segment_base + (XLEN'(field_q) << data_size_q);
   assign mem_write = !load;
   assign mem_probe = probe_q;
@@ -208,12 +227,16 @@ module rapt_vpu_memory #(
       && mem_rsp_field == field_q && mem_rsp_probe == probe_q;
   assign response_dropped = mem_rsp_valid && mem_rsp_ready && !accepted_response;
 
+  assign field_complete = (state == LOAD_RSP && vr_rsp_valid)
+      || (accepted_response && !load && !probe_q && !mem_fault);
+  assign skip_element = state == MASK_RSP && vr_rsp_valid && !vr_rdata[mask_bit_idx];
+
   always_comb begin
     vr_valid = !reset && (state == MASK_REQ || state == INDEX_REQ
         || state == STORE_REQ || state == LOAD_REQ);
     vr_write = state == LOAD_REQ;
     vr_size = data_size_q;
-    vr_addr = AddrBits'((int'(insn_q[11:7]) + (int'(field_q) << group_shift_q)) * VlenBytes
+    vr_addr = AddrBits'((int'(insn_q[11:7]) + (int'(field_q) << group_q)) * VlenBytes
         + (int'(index_q) << data_size_q));
     vr_wdata = data_q;
     if (state == MASK_REQ) begin
@@ -262,7 +285,7 @@ module rapt_vpu_memory #(
       limit_q <= '0;
       field_q <= 3'd0;
       fields_q <= 4'd1;
-      group_shift_q <= 2'd0;
+      group_q <= 2'd0;
       data_size_q <= 2'd0;
       index_size_q <= 2'd0;
       probe_q <= 1'b0;
@@ -283,7 +306,8 @@ module rapt_vpu_memory #(
           base_q <= cmd_base;
           stride_q <= cmd_stride;
           type_q <= cmd_vtype;
-          vl_q <= cmd_vl;
+          // Keep a distinct illegal value when the incoming XLEN-wide VL is out of range.
+          vl_q.length <= cmd_vl > XLEN'(VLEN) ? '1 : IndexBits'(cmd_vl);
           index_q <= IndexBits'(cmd_vstart);
           done_trap <= 1'b0;
           done_update <= 1'b0;
@@ -304,31 +328,33 @@ module rapt_vpu_memory #(
             done_update <= 1'b1;
             limit_q <= effective_vl;
             fields_q <= 4'(fields);
-            group_shift_q <= next_group_shift;
+            group_q <= next_group_shift;
             data_size_q <= data_size;
             index_size_q <= width_size;
-            if (indexed) segment_base <= base_q;
-            else if (strided) segment_base <= base_q + XLEN'(index_q) * stride_q;
+            field_q <= '0;
+            probe_q <= fields > 1;
+            if (!strided) stride_q <= XLEN'(fields) << data_size;
+            if (indexed || strided) segment_base <= base_q;
             else segment_base <= base_q + (XLEN'(unit_elem_offset) << data_size);
-            state <= NEXT;
+            if (index_q >= effective_vl) state <= COMPLETE;
+            else if (strided && index_q != 0) begin
+              // Only strided restarts need a product. Reuse the base register
+              // for the doubling stride after capturing the original address.
+              vl_q.restart_bits <= index_q;
+              base_q <= stride_q;
+              state <= STRIDE_RESTART;
+            end else state <= element_entry;
           end
         end
-        NEXT: begin
-          field_q <= 3'd0;
-          probe_q <= fields_q > 4'd1;
-          if (index_q >= limit_q) state <= COMPLETE;
-          else if (!insn_q[25]) state <= MASK_REQ;
-          else state <= indexed ? INDEX_REQ : PREPARE;
+        STRIDE_RESTART: begin
+          if (vl_q.restart_bits[0]) segment_base <= segment_base + address_increment;
+          base_q <= base_q << 1;
+          vl_q.restart_bits <= vl_q.restart_bits >> 1;
+          if (vl_q.restart_bits == 1) state <= element_entry;
         end
         MASK_REQ: if (vr_valid && vr_ready) state <= MASK_RSP;
         MASK_RSP:
-        if (vr_rsp_valid && vr_rsp_ready) begin
-          if (!vr_rdata[mask_bit_idx]) begin
-            index_q <= index_q + 1'b1;
-            segment_base <= segment_base + step_bytes;
-            state <= NEXT;
-          end else state <= indexed ? INDEX_REQ : PREPARE;
-        end
+        if (vr_rsp_valid && vr_rdata[mask_bit_idx]) state <= indexed ? INDEX_REQ : PREPARE;
         INDEX_REQ: if (vr_valid && vr_ready) state <= INDEX_RSP;
         INDEX_RSP:
         if (vr_rsp_valid && vr_rsp_ready) begin
@@ -347,23 +373,13 @@ module rapt_vpu_memory #(
         REQUEST: if (mem_valid && mem_ready) state <= RESPONSE;
         RESPONSE: ;
         LOAD_REQ: if (vr_valid && vr_ready) state <= LOAD_RSP;
-        LOAD_RSP: if (vr_rsp_valid && vr_rsp_ready) state <= ADVANCE;
-        ADVANCE: begin
-          if (4'(field_q) + 4'd1 == fields_q) begin
-            index_q <= index_q + 1'b1;
-            segment_base <= segment_base + step_bytes;
-            state <= NEXT;
-          end else begin
-            field_q <= field_q + 3'd1;
-            state <= PREPARE;
-          end
-        end
+        LOAD_RSP: ;
         COMPLETE: if (done_ready) state <= IDLE;
         default: state <= IDLE;
       endcase
       if (accepted_response && !fault_event) begin
         if (probe_q) begin
-          if (4'(field_q) + 4'd1 == fields_q) begin
+          if (last_field) begin
             probe_q <= 1'b0;
             field_q <= 3'd0;
           end else field_q <= field_q + 3'd1;
@@ -371,7 +387,19 @@ module rapt_vpu_memory #(
         end else if (load) begin
           data_q <= mem_rdata;
           state <= LOAD_REQ;
-        end else state <= ADVANCE;
+        end
+      end
+      // A load advances on VRF acknowledgement, a store on its matching
+      // non-faulting response. A probe alone cannot complete a field.
+      if (skip_element || (field_complete && last_field)) begin
+        index_q <= next_index;
+        segment_base <= segment_base + address_increment;
+        field_q <= '0;
+        probe_q <= fields_q > 1;
+        state <= next_index == limit_q ? COMPLETE : element_entry;
+      end else if (field_complete) begin
+        field_q <= field_q + 3'd1;
+        state <= PREPARE;
       end
       if (fault_event) begin
         done_update <= 1'b1;

@@ -42,6 +42,7 @@ module tb_cached_ptw;
     ) dut (
         .clock(clock),
         .reset(reset),
+        .flush_pwc(flush || sfence_valid),
         .req_valid(request[p]),
         .kill(kill[p] || flush || sfence_valid),
         .vaddr(va[p]),

@@ -12,8 +12,8 @@
 /**
  * default-w4-l2 preset: 4-wide decode/rename/dispatch/commit core (3 integer
  * issue ports, ROB 64, PHY 96, 8 L1D MSHRs, write-back L1D) paired with a
- * 256 KiB 8-way inclusive write-back unified L2 cache (512 sets x 8 ways x
- * 64 B lines, RAPT_L2_LEN 9). Intended as the flagship KU15P Linux/application
+ * 512 KiB 8-way inclusive write-back unified L2 cache (1024 sets x 8 ways x
+ * 64 B lines, RAPT_L2_LEN 10). Intended as the flagship KU15P Linux/application
  * configuration.
  *
  * Capacities and fast paths remain overrideable for performance and physical
@@ -223,13 +223,15 @@
 `define RAPT_L2TLB_WAYS 4
 
 // L2 unified cache (between rapt_bus and io_master).
-// 256 KiB = 512 sets x 8 ways x 64 bytes, inclusive write-back (8 URAM288 on FPGA).
+// 512 KiB = 1024 sets x 8 ways x 64 bytes, inclusive write-back (16 URAM288 on FPGA).
 `ifndef RAPT_L2_EN
 `define RAPT_L2_EN
 `endif
 // Let the write-back L2 own cacheable store completion.
 `define RAPT_L2_STORE_WRITEBACK
-`define RAPT_L2_LEN 9            // 512 sets (256 KiB)
+`ifndef RAPT_L2_LEN
+`define RAPT_L2_LEN 10           // 1024 sets (512 KiB)
+`endif
 // 64-byte line (16 x 4B @ RV32, 8 x 8B @ RV64).
 `define RAPT_L2_LINE_LEN $clog2(`RAPT_CACHE_LINE_BYTES / (`RAPT_XLEN / 8))
 `define RAPT_L2_N_WAYS 8

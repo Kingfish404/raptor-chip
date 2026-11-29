@@ -303,6 +303,12 @@ module rapt_ifu #(
     // companions retire as ordinary no-ops and produce no system resume.
     return inst == 32'h18000073 || inst == 32'h18100073;
   endfunction
+  function automatic logic is_cbo_zero(input logic [31:0] inst);
+    // CBO.ZERO executes in order through the IOQ/SQ store pipeline; younger
+    // loads block on RAPT_CBO_ZERO_WALU without frontend/ROB serialization.
+    return inst[31:20] == 12'h004 && inst[14:12] == 3'b010
+        && inst[11:7] == 5'd0 && inst[6:0] == `RAPT_OP_FENCE_;
+  endfunction
   assign halfword[0]   = response.inst_n0[15:0];
   assign halfword[1]   = response.inst_n0[31:16];
   assign half_valid[0] = response_valid;
@@ -366,7 +372,8 @@ module rapt_ifu #(
     assign is_serial[s] = (expanded[s][6:0] == `RAPT_OP_SYSTEM && !is_zimop(
         expanded[s]
     ) && !is_inval_order(expanded[s]))
-        || expanded[s][6:0] == `RAPT_OP_FENCE_ || expanded[s][6:0] == `RAPT_OP_AMO___;
+        || (expanded[s][6:0] == `RAPT_OP_FENCE_ && !is_cbo_zero(expanded[s]))
+        || expanded[s][6:0] == `RAPT_OP_AMO___;
     wire [12:0] branch_imm = {
       expanded[s][31], expanded[s][7], expanded[s][30:25], expanded[s][11:8], 1'b0
     };

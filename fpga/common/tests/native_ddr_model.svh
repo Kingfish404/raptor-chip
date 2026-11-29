@@ -4,6 +4,8 @@ module native_ddr_model #(
     parameter int XLEN = `RAPT_XLEN,
     parameter int MemBytes = 131072,
     parameter bit InjectErrors = 0,
+    parameter int ReadOutstanding = 8,
+    parameter int ReadLatency = 8,
     parameter int WriteOutstanding = 8,
     parameter int WriteLatency = 29
 ) (
@@ -14,12 +16,21 @@ module native_ddr_model #(
   localparam int Bytes = XLEN / 8;
   byte unsigned mem [MemBytes];
   logic [31:0] rng = 32'h1a5a_cafe;
-  logic writing, reading;
-  logic [XLEN-1:0] wa, ra;
-  logic [7:0] wleft, rleft;
-  logic [2:0] wsize, rsize;
-  logic [1:0] wburst, rburst;
-  logic [3:0] rid;
+  logic writing;
+  logic [XLEN-1:0] wa;
+  logic [7:0] wleft;
+  logic [2:0] wsize;
+  logic [1:0] wburst;
+  int read_count, read_rr, r_active_slot, r_free_slot, r_pick_slot;
+  logic r_pick_found;
+  logic [ReadOutstanding-1:0] read_valid;
+  logic [ReadOutstanding-1:0] read_older[ReadOutstanding];
+  int read_delay[ReadOutstanding];
+  logic [XLEN-1:0] read_addr[ReadOutstanding];
+  logic [7:0] read_left[ReadOutstanding];
+  logic [2:0] read_size[ReadOutstanding];
+  logic [1:0] read_burst[ReadOutstanding];
+  logic [3:0] read_id[ReadOutstanding];
   int write_head, write_tail, write_slot, write_count, write_beat;
   int write_delay[WriteOutstanding], write_length[WriteOutstanding];
   logic write_complete[WriteOutstanding];
@@ -30,14 +41,48 @@ module native_ddr_model #(
   logic [Bytes-1:0] write_strb[WriteOutstanding][256];
   wire write_push = axi.awvalid && axi.awready;
   wire write_pop = axi.bvalid && axi.bready;
+  wire read_push = axi.arvalid && axi.arready;
+  wire read_beat_pop = axi.rvalid && axi.rready;
+  wire read_last_pop = read_beat_pop && axi.rlast;
   assign axi.awready = !reset && !writing && write_count < WriteOutstanding && rng[0];
   assign axi.wready = !reset && writing && rng[3];
-  assign axi.arready = !reset && !reading && !axi.rvalid && rng[5];
+  assign axi.arready = !reset && read_count < ReadOutstanding && rng[5];
+
+  always_comb begin
+    r_free_slot = 0;
+    for (int i = ReadOutstanding - 1; i >= 0; i--) begin
+      if (!read_valid[i]) r_free_slot = i;
+    end
+    r_pick_found = 1'b0;
+    r_pick_slot = 0;
+    for (int off = 1; off <= ReadOutstanding; off++) begin
+      int idx;
+      logic same_id_older;
+      idx = (read_rr + off) % ReadOutstanding;
+      same_id_older = 1'b0;
+      for (int j = 0; j < ReadOutstanding; j++) begin
+        if (read_older[idx][j] && read_valid[j] && read_id[j] == read_id[idx])
+          same_id_older = 1'b1;
+      end
+      if (!r_pick_found && read_valid[idx] && read_delay[idx] == 0 && !same_id_older) begin
+        r_pick_found = 1'b1;
+        r_pick_slot = idx;
+      end
+    end
+  end
+
   always_ff @(posedge clk) begin
     rng <= {rng[30:0], rng[31] ^ rng[21] ^ rng[1] ^ rng[0]};
     if (reset) begin
       writing <= 0;
-      reading <= 0;
+      read_count <= 0;
+      read_rr <= 0;
+      r_active_slot <= 0;
+      read_valid <= '0;
+      for (int i = 0; i < ReadOutstanding; i++) begin
+        read_older[i] <= '0;
+        read_delay[i] <= 0;
+      end
       write_head <= 0;
       write_tail <= 0;
       write_slot <= 0;
@@ -63,8 +108,17 @@ module native_ddr_model #(
         2'b01: write_count <= write_count - 1;
         default: ;
       endcase
+      case ({
+        read_push, read_last_pop
+      })
+        2'b10: read_count <= read_count + 1;
+        2'b01: read_count <= read_count - 1;
+        default: ;
+      endcase
       for (int i = 0; i < WriteOutstanding; i++)
       if (write_complete[i] && write_delay[i] > 0) write_delay[i] <= write_delay[i] - 1;
+      for (int i = 0; i < ReadOutstanding; i++)
+      if (read_valid[i] && read_delay[i] > 0) read_delay[i] <= read_delay[i] - 1;
       if (write_push) begin
         writing <= 1;
         wa <= axi.awaddr;
@@ -115,28 +169,42 @@ module native_ddr_model #(
         write_complete[write_head] <= 0;
         write_head <= (write_head + 1) % WriteOutstanding;
       end
-      if (axi.arvalid && axi.arready) begin
-        reading <= 1;
-        ra <= axi.araddr;
-        rleft <= axi.arlen;
-        rsize <= axi.arsize;
-        rburst <= axi.arburst;
-        rid <= axi.arid;
+      if (read_push) begin
+        read_valid[r_free_slot] <= 1'b1;
+        read_delay[r_free_slot] <= ReadLatency;
+        read_addr[r_free_slot] <= axi.araddr;
+        read_left[r_free_slot] <= axi.arlen;
+        read_size[r_free_slot] <= axi.arsize;
+        read_burst[r_free_slot] <= axi.arburst;
+        read_id[r_free_slot] <= axi.arid;
+        for (int j = 0; j < ReadOutstanding; j++) begin
+          read_older[r_free_slot][j] <= read_valid[j] && !(read_last_pop && r_active_slot == j);
+        end
       end
-      if (reading && !axi.rvalid && rng[9]) begin
-        axi.rid <= rid;
-        axi.rlast <= rleft == 0;
-        axi.rresp <= ra >= XLEN'(MemBytes) ? 2'b11 : (InjectErrors && ra == 'h10000 ? 2'b10 : 0);
+      if (!axi.rvalid && r_pick_found && rng[9]) begin
+        logic [XLEN-1:0] cur_ra;
+        cur_ra = read_addr[r_pick_slot];
+        r_active_slot <= r_pick_slot;
+        read_rr <= r_pick_slot;
+        axi.rid <= read_id[r_pick_slot];
+        axi.rlast <= read_left[r_pick_slot] == 0;
+        axi.rresp <= cur_ra >= XLEN'(MemBytes) ? 2'b11
+            : (InjectErrors && cur_ra == 'h10000 ? 2'b10 : 0);
         for (int i = 0; i < Bytes; i++)
-        axi.rdata[i*8+:8] <= ra < XLEN'(MemBytes) ? mem[(int'(ra)&~(Bytes-1))+i] : 0;
+        axi.rdata[i*8+:8] <= cur_ra < XLEN'(MemBytes) ? mem[(int'(cur_ra)&~(Bytes-1))+i] : 0;
         axi.rvalid <= 1;
       end
-      if (axi.rvalid && axi.rready) begin
+      if (read_beat_pop) begin
         axi.rvalid <= 0;
-        if (rleft == 0) reading <= 0;
-        else begin
-          rleft <= rleft - 1'b1;
-          if (rburst == 1) ra <= ((ra >> rsize) + 1'b1) << rsize;
+        if (read_left[r_active_slot] == 0) begin
+          read_valid[r_active_slot] <= 1'b0;
+          for (int i = 0; i < ReadOutstanding; i++) read_older[i][r_active_slot] <= 1'b0;
+        end else begin
+          read_left[r_active_slot] <= read_left[r_active_slot] - 1'b1;
+          if (read_burst[r_active_slot] == 1)
+            read_addr[r_active_slot] <=
+                ((read_addr[r_active_slot] >> read_size[r_active_slot]) + 1'b1)
+                << read_size[r_active_slot];
         end
       end
     end

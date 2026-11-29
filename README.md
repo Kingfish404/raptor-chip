@@ -75,10 +75,10 @@ Selected benchmark results for the configurations below. FPGA run Linux with a 5
 | BM sim | default/RV64 | 1.99-2.55 | 5.6685 | 2.0362x | - |
 | BM sim | default-w4/RV64 | 2.46-3.31 | 7.1016 | 2.6969x | - |
 | Linux sim | default/RV32 | 1.29-1.62 | 4.3148 | 1.4714x | - |
-| Linux sim | default/RV64 | 1.52-2.15 | 3.3654 | 1.6573x | -, 0.54/0.44, 0.24/0.23 |
-| Linux sim | default-w4/RV64 | 1.66-2.43 | 3.8553 | 1.9116x | -, 0.58/0.46, 0.29/0.24 |
-| FPGA, KU5P | default/RV64 | 1.34-1.93 | 3.3514 | 1.0477x | -, 0.21/0.16, 0.05/0.10 |
-| FPGA, KU15P | default-w4/RV64 | 1.46-2.16 | 3.9803 | 1.2319x | -, 0.23/0.17, 0.06/0.10 |
+| Linux sim | default/RV64 | 1.52-2.15 | 3.3654 | 1.6573x | 4.01/3.11, 0.54/0.44, 0.24/0.23 |
+| Linux sim | default-w4/RV64 | 1.66-2.43 | 3.8553 | 1.9116x | 4.37/3.38, 0.58/0.46, 0.29/0.24 |
+| FPGA, KU5P | default/RV64 | 1.34-1.93 | 3.3514 | 1.0477x | 1.58/1.43, 0.21/0.16, 0.06/0.10 |
+| FPGA, KU15P | default-w4/RV64 | 1.46-2.16 | 3.9803 | 1.2319x | 1.75/1.46, 0.23/0.17, 0.06/0.10 |
 
 All figures are measured directly on RTL (Verilator or FPGA; no architectural models).
 DMIPS/MHz reports strict (`-O3 -fno-inline`) to standard (`-O3 -fno-inline-functions`) with

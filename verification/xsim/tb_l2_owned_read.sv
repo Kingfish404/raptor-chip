@@ -312,6 +312,26 @@ module tb_l2_owned_read;
     return_l2_downstream_b(write_id, 2'b00);
   endtask
 
+  task automatic run_invalid_way_first;
+    logic [IdW-1:0] outer_id;
+    logic [XLEN-1:0] outer_addr;
+    logic [7:0] outer_len;
+    start_case();
+    // Way 0 is owned by D-client; ways 1..7 are Invalid and must fill without probing way 0.
+    fill_owner();
+    for (int w = 1; w < 8; w++) begin
+      logic [XLEN-1:0] line_w;
+      line_w = LineAddr + XLEN'(w * 'h10000);
+      send_l2_ar(line_w, 4'h1);
+      check(!probe_valid, "Invalid-way-first replacement needlessly probed way 0");
+      accept_l2_downstream_ar(outer_id, outer_addr, outer_len);
+      for (int beat = 0; beat < LineBeats; beat++)
+      return_l2_downstream_r(outer_id, XLEN'('h3000 + w * 16 + beat), beat == LineBeats - 1);
+      finish_context();
+    end
+    $display("PASS: invalid-way-first fills ways 1..7 without probing hot way 0, XLEN=%0d", XLEN);
+  endtask
+
   task automatic run_replacement_metadata;
     logic [XLEN-1:0] next_line;
     logic [IdW-1:0] outer_id;
@@ -319,6 +339,17 @@ module tb_l2_owned_read;
     logic [7:0] outer_len;
     next_line = LineAddr + XLEN'('h10000);
     start_case();
+    // Populate all 8 ways of LineAddr's set first so no Invalid way remains;
+    // after touching ways 0..7 in order, Tree-PLRU points back to way 0.
+    for (int w = 0; w < 8; w++) begin
+      logic [XLEN-1:0] warm_line;
+      warm_line = LineAddr + XLEN'((w + 2) * 'h10000);
+      send_l2_ar(warm_line, 4'h1);
+      accept_l2_downstream_ar(outer_id, outer_addr, outer_len);
+      for (int beat = 0; beat < LineBeats; beat++)
+      return_l2_downstream_r(outer_id, XLEN'('h4000 + w * 16 + beat), beat == LineBeats - 1);
+      finish_context();
+    end
     axi_s.rready = 1'b0;
     send_l2_ar(LineAddr, 4'h2);
     accept_l2_downstream_ar(outer_id, outer_addr, outer_len);
@@ -332,6 +363,12 @@ module tb_l2_owned_read;
       return_l2_downstream_r(outer_id, XLEN'('h1000 + beat), beat == LineBeats - 1);
     for (int beat = 1; beat < LineBeats; beat++) release_beat(LineAddr, DirtyWord, beat);
     wait_release_ack();
+    for (int cycle = 0; cycle < 128 && !dut.ms_installed[0]; cycle++) tick(1);
+    check(dut.ms_installed[0], "primary MSHR did not install after nested ReleaseAck");
+    // Steer PLRU back to way 0 before next_line replays so next_line replaces
+    // this MSHR's physical way while DirtyAddr remains queued on the MSHR.
+    dut.g_boom_directory.u_directory.g_plru.plru_mem[LineAddr[15:6]] = '0;
+    dut.g_boom_directory.u_directory.g_plru.plru_cache_valid_q = 1'b0;
     expect_writeback(LineAddr, XLEN'('h1000), DirtyWord);
     accept_l2_downstream_ar(outer_id, outer_addr, outer_len);
     check(outer_addr == next_line, "different-tag secondary did not refill");
@@ -345,6 +382,8 @@ module tb_l2_owned_read;
     for (int beat = 1; beat < LineBeats; beat++)
       release_beat(next_line, DirtyWord + XLEN'(1), beat);
     wait_release_ack();
+    dut.g_boom_directory.u_directory.g_plru.plru_mem[LineAddr[15:6]] = '0;
+    dut.g_boom_directory.u_directory.g_plru.plru_cache_valid_q = 1'b0;
     expect_writeback(next_line, XLEN'('h2000), DirtyWord + XLEN'(1));
     accept_l2_downstream_ar(outer_id, outer_addr, outer_len);
     check(outer_addr == LineAddr, "old-tag secondary did not reload after replacement");
@@ -368,6 +407,7 @@ module tb_l2_owned_read;
     run_secondary(1'b0, 1'b1);
     run_secondary(1'b1, 1'b1);
     run_queued_grants();
+    run_invalid_way_first();
     run_replacement_metadata();
     $display("PASS: owned Get coherence across primary/secondary/C paths, XLEN=%0d", XLEN);
     $finish;

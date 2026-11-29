@@ -545,6 +545,120 @@ module tb_qemu_io_bridge;
     if (rval != 32'hdbc0_0002) $fatal(1, "SLIP MMIO rdata mismatch: %h", rval);
     if (irq_mask != 32'h0000_0010) $fatal(1, "SLIP IRQ mismatch: %h", irq_mask);
 
+    // Multi-outstanding CPU DDR4 burst reads (MLP >= 5) interleaved with DMA & MMIO.
+    if (`NATIVE_DDR) begin
+      int beat_cnt[16];
+      int total_r;
+      use_slip = 1'b0;
+      for (int k = 0; k < 5; k++) begin
+        for (int w_i = 0; w_i < 4; w_i++) begin
+          cpu_write32(RamStart + X'('h1000 + k * 64 + w_i * Bytes), 32'h7700_0000 + k * 16 + w_i);
+        end
+      end
+      for (int i = 0; i < 16; i++) beat_cnt[i] = 0;
+      cpu.rready = 1'b0;
+      for (int k = 0; k < 5; k++) begin
+        @(negedge clk);
+        cpu.araddr  = RamStart + X'('h1000 + k * 64);
+        cpu.arid    = 4'(k + 1);
+        cpu.arlen   = 8'd3;
+        cpu.arsize  = 3'(ByteBits);
+        cpu.arburst = 2'b01;
+        cpu.arcache = 4'b1111;
+        cpu.arvalid = 1'b1;
+        while (1) begin
+          @(posedge clk);
+          if (cpu.arvalid && cpu.arready) break;
+        end
+        @(negedge clk);
+        cpu.arvalid = 1'b0;
+      end
+      // Queue a trailing Goldfish RTC MMIO read while 5 DDR4 bursts are in flight.
+      @(negedge clk);
+      cpu.araddr  = X'(64'h0010_1000);
+      cpu.arid    = 4'd7;
+      cpu.arlen   = 8'd0;
+      cpu.arsize  = 3'd2;
+      cpu.arburst = 2'b01;
+      cpu.arcache = 4'b0000;
+      cpu.arvalid = 1'b1;
+      while (1) begin
+        @(posedge clk);
+        if (cpu.arvalid && cpu.arready) break;
+      end
+      @(negedge clk);
+      cpu.arvalid = 1'b0;
+      repeat (3) @(posedge clk);
+      if (u_bus.cpu_ddr_rd_cnt_q < 4'd4)
+        $fatal(1, "expected >=4 in-flight CPU DDR4 reads, got %0d", u_bus.cpu_ddr_rd_cnt_q);
+
+      // Concurrently launch a host DMA_READ_REQ while draining the 5 CPU bursts + MMIO!
+      eth_cap_len  = 0;
+      eth_cap_done = 0;
+      fork
+        begin
+          @(negedge clk);
+          cpu.rready = 1'b1;
+          total_r = 0;
+          while (total_r < 21) begin
+            @(posedge clk);
+            if (cpu.rvalid && cpu.rready) begin
+              int rid_i;
+              rid_i = int'(cpu.rid);
+              if (rid_i >= 1 && rid_i <= 5) begin
+                logic [31:0] exp32;
+                exp32 = 32'h7700_0000 + (rid_i - 1) * 16 + beat_cnt[rid_i];
+                if (cpu.rresp != 2'b00 || cpu.rdata[31:0] != exp32
+                    || cpu.rlast != (beat_cnt[rid_i] == 3))
+                  $fatal(
+                      1,
+                      "io_bus MLP R mismatch rid=%0d beat=%0d got=%h exp=%h last=%b",
+                      rid_i,
+                      beat_cnt[rid_i],
+                      cpu.rdata[31:0],
+                      exp32,
+                      cpu.rlast
+                  );
+                beat_cnt[rid_i] = beat_cnt[rid_i] + 1;
+              end else if (rid_i == 7) begin
+                if (total_r != 20 || !cpu.rlast || cpu.rresp != 2'b00)
+                  $fatal(1, "io_bus trailing RTC MMIO R arrived early at beat %0d", total_r);
+              end else begin
+                $fatal(1, "io_bus unexpected RID %0d", rid_i);
+              end
+              total_r = total_r + 1;
+            end
+          end
+          @(negedge clk);
+          cpu.rready = 1'b0;
+        end
+        begin
+          pkt[0] = 8'h52;
+          pkt[1] = 8'h51;
+          pkt[2] = 8'h01;
+          pkt[3] = 8'h03;
+          pkt[4] = 8'h22;
+          pkt[5] = 8'h00;
+          pkt[6] = 8'h04;
+          pkt[7] = 8'h00;
+          pkt[8] = 8'h00;
+          pkt[9] = 8'h01;
+          pkt[10] = 8'h00;
+          pkt[11] = 8'h80;
+          pkt[12] = 0;
+          pkt[13] = 0;
+          pkt[14] = 0;
+          pkt[15] = 0;
+          send_eth_frame(16'h88b5, pkt, 16);
+          while (!eth_cap_done) @(posedge clk);
+          if (eth_cap[17] != 8'h04)
+            $fatal(1, "MLP concurrent DMA expected MSG_DMA_READ_RESP, got %h", eth_cap[17]);
+          if ({eth_cap[29], eth_cap[28], eth_cap[27], eth_cap[26]} != 32'hdead_beef)
+            $fatal(1, "MLP concurrent DMA read data mismatch");
+        end
+      join
+    end
+
     $display("PASS: tb_qemu_io_bridge (XLEN=%0d, Eth+SLIP+DMA+IRQ)", X);
     $finish;
   end

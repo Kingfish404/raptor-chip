@@ -96,8 +96,23 @@ module tb_sq_narrow_forward;
     if (forward_valid !== 0) $fatal(1, "stale context forwarded");
     stale_context = 0;
     mmu_enabled = 1;
+    narrow_allowed = 3'b101;
     #1;
-    if (forward_valid !== 0) $fatal(1, "new partial VA forwarding under MMU");
+    if (forward_valid !== 3'b101) $fatal(1, "port narrow_allowed mask under MMU");
+    narrow_allowed = '1;
+    // A younger virtual-synonym store (different VPN, overlapping page offset)
+    // must block narrow VA forwarding from an older same-VA store.
+    valid = 4'b1001;
+    store_addr[3] = Base + Xlen'(Bytes-2);
+    store_alu[3] = `RAPT_SH_WSTRB;
+    store_addr[0] = Base + Xlen'('h1000) + Xlen'(Bytes-2);
+    store_alu[0] = `RAPT_SB_WSTRB;
+    #1;
+    if (conflict !== 3'b111 || forward_valid !== 0)
+      $fatal(1, "virtual synonym did not block older narrow VA forward");
+    valid = 1;
+    store_addr[0] = Base + Xlen'(Bytes-2);
+    store_alu[0] = `RAPT_SH_WSTRB;
     mmu_enabled = 0;
     alloc_valid = 1;
     alloc_addr = store_addr[0];

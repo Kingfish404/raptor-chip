@@ -337,7 +337,9 @@ module formal_rou_retire_properties #(
         if (known[e])
           serial_flag :
           assert (rob_serializing[e] == (expected[e].execute.sys.valid
-              || expected[e].execute.sys.fence_i || expected[e].execute.sys.fence));
+              || expected[e].execute.sys.fence_i
+              || (expected[e].execute.sys.fence
+                  && expected[e].execute.sys.kind != rapt_pkg::SYS_CBO_ZERO)));
         if (rob_entry_busy[e] && rob_serializing[e])
           serial_admission_blocked : assert (serialize_in_flight);
         if (rob_entry_busy[e] && rob_serializing[e])

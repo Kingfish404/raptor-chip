@@ -35,45 +35,9 @@ module rapt_sq_forward #(
   localparam int OffsetBits = $clog2(Xlen / 8);
   // Number of additional machine words touched, including RV32 FSD's
   // possible third word. Keep the original VA across split-store drain.
-  function automatic logic [1:0] store_span(input logic [OffsetBits-1:0] offset,
-                                            input logic [4:0] alu, input logic fp64);
-    logic [3:0] size_m1;
-    size_m1 = rapt_pkg::store_bytes(alu, 4'd4) - 4'd1;
-    if (fp64) size_m1 = 7;
-    return 2'((4'(offset) + size_m1) >> OffsetBits);
-  endfunction
-  function automatic logic word_in_store(input logic [Xlen-1:0] store_va,
-                                         input logic [Xlen-1:0] load_va, input logic [1:0] span,
-                                         input logic [1:0] load_span, input logic page_only);
-    logic [1:0] delta, reverse_delta;
-    logic borrow_word, reverse_borrow, same_block, next_block, previous_block;
-    // Both spans are at most three words. Split the modular difference into
-    // two low bits and a block relation: no borrow needs equal high bits;
-    // a borrow needs the next block (including page/XLEN wrap). This avoids
-    // a full-width subtract/compare chain for every store/load CAM pair.
-    delta = load_va[OffsetBits+:2] - store_va[OffsetBits+:2];
-    reverse_delta = store_va[OffsetBits+:2] - load_va[OffsetBits+:2];
-    borrow_word = load_va[OffsetBits+:2] < store_va[OffsetBits+:2];
-    reverse_borrow = store_va[OffsetBits+:2] < load_va[OffsetBits+:2];
-    if (page_only) begin
-      same_block = load_va[11:OffsetBits+2] == store_va[11:OffsetBits+2];
-      next_block = load_va[11:OffsetBits+2]
-          == (10-OffsetBits)'(store_va[11:OffsetBits+2] + 1'b1);
-      previous_block = store_va[11:OffsetBits+2]
-          == (10-OffsetBits)'(load_va[11:OffsetBits+2] + 1'b1);
-    end else begin
-      same_block = load_va[Xlen-1:OffsetBits+2] == store_va[Xlen-1:OffsetBits+2];
-      next_block = load_va[Xlen-1:OffsetBits+2]
-          == (Xlen-OffsetBits-2)'(store_va[Xlen-1:OffsetBits+2] + 1'b1);
-      previous_block = store_va[Xlen-1:OffsetBits+2]
-          == (Xlen-OffsetBits-2)'(load_va[Xlen-1:OffsetBits+2] + 1'b1);
-    end
-    return ((borrow_word ? next_block : same_block) && delta <= span)
-        || ((reverse_borrow ? previous_block : same_block) && reverse_delta <= load_span);
-  endfunction
-  // Same relation as word_in_store with store block + 1 / - 1 supplied.
-  // load == store + 1 and store == load + 1 hold modulo every low slice.
-  function automatic logic word_in_store_pre(
+  // Neighbour block numbers wrap within either a full address or a page
+  // offset. Only the low two word bits need subtraction inside the CAM.
+  function automatic logic word_in_store(
       input logic [Xlen-1:0] store_va, input logic [Xlen-OffsetBits-3:0] store_next,
       input logic [Xlen-OffsetBits-3:0] store_prev, input logic [Xlen-1:0] load_va,
       input logic [1:0] span, input logic [1:0] load_span, input logic page_only);
@@ -114,9 +78,8 @@ module rapt_sq_forward #(
     wire [3:0] entry_sz_m1 = store_fp64[entry_idx] ? 4'd7 : (rapt_pkg::store_bytes(
         store_alu[entry_idx], 4'd4
     ) - 4'd1);
-    assign store_words[entry_idx] = store_span(
-        store_addr[entry_idx][OffsetBits-1:0], store_alu[entry_idx], store_fp64[entry_idx]
-    );
+    assign store_words[entry_idx] =
+        2'((4'(store_addr[entry_idx][OffsetBits-1:0]) + entry_sz_m1) >> OffsetBits);
     assign store_byte_mask[entry_idx] = byte_span_mask(
         store_addr[entry_idx][OffsetBits-1:0], entry_sz_m1
     );
@@ -136,7 +99,6 @@ module rapt_sq_forward #(
     logic [1:0] load_words;
     logic [WordBytes-1:0] load_byte_mask;
     logic [Entries-1:0] word_match, slot_match, before_head, candidates, winner, eligible;
-    logic alloc_match;
     logic [Xlen-1:0] winner_data;
     logic [OffsetBits-1:0] winner_offset;
     assign load_words = 2'((4'(load_addr[port_idx][OffsetBits-1:0])
@@ -149,48 +111,37 @@ module rapt_sq_forward #(
     for (genvar entry_idx = 0; entry_idx < Entries; entry_idx++) begin : g_match
       // A retained store can belong to a previous translation context, even
       // when the current load is Bare. Stale VA equality cannot forward data.
-      if (PrecomputedBlocks) begin : g_pre
-        assign word_match[entry_idx] = valid[entry_idx] && word_in_store_pre(
-            store_addr[entry_idx],
-            store_next_block[entry_idx],
-            store_prev_block[entry_idx],
-            load_addr[port_idx],
-            store_words[entry_idx],
-            load_words,
-            mmu_enabled || stale_context[entry_idx]
-        );
-      end else begin : g_live
-        assign word_match[entry_idx] = valid[entry_idx] && word_in_store(
-            store_addr[entry_idx],
-            load_addr[port_idx],
-            store_words[entry_idx],
-            load_words,
-            mmu_enabled || stale_context[entry_idx]
-        );
-      end
+      wire [Xlen-OffsetBits-3:0] block_number = store_addr[entry_idx][Xlen-1:OffsetBits+2];
+      wire [Xlen-OffsetBits-3:0] next_block = PrecomputedBlocks
+          ? store_next_block[entry_idx] : block_number + 1'b1;
+      wire [Xlen-OffsetBits-3:0] previous_block = PrecomputedBlocks
+          ? store_prev_block[entry_idx] : block_number - 1'b1;
+      assign word_match[entry_idx] = valid[entry_idx] && word_in_store(
+          store_addr[entry_idx], next_block, previous_block, load_addr[port_idx],
+          store_words[entry_idx], load_words, mmu_enabled || stale_context[entry_idx]
+      );
       // Byte offsets within a word are page-invariant. When NarrowForward is
       // enabled, disjoint byte ranges in the same single-word access do not
       // conflict and never block older covering stores or L1D reads.
       assign slot_match[entry_idx] = word_match[entry_idx]
           && (!NarrowForward || store_words[entry_idx] != 2'd0 || load_words != 2'd0
               || (|(store_byte_mask[entry_idx] & load_byte_mask)));
+      wire [4:0] load_end_byte = 5'(load_addr[port_idx][OffsetBits-1:0])
+          + 5'(load_size_m1[port_idx]);
+      wire [4:0] store_end_byte = 5'(store_addr[entry_idx][OffsetBits-1:0])
+          + 5'(store_size_m1(store_alu[entry_idx]));
+      wire narrow_eligible = NarrowForward && narrow_allowed[port_idx] && !store_fp64[entry_idx]
+          && store_words[entry_idx] == 0
+          && (store_alu[entry_idx] inside {`RAPT_SB_WSTRB, `RAPT_SH_WSTRB,
+                                           `RAPT_SW_WSTRB, `RAPT_SD_WSTRB})
+          && store_addr[entry_idx][OffsetBits-1:0] <= load_addr[port_idx][OffsetBits-1:0]
+          && load_end_byte <= store_end_byte;
       assign eligible[entry_idx] = !stale_context[entry_idx]
           && load_words == 0
           && store_addr[entry_idx][Xlen-1:OffsetBits] == load_addr[port_idx][Xlen-1:OffsetBits]
           && ((store_addr[entry_idx][OffsetBits-1:0] == '0
                   && 8'(store_alu[entry_idx]) == full_store_mask)
-              || (NarrowForward && !mmu_enabled && narrow_allowed[port_idx] && !store_fp64[entry_idx]
-                  && store_words[entry_idx] == 0
-                  && (store_alu[entry_idx] inside {`RAPT_SB_WSTRB, `RAPT_SH_WSTRB,
-                                                  `RAPT_SW_WSTRB, `RAPT_SD_WSTRB})
-                  && store_addr[entry_idx][OffsetBits-1:0]
-                      <= load_addr[port_idx][OffsetBits-1:0]
-                  && (5'(load_addr[port_idx][OffsetBits-1:0])
-                        + 5'(load_size_m1[port_idx]))
-                      <= (5'(store_addr[entry_idx][OffsetBits-1:0])
-                            + 5'(store_size_m1(
-          store_alu[entry_idx]
-      )))));
+              || narrow_eligible);
       if (entry_idx == Entries - 1) begin : g_last
         assign before_head[entry_idx] = 1'b0;
         assign winner[entry_idx] = candidates[entry_idx];
@@ -205,14 +156,10 @@ module rapt_sq_forward #(
     // Choose among ALL aliases: a younger partial/stale store blocks an older
     // full store, so eligibility must not participate in priority selection.
     assign candidates = (|before_head) ? before_head : slot_match;
-    // The impending allocation only blocks; it never supplies data. Blocking
-    // every port while a store is handed off keeps the store's address
-    // arithmetic off the same-cycle load forwarding and L1D request path.
-    assign alloc_match = alloc_valid;
-    assign conflict[port_idx] = zero_pending || alloc_match || (|slot_match);
-    // An accepted allocation is younger than every resident store, but cannot
-    // provide data yet. CBO.ZERO likewise blocks forwarding on every port.
-    assign forward_valid[port_idx] = !zero_pending && !alloc_match && (|(winner & eligible));
+    // The caller qualifies the incoming handoff for possible aliasing. It is
+    // younger than every resident store and cannot supply forwarding data yet.
+    assign conflict[port_idx] = zero_pending || alloc_valid || (|slot_match);
+    assign forward_valid[port_idx] = !zero_pending && !alloc_valid && (|(winner & eligible));
     // Select the one-hot winner before the shared byte-alignment shifter.
     always_comb begin
       winner_data = '0;

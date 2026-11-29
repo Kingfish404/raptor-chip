@@ -544,6 +544,85 @@ module tb_native_bus #(
       b(0, 11);
       ar(X'('h80000d00), 0);
       r(X'('h12344321), 1);
+
+      // Multi-outstanding DDR4 burst reads (MLP >= 5) + trailing MMIO ordering.
+      begin
+        int prev_periph_reads;
+        int beat_idx[16];
+        int beats_done;
+        for (int k = 0; k < 5; k++) begin
+          aw(X'('h80002000 + k * 64), 3, Size, 1, 4'(k + 1));
+          for (int b_i = 0; b_i < 4; b_i++)
+          w(X'(64'hace0_0000_0000_0000 + k * 256 + b_i), b_i == 3);
+          b(0, 4'(k + 1));
+        end
+        for (int i = 0; i < 16; i++) beat_idx[i] = 0;
+        prev_periph_reads = peripheral_reads;
+        cpu.rready = 0;
+        for (int k = 0; k < 5; k++) begin
+          @(negedge clk);
+          cpu.araddr = X'('h80002000 + k * 64);
+          cpu.arlen = 8'd3;
+          cpu.arsize = 3'(Size);
+          cpu.arburst = 2'd1;
+          cpu.arid = 4'(k + 1);
+          cpu.arvalid = 1'b1;
+          do @(posedge clk); while (!cpu.arready);
+          @(negedge clk);
+          cpu.arvalid = 1'b0;
+        end
+        // Issue a trailing peripheral MMIO read while 5 DDR4 bursts are in flight.
+        @(negedge clk);
+        cpu.araddr = X'('h18000000);
+        cpu.arlen = 8'd0;
+        cpu.arsize = 3'd2;
+        cpu.arburst = 2'd1;
+        cpu.arid = 4'd6;
+        cpu.arvalid = 1'b1;
+        do @(posedge clk); while (!cpu.arready);
+        @(negedge clk);
+        cpu.arvalid = 1'b0;
+        repeat (4) @(posedge clk);
+        if (dut.ddr_rd_count < 4)
+          $fatal(1, "expected >=4 overlapping DDR4 reads, got %0d", dut.ddr_rd_count);
+        if (peripheral_reads != prev_periph_reads)
+          $fatal(1, "trailing MMIO read fired before in-flight DDR4 bursts drained");
+        @(negedge clk);
+        cpu.rready = 1'b1;
+        beats_done = 0;
+        while (beats_done < 21) begin
+          @(posedge clk);
+          if (cpu.rvalid && cpu.rready) begin
+            int id_i;
+            id_i = int'(cpu.rid);
+            if (id_i >= 1 && id_i <= 5) begin
+              logic [X-1:0] exp_w;
+              exp_w = X'(64'hace0_0000_0000_0000 + (id_i - 1) * 256 + beat_idx[id_i]);
+              if (cpu.rresp != 2'b00 || cpu.rdata != exp_w || cpu.rlast != (beat_idx[id_i] == 3))
+                $fatal(
+                    1,
+                    "MLP DDR4 R mismatch id=%0d beat=%0d got=%h exp=%h last=%b",
+                    id_i,
+                    beat_idx[id_i],
+                    cpu.rdata,
+                    exp_w,
+                    cpu.rlast
+                );
+              beat_idx[id_i] = beat_idx[id_i] + 1;
+            end else if (id_i == 6) begin
+              if (beats_done != 20 || !cpu.rlast || cpu.rresp != 2'b00)
+                $fatal(1, "trailing MMIO R arrived out of order at beat %0d", beats_done);
+            end else begin
+              $fatal(1, "unexpected RID %0d during MLP test", id_i);
+            end
+            beats_done = beats_done + 1;
+          end
+        end
+        @(negedge clk);
+        cpu.rready = 1'b0;
+        if (peripheral_reads != prev_periph_reads + 1)
+          $fatal(1, "trailing MMIO read count mismatch after MLP drain");
+      end
     end
     // Reset abandons local in-flight replies, and a new request can complete.
     ar(X'('h0f000000), 0);

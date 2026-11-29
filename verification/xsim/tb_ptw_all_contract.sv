@@ -6,6 +6,7 @@ module tb_ptw_global;
   localparam int Levels = XLEN == 64 ? 3 : 2;
   localparam int VpnBits = XLEN == 64 ? 9 : 10;
   logic clock = 0, reset = 1;
+  logic flush_pwc = 0;
   logic req_valid = 0, kill = 0, mmu_en = 1, sbe = 0, req_store = 0;
   logic [XLEN-1:0] vaddr = 'h12345000;
   logic [`RAPT_CSR_SATP_PPN_W-1:0] satp_ppn = 'h100;
@@ -85,7 +86,9 @@ module tb_ptw_global;
         check(result_ptag == ((XLEN'('h80000000) | (vaddr & page_mask)) >> 12),
               "superpage physical translation changed");
         check(result_vtag == vaddr[XLEN-1:12], "walk returned the wrong virtual tag");
+        flush_pwc = 1;
         tick(1);
+        flush_pwc = 0;
       end
     end
     // D/A/U are reserved on non-leaves even if G is valid there.
@@ -116,10 +119,39 @@ module tb_ptw_global;
     tick(1);
     bus_rvalid = 0;
     check(!done && !fault && !busy, "killed walk published a translation");
+    flush_pwc = 1;
     tick(1);
+    flush_pwc = 0;
     start_walk();
     respond((XLEN'('h80000000) >> 2) | XLEN'('hcf));
     check(done && !fault && !result_pte[4], "killed ancestor G leaked into next walk");
+    if (XLEN == 64) begin
+      // Exercise Sv39 non-leaf LVL1 PDE Page Walk Cache hit and flush_pwc.
+      flush_pwc = 1;
+      tick(1);
+      flush_pwc = 0;
+      vaddr = XLEN'('h12345000);
+      start_walk();
+      respond((XLEN'('h200000) >> 2) | XLEN'('h21));
+      respond((XLEN'('h300000) >> 2) | XLEN'('h01));
+      respond((XLEN'('h80000000) >> 2) | XLEN'('hcf));
+      check(done && !fault && result_pte[4], "initial PWC warm walk lost ancestor G");
+      tick(1);
+      // Neighboring 4 KiB page in same 2 MiB region jumps directly to LVL0_REQ.
+      vaddr = XLEN'('h12346000);
+      start_walk();
+      check(bus_araddr == XLEN'('h300000 + 8 * 'h146), "PWC hit did not issue LVL0 PTE address");
+      respond((XLEN'('h80001000) >> 2) | XLEN'('hcf));
+      check(done && !fault && result_pte[4], "PWC hit did not complete in 1 read with G");
+      // Architectural flush_pwc invalidates PWC so next walk re-reads LVL2.
+      flush_pwc = 1;
+      tick(1);
+      flush_pwc = 0;
+      start_walk();
+      check(bus_araddr == XLEN'('h100000), "flush_pwc did not invalidate cached LVL1 PDE");
+      respond((XLEN'('h80000000) >> 2) | XLEN'('hcf));
+      check(done && !fault && !result_pte[4], "post-flush walk retained stale PWC state");
+    end
     $display("PASS: Sv%0d global inheritance, non-leaf reserved bits and kill isolation",
              XLEN == 64 ? 39 : 32);
     $finish;
@@ -136,6 +168,7 @@ module tb_ptw_kill_drain;
 
   logic clock = 1'b0;
   logic reset = 1'b1;
+  logic flush_pwc = 1'b0;
   logic req_valid;
   logic kill;
   logic [XLEN-1:0] vaddr;
@@ -358,6 +391,7 @@ module tb_ptw_pbmt;
   localparam int Levels = XLEN == 64 ? 3 : 2;
   localparam int VpnBits = XLEN == 64 ? 9 : 10;
   logic clock = 0, reset = 1;
+  logic flush_pwc = 0;
   logic req_valid = 0, kill = 0, mmu_en = 1, sbe = 0, req_store = 0;
   logic [XLEN-1:0] vaddr = 'h12345000;
   logic [`RAPT_CSR_SATP_PPN_W-1:0] satp_ppn = 'h100;
@@ -424,7 +458,9 @@ module tb_ptw_pbmt;
       check(result_ptag == ((64'h80000000 | (vaddr & page_mask_q)) >> 12),
             "PBMT leaked into physical page number");
     end
+    flush_pwc = 1;
     tick(1);
+    flush_pwc = 0;
   endtask
 
   logic [63:0] page_mask_q;
@@ -493,7 +529,9 @@ module tb_ptw_pbmt;
       tick(1);
       bus_rvalid = 0;
       check(!done && !fault && !busy, "killed PBMT response was published");
+      flush_pwc = 1;
       tick(1);
+      flush_pwc = 0;
       pbmte = 0;
       start_walk();
       page_mask_q = (64'd1 << 30) - 1;
@@ -679,6 +717,7 @@ module tb_ptw_profile_negative;
 
   logic clock = 1'b0;
   logic reset = 1'b1;
+  logic flush_pwc = 1'b0;
   logic req_valid;
   logic kill;
   logic [XLEN-1:0] vaddr;
@@ -756,7 +795,9 @@ module tb_ptw_profile_negative;
 
   task automatic clear_result;
     begin
+      flush_pwc = 1'b1;
       tick(1);
+      flush_pwc = 1'b0;
       check(!done && !fault, "PTW result pulse did not clear");
     end
   endtask

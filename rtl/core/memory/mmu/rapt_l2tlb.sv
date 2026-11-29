@@ -21,9 +21,9 @@ module rapt_l2tlb #(
     /* verilator lint_off UNUSEDSIGNAL */
     input logic [26:0] sfence_vpn,
     input logic [8:0] sfence_asid,
+    /* verilator lint_on UNUSEDSIGNAL */
     input logic sfence_all_vpn,
     input logic sfence_all_asid,
-    /* verilator lint_on UNUSEDSIGNAL */
     input rapt_pkg::l2tlb_req_t req_i [2],
     output logic [1:0] ready_o,
     output rapt_pkg::l2tlb_rsp_t rsp_o [2]
@@ -47,7 +47,7 @@ module rapt_l2tlb #(
     logic [PpnBits-1:0] root;
     logic pbmte, sbe;
     logic [PpnBits-1:0] ptag;
-    logic [6:0] pte;
+    rapt_pkg::tlb_flags_t pte;
     logic [1:0] pbmt;
     logic [1:0] level;
   } row_t;
@@ -59,8 +59,9 @@ module rapt_l2tlb #(
   end
   // Generation zero marks an empty row. Reset and wrap clear one set per
   // cycle across all ways; backpressure prevents stale hits or fills while
-  // clearing. All other fences invalidate in one cycle.
-  logic [GenerationBits-1:0] generation;
+  // clearing. Separate local/global epochs preserve G=1 across ASID fences.
+  logic [GenerationBits-1:0] local_gen, global_gen;
+  logic local_has_superpage, global_has_superpage;
   logic clearing;
   logic [IndexBits-1:0] clear_index, port_index;
   if (GenerationBits < 1) begin : g_bad_generation
@@ -105,7 +106,8 @@ module rapt_l2tlb #(
   assign index = selected.vtag[12+:IndexBits];
   assign canonical = selected.vtag == (XLEN-12)'($signed(selected.vtag[VAddrBits-1:12]));
   assign root_encodable = selected.root == `RAPT_CSR_SATP_PPN_W'(PpnBits'(selected.root));
-  assign encodable = canonical && root_encodable && selected.ptag == (XLEN-10)'(PpnBits'(selected.ptag));
+  assign encodable = canonical && root_encodable
+      && selected.ptag == (XLEN-10)'(PpnBits'(selected.ptag));
 
   // Use the common single-port SRAM contract for both inference and macro
   // mapping. The smallest supported macro depth here is 512; larger tables
@@ -118,14 +120,20 @@ module rapt_l2tlb #(
   localparam int WideChunks = RowWords / WideWords;
   localparam int TailWords = RowWords % WideWords;
   logic [BankSelectBits-1:0] read_bank;
-  wire port_en = !clearing && !reset && !flush && !cancel && !sfence_valid
+  wire port_available = !clearing && !reset && !flush && !cancel && !sfence_valid;
+  wire port_en = port_available
       && selected.valid && (!selected.fill || encodable);
+  // A resolved superpage can have cached fragments in several sets. Use a
+  // generation advance when any affected class may have such fragments.
+  wire sfence_set_clear = !reset && !clearing && !flush && sfence_valid
+      && !sfence_all_vpn && !local_has_superpage
+      && (!sfence_all_asid || !global_has_superpage);
   /* verilator lint_off UNUSEDSIGNAL */
   row_t write_row;
   /* verilator lint_on UNUSEDSIGNAL */
   logic [RowWords*32-1:0] write_bits;
   assign write_row = '{
-          generation: generation,
+          generation: selected.pte.global_mapping ? global_gen : local_gen,
           tag: selected.vtag[VAddrBits-1:12+IndexBits],
           asid: selected.asid,
           root: PpnBits'(selected.root),
@@ -136,8 +144,10 @@ module rapt_l2tlb #(
           pbmt: selected.pbmt,
           level: selected.level
       };
-  assign write_bits = clearing ? '0 : (RowWords*32)'(write_row);
-  assign port_index = clearing ? clear_index : index;
+  wire clear_row = clearing || sfence_set_clear;
+  wire row_wen = clear_row || selected.fill;
+  assign write_bits = clear_row ? '0 : (RowWords * 32)'(write_row);
+  assign port_index = clearing ? clear_index : sfence_set_clear ? sfence_vpn[IndexBits-1:0] : index;
   if (Banks == 1) begin : g_one_bank
     assign read_bank = '0;
   end else begin : g_many_banks
@@ -147,7 +157,8 @@ module rapt_l2tlb #(
   end
   for (genvar way = 0; way < Ways; way++) begin : g_way
     logic [RowWords*32-1:0] bank_rdata[Banks];
-    wire way_port_en = clearing || (port_en && (!selected.fill || fill_way == WayBits'(way)));
+    wire way_port_en = clear_row
+        || (port_en && (!selected.fill || fill_way == WayBits'(way)));
     assign row_bits_q[way] = bank_rdata[read_bank][RowBits-1:0];
     for (genvar bank = 0; bank < Banks; bank++) begin : g_payload_bank
       wire bank_en = !reset && way_port_en
@@ -163,7 +174,7 @@ module rapt_l2tlb #(
             .sram_ctrl_i(sram_ctrl_i),
             .clock(clock),
             .en(bank_en),
-            .wen(clearing || selected.fill),
+            .wen(row_wen),
             .addr(BankBits'(port_index)),
             .rdata(bank_rdata[bank][chunk*Width+:Width]),
             .wdata(write_bits[chunk*Width+:Width]),
@@ -179,7 +190,7 @@ module rapt_l2tlb #(
             .sram_ctrl_i(sram_ctrl_i),
             .clock(clock),
             .en(bank_en),
-            .wen(clearing || selected.fill),
+            .wen(row_wen),
             .addr(BankBits'(port_index)),
             .rdata(bank_rdata[bank][Word*32+:32]),
             .wdata(write_bits[Word*32+:32]),
@@ -196,9 +207,11 @@ module rapt_l2tlb #(
   always_comb begin
     hit_way = '0;
     for (int w = Ways - 1; w >= 0; w--) begin
-      way_hit[w] = valid_q && row_q[w].generation == generation
+      automatic logic [GenerationBits-1:0] row_target_gen;
+      row_target_gen = row_q[w].pte.global_mapping ? global_gen : local_gen;
+      way_hit[w] = valid_q && row_q[w].generation == row_target_gen
           && row_q[w].tag == lookup_tag_q
-          && (row_q[w].pte[4] || row_q[w].asid == lookup_asid_q)
+          && (row_q[w].pte.global_mapping || row_q[w].asid == lookup_asid_q)
           && row_q[w].root == lookup_root_q && row_q[w].pbmte == lookup_pbmte_q
           && row_q[w].sbe == lookup_sbe_q;
       if (way_hit[w]) hit_way = WayBits'(w);
@@ -206,11 +219,11 @@ module rapt_l2tlb #(
     any_hit = |way_hit;
     hit_row = row_q[hit_way];
     ready_o = '0;
-    if (!clearing && !reset && !flush && !cancel && !sfence_valid) ready_o[owner] = 1'b1;
+    if (port_available) ready_o[owner] = 1'b1;
     for (int p = 0; p < 2; p++) begin
       rsp_o[p] = '0;
       rsp_o[p].valid = response_q && owner_q == 1'(p)
-          && !clearing && !reset && !flush && !cancel && !sfence_valid;
+          && port_available;
       rsp_o[p].hit = any_hit;
       rsp_o[p].ptag = (XLEN-10)'(hit_row.ptag);
       rsp_o[p].pte = hit_row.pte;
@@ -262,23 +275,66 @@ module rapt_l2tlb #(
   end
   always_ff @(posedge clock) begin
     if (reset) begin
-      generation <= {{(GenerationBits-1){1'b0}}, 1'b1};
+      local_gen <= {{(GenerationBits - 1) {1'b0}}, 1'b1};
+      global_gen <= {{(GenerationBits - 1) {1'b0}}, 1'b1};
+      local_has_superpage <= 1'b0;
+      global_has_superpage <= 1'b0;
       clearing <= 1'b1;
       clear_index <= '0;
     end else if (clearing) begin
       if (clear_index == IndexBits'(Sets - 1)) clearing <= 1'b0;
       else clear_index <= clear_index + 1'b1;
-    end else if (flush || sfence_valid) begin
-      if (&generation) begin
-        generation <= {{(GenerationBits-1){1'b0}}, 1'b1};
-        clearing <= 1'b1;
+    end else if (flush) begin
+      local_has_superpage  <= 1'b0;
+      global_has_superpage <= 1'b0;
+      if ((&local_gen) || (&global_gen)) begin
+        local_gen   <= {{(GenerationBits - 1) {1'b0}}, 1'b1};
+        global_gen  <= {{(GenerationBits - 1) {1'b0}}, 1'b1};
+        clearing    <= 1'b1;
         clear_index <= '0;
-      end else generation <= generation + 1'b1;
+      end else begin
+        local_gen  <= local_gen + 1'b1;
+        global_gen <= global_gen + 1'b1;
+      end
+    end else if (sfence_valid) begin
+      if (!sfence_set_clear) begin
+        if ((&local_gen) || (sfence_all_asid && (&global_gen))) begin
+          local_gen <= {{(GenerationBits - 1) {1'b0}}, 1'b1};
+          global_gen <= {{(GenerationBits - 1) {1'b0}}, 1'b1};
+          local_has_superpage <= 1'b0;
+          global_has_superpage <= 1'b0;
+          clearing <= 1'b1;
+          clear_index <= '0;
+        end else begin
+          local_gen <= local_gen + 1'b1;
+          local_has_superpage <= 1'b0;
+          if (sfence_all_asid) begin
+            global_gen <= global_gen + 1'b1;
+            global_has_superpage <= 1'b0;
+          end
+        end
+      end
+    end else if (port_en && selected.fill && selected.level != 2'd0) begin
+      if (selected.pte.global_mapping) global_has_superpage <= 1'b1;
+      else local_has_superpage <= 1'b1;
     end
   end
-  `RAPT_SVA_NEXT(clock, reset, L2TLB_FENCE_ADVANCES_GENERATION,
-                 (flush || sfence_valid) && !clearing, generation != $past(generation) || clearing)
-  `RAPT_SVA_NEXT(clock, reset, L2TLB_CANCEL_PRESERVES_ENTRIES,
-                 cancel && !flush && !sfence_valid && !clearing, generation == $past(generation))
+`ifdef RAPT_SVA_ACTIVE
+  logic [GenerationBits-1:0] sva_local_gen_q, sva_global_gen_q;
+  always_ff @(posedge clock) begin
+    sva_local_gen_q  <= local_gen;
+    sva_global_gen_q <= global_gen;
+  end
+  wire l2tlb_gen_fence = (flush || (sfence_valid && !sfence_set_clear)) && !clearing;
+  wire l2tlb_gen_advanced = (local_gen != sva_local_gen_q) || clearing;
+  wire l2tlb_cancel_only = cancel && !flush && !sfence_valid && !clearing;
+  wire l2tlb_gen_preserved = local_gen == sva_local_gen_q && global_gen == sva_global_gen_q;
+  wire l2tlb_asid_fence = sfence_valid && !flush && !sfence_all_asid && !clearing;
+  wire l2tlb_global_kept = (global_gen == sva_global_gen_q) || clearing;
+`endif
+  `RAPT_SVA_NEXT(clock, reset, L2TLB_FENCE_ADVANCES_GENERATION, l2tlb_gen_fence, l2tlb_gen_advanced)
+  `RAPT_SVA_NEXT(clock, reset, L2TLB_ASID_FENCE_KEEPS_GLOBAL, l2tlb_asid_fence, l2tlb_global_kept)
+  `RAPT_SVA_NEXT(clock, reset, L2TLB_CANCEL_PRESERVES_ENTRIES, l2tlb_cancel_only,
+                 l2tlb_gen_preserved)
   `RAPT_SVA_IMPLY(clock, reset, L2TLB_CLEARING_BLOCKS_REQUESTS, clearing, ready_o == 0)
 endmodule

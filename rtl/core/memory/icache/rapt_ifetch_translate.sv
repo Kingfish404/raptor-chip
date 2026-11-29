@@ -68,7 +68,7 @@ module rapt_ifetch_translate #(
   logic [`RAPT_CSR_SATP_PPN_W-1:0] root_q;
   logic ptw_arvalid, ptw_busy, ptw_done, ptw_fault, ptw_access_fault, ptw_kill;
   logic [XLEN-1:10] ptag;
-  logic [6:0] pte;
+  rapt_pkg::tlb_flags_t pte;
   logic [1:0] pbmt;
 `ifdef RAPT_H_EXTENSION
   logic guest_en_q, vs_en_q, g_en_q, vs_pbmte_q, g_mxr_q;
@@ -133,6 +133,7 @@ module rapt_ifetch_translate #(
   ) u_ptw (
       .clock(clock),
       .reset(reset),
+      .flush_pwc(1'b1),
       .req_valid(state == START && !kill),
       .kill(ptw_kill),
       .vaddr(va_q),
@@ -177,9 +178,10 @@ module rapt_ifetch_translate #(
   );
 
   wire walk_bus_fault = ptw_busy && (pte_access_fault || (bus_rvalid && bus_rerror));
-  wire fetch_priv_denied = (priv_q == `RAPT_PRIV_U && !pte[3])
-      || (priv_q == `RAPT_PRIV_S && pte[3]);
-  wire walk_leaf_denied = ptw_done && !vs_bare_q && (!pte[2] || !pte[5] || fetch_priv_denied);
+  wire fetch_priv_denied = (priv_q == `RAPT_PRIV_U && !pte.user_page)
+      || (priv_q == `RAPT_PRIV_S && pte.user_page);
+  wire walk_leaf_denied = ptw_done && !vs_bare_q
+      && (!pte.execute || !pte.accessed || fetch_priv_denied);
 
   always_ff @(posedge clock) begin
     if (reset) begin

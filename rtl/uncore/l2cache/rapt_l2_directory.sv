@@ -42,6 +42,9 @@ module rapt_l2_directory #(
     input logic write_dirty
 );
   localparam logic [1:0] Invalid = 2'b00;
+  localparam int NSets = 1 << SetBits;
+  localparam bit UsePlru = (Ways == 2) || (Ways == 4) || (Ways == 8);
+  localparam int PlruBits = UsePlru ? (Ways - 1) : 1;
 
   if (SetBits < 1 || Ways < 1 || Ways > 1024 || (Ways & (Ways - 1)) != 0
       || TagBits < 1 || ClientBits < 1) begin : g_invalid_geometry
@@ -61,11 +64,14 @@ module rapt_l2_directory #(
   logic scan_bypass_valid_q;
   logic [WayBits-1:0] scan_bypass_way_q;
   logic [EntryBits-1:0] scan_bypass_entry_q;
+  logic [SetBits-1:0] read_set_q;
   logic [TagBits-1:0] read_tag_q;
   logic [WayBits-1:0] victim_way_q;
-  logic [15:0] victim_lfsr;
-  logic [15:0] next_victim_lfsr;
+  logic [WayBits-1:0] plru_victim_way;
+  logic [WayBits-1:0] first_invalid_way;
   logic [EntryBits-1:0] way_data[Ways];
+  logic [EntryBits-1:0] eff_way_data[Ways];
+  logic [Ways-1:0] way_valid;
   logic [Ways-1:0] way_hit;
   logic [EntryBits-1:0] selected_entry;
 
@@ -85,9 +91,133 @@ module rapt_l2_directory #(
   assign clear_fire = clear_valid && clear_ready;
   assign write_fire = write_valid && write_ready;
   assign write_drain = ready && write_queued && !read_fire && !scan_fire;
-  assign next_victim_lfsr = {
-    victim_lfsr[14:0], victim_lfsr[15] ^ victim_lfsr[13] ^ victim_lfsr[12] ^ victim_lfsr[10]
-  };
+
+  if (UsePlru) begin : g_plru
+    // One synchronous read and one write each cycle. Forward a simultaneous
+    // same-set update explicitly so replacement is independent of RAM collision mode.
+    logic [PlruBits-1:0] plru_mem[NSets];
+    logic [PlruBits-1:0] plru_raw_q;
+    logic plru_fwd_valid_q;
+    logic [PlruBits-1:0] plru_fwd_bits_q;
+    logic plru_cache_valid_q;
+    logic [PlruBits-1:0] plru_cache_bits_q;
+    logic [PlruBits-1:0] plru_cur_bits;
+    logic [PlruBits-1:0] plru_base_bits;
+    logic [PlruBits-1:0] plru_next_bits;
+    logic [WayBits-1:0] plru_touch_way;
+    logic plru_upd_write;
+    logic plru_wen;
+    logic [SetBits-1:0] plru_waddr;
+    logic [PlruBits-1:0] plru_wdata;
+
+`ifdef FORMAL_L2_FAST_WIPE
+    initial begin
+      for (int idx = 0; idx < NSets; idx++) plru_mem[idx] = '0;
+    end
+`endif
+
+    assign victim_way_q = '0;
+    assign plru_cur_bits = plru_fwd_valid_q ? plru_fwd_bits_q : plru_raw_q;
+    assign plru_upd_write = !result_valid && write_fire && (write_state != Invalid)
+        && plru_cache_valid_q && (write_set == read_set_q);
+    assign plru_base_bits = result_valid ? plru_cur_bits : plru_cache_bits_q;
+    assign plru_touch_way = result_valid ? result_way : write_way;
+    assign plru_wen = !ready || clear_fire || result_valid || plru_upd_write;
+    assign plru_waddr = !ready ? wipe_set : clear_fire ? clear_set : read_set_q;
+    assign plru_wdata = (!ready || clear_fire) ? '0 : plru_next_bits;
+
+    if (Ways == 8) begin : g_plru_8
+      always_comb begin
+        logic v2, v1, v0;
+        v2 = plru_cur_bits[0];
+        v1 = v2 ? plru_cur_bits[2] : plru_cur_bits[1];
+        case ({
+          v2, v1
+        })
+          2'b00:   v0 = plru_cur_bits[3];
+          2'b01:   v0 = plru_cur_bits[4];
+          2'b10:   v0 = plru_cur_bits[5];
+          default: v0 = plru_cur_bits[6];
+        endcase
+        plru_victim_way = {v2, v1, v0};
+
+        plru_next_bits = plru_base_bits;
+        plru_next_bits[0] = ~plru_touch_way[2];
+        if (!plru_touch_way[2]) plru_next_bits[1] = ~plru_touch_way[1];
+        else plru_next_bits[2] = ~plru_touch_way[1];
+        case (plru_touch_way[2:1])
+          2'b00:   plru_next_bits[3] = ~plru_touch_way[0];
+          2'b01:   plru_next_bits[4] = ~plru_touch_way[0];
+          2'b10:   plru_next_bits[5] = ~plru_touch_way[0];
+          default: plru_next_bits[6] = ~plru_touch_way[0];
+        endcase
+      end
+    end else if (Ways == 4) begin : g_plru_4
+      always_comb begin
+        logic v1, v0;
+        v1 = plru_cur_bits[0];
+        v0 = v1 ? plru_cur_bits[2] : plru_cur_bits[1];
+        plru_victim_way = {v1, v0};
+
+        plru_next_bits = plru_base_bits;
+        plru_next_bits[0] = ~plru_touch_way[1];
+        if (!plru_touch_way[1]) plru_next_bits[1] = ~plru_touch_way[0];
+        else plru_next_bits[2] = ~plru_touch_way[0];
+      end
+    end else begin : g_plru_2
+      always_comb begin
+        plru_victim_way = plru_cur_bits[0];
+        plru_next_bits[0] = ~plru_touch_way[0];
+      end
+    end
+
+    always_ff @(posedge clock) begin
+      if (plru_wen) plru_mem[plru_waddr] <= plru_wdata;
+      if (read_fire) plru_raw_q <= plru_mem[read_set];
+    end
+
+    always_ff @(posedge clock) begin
+      if (reset) begin
+        plru_fwd_valid_q <= 1'b0;
+        plru_fwd_bits_q <= '0;
+        plru_cache_valid_q <= 1'b0;
+        plru_cache_bits_q <= '0;
+      end else begin
+        if (read_fire) begin
+          plru_fwd_valid_q <= plru_wen && (plru_waddr == read_set);
+          plru_fwd_bits_q  <= plru_wdata;
+        end else begin
+          plru_fwd_valid_q <= 1'b0;
+        end
+        if (!ready || (clear_fire && clear_set == read_set_q)) begin
+          plru_cache_valid_q <= 1'b0;
+        end else if (read_fire) begin
+          plru_cache_valid_q <= 1'b0;
+        end else if (result_valid) begin
+          plru_cache_valid_q <= 1'b1;
+          plru_cache_bits_q  <= plru_next_bits;
+        end else if (plru_upd_write) begin
+          plru_cache_bits_q <= plru_next_bits;
+        end
+      end
+    end
+  end else begin : g_lfsr
+    logic [15:0] victim_lfsr;
+    logic [15:0] next_victim_lfsr;
+    assign plru_victim_way = '0;
+    assign next_victim_lfsr = {
+      victim_lfsr[14:0], victim_lfsr[15] ^ victim_lfsr[13] ^ victim_lfsr[12] ^ victim_lfsr[10]
+    };
+    always_ff @(posedge clock) begin
+      if (reset) begin
+        victim_lfsr  <= 16'h0001;
+        victim_way_q <= '0;
+      end else if (read_fire) begin
+        victim_lfsr  <= next_victim_lfsr;
+        victim_way_q <= Ways == 1 ? '0 : WayBits'(next_victim_lfsr[9:0] >> (10 - WayBits));
+      end
+    end
+  end
 
   for (genvar way = 0; way < Ways; way++) begin : g_way
     logic write_this_way;
@@ -109,9 +239,10 @@ module rapt_l2_directory #(
         .wdata((!ready || clear_fire) ? '0 : queued_entry),
         .bwe('1)
     );
-    assign way_hit[way] = !(bypass_valid_q && bypass_way_q == WayBits'(way))
-        && way_data[way][TagBits-1:0] == read_tag_q
-        && way_data[way][TagBits+ClientBits+1:TagBits+ClientBits] != Invalid;
+    assign eff_way_data[way] = (bypass_valid_q && bypass_way_q == WayBits'(way))
+        ? bypass_entry_q : way_data[way];
+    assign way_valid[way] = eff_way_data[way][TagBits+ClientBits+1:TagBits+ClientBits] != Invalid;
+    assign way_hit[way] = way_valid[way] && (eff_way_data[way][TagBits-1:0] == read_tag_q);
     assign scan_entries[way*EntryBits+:EntryBits] =
         scan_bypass_valid_q && scan_bypass_way_q == WayBits'(way)
           ? scan_bypass_entry_q : way_data[way];
@@ -126,9 +257,8 @@ module rapt_l2_directory #(
 `endif
       result_valid <= 1'b0;
       scan_result_valid <= 1'b0;
+      read_set_q <= '0;
       read_tag_q <= '0;
-      victim_lfsr <= 16'h0001;
-      victim_way_q <= '0;
       write_queued <= 1'b0;
       queued_set <= '0;
       queued_way <= '0;
@@ -151,9 +281,8 @@ module rapt_l2_directory #(
         queued_entry <= {write_dirty, write_state, write_clients, write_tag};
       end
       if (read_fire) begin
+        read_set_q <= read_set;
         read_tag_q <= read_tag;
-        victim_lfsr <= next_victim_lfsr;
-        victim_way_q <= Ways == 1 ? '0 : WayBits'(next_victim_lfsr[9:0] >> (10 - WayBits));
         // A read sees a write accepted on the same edge as well as a write
         // already waiting in the one-entry queue. Only one can exist.
         bypass_valid_q <= (write_queued && queued_set == read_set)
@@ -175,24 +304,26 @@ module rapt_l2_directory #(
   end
 
   always_comb begin
-    result_hit = 1'b0;
-    result_way = victim_way_q;
+    // Visit invalid ways in descending order so the lowest invalid way wins.
+    // A matching bypass can reuse its invalidated way, and a real hit wins last.
+    first_invalid_way = '0;
+    for (int way = Ways - 1; way >= 0; way--) begin
+      if (!way_valid[way]) first_invalid_way = WayBits'(way);
+    end
+    result_hit = |way_hit;
+    result_way = UsePlru ? plru_victim_way : victim_way_q;
+    if (!(&way_valid)) result_way = first_invalid_way;
+    if (bypass_valid_q && bypass_entry_q[TagBits-1:0] == read_tag_q) begin
+      // Even an INVALID write keeps its way as the replacement target.
+      // BOOM's scheduler then reuses the way it just invalidated.
+      result_way = bypass_way_q;
+    end
     for (int way = 0; way < Ways; way++) begin
       if (way_hit[way]) begin
-        result_hit = 1'b1;
         result_way = WayBits'(way);
       end
     end
-    selected_entry = way_data[result_way];
-    if (!result_hit && bypass_valid_q) begin
-      if (bypass_entry_q[TagBits-1:0] == read_tag_q) begin
-        // Even an INVALID write keeps its way as the replacement target.
-        // BOOM's scheduler then reuses the way it just invalidated.
-        result_hit = bypass_entry_q[TagBits+ClientBits+1:TagBits+ClientBits] != Invalid;
-        result_way = bypass_way_q;
-        selected_entry = bypass_entry_q;
-      end else if (victim_way_q == bypass_way_q) selected_entry = bypass_entry_q;
-    end
+    selected_entry = eff_way_data[result_way];
     {result_dirty, result_state, result_clients, result_tag} = selected_entry;
   end
 endmodule

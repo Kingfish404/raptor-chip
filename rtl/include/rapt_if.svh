@@ -146,8 +146,10 @@ interface l1i_bus_if #(
   logic noallocate;
   logic [1:0] rpbmt;
   logic [XLEN-1:0] araddr;
-  logic arburst;  // request 2-beat INCR burst (SDRAM)
+  logic arburst;  // request INCR burst
+  bit arburst64;  // 64B (8-beat 64b) full-line burst when paired with arburst
   logic ar_ptw;
+  bit burst_capable;
   logic rready;
 
   logic [XLEN-1:0] rdata;
@@ -159,12 +161,12 @@ interface l1i_bus_if #(
   logic rerr;
 
   modport master(
-      output arvalid, noallocate, rpbmt, araddr, arburst, ar_ptw,
-      input rready, rdata, rvalid, ptw_rvalid, ptw_rerr, rerr
+      output arvalid, noallocate, rpbmt, araddr, arburst, arburst64, ar_ptw,
+      input burst_capable, rready, rdata, rvalid, ptw_rvalid, ptw_rerr, rerr
   );
   modport slave(
-      input arvalid, noallocate, rpbmt, araddr, arburst, ar_ptw,
-      output rready, rdata, rvalid, ptw_rvalid, ptw_rerr, rerr
+      input arvalid, noallocate, rpbmt, araddr, arburst, arburst64, ar_ptw,
+      output burst_capable, rready, rdata, rvalid, ptw_rvalid, ptw_rerr, rerr
   );
 endinterface
 

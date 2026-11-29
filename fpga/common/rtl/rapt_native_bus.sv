@@ -1,11 +1,12 @@
 // axi4_if is supplied by the shared Raptor RTL compilation unit.
 
-// One outstanding read and a bounded queue of DDR writes. Address and
-// destination are registered before forwarding to DDR. Local memory reads are
-// synchronous for block-RAM inference; no memory array is reset at runtime.
+// Bounded queues of outstanding DDR reads and writes. Address and destination
+// are registered before forwarding to DDR. Local memory reads are synchronous
+// for block-RAM inference; no memory array is reset at runtime.
 module rapt_native_bus #(
     parameter int XLEN = `RAPT_XLEN,
     parameter bit WithDdr = 0,
+    parameter int ReadOutstanding = 8,
     parameter int WriteOutstanding = 4,
     parameter bit WithPeripheral = 0,
     parameter logic [31:0] PeripheralBase = 32'h1800_0000,
@@ -49,7 +50,7 @@ module rapt_native_bus #(
     RIdle,
     RIssue,
     RReply,
-    RDdr
+    RDrainDdr
   } read_state_t;
   typedef enum logic [1:0] {
     WIdle,
@@ -69,8 +70,18 @@ module rapt_native_bus #(
   logic [1:0] rresp, bresp;
   (* ram_style = "block" *) logic [XLEN-1:0] rom [RomWords];
   (* ram_style = "block" *) logic [XLEN-1:0] sram [SramWords];
+  localparam int ReadCountBits  = $clog2(ReadOutstanding + 1);
   localparam int WriteIndexBits = WriteOutstanding > 1 ? $clog2(WriteOutstanding) : 1;
   localparam int WriteCountBits = $clog2(WriteOutstanding + 1);
+  logic [ReadCountBits-1:0] ddr_rd_count;
+  typedef struct packed {
+    logic [3:0] id;
+    logic [XLEN-1:0] first_addr, last_addr;
+  } read_range_t;
+  read_range_t read_ranges[ReadOutstanding];
+  read_range_t issued_range;
+  logic ddr_ar_fire, ddr_rlast_fire, ddr_retire_found;
+  int ddr_retire_idx;
   logic [WriteIndexBits-1:0] write_head, write_tail, write_active;
   logic [WriteCountBits-1:0] write_count;
   logic [WriteOutstanding-1:0] write_valid, write_error;
@@ -95,9 +106,10 @@ module rapt_native_bus #(
   logic [31:0] vector_write_word;
   logic [XLEN-1:0] vector_q;
 `endif
-  assign idle_o = rs == RIdle && ws == WIdle && write_count == 0;
+  assign idle_o = rs == RIdle && ddr_rd_count == 0 && ws == WIdle && write_count == 0;
 
   initial begin
+    if (ReadOutstanding < 1) $fatal(1, "ReadOutstanding must be positive");
     if (WriteOutstanding < 1) $fatal(1, "WriteOutstanding must be positive");
   end
 
@@ -168,11 +180,27 @@ module rapt_native_bus #(
   assign aw_first = cpu.awaddr;
   assign aw_last = last_byte(cpu.awaddr, cpu.awlen, cpu.awsize, cpu.awburst);
 
+  assign issued_range = {rid, ra, last_byte(ra, rlen, rsize, rburst)};
+  assign ddr_ar_fire = (rs == RIssue) && (rt == Ddr) && ddr.arready;
+  assign ddr_rlast_fire = (ddr_rd_count != 0) && ddr.rvalid && ddr.rready && ddr.rlast;
+
+  wire reads_draining = ddr_rd_count != 0 && !(ddr_rd_count == 1 && ddr_rlast_fire);
+  // Retire the oldest burst with this RID. AXI preserves order within an ID.
   // AXI does not order AR against AW. Retain each write's entire burst range
   // until its real B response is consumed. Device accesses wait for all older
   // writes; unrelated DDR reads can proceed while DDR writes are outstanding.
   always_comb begin
-    read_blocked = ws != WIdle && wt != Ddr;
+    ddr_retire_found = 1'b0;
+    ddr_retire_idx = 0;
+    for (int i = 0; i < ReadOutstanding; i++) begin
+      if (!ddr_retire_found && i < int'(ddr_rd_count) && read_ranges[i].id == ddr.rid) begin
+        ddr_retire_found = 1'b1;
+        ddr_retire_idx = i;
+      end
+    end
+
+    read_blocked = (ws != WIdle && wt != Ddr)
+        || (ar_target == Ddr && ddr_rd_count == ReadCountBits'(ReadOutstanding));
     for (int i = 0; i < WriteOutstanding; i++) begin
       read_blocked |= write_valid[i] &&
           (ar_target != Ddr || overlaps(ar_first, ar_last, write_first[i], write_last[i]));
@@ -181,16 +209,21 @@ module rapt_native_bus #(
     read_blocked |= cpu.awvalid && (ar_target != Ddr || aw_target != Ddr || overlaps(
         ar_first, ar_last, aw_first, aw_last
     ));
-    // Preserve an older accepted read when the master presents a later write.
+    // Preserve older accepted reads when the master presents a later write.
     write_blocked = rs != RIdle && (aw_target != Ddr || rt != Ddr || overlaps(
                                     aw_first, aw_last, ra, last_byte(ra, rlen, rsize, rburst)));
+    for (int i = 0; i < ReadOutstanding; i++) begin
+      write_blocked |= (i < int'(ddr_rd_count)) &&
+          (aw_target != Ddr ||
+           overlaps(aw_first, aw_last, read_ranges[i].first_addr, read_ranges[i].last_addr));
+    end
   end
   assign cpu.arready = rs == RIdle && !reset && !read_blocked;
-  assign cpu.rid = rt == Ddr ? ddr.rid : rid;
-  assign cpu.rdata = rt == Ddr ? ddr.rdata : rdata;
-  assign cpu.rresp = rt == Ddr ? ddr.rresp : rresp;
-  assign cpu.rlast = rt == Ddr ? ddr.rlast : rleft == 0;
-  assign cpu.rvalid = (rs == RReply) || (rs == RDdr && ddr.rvalid);
+  assign cpu.rid = (rs == RReply) ? rid : ddr.rid;
+  assign cpu.rdata = (rs == RReply) ? rdata : ddr.rdata;
+  assign cpu.rresp = (rs == RReply) ? rresp : ddr.rresp;
+  assign cpu.rlast = (rs == RReply) ? (rleft == 0) : ddr.rlast;
+  assign cpu.rvalid = (rs == RReply) || (ddr_rd_count != 0 && ddr.rvalid);
   assign ddr.arvalid = rs == RIssue && rt == Ddr;
   assign ddr.araddr = ra - XLEN'(RamBase);
   assign ddr.arid = rid;
@@ -198,7 +231,7 @@ module rapt_native_bus #(
   assign ddr.arsize = rsize;
   assign ddr.arburst = rburst;
   assign ddr.arcache = rcache;
-  assign ddr.rready = rs == RDdr && cpu.rready;
+  assign ddr.rready = (ddr_rd_count != 0) && cpu.rready;
 
   assign cpu.awready = ws == WIdle && !reset && !write_blocked &&
       (aw_target == Ddr ? write_count < WriteCountBits'(WriteOutstanding) : write_count == 0);
@@ -453,7 +486,20 @@ module rapt_native_bus #(
       wcache <= 0;
       rresp <= 0;
       bresp <= 0;
+      ddr_rd_count <= '0;
     end else begin
+      // Live ranges occupy [0,count). Compact at retirement, then append any
+      // concurrent issue at the new tail. Count alone qualifies the payload.
+      if (ddr_rlast_fire) begin
+        for (int i = 0; i < ReadOutstanding - 1; i++) begin
+          if (i >= ddr_retire_idx) read_ranges[i] <= read_ranges[i+1];
+        end
+      end
+      if (ddr_ar_fire) begin
+        read_ranges[int'(ddr_rd_count)-int'(ddr_rlast_fire)] <= issued_range;
+      end
+      if (ddr_ar_fire && !ddr_rlast_fire) ddr_rd_count <= ddr_rd_count + 1'b1;
+      if (!ddr_ar_fire && ddr_rlast_fire) ddr_rd_count <= ddr_rd_count - 1'b1;
       case (rs)
         RIdle:
         if (cpu.arvalid && cpu.arready) begin
@@ -464,12 +510,12 @@ module rapt_native_bus #(
           rsize <= cpu.arsize;
           rburst <= cpu.arburst;
           rcache <= cpu.arcache;
-          rt <= request_target(cpu.araddr, cpu.arlen, cpu.arsize, cpu.arburst);
-          rs <= RIssue;
+          rt <= ar_target;
+          rs <= ((ar_target != Ddr) && reads_draining) ? RDrainDdr : RIssue;
         end
         RIssue:
         if (rt == Ddr) begin
-          if (ddr.arready) rs <= RDdr;
+          if (ddr.arready) rs <= RIdle;
         end else begin
           rresp <= rt == Bad ? 2'b11 : 2'b00;
 `ifdef NATIVE_VECTOR_DEVICE_TEST
@@ -486,7 +532,9 @@ module rapt_native_bus #(
             rs <= RIssue;
           end
         end
-        RDdr: if (ddr.rvalid && cpu.rready && ddr.rlast) rs <= RIdle;
+        RDrainDdr:
+        if (!reads_draining)
+          rs <= RIssue;
         default: rs <= RIdle;
       endcase
       case (ws)
@@ -521,4 +569,13 @@ module rapt_native_bus #(
       endcase
     end
   end
+`ifdef RAPT_SVA_ACTIVE
+  always_ff @(posedge clk) begin
+    if (!reset) begin
+      if (ddr_rlast_fire) assert (ddr_retire_found);
+      if (ddr_ar_fire) assert (int'(ddr_rd_count) < ReadOutstanding);
+      if (rs == RReply) assert (ddr_rd_count == 0);
+    end
+  end
+`endif
 endmodule
