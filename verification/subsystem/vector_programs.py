@@ -155,8 +155,9 @@ _start:
     csrs mstatus, t0
     lui ra, 0x0f001
     li t0, 99
-    sw t0, 16(ra)
-    vsetivli zero, 4, e32, m1, tu, mu
+    sw t0, 12(ra)
+    # The third e32 is a native tail even when the first two share a beat.
+    vsetivli zero, 3, e32, m1, tu, mu
     vmv.v.i v8, 5
 retry_store:
     vse32.v v8, (ra)
@@ -170,8 +171,6 @@ retry_store:
     lw t0, 8(ra)
     bne t0, t1, fail
     lw t0, 12(ra)
-    bne t0, t1, fail
-    lw t0, 16(ra)
     li t1, 99
     bne t0, t1, fail
     li t0, 1
@@ -326,6 +325,9 @@ trap_handler:
     csrr t0, mepc
     la t1, retry_load
     bne t0, t1, fail
+    # The failing address stays inaccessible during wide and native retries.
+    # Resume with the same four values in an accessible buffer.
+    la ra, repaired
     addi s4, s4, 1
     mret
 #else
@@ -333,6 +335,11 @@ trap_handler:
 #endif
 .org 0x1038
     .word 11, 22, 33, 44
+#ifdef FIRST_FAULT
+.balign 64
+repaired:
+    .word 11, 22, 33, 44
+#endif
 """,
     "wide-restart": r""".option norvc
 .section .text

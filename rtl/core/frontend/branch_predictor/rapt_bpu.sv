@@ -334,20 +334,51 @@ module rapt_bpu #(
   wire [IttTagBits-1:0] itt_wtag = rpc[IttIdxBits+IttTagBits:IttIdxBits+1]
       ^ rgshare[IttIdxBits+IttTagBits-1:IttIdxBits];
   wire bpu_clear = (`RAPT_SFENCE_KEEP_STATE < 3 && cmu_bcast.fence_time);
+  // A dispatch loop can walk equally spaced code addresses while its branch
+  // history stays constant. Track the most recently retired indirect site.
+  // After two equal nonzero strides, write the extrapolated target into the
+  // retiring context's ITT entry. The fetch lookup and BTB fallback are shared
+  // with ordinary last-target prediction.
+  localparam int StreamPcBits = IttIdxBits + IttTagBits;
+  localparam int PageBits = 12;
+  logic stream_valid, stream_expected_valid;
+  logic [StreamPcBits:1] stream_pc;
+  logic [PcW-1:1] stream_last;
+  logic [PageBits-1:1] stream_expected;
+  wire same_stream = stream_valid && stream_pc == rpc[StreamPcBits:1]
+      && stream_last[PcW-1:PageBits] == cpc[PcW-1:PageBits];
+  // Use halfword offsets. The two high bits of 2 * current - previous
+  // detect overflow and underflow, so extrapolation cannot wrap within a page.
+  wire [PageBits:0] next_offset = {1'b0, cpc[PageBits-1:1], 1'b0}
+      - (PageBits + 1)'(stream_last[PageBits-1:1]);
+  wire step_valid = same_stream && next_offset[PageBits:PageBits-1] == '0
+      && cpc[PageBits-1:1] != stream_last[PageBits-1:1];
+  wire stride_repeated = step_valid && stream_expected_valid
+      && cpc[PageBits-1:1] == stream_expected;
+  wire [PageBits-1:1] target_offset = stride_repeated ? next_offset[PageBits-2:0]
+      : cpc[PageBits-1:1];
+
   always_ff @(posedge clock) begin
     if (reset || bpu_clear) begin
       itt_valid <= '0;
       itt_rd_hit_q <= 1'b0;
       itt_rd_target_q <= '0;
+      stream_valid <= 1'b0;
+      stream_expected_valid <= 1'b0;
     end else begin
       if (ifu_bpu.pc_update) begin
         itt_rd_hit_q <= itt_valid[itt_ridx] && (itt_tag[itt_ridx] == itt_rtag);
         itt_rd_target_q <= itt_target[itt_ridx];
       end
       if (cmu_bcast.jren && !cmu_bcast.ret) begin
+        stream_valid <= 1'b1;
+        stream_pc <= rpc[StreamPcBits:1];
+        stream_last <= cpc[PcW-1:1];
+        stream_expected <= next_offset[PageBits-2:0];
+        stream_expected_valid <= step_valid;
         itt_valid[itt_widx] <= 1'b1;
         itt_tag[itt_widx] <= itt_wtag;
-        itt_target[itt_widx] <= cpc[PcW-1:1];
+        itt_target[itt_widx] <= {cpc[PcW-1:PageBits], target_offset};
       end
     end
   end

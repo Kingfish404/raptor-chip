@@ -711,7 +711,9 @@ static void test_vector_store_completion() {
         auto failed = command(mem_insn(true, 0), data_base);
         require(failed.trap && failed.cause == 7 && failed.tval == data_base + count - 1,
                 "long store final error");
-        require(bus_log.size() == count, "long store request count");
+        const auto device_writes = std::count_if(bus_log.begin(), bus_log.end(),
+            [](const BusRequest& req) { return req.write && !req.probe && req.size == 0; });
+        require(unsigned(device_writes) == count, "long store device byte count");
         require(read_csr(8) == count - 1, "long store restart index");
         compare_data("long store prefix");
         set_memory_fault(UINT64_MAX, false, true, false);

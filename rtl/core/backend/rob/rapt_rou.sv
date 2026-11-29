@@ -908,6 +908,15 @@ module rapt_rou #(
   // UOQ -> ROB allocation remains an ordered prefix. In buffered mode this
   // boundary depends only on ROB/serialization resources; execution-domain
   // capacity is consumed by the independent ROB_DP steering boundary below.
+  // A serial instruction can enter lane zero as the last older owner retires.
+  // Its first issue opportunity is after that edge. Flush, debug and recovery
+  // still gate admission, and a newly sampled interrupt takes priority.
+  logic [CommitWidth-1:0] retiring_last;
+  for (genvar c = 0; c < CommitWidth; c++) begin : g_retiring_last
+    wire [RBits-1:0] successor = RBits'((int'(rob_head) + c + 1) % ROB_SIZE);
+    assign retiring_last[c] = commit_fire[c] && successor == rob_tail;
+  end
+  wire serial_can_enter = rob_empty || ((|retiring_last) && !async_trap_pending);
   rapt_dispatch_admit #(
       .Width(NumSlots)
   ) admission (
@@ -915,7 +924,7 @@ module rapt_rou #(
       .flush(flush_pipe),
       .halt(debug_halt),
       .serial_in_flight(serialize_in_flight),
-      .rob_empty(rob_empty),
+      .rob_empty(serial_can_enter),
       .recovery_pending(recovery_pending),
       .present(admission_present),
       .rob_available(admission_rob_available),
@@ -1012,7 +1021,7 @@ module rapt_rou #(
     for (genvar s = 0; s < NumSlots; s++) begin : g_pre_elig
       wire base_ok = admission_present[s] && admission_rob_available[s]
           && !reset && !flush_pipe && !debug_halt && !recovery_pending
-          && !serialize_in_flight && (!admission_serial[s] || (s == 0 && rob_empty));
+          && !serialize_in_flight && (!admission_serial[s] || (s == 0 && serial_can_enter));
       if (s == 0) begin : g_first
         assign pre_elig[0] = base_ok;
       end else begin : g_next
@@ -2021,12 +2030,22 @@ module rapt_rou #(
     logic allocate_hit, complete_hit;
     logic [SlotBits-1:0] allocate_lane;
     logic [CompleteBits-1:0] complete_lane;
-    always_comb begin
-      allocate_hit  = 1'b0;
-      allocate_lane = '0;
-      for (int s = 0; s < NumSlots; s++) begin
-        // Registered ROB tail selects data; admission only qualifies its write.
+    if (NumSlots == 1) begin : g_single_lane
+      assign allocate_lane = '0;
+    end else if (ROB_SIZE % (2 ** SlotBits) == 0) begin : g_banked_lane
+      // On a write, entry = (tail + lane) mod ROB_SIZE. The low bits therefore
+      // select one shared lane mux for every entry with the same bank number.
+      assign allocate_lane = SlotBits'(entry) - SlotBits'(rob_tail);
+    end else begin : g_wrapped_lane
+      always_comb begin
+        allocate_lane = '0;
+        for (int s = 0; s < NumSlots; s++)
         if (int'(rob_alloc[s]) == entry) allocate_lane = SlotBits'(s);
+      end
+    end
+    always_comb begin
+      allocate_hit = 1'b0;
+      for (int s = 0; s < NumSlots; s++) begin
         if (deq_fire[s] && int'(rob_alloc[s]) == entry) begin
           allocate_hit = 1'b1;
         end
@@ -2499,6 +2518,8 @@ module rapt_rou #(
     `RAPT_SVA_IMPLY(clock, reset, ROB_DRAIN_OWNER_SERIALIZED, writeback_drain,
                     dispatch_count == 0 && (serialize_in_flight || (debug_halt && rob_empty)))
   end
+  `RAPT_SVA_NEXT(clock, reset || flush_pipe, ROB_SERIAL_ENTERS_AT_HEAD,
+                 deq_fire[0] && admission_serial[0], rob_head == $past(rob_alloc[0]))
   for (genvar s = 0; s < NumSlots; s++) begin : g_allocate_contract
     `RAPT_SVA_IMPLY(clock, reset || flush_pipe, ROB_DISPATCH_SYSOP_ONEHOT, deq_fire[s], $onehot0(
                     {

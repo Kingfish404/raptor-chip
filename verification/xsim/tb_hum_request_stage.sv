@@ -43,6 +43,8 @@ module tb_hum_request_stage;
     tick(3);
     reset = 0;
     tick(1);
+    csr_bcast.dmmu_en = 1;
+    csr_bcast.priv = `RAPT_PRIV_S;
     enqueue(0, XLEN'('h80001000));
     await_a(XLEN'('h80001000));
     enqueue(1, XLEN'('h80002000), 9);
@@ -51,6 +53,9 @@ module tb_hum_request_stage;
     tick(1);
     check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80003000),
           "B did not capture the ready younger load");
+
+    check(exu_lsu.rcontext_b.mmu_en && exu_lsu.rcontext_b.eff_priv == `RAPT_PRIV_S,
+          "translated B owner lost its dispatch context");
 
     // Wake an older candidate while B is stalled: the live selector changes,
     // but the held request and its eventual completion owner must not.
@@ -101,6 +106,8 @@ module tb_hum_request_stage;
     tick(1);
     check(!exu_ioq_bcast.valid, "duplicate completion");
 
+    csr_bcast.dmmu_en = 0;
+    csr_bcast.priv = `RAPT_PRIV_M;
     // A flushed B owner must ignore a late response. If A instead completes
     // while B is still pending, B becomes the IOQ head and completes directly
     // without being cancelled and replayed through A.

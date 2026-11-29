@@ -268,15 +268,17 @@ fixed:
 	$(BUILD_DIR)/fixed/Vrapt_vpu_fixed | tee $(BUILD_DIR)/fixed/run.log
 
 .PHONY: move
+MOVE_BUILD := $(BUILD_DIR)/move-$(VLEN)-$(ELEN)
 move:
-	@mkdir -p $(BUILD_DIR)/move-$(VLEN)
-	python3 $(CURDIR)/record_run.py leaf $(BUILD_DIR)/move-$(VLEN)/sources.json rapt_vpu_move \
-		VLEN=$(VLEN)
+	@mkdir -p $(MOVE_BUILD)
+	python3 $(CURDIR)/record_run.py leaf $(MOVE_BUILD)/sources.json rapt_vpu_move \
+		VLEN=$(VLEN) ELEN=$(ELEN)
 	$(VERILATOR) --cc --exe --build --assert -Wall -DRAPT_ASSERT_EN -I$(ROOT)/rtl/include -j $(JOBS) \
-	  --top-module rapt_vpu_move -GVLEN=$(VLEN) --Mdir $(BUILD_DIR)/move-$(VLEN) \
-	  -CFLAGS '-DTEST_VLEN=$(VLEN)' $(VPU)/rapt_vpu_move.sv $(CURDIR)/test_move.cpp \
-	  >$(BUILD_DIR)/move-$(VLEN)/build.log 2>&1 || { cat $(BUILD_DIR)/move-$(VLEN)/build.log; exit 1; }
-	$(BUILD_DIR)/move-$(VLEN)/Vrapt_vpu_move | tee $(BUILD_DIR)/move-$(VLEN)/run.log
+	  --top-module rapt_vpu_move -GVLEN=$(VLEN) -GELEN=$(ELEN) --Mdir $(MOVE_BUILD) \
+	  -CFLAGS '-DTEST_VLEN=$(VLEN) -DTEST_ELEN=$(ELEN)' \
+	  $(VPU)/rapt_vpu_move.sv $(CURDIR)/test_move.cpp \
+	  >$(MOVE_BUILD)/build.log 2>&1 || { cat $(MOVE_BUILD)/build.log; exit 1; }
+	$(MOVE_BUILD)/Vrapt_vpu_move | tee $(MOVE_BUILD)/run.log
 
 .PHONY: mask-scan
 mask-scan:

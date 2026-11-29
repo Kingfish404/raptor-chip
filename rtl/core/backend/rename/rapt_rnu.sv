@@ -75,11 +75,9 @@ module rapt_rnu #(
   logic [63:0] checkpoint_restore_ghr, checkpoint_allocate_ghr[RenameWidth];
   logic [7:0] checkpoint_restore_phr, checkpoint_allocate_phr[RenameWidth];
   logic checkpoint_restore_conditional, checkpoint_allocate_conditional[RenameWidth];
-  int allocation_rank;
-  int checkpoint_rank;
   logic destination_needed[RenameWidth], checkpoint_needed[RenameWidth];
-  logic [PLEN-1:0] chosen;
-  logic [CheckpointBits-1:0] checkpoint_chosen;
+  logic [PLEN-1:0] chosen[RenameWidth];
+  logic [CheckpointBits-1:0] checkpoint_chosen[RenameWidth];
   logic pmu_pending;
   logic pmu_checkpoint_full /* verilator public_flat_rd */;
   logic pmu_checkpoint_stall /* verilator public_flat_rd */;
@@ -263,6 +261,20 @@ module rapt_rnu #(
   for (genvar s = 0; s < RenameWidth; s++) begin : g_resource_demand
     assign destination_needed[s] = candidate[s].uop.rd != 0;
     assign checkpoint_needed[s] = control_flow(candidate[s].uop);
+    // An accepted lane has accepted every older lane. Its rank can therefore
+    // be selected from demand alone, in parallel with admission.
+    if (s == 0) begin : g_first
+      assign chosen[s] = allocation_index[0];
+      assign checkpoint_chosen[s] = checkpoint_index[0];
+    end else begin : g_later
+      logic [s-1:0] older_destinations, older_checkpoints;
+      for (genvar older = 0; older < s; older++) begin : g_demand
+        assign older_destinations[older] = destination_needed[older];
+        assign older_checkpoints[older] = checkpoint_needed[older];
+      end
+      assign chosen[s] = allocation_index[$countones(older_destinations)];
+      assign checkpoint_chosen[s] = checkpoint_index[$countones(older_checkpoints)];
+    end
   end
   rapt_rename_admit #(
       .Width(RenameWidth)
@@ -298,7 +310,6 @@ module rapt_rnu #(
     end
     for (int r = 0; r < RNUM; r++) begin
       rat_next[r] = rat_q[r];
-      map_next[r] = map_q[r];
       // Explicit per-entry youngest-writer priority, not addressed NBA writes.
       for (int c = 0; c < CommitWidth; c++)
       if (rou_cmu.slot[c].valid && rou_cmu.slot[c].rd != 0 && int'(rou_cmu.slot[c].rd) == r)
@@ -307,13 +318,7 @@ module rapt_rnu #(
     free_next = free_after_commit;
     // Deliberately no same-cycle commit-to-allocation reuse: PRF retirement
     // and writeback arbitration must never race a newly allocated identity.
-    allocation_rank = 0;
-    checkpoint_rank = 0;
-    chosen = 0;
-    checkpoint_chosen = 0;
     for (int s = 0; s < RenameWidth; s++) begin
-      chosen = allocation_index[allocation_rank];
-      checkpoint_chosen = checkpoint_index[checkpoint_rank];
       renamed[s] = '0;
       renamed[s].uop = candidate[s].uop;
       renamed[s].pnpc = candidate[s].pnpc;
@@ -332,13 +337,11 @@ module rapt_rnu #(
         end
       end
       if (renamed_valid[s] && candidate[s].uop.rd != 0) begin
-        renamed[s].prd = PLEN'(chosen);
-        allocation_rank++;
-        free_next[chosen] = 1'b0;
-        map_next[candidate[s].uop.rd] = PLEN'(chosen);
+        renamed[s].prd = chosen[s];
+        free_next[chosen[s]] = 1'b0;
       end
       renamed[s].checkpoint_valid = renamed_valid[s] && control_flow(candidate[s].uop);
-      renamed[s].checkpoint = CheckpointBits'(checkpoint_chosen);
+      renamed[s].checkpoint = checkpoint_chosen[s];
       checkpoint_allocate_valid[s] = renamed[s].checkpoint_valid;
       checkpoint_allocate_id[s] = renamed[s].checkpoint;
       checkpoint_allocate_ghr[s] = 64'(queued_ghr >>
@@ -346,8 +349,11 @@ module rapt_rnu #(
       checkpoint_allocate_phr[s] = 8'(queued_phr >>
           HistoryPositionBits'(enqueue_position - candidate[s].history_position));
       checkpoint_allocate_conditional[s] = candidate[s].uop.execute.branch.conditional;
-      if (renamed[s].checkpoint_valid) checkpoint_rank++;
-
+    end
+    for (int r = 0; r < RNUM; r++) begin
+      map_next[r] = map_q[r];
+      for (int s = 0; s < RenameWidth; s++)
+      if (renamed_valid[s] && int'(candidate[s].uop.rd) == r) map_next[r] = chosen[s];
     end
     if (cmu_bcast.flush_pipe) begin
       // All speculative identities, including those buffered before ROB,

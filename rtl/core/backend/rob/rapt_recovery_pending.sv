@@ -32,7 +32,8 @@ module rapt_recovery_pending #(
   localparam int TreeLeaves = 1 << $clog2(Sources);
   localparam int TreeNodes = 2 * TreeLeaves;
   wire tree_valid[TreeNodes];
-  wire [IndexBits-1:0] tree_owner[TreeNodes], tree_age[TreeNodes];
+  wire [IndexBits-1:0] tree_owner[TreeNodes];
+  wire [IndexBits:0] tree_order[TreeNodes];
   wire [Xlen-1:0] tree_target[TreeNodes];
   wire [GenerationBits-1:0] tree_generation[TreeNodes];
 
@@ -52,9 +53,14 @@ module rapt_recovery_pending #(
     return 0;
   endfunction
 
-  function automatic logic [IndexBits-1:0] age(input logic [IndexBits-1:0] index);
-    return IndexBits'(index >= head ? int'(index) - int'(head)
-        : Entries + int'(index) - int'(head));
+  function automatic logic [IndexBits:0] order_key(input logic [IndexBits-1:0] index);
+    // Owners at or above head precede all wrapped owners. Within each half
+    // numerical order is age order. No subtractor is needed on a full ring.
+    if (Entries == 2 ** IndexBits) return {index < head, index};
+    return {
+      1'b0,
+      IndexBits'(index >= head ? int'(index) - int'(head) : Entries + int'(index) - int'(head))
+    };
   endfunction
 
   // Leaf zero is the held request. It therefore wins every equal-age tie.
@@ -62,12 +68,12 @@ module rapt_recovery_pending #(
   // ties as each balanced node selects its left input on equality.
   for (genvar leaf = 0; leaf < TreeLeaves; leaf++) begin : g_leaf
     if (leaf == 0) begin : g_held
-      assign tree_valid[TreeLeaves + leaf] = pending && int'(owner) < Entries && live[owner]
-          && owner_generation[owner] == generation;
-      assign tree_generation[TreeLeaves + leaf] = generation;
-      assign tree_owner[TreeLeaves + leaf] = owner;
-      assign tree_target[TreeLeaves + leaf] = target;
-      assign tree_age[TreeLeaves + leaf] = age(owner);
+      assign tree_valid[TreeLeaves + leaf] = pending && int'(owner_q) < Entries && live[owner_q]
+          && owner_generation[owner_q] == generation_q;
+      assign tree_generation[TreeLeaves + leaf] = generation_q;
+      assign tree_owner[TreeLeaves + leaf] = owner_q;
+      assign tree_target[TreeLeaves + leaf] = target_q;
+      assign tree_order[TreeLeaves + leaf] = order_key(owner_q);
     end else if (leaf < Sources) begin : g_candidate
       localparam int Port = active_port(leaf - 1);
       assign tree_valid[TreeLeaves + leaf] = candidate_valid[Port]
@@ -76,13 +82,13 @@ module rapt_recovery_pending #(
       assign tree_generation[TreeLeaves + leaf] = candidate_generation[Port];
       assign tree_owner[TreeLeaves + leaf] = candidate_index[Port];
       assign tree_target[TreeLeaves + leaf] = candidate_target[Port];
-      assign tree_age[TreeLeaves + leaf] = age(candidate_index[Port]);
+      assign tree_order[TreeLeaves + leaf] = order_key(candidate_index[Port]);
     end else begin : g_padding
       assign tree_valid[TreeLeaves + leaf] = 1'b0;
       assign tree_generation[TreeLeaves + leaf] = '0;
       assign tree_owner[TreeLeaves + leaf] = '0;
       assign tree_target[TreeLeaves + leaf] = '0;
-      assign tree_age[TreeLeaves + leaf] = '0;
+      assign tree_order[TreeLeaves + leaf] = '0;
     end
   end
 
@@ -90,13 +96,13 @@ module rapt_recovery_pending #(
   // completion-port scaling logarithmic instead of creating a priority chain.
   for (genvar node = 1; node < TreeLeaves; node++) begin : g_reduce
     wire choose_left = tree_valid[2*node]
-        && (!tree_valid[2*node+1] || tree_age[2*node] <= tree_age[2*node+1]);
+        && (!tree_valid[2*node+1] || tree_order[2*node] <= tree_order[2*node+1]);
     assign tree_valid[node] = tree_valid[2*node] || tree_valid[2*node+1];
     assign tree_owner[node] = choose_left ? tree_owner[2*node] : tree_owner[2*node+1];
     assign tree_target[node] = choose_left ? tree_target[2*node] : tree_target[2*node+1];
     assign tree_generation[node] = choose_left ? tree_generation[2*node]
         : tree_generation[2*node+1];
-    assign tree_age[node] = choose_left ? tree_age[2*node] : tree_age[2*node+1];
+    assign tree_order[node] = choose_left ? tree_order[2*node] : tree_order[2*node+1];
   end
 
   assign owner = pending ? owner_q : '0;

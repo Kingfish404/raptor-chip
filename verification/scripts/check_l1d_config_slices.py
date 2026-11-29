@@ -5,7 +5,7 @@ Run from any directory with ``python3 verification/scripts/check_l1d_config_slic
 The second pass forces the normally dormant inclusive write-back branch so
 short-line presets cannot hide an invalid CBO address slice by constant folding.
 The w4 and w8 presets also lint the full core for out-of-range selections.
-RV32-only presets must reject RV64 explicitly instead of entering that lint matrix.
+Single-XLEN presets must explicitly reject the unsupported XLEN.
 """
 
 from __future__ import annotations
@@ -53,21 +53,30 @@ def forced_l2_flags(config_text: str) -> list[str]:
     return flags
 
 
-def rv64_guard_include(config_text: str) -> str | None:
-    match = re.search(r'^\s*`include\s+"([^"]*RV32 only[^"]*)"', config_text, re.MULTILINE)
+def guard_include(config_text: str, supported: int) -> str | None:
+    match = re.search(rf'^\s*`include\s+"([^"]*RV{supported} only[^"]*)"', config_text, re.MULTILINE)
     return match.group(1) if match else None
 
 
+def rv64_guard_include(config_text: str) -> str | None:
+    return guard_include(config_text, 32)
+
+
 def check_rv64_guard(config_path: Path, expected_include: str) -> None:
+    check_guard(config_path, expected_include, 64)
+
+
+def check_guard(config_path: Path, expected_include: str, xlen: int) -> None:
+    flags = ["-DRAPT_RV64"] if xlen == 64 else []
     result = subprocess.run(
-        ["verilator", "-E", "-DRAPT_RV64", str(config_path)],
+        ["verilator", "-E", *flags, str(config_path)],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     errors = [line for line in result.stdout.splitlines()
               if line.startswith("%Error") and "Exiting due to" not in line]
     expected = f"Cannot find include file: '{expected_include}'"
     if result.returncode <= 0 or len(errors) != 1 or expected not in errors[0]:
-        print(f"FAIL: expected the RV32-only guard in {config_path}\n{result.stdout}",
+        print(f"FAIL: expected rejection of RV{xlen} in {config_path}\n{result.stdout}",
               file=sys.stderr)
         raise SystemExit(1)
 
@@ -97,10 +106,11 @@ def main() -> None:
                 parser.error(f"unknown config: {config}")
             config_text = config_path.read_text()
             for xlen in xlens:
-                guard_include = rv64_guard_include(config_text)
-                if xlen == 64 and guard_include:
-                    check_rv64_guard(config_path, guard_include)
-                    print(f"PASS: {config} rejects RV64 (RV32-only preset)")
+                supported = 32 if xlen == 64 else 64
+                guard = guard_include(config_text, supported)
+                if guard:
+                    check_guard(config_path, guard, xlen)
+                    print(f"PASS: {config} rejects RV{xlen} (RV{supported}-only preset)")
                     continue
                 for forced in (False, True):
                     mode = "forced-l2-writeback" if forced else "native"

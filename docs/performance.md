@@ -267,21 +267,19 @@ Measured directly on KU5P and KU15P boards running Linux over NFS (binaries stag
 | Board | Preset / XLEN | DMIPS/MHz | CoreMark/MHz | Embench-IoT (vs KU5P) | SPECrate 2006/2017/2026 (INT/FP / GHz) |
 |---|---|---:|---:|---:|---:|
 | KU5P | `default` / RV64 | **1.34-1.93** | **3.3514** | **1.0477x** *(19/19)* | **1.58/1.43**, **0.21/0.16**, **0.06/0.10** |
-| KU15P | `default-w4` / RV64 | **1.46-2.16** | **3.9803** | **1.2319x** *(19/19)* | **1.75/1.46**, **0.23/0.17**, **0.06/0.10** |
+| KU15P | `default-w4` / RV64 | **1.46-2.16** | **3.9803** | **1.2319x** *(19/19)* | **1.65/1.52**, **0.23/0.17**, **0.06/0.10** |
 
 Live Ubuntu 26.10 (RVA23) full-workload SPEC CPU 2006, 2017, and 2026 `test` hardware runs on real
-DDR4 (no L2 cache) completed across both boards (with KU15P #2 SPEC CPU 2006 at `26/29` `rc=0` and
-final 3 workloads finishing):
+DDR4 (no L2 cache) completed across both boards:
 - **KU5P SPEC CPU 2006 `test` (`default / RV64`)**: **29/29** workloads (`100% rc=0`), **554.1B
   instructions** / 1.576T cycles over 8.75h, geomean IPC `0.2696` (INT `0.2637` / FP `0.2738`,
   aggregate IPC `0.3517`), e.g., `462.libquantum` `0.7977`, `456.hmmer` `0.6848`, `401.bzip2`
   `0.6640`, `447.dealII` `0.5812`, `464.h264ref` `0.4648` (**`1.58 / 1.43` / GHz**).
-- **KU15P SPEC CPU 2006 `test` (`default-w4 / RV64`, `26/29` in progress)**: **26/29** workloads
-  completed so far (`100% rc=0`: `11/12` INT + `15/17` FP), **529.9B instructions** / 1.394T cycles
-  over 7.75h, geomean IPC `0.2827` (INT `0.2962` / FP `0.2732`, aggregate IPC `0.3800`, +8.0% over
-  KU5P `default`), e.g., `462.libquantum` `0.8628`, `456.hmmer` `0.7232`, `401.bzip2` `0.6956`,
-  `447.dealII` `0.6341`, `464.h264ref` `0.5254` (**`1.75 / 1.46` / GHz**; final 3 workloads
-  `481.wrf`, `482.sphinx3`, `483.xalancbmk` running on hardware).
+- **KU15P SPEC CPU 2006 `test` (`default-w4 / RV64`)**: **29/29** workloads (`100% rc=0`), **550.1B
+  instructions** / 1.440T cycles over 8.00h, geomean IPC `0.2841` (INT `0.2749` / FP `0.2907`,
+  aggregate IPC `0.3820`, +5.4% geomean / +8.6% aggregate IPC over KU5P `default`), e.g.,
+  `462.libquantum` `0.8628`, `456.hmmer` `0.7232`, `401.bzip2` `0.6956`, `447.dealII` `0.6341`,
+  `464.h264ref` `0.5254`, `481.wrf` `0.4828` (**`1.65 / 1.52` / GHz**).
 - **KU5P SPEC CPU 2017 `test` (`default / RV64`)**: **23/23** workloads (`rc=0`), **1.40T
   instructions** / 4.87T cycles over 27.0h, geomean IPC `0.2533` (INT `0.2644` / FP `0.2451`,
   aggregate IPC `0.2874`), e.g., `525.x264_r` `0.6286`, `548.exchange2_r` `0.6304`, `541.leela_r`

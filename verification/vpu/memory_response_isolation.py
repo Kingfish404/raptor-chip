@@ -26,7 +26,11 @@ def project(model, target, source):
     ff={n:c for n,c in m['cells'].items() if c['type']=='$dff'}
     qd={q:d for c in ff.values() for q,d in zip(c['connections']['Q'],c['connections']['D'])}
     assert len(qd)==sum(len(c['connections']['Q']) for c in ff.values()), "multiple Q drivers"
-    names='state insn_q tag_q base_q stride_q vl_q segment_base type_q index_q limit_q field_q fields_q group_q data_size_q index_size_q probe_q data_q done_trap done_update done_fof done_cause done_tval done_vl done_vstart'.split()
+    names = (
+        'state insn_q tag_q base_q stride_q vl_q segment_base type_q index_q limit_q field_q '
+        'fields_q group_q data_size_q index_size_q probe_q data_q coalesce_allow_q element_mask_q '
+        'wide_checked_q done_trap done_update done_fof done_cause done_tval done_vl done_vstart'
+    ).split()
     # Preserve every next-state expression before identifying the current Q
     # bits. Sharing D expressions here would make the induction check vacuous.
     remap={};pairs=[];covered=set()
@@ -106,9 +110,10 @@ def main():
         run(name+"-observable",prefix+"sat -verify -prove observable_equal 1")
         reports.append(dict(XLEN=xlen,VLEN=128,ELEN=elen,TagBits=tag,**stats))
         print(f"PASS reset base, normal/reset induction and observation {name}",flush=True)
+    response_guard = "      if (accepted_response && !fault_event) begin"
     mutations={
-        "unguarded_data":("      if (fault_event) begin",
-                          "      if (mem_rsp_valid) data_q <= mem_rdata;\n      if (fault_event) begin"),
+        "unguarded_data":(response_guard,
+                          "      if (mem_rsp_valid) data_q <= mem_rdata;\n" + response_guard),
         "unguarded_fault":("if (accepted_response && mem_fault)", "if (mem_rsp_valid && mem_fault)"),
     }
     for name,(old,new) in mutations.items():

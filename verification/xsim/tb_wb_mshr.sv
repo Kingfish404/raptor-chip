@@ -65,7 +65,9 @@ module tb_wb_mshr;
   logic [XLEN-1:0] send_value = 0;
   logic [3:0] outstanding = 0;
   logic [XLEN-1:0] issued_addr[4];
-  int requests = 0, pte_reads = 0, writes = 0, responses = 0;
+  int requests = 0, writes = 0, responses = 0;
+  int root_reads, middle_reads, leaf_reads;
+  wire [31:0] pte_reads = root_reads + middle_reads + leaf_reads;
   int high_water = 0;
   logic [XLEN-1:0] published[2];
   bit deny_leaf = 0;
@@ -107,7 +109,9 @@ module tb_wb_mshr;
       write_pending <= 0;
       outstanding = 0;
       requests = 0;
-      pte_reads = 0;
+      root_reads = 0;
+      middle_reads = 0;
+      leaf_reads = 0;
       writes = 0;
       responses = 0;
       high_water = 0;
@@ -118,7 +122,12 @@ module tb_wb_mshr;
       if (mem.rd_req_valid && mem.rd_req_ready) begin
         if (mem.rd_req_id == 4) begin
           if (ptw_pending) $fatal(1, "PTW reused an occupied bus owner");
-          pte_reads++;
+          case (mem.rd_req_addr >> 12)
+            'h80010: root_reads++;
+            'h80011: middle_reads++;
+            'h80012: leaf_reads++;
+            default: $fatal(1, "unexpected page table %h", mem.rd_req_addr);
+          endcase
           pte_addr <= mem.rd_req_addr;
           ptw_pending <= 1;
         end else begin
@@ -323,9 +332,16 @@ module tb_wb_mshr;
 
     init();
     for (int i = 0; i < 4; i++) lookup(va(i), 1);
-    if (outstanding != 4'b1111 || high_water != 4 || pte_reads != (XLEN == 64 ? 12 : 8))
+    if (outstanding != 4'b1111 || high_water != 4) $fatal(1, "translated misses did not overlap");
+    // All four pages share Sv39 upper-level pointers. Sv32 walks the root each time.
+    if (leaf_reads != 4 || root_reads != (XLEN == 64 ? 1 : 4)
+        || middle_reads != (XLEN == 64 ? 1 : 0))
       $fatal(
-          1, "translated misses did not overlap: outstanding=%b walks=%0d", outstanding, pte_reads
+          1,
+          "unexpected page walks: root=%0d middle=%0d leaf=%0d",
+          root_reads,
+          middle_reads,
+          leaf_reads
       );
     for (int i = 0; i < 4; i++)
     if (issued_addr[i] != pa(i)) $fatal(1, "MSHR retained virtual rather than physical address");
@@ -521,8 +537,19 @@ module tb_wb_mshr;
     @(negedge clock);
     lsu_l1d.wvalid = 0;
     for (int i = 1; i < 4; i++) refill(i);
-    for (int n = 0; n < 100 && requests != 5; n++) @(negedge clock);
-    if (requests != 5 || writes != 0 || !outstanding[0]) $fatal(1, "store miss lost its read");
+    for (int n = 0; n < 100 && !outstanding[0]; n++) @(negedge clock);
+    if (!outstanding[0] || issued_addr[0] != XLEN'('h80018000) || writes != 0)
+      $fatal(1, "store miss lost its demand read");
+    // Completing the last load can also issue one next-line prefetch on a freed ID.
+    if (requests != 5 + $countones(outstanding[3:1]) || !$onehot0(outstanding[3:1]))
+      $fatal(1, "unexpected extra reads after store miss");
+    for (int i = 1; i < 4; i++) begin
+      if (outstanding[i]) begin
+        if (issued_addr[i] != pa(3) + XLEN'(`RAPT_CACHE_LINE_BYTES))
+          $fatal(1, "unexpected prefetch address %h", issued_addr[i]);
+        refill(i);
+      end
+    end
     refill(0);
     begin
       logic [XLEN-1:0] merged = value(XLEN'('h80018000));

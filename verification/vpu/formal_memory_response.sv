@@ -237,7 +237,7 @@ module formal_vpu_memory_response #(
     ledger_correct = pending == (dut.state == 5'd11);
     if (pending) begin
       ledger_correct &= {pending_tag,pending_index,pending_field,pending_probe}
-        == {dut.tag_q,dut.index_q,dut.field_q,dut.probe_q};
+        == {mem_tag,mem_index,mem_field,mem_probe};
       ledger_correct &= {pending_write,pending_addr,pending_size,pending_wdata}
         == {mem_write,mem_addr,mem_size,mem_wdata};
     end
@@ -270,7 +270,17 @@ module formal_vpu_memory_response #(
       end else begin
         // Induction strengthening: these are proved conjuncts, not assumptions
         // on the environment. Keep the two internal state vectors synchronized.
-        correct &= {dut.state,dut.insn_q,dut.tag_q,dut.base_q,dut.stride_q,dut.vl_q,dut.segment_base,dut.type_q,dut.index_q,dut.limit_q,dut.field_q,dut.fields_q,dut.group_q,dut.data_size_q,dut.index_size_q,dut.probe_q,dut.data_q} == {other.state,other.insn_q,other.tag_q,other.base_q,other.stride_q,other.vl_q,other.segment_base,other.type_q,other.index_q,other.limit_q,other.field_q,other.fields_q,other.group_q,other.data_size_q,other.index_size_q,other.probe_q,other.data_q};
+        correct &= {dut.state, dut.insn_q, dut.tag_q, dut.base_q, dut.stride_q, dut.vl_q}
+            == {other.state, other.insn_q, other.tag_q, other.base_q, other.stride_q, other.vl_q};
+        correct &= {dut.segment_base, dut.type_q, dut.index_q, dut.limit_q}
+            == {other.segment_base, other.type_q, other.index_q, other.limit_q};
+        correct &= {dut.field_q, dut.fields_q, dut.group_q}
+            == {other.field_q, other.fields_q, other.group_q};
+        correct &= {dut.data_size_q, dut.index_size_q} == {other.data_size_q, other.index_size_q};
+        correct &= {dut.probe_q, dut.data_q, dut.coalesce_allow_q, dut.element_mask_q,
+                    dut.wide_checked_q}
+            == {other.probe_q, other.data_q, other.coalesce_allow_q, other.element_mask_q,
+                other.wide_checked_q};
         correct &= {done_trap,done_update,done_fof,done_cause,done_tval,done_vl,done_vstart}
           == {other_done_trap,other_done_update,other_done_fof,other_done_cause,other_done_tval,other_done_vl,other_done_vstart};
         correct &= ledger_correct;

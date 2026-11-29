@@ -499,6 +499,7 @@ module rapt_bpu_tage #(
   // fails). Use the unused low bits as a free-running counter.
   logic [UResetLog:0] u_age_cnt;
   logic               u_clear_pulse;
+  logic               tables_warm;
   assign u_clear_pulse = u_age_cnt[UResetLog];
 
   // Saturating update helper for signed counters
@@ -537,12 +538,15 @@ module rapt_bpu_tage #(
     if (!(reset || init) && update_en) begin
       bim_data[up_bim_idx] <= bim_update(bim_valid_up ? bim_data[up_bim_idx] : 2'b01, update_taken);
       if (alloc_t1) t1_tag[up_t1_idx] <= up_t1_tag;
-      if (alloc_t1 || up_hit1)
+      // During cold fill, train all matching counters to seed the alternates.
+      // After the first useful-bit aging sweep, preserve shorter histories
+      // when a more specific tagged table provides the prediction.
+      if (alloc_t1 || (up_hit1 && !tables_warm) || up_provider == 2'd1)
         t1_ctr[up_t1_idx] <= alloc_t1 ? (update_taken ? CtrInitT : CtrInitN) : ctr_update(
             t1_ctr[up_t1_idx], update_taken
         );
       if (alloc_t2) t2_tag[up_t2_idx] <= up_t2_tag;
-      if (alloc_t2 || up_hit2)
+      if (alloc_t2 || (up_hit2 && !tables_warm) || up_provider == 2'd2)
         t2_ctr[up_t2_idx] <= alloc_t2 ? (update_taken ? CtrInitT : CtrInitN) : ctr_update(
             t2_ctr[up_t2_idx], update_taken
         );
@@ -710,8 +714,10 @@ module rapt_bpu_tage #(
   always_ff @(posedge clock) begin
     if (reset || init) begin
       u_age_cnt <= '0;
+      tables_warm <= 1'b0;
       use_alt_ctr <= -4'sd1;
     end else if (update_en) begin
+      if (u_clear_pulse) tables_warm <= 1'b1;
       u_age_cnt <= u_clear_pulse ? '0 : u_age_cnt + 1'b1;
       if ((up_hit1 || up_hit2 || up_hit3) && up_provider_weak
           && (up_provider_taken != up_alt_taken)) begin

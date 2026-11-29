@@ -168,9 +168,9 @@ RECOVERY_HARNESS = FORMAL / "formal_recovery_pending.sv"
 RECOVERY_MUTATIONS = {
     "port-mask": ("localparam int Port = active_port(leaf - 1);",
                   "localparam int Port = leaf - 1;"),
-    "held-tie": ("tree_age[2*node] <= tree_age[2*node+1]",
-                 "tree_age[2*node] < tree_age[2*node+1]"),
-    "owner-generation": ("owner_generation[owner] == generation", "1'b1"),
+    "held-tie": ("tree_order[2*node] <= tree_order[2*node+1]",
+                 "tree_order[2*node] < tree_order[2*node+1]"),
+    "owner-generation": ("owner_generation[owner_q] == generation_q", "1'b1"),
 }
 INDUCTION = "Induction step proven: SUCCESS!"
 MODEL = "SAT solving finished - model found:"
@@ -346,7 +346,7 @@ def stream_queue(parser, args):
         return row["passed"]
 
     geometries = [(1, 1, 1), (3, 1, 2), (3, 3, 3), (6, 3, 3), (7, 3, 4),
-                  (8, 1, 4), (8, 4, 1), (8, 3, 3), (8, 4, 4), (16, 8, 8)]
+                  (8, 1, 4), (8, 4, 1), (8, 3, 3), (8, 4, 4), (16, 4, 4), (16, 8, 8)]
     cases = [(d, i, o, 8, r, b, None) for d, i, o in geometries for r in (0, 1)
              for b in ((0, 1) if i == o and i >= 4 and r == 0 else (0,))]
     cases += [(8, 4, 4, 97, 0, b, None) for b in (0, 1)]
@@ -354,7 +354,7 @@ def stream_queue(parser, args):
     save()
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         passed = list(pool.map(run, cases))
-        controls = [(8, 4, 4, 8, 0, 1, "collision-forward"),
+        controls = [(16, 4, 4, 8, 0, 1, "collision-forward"),
                     (8, 3, 3, 8, 0, 0, "bank-write-row"), (8, 4, 4, 8, 0, 1, "flush")]
         passed += list(pool.map(run, controls))
     if fingerprints != fingerprint(sources):
@@ -656,7 +656,7 @@ L1D_DATA_RTL = ROOT / "rtl/core/memory/dcache/rapt_l1d_data.sv"
 L1D_DATA_HARNESS = FORMAL / "formal_l1d_data.sv"
 L1D_DATA_MUTATIONS = {
     "byte-mask": [(" : write_strobe);", " : {WordBytes{write_strobe[0]}});")],
-    "read-bank": [("ChunkBits'(Lane - int'(read_way) % Chunks)", "ChunkBits'(Lane)")],
+    "read-bank": [("ChunkBits'(lane - int'(read_way) % Chunks)", "ChunkBits'(lane)")],
     "read-row": [("BankAddrBits'(int'(read_chunk) % GroupWays)", "BankAddrBits'(0)")],
     "late-block": [(".en(!bank_write || !write_blocked)", ".en(1'b1)"),
                    (".wen(bank_write && !write_blocked)", ".wen(bank_write)")],
@@ -721,7 +721,9 @@ def l1d_data(parser, args):
         conditional.update(re.findall(r"`(?:ifdef|ifndef|elsif)\s+(\w+)", text))
         macro_calls.update(re.findall(r"`(\w+)", text))
     plain_macros = {"include", "ifdef", "else", "endif"}
-    if conditional != {"RAPT_USE_SRAM_MACRO"} or macro_calls - plain_macros:
+    # Fast wipe initializes L2 directory SRAMs only and is disabled in this proof.
+    audited = {"RAPT_USE_SRAM_MACRO", "FORMAL_L2_FAST_WIPE"}
+    if conditional != audited or macro_calls - plain_macros:
         raise ValueError("Primitive configuration dependencies changed; audit profile reuse")
     output.mkdir(parents=True, exist_ok=True)
     sources = [ROOT / "rtl/rapt_pkg.sv", L1D_DATA_RTL, SRAM_RTL, L1D_DATA_HARNESS,

@@ -569,6 +569,8 @@ def prepare(args, out):
         for path in generated.iterdir():
             if path.is_file():
                 shutil.copyfile(path, sources / path.name)
+    implemented = (json.loads((out / "implemented_manifest.json").read_text())
+                   if (out / "implemented_manifest.json").is_file() else before)
     config = f"""`define RAPT_XLEN {args.xlen}
 `define NATIVE_BOARD_STRING "{PROFILE['banner']}"
 `define NATIVE_CLOCK_HZ {args.clock_mhz * 1_000_000}
@@ -579,7 +581,7 @@ def prepare(args, out):
 `define NATIVE_RAM_BYTES {args.ram_bytes}
 `define NATIVE_USE_RESET_BUTTON {args.reset_button}
 `define NATIVE_ROM_FILE "{out / 'boot.hex'}"
-`define NATIVE_SOURCE_ID 128'h{before['sha256'][:32]}
+`define NATIVE_SOURCE_ID 128'h{implemented['sha256'][:32]}
 """
     if args.memory == "ddr":
         config += "`define NATIVE_WITH_DDR\n"
@@ -830,6 +832,7 @@ def main():
             refresh_software(args, out)
             print(f"refresh-software: PASS ({out})")
             return
+        (out / "implemented_manifest.json").unlink(missing_ok=True)
         manifest = prepare(args, out)
         if args.action == "lint":
             verilator(args, out, "rapt_native_soc")
@@ -856,7 +859,8 @@ def main():
             try:
                 run([args.vivado, "-mode", "batch", "-source", COMMON / "scripts/native_build.tcl", "-tclargs",
                      out / "config.tcl", args.action], cwd=out, log=out / (args.action + ".log"))
-                if identity(args)["sha256"] != manifest["sha256"]:
+                drifted = identity(args)["sha256"] != manifest["sha256"]
+                if drifted and args.action != "build":
                     raise RuntimeError("Sources changed during Vivado execution; build is not current")
                 if args.action == "build":
                     if (out / "timing.pass").read_text().strip() != "PASS":
@@ -866,6 +870,8 @@ def main():
                     )}
                     (out / "result.json").write_text(json.dumps({"identity": manifest["sha256"],
                         "timing_pass": True, "artifacts": artifacts}, indent=2) + "\n")
+                    if drifted:
+                        refresh_software(args, out)
             except Exception:
                 if args.action in ("build", "synth"):
                     try:

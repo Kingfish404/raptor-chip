@@ -614,46 +614,23 @@ module rapt_lsu_sq #(
   assign sq_fwd_ok_b = forward_valid[1];
   assign sq_fwd_data_b = forward_data[1];
 
-  logic ma_span_b;
-  logic ma_span_rv64_b;
-`ifdef RAPT_RV64
-  assign ma_span_rv64_b = ((ralu_b == `RAPT_ALU_LWU_) && (raddr_b[1:0] != 2'b00))
-      || ((ralu_b == `RAPT_ALU_LD__) && (raddr_b[OFFW-1:0] != '0));
-`else
-  assign ma_span_rv64_b = 1'b0;
-`endif
-  assign ma_span_b =
-       ((ralu_b == `RAPT_ALU_LH__ || ralu_b == `RAPT_ALU_LHU_) && raddr_b[1:0] == 2'b11)
-    || ((ralu_b == `RAPT_ALU_LW__) && (raddr_b[1:0] != 2'b00))
-    || ma_span_rv64_b;
-  logic mmio_ordered_b;
-  assign mmio_ordered_b = !exu_lsu.rcontext_b.mmu_en && !rapt_pkg::addr_cacheable(raddr_b);
-
-  // B has no trap response. Check its complete physical byte range before
-  // either SQ forwarding or L1D admission; denied loads remain in the IOQ
-  // and retry through A, which reports the architectural exception. With
-  // translation enabled this address is virtual; the L1D B contract rejects
-  // untranslated requests. B is served only when PMP provably cannot fault
-  // (M-mode, every entry off), which keeps a live PMP comparison off B's
-  // response path; otherwise it retries through A's precise check.
-  logic [3:0] b_size_m1;
-  logic b_bare_fault;
-  assign b_size_m1 = (4'd1 << ralu_b[1:0]) - 4'd1;
+  wire [3:0] b_size_m1 = (4'd1 << ralu_b[1:0]) - 4'd1;
   assign forward_size_m1[1] = b_size_m1;
-  logic b_pmp_fault_eff;
-  wire b_m_mode_unprotected = (exu_lsu.rcontext_b.eff_priv == `RAPT_PRIV_M)
-      && (&pmp_state.pmp_mode_off);
-  assign b_pmp_fault_eff = !b_m_mode_unprotected;
-  wire b_span_capable = rapt_pkg::addr_data_span_capable(raddr_b, b_size_m1, 1'b0);
-  assign b_bare_fault = !exu_lsu.rcontext_b.mmu_en && (b_pmp_fault_eff || !b_span_capable);
-
-  logic fwd_hit_b;
-  assign fwd_hit_b = exu_lsu.rvalid_b && !sq_has_acquire && !ma_span_b && !mmio_ordered_b
-                  && !sq_has_typed_store && !b_bare_fault && load_in_sq_b && sq_fwd_ok_b;
-
-  // Pass to L1D only when nothing local blocks it.
-  assign lsu_l1d.rvalid_b = exu_lsu.rvalid_b && !sq_has_acquire && !fwd_hit_b && !load_in_sq_b
-                         && !ma_span_b && !mmio_ordered_b && !b_bare_fault;
+  wire ma_span_b = |(raddr_b[2:0] & b_size_m1[2:0]);
+  wire b_bare_allowed = exu_lsu.rcontext_b.eff_priv == `RAPT_PRIV_M && (&pmp_state.pmp_mode_off)
+      && rapt_pkg::addr_cacheable(raddr_b)
+      && rapt_pkg::addr_data_span_capable(raddr_b, b_size_m1, 1'b0);
+  // The SQ has no read translation port. Even a full VA match cannot authorize
+  // a translated load. A page-offset conflict waits for the store to drain.
+  // The CAM follows A's address mode, so a translated B with a Bare A must
+  // also wait if any resident store would have used a full-address comparison.
+  wire b_translated = exu_lsu.rcontext_b.mmu_en;
+  wire b_local_block = ma_span_b || sq_has_acquire || sq_has_typed_store
+      || csr_bcast.eff_data_guest || cmu_bcast.mem_context_invalidate
+      || (b_translated ? (!exu_lsu.rcontext.mmu_en && (|sq_valid)) : !b_bare_allowed);
+  wire fwd_hit_b = exu_lsu.rvalid_b && !b_local_block && !b_translated
+      && load_in_sq_b && sq_fwd_ok_b;
+  assign lsu_l1d.rvalid_b = exu_lsu.rvalid_b && !b_local_block && !load_in_sq_b;
   assign lsu_l1d.raddr_b  = raddr_b;
   assign lsu_l1d.ralu_b   = ralu_b;
 
@@ -683,8 +660,7 @@ module rapt_lsu_sq #(
   // with the admitted B request, including SQ alias and alignment checks.
   assign exu_lsu.rready_b = fwd_hit_b || (lsu_l1d.rvalid_b && lsu_l1d.rready_b);
   assign exu_lsu.rretry_b = exu_lsu.rvalid_b && !fwd_hit_b
-                         && (exu_lsu.rcontext_b.mmu_en || sq_has_acquire || sq_has_typed_store
-                             || load_in_sq_b || ma_span_b || mmio_ordered_b || b_bare_fault
+                         && (b_local_block || load_in_sq_b
                              || (lsu_l1d.rvalid_b && lsu_l1d.rretry_b));
 `else
   assign lsu_l1d.rvalid_b = 1'b0;

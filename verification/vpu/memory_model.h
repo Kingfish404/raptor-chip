@@ -20,10 +20,14 @@ static uint64_t bus_requests, bus_effects, bus_probes, bus_stale, bus_zero;
 static std::array<uint64_t,4> bus_stale_kind{};
 static uint64_t fault_address = UINT64_MAX;
 static uint64_t non_idempotent_address = UINT64_MAX;
-static bool fault_actual_only, non_idempotent, fault_page;
+static bool fault_actual_only, fault_wide_only, non_idempotent, fault_page;
+static bool covers_byte(const BusRequest& r, uint64_t addr) {
+    return addr >= r.addr && addr - r.addr < (1u << r.size);
+}
 static bool bus_failed(const BusRequest& r) {
     return r.addr < data_base || r.addr-data_base+ (1u<<r.size) > data_ram.size()
-        || (r.addr == fault_address && (!r.probe || !fault_actual_only));
+        || (covers_byte(r, fault_address) && (!r.probe || !fault_actual_only)
+            && (!fault_wide_only || r.size != 0));
 }
 static void memory_before_tick() {
     dut.mem_ready = 0; dut.mem_rsp_valid = 0; bus_finish = false;
@@ -51,7 +55,7 @@ static void memory_before_tick() {
     dut.mem_rsp_tag = r.tag; dut.mem_rsp_index = r.index;
     dut.mem_rsp_field = r.field; dut.mem_rsp_probe = r.probe;
     dut.mem_fault = bus_failed(r);
-    dut.mem_non_idempotent = non_idempotent || r.addr == non_idempotent_address;
+    dut.mem_non_idempotent = non_idempotent || covers_byte(r, non_idempotent_address);
     dut.mem_cause = fault_page ? (r.write ? 15 : 13) : (r.write ? 7 : 5); dut.mem_tval = r.addr;
     dut.mem_rdata = 0;
     if (!dut.mem_fault && !r.probe && !r.write)

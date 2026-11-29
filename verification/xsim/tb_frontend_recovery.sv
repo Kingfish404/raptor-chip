@@ -2,8 +2,8 @@
 `include "rapt_if.svh"
 
 // Integration contract for completion-time branch recovery.  The redirect
-// fills IFU/FQU immediately. Decode waits for precise cleanup, which keeps
-// the target stream only when the announced owner retires without a trap.
+// refills the front end immediately. Rename backpressure holds decoded work
+// until precise cleanup decides whether to retain the target stream.
 module tb_frontend_recovery;
   localparam int XLEN = `RAPT_XLEN;
   localparam logic [XLEN-1:0] RecoveryTarget = 32'h8000_3000;
@@ -128,17 +128,17 @@ module tb_frontend_recovery;
             && fqu.pmu_count == 0 && idu.count == 0)
     else $fatal(1, "recovery did not atomically cancel front-end stream state");
 
-    // Fill the target while the branch is still pending. Decode remains
-    // fenced: its RAS and rename state are repaired by precise cleanup.
+    // The target can reach decode while rename is stalled. No lane may transfer
+    // or update branch history until the downstream interface accepts it.
     repeat (6) begin
-      assert (!idu_bpu.history_valid && !idu_rnu.valid[0])
+      assert (!idu_bpu.history_valid && idu.consumed == 0)
       else $fatal(1, "decode crossed the backend recovery fence");
       tick();
     end
-    assert (fqu.pmu_count != 0 && fqu_idu.slot[0].pc == RecoveryTarget)
+    assert (fqu.pmu_count != 0)
     else $fatal(1, "recovery target did not fill FQU before retirement");
-    assert (idu.count == 0)
-    else $fatal(1, "decode accepted work before precise cleanup");
+    assert (idu_rnu.valid[0] && idu_rnu.slot[0].uop.pc == RecoveryTarget && !idu_rnu.ready[0])
+    else $fatal(1, "decode did not hold the recovery target under backpressure");
 
     // An older branch resolving later discards this target, even after the
     // first recovery has filled every available fetch slot.
@@ -149,7 +149,7 @@ module tb_frontend_recovery;
     assert (fqu.pmu_count == 0 && ifu.held_count == 0)
     else $fatal(1, "nested recovery retained the younger target");
     repeat (6) tick();
-    assert (fqu_idu.valid[0] && fqu_idu.slot[0].pc == recovery.target)
+    assert (idu_rnu.valid[0] && idu_rnu.slot[0].uop.pc == recovery.target)
     else $fatal(1, "older recovery did not replace the target stream");
 
     // Clean retirement must retain already-fetched slots and the advanced PC.
@@ -157,7 +157,7 @@ module tb_frontend_recovery;
     cmu_bcast.flush_pipe = 1'b1;
     cmu_bcast.cpc = recovery.target;
     #1;
-    assert (!ifu.redirect_event && fqu_idu.valid[0] && !idu_rnu.valid[0])
+    assert (!ifu.redirect_event && fqu_idu.valid[0] && idu_rnu.valid[0] && idu.consumed == 0)
     else $fatal(1, "clean recovery retirement discarded fetch-ahead");
     tick();
     cmu_bcast.flush_pipe = 1'b0;
@@ -169,7 +169,7 @@ module tb_frontend_recovery;
     #1;
     // A full FQU exposes its existing stream without borrowing same-edge
     // decode capacity back into IFU's response-acceptance path.
-    assert (fqu.pmu_full && fqu_idu.ready[0] && !ifu_fqu.ready[0])
+    assert (fqu.pmu_full && !fqu_idu.ready[0] && !ifu_fqu.ready[0])
     else $fatal(1, "full recovery queue leaked decode-ready feedback");
     tick();
     cmu_bcast.flush_redirect = 1'b0;

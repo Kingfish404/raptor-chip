@@ -509,19 +509,17 @@ module rapt_lsu_ioq #(
     for (int i = 0; i < IOQ_SIZE; i++) begin
       ioq_older_memory_blk_comb[i] = 1'b0;
       for (int j = 0; j < IOQ_SIZE; j++) begin
-        automatic logic [$clog2(IOQ_SIZE):0] age_i;
-        automatic logic [$clog2(IOQ_SIZE):0] age_j;
-        age_i = ({1'b0, i[$clog2(IOQ_SIZE)-1:0]} - {1'b0, ioq_head}) &
-            ((1 << $clog2(IOQ_SIZE)) - 1);
-        age_j = ({1'b0, j[$clog2(IOQ_SIZE)-1:0]} - {1'b0, ioq_head}) &
-            ((1 << $clog2(IOQ_SIZE)) - 1);
+        // Physical slot order wraps once at head. Within either segment the
+        // lower slot is older, and the segment starting at head comes first.
+        automatic logic older;
+        older = (i < int'(ioq_head)) == (j < int'(ioq_head)) ? j < i : j >= int'(ioq_head);
         // Any acquire atomic is a read-side barrier: a younger load must not
         // retain data sampled before the atomic completes. Gate both A and B
         // issue until the older acquire leaves the IOQ. Store-side ordering
         // and drain rules remain independent of this issue gate.
-        if (ioq_valid[j] && ioq_atom[j] && ioq_acquire[j] && age_j < age_i)
+        if (ioq_valid[j] && ioq_atom[j] && ioq_acquire[j] && older)
           ioq_older_memory_blk_comb[i] = 1'b1;
-        if (ioq_valid[j] && ioq_wen[j] && age_j < age_i) begin
+        if (ioq_valid[j] && ioq_wen[j] && older) begin
           // Compare all touched words, not just the starting words. Under
           // translation only disjoint page-offset footprints prove non-aliasing.
           if (!ioq_addr_ready[j] || ioq_alu[j][4:0] ==
@@ -996,6 +994,12 @@ module rapt_lsu_ioq #(
   logic [XLEN-1:0] b_req_addr_q;
   rapt_pkg::mem_context_t b_req_context_q;
   logic [4:0] b_req_alu_q;
+  logic [IOQ_SIZE-1:0] ioq_guest_access;
+  for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_b_guest
+    always_ff @(posedge clock) begin
+      if (alloc_slot[e] >= 0) ioq_guest_access[e] <= csr_bcast.eff_data_guest;
+    end
+  end
   logic a_req_holds;
   assign a_req_holds = load_req_valid_q && !(exu_lsu.rready || exu_lsu.rretry || exu_lsu.rmiss);
   always_comb begin
@@ -1004,12 +1008,11 @@ module rapt_lsu_ioq #(
     for (int k = 0; k < IOQ_SIZE; k++) begin
       automatic logic [$clog2(IOQ_SIZE)-1:0] idx;
       idx = ioq_head + k[$clog2(IOQ_SIZE)-1:0];
-      // The cache B port has no translation. Keep translated requests in
-      // A's selection; A also handles forwarding from the store queue.
-      if (!b_issue_found && ioq_load_issue_vec[idx] && ioq_addr_ready[idx]
-          && !ioq_context[idx].mmu_en
+      if (!b_issue_found && ioq_load_issue_vec[idx] && ioq_valid[idx]
+          && !ioq_guest_access[idx] && !ioq_needs_ordered[idx]
+          && (!ioq_context[idx].mmu_en || ioq_context[ioq_head].mmu_en)
           && !(load_req_valid_q && idx == load_req_idx_q)
-          && !(b_req_valid_q && idx == b_req_idx_q) && !ioq_atom[idx]
+          && !(b_req_valid_q && idx == b_req_idx_q)
           // RV32 FLD needs A's two-beat 64-bit response. RV64 can carry the
           // complete payload on either lane, like an integer LD.
           && !(XLEN == 32 && ioq_fp_valid[idx] && ioq_fp_op[idx] == `RAPT_FP_OP_FLD)) begin

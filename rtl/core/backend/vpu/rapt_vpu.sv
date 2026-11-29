@@ -109,7 +109,6 @@ module rapt_vpu #(
   typedef enum logic [5:0] {
     IDLE,
     DECODE,
-    CONFIGURE,
     CSR,
     CHECK,
     NEXT_ELEMENT,
@@ -275,7 +274,7 @@ module rapt_vpu #(
   logic [63:0] m_vr_wdata;
   logic bad_group;
   logic [XLEN-1:0] cfg_type, cfg_avl, cfg_result;
-  logic cfg_max, cfg_keep, cfg_illegal;
+  logic cfg_max, cfg_keep, unused_cfg_illegal;
   logic csr_write, csr_illegal, csr_dirty;
   logic [XLEN-1:0] csr_rdata, csr_wdata, csr_operand;
   logic [XLEN-1:0] vtype, sub_vtype, vl;
@@ -989,12 +988,12 @@ module rapt_vpu #(
       .clock(clock),
       .reset(reset),
       .vector_enabled(enabled_q),
-      .cfg_valid(state == CONFIGURE),
+      .cfg_valid(state == DECODE && d_config),
       .cfg_vtype(cfg_type),
       .cfg_avl(cfg_avl),
       .cfg_avl_max(cfg_max),
       .cfg_keep_vl(cfg_keep),
-      .cfg_illegal(cfg_illegal),
+      .cfg_illegal(unused_cfg_illegal),
       .cfg_result(cfg_result),
       .csr_valid(state == CSR),
       .csr_addr(command_q.insn[31:20]),
@@ -1046,7 +1045,8 @@ module rapt_vpu #(
       .vr_rdata(elem_rdata[7:0])
   );
   rapt_vpu_move #(
-      .VLEN(VLEN)
+      .VLEN(VLEN),
+      .ELEN(ELEN)
   ) u_move (
       .clock(clock),
       .reset(reset),
@@ -1385,8 +1385,12 @@ module rapt_vpu #(
             result_q.cause <= XLEN'(2);
             result_q.tval <= XLEN'(command_q.insn);
             state <= COMPLETE;
-          end else if (d_config) state <= CONFIGURE;
-          else if (d_csr) state <= CSR;
+          end else if (d_config) begin
+            result_q.rd <= command_q.insn[11:7];
+            result_q.value <= cfg_result;
+            result_q.dirty <= csr_dirty;
+            state <= COMPLETE;
+          end else if (d_csr) state <= CSR;
           else if (ft_scalar) begin
             index_q <= 0;
             sew_q <= vtype[4:3];
@@ -1401,11 +1405,11 @@ module rapt_vpu #(
           else if (d_move) state <= MOVE_START;
           else if (d_reduce) state <= REDUCE_START;
         end
-        CONFIGURE, CSR: begin
+        CSR: begin
           result_q.rd <= command_q.insn[11:7];
-          result_q.value <= state == CONFIGURE ? cfg_result : csr_rdata;
+          result_q.value <= csr_rdata;
           result_q.dirty <= csr_dirty;
-          if ((state == CONFIGURE && cfg_illegal) || (state == CSR && csr_illegal)) begin
+          if (csr_illegal) begin
             result_q.rd <= 0;
             result_q.value <= 0;
             result_q.trap <= 1;

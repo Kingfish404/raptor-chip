@@ -1,8 +1,8 @@
 `include "rapt_sva.svh"
 
 // Sequential vector memory sequencer. The command is already irrevocably
-// authorized. Requests use virtual byte addresses and the original element size;
-// the integration adapter owns translation, PMP/PMA, ordering and final errors.
+// authorized. Requests use virtual byte addresses and naturally aligned wide beats when possible.
+// The integration adapter owns translation, PMP/PMA, ordering and final errors.
 // A successful store response must mean the store is no longer faultable. A
 // fault response must not have performed that request's non-idempotent effect.
 // Segment probes perform NO memory access. Multi-field segments containing a
@@ -68,8 +68,11 @@ module rapt_vpu_memory #(
     input logic [XLEN-1:0] mem_tval,
     output logic response_dropped
 );
-  localparam int VlenBytes  = VLEN / 8;
+  localparam int VlenBytes = VLEN / 8;
   localparam int OffsetBits = IndexBits + 4;
+
+  localparam logic [1:0] MaxBeatSize = XLEN == 64 && ELEN == 64 ? 2'd3 : 2'd2;
+  localparam int BeatBytes = 1 << MaxBeatSize;
 
   typedef enum logic [4:0] {
     IDLE,
@@ -108,7 +111,9 @@ module rapt_vpu_memory #(
   logic [3:0] fields_q;
   // Log2 of the register spacing between successive segment fields.
   logic [1:0] group_q, data_size_q, index_size_q;
-  logic probe_q;
+  logic probe_q, coalesce_allow_q, wide_checked_q, wide;
+  logic [MaxBeatSize-1:0] element_mask_q;
+  logic [IndexBits-1:0] beat_last_index;
   logic [63:0] data_q;
   logic load, indexed, strided, whole, mask_transfer, fof;
   logic valid_width, legal, overlap;
@@ -206,13 +211,20 @@ module rapt_vpu_memory #(
     else if (MisalignedMemory && insn_q[31:29] == 0) element_entry = load ? REQUEST : STORE_REQ;
     else element_entry = PREPARE;
   end
-  assign next_index = index_q + 1'b1;
+  // Each register starts on a beat boundary. The low element-index bits therefore
+  // determine VRF alignment, and setting them gives the last element of this beat.
+  assign beat_last_index = index_q | IndexBits'(element_mask_q);
+  assign wide = coalesce_allow_q && segment_base[MaxBeatSize-1:0] == '0
+      && (index_q[MaxBeatSize-1:0] & element_mask_q) == '0 && beat_last_index < limit_q;
+  assign next_index = (wide ? beat_last_index : index_q) + 1'b1;
   assign last_field = 4'(field_q) + 4'd1 == fields_q;
-  assign address_increment = state == STRIDE_RESTART ? base_q : stride_q;
+  assign address_increment = state == STRIDE_RESTART ? base_q : wide ? XLEN'(BeatBytes) : stride_q;
   assign mem_addr = segment_base + (XLEN'(field_q) << data_size_q);
   assign mem_write = !load;
-  assign mem_probe = probe_q;
-  assign mem_size = data_size_q;
+  // Only the adapter knows the translated PMA/PBMT. Probe without side effects
+  // before combining accesses, so device registers retain their ISA access width.
+  assign mem_probe = probe_q || (wide && !wide_checked_q);
+  assign mem_size = wide ? MaxBeatSize : data_size_q;
   assign mem_wdata = data_q;
   assign mem_tag = tag_q;
   assign mem_index = index_q;
@@ -224,18 +236,18 @@ module rapt_vpu_memory #(
   assign accepted_response = mem_rsp_valid && mem_rsp_ready
       && (state == RESPONSE || (state == REQUEST && mem_ready))
       && mem_rsp_tag == tag_q && mem_rsp_index == index_q
-      && mem_rsp_field == field_q && mem_rsp_probe == probe_q;
+      && mem_rsp_field == field_q && mem_rsp_probe == mem_probe;
   assign response_dropped = mem_rsp_valid && mem_rsp_ready && !accepted_response;
 
   assign field_complete = (state == LOAD_RSP && vr_rsp_valid)
-      || (accepted_response && !load && !probe_q && !mem_fault);
+      || (accepted_response && !load && !mem_probe && !mem_fault);
   assign skip_element = state == MASK_RSP && vr_rsp_valid && !vr_rdata[mask_bit_idx];
 
   always_comb begin
     vr_valid = !reset && (state == MASK_REQ || state == INDEX_REQ
         || state == STORE_REQ || state == LOAD_REQ);
     vr_write = state == LOAD_REQ;
-    vr_size = data_size_q;
+    vr_size = mem_size;
     vr_addr = AddrBits'((int'(insn_q[11:7]) + (int'(field_q) << group_q)) * VlenBytes
         + (int'(index_q) << data_size_q));
     vr_wdata = data_q;
@@ -289,6 +301,9 @@ module rapt_vpu_memory #(
       data_size_q <= 2'd0;
       index_size_q <= 2'd0;
       probe_q <= 1'b0;
+      coalesce_allow_q <= 1'b0;
+      element_mask_q <= '0;
+      wide_checked_q <= 1'b0;
       data_q <= 64'd0;
       done_trap <= 1'b0;
       done_update <= 1'b0;
@@ -333,6 +348,10 @@ module rapt_vpu_memory #(
             index_size_q <= width_size;
             field_q <= '0;
             probe_q <= fields > 1;
+            coalesce_allow_q <= !indexed && !strided && !mask_transfer && fields == 1
+                && insn_q[25] && data_size < MaxBeatSize;
+            element_mask_q <= MaxBeatSize'(BeatBytes - 1) >> data_size;
+            wide_checked_q <= 1'b0;
             if (!strided) stride_q <= XLEN'(fields) << data_size;
             if (indexed || strided) segment_base <= base_q;
             else segment_base <= base_q + (XLEN'(unit_elem_offset) << data_size);
@@ -378,7 +397,10 @@ module rapt_vpu_memory #(
         default: state <= IDLE;
       endcase
       if (accepted_response && !fault_event) begin
-        if (probe_q) begin
+        if (wide && mem_probe) begin
+          wide_checked_q <= 1'b1;
+          state <= REQUEST;
+        end else if (probe_q) begin
           if (last_field) begin
             probe_q <= 1'b0;
             field_q <= 3'd0;
@@ -392,6 +414,7 @@ module rapt_vpu_memory #(
       // A load advances on VRF acknowledgement, a store on its matching
       // non-faulting response. A probe alone cannot complete a field.
       if (skip_element || (field_complete && last_field)) begin
+        wide_checked_q <= 1'b0;
         index_q <= next_index;
         segment_base <= segment_base + address_increment;
         field_q <= '0;
@@ -401,7 +424,13 @@ module rapt_vpu_memory #(
         field_q <= field_q + 3'd1;
         state <= PREPARE;
       end
-      if (fault_event) begin
+      if (accepted_response && wide && (mem_fault || (mem_probe && mem_non_idempotent))) begin
+        // No data was committed. Replay this exact prefix at EEW, including a
+        // fresh VRF read for stores, to determine vstart, tval or a FOF trim.
+        coalesce_allow_q <= 1'b0;
+        wide_checked_q <= 1'b0;
+        state <= element_entry;
+      end else if (fault_event) begin
         done_update <= 1'b1;
         done_trap <= !trim_fault;
         done_fof <= trim_fault;

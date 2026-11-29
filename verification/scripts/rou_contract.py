@@ -21,8 +21,9 @@ DUT = ROOT / 'rtl/core/backend/rob/rapt_rou.sv'
 MUTATIONS = {
     'bank-row': ("write_row = RowBits'(int'(rob_alloc[s]) / RetireBanks);",
                  "write_row = RowBits'(int'(rob_alloc[s]) / RetireBanks) ^ 1'b1;"),
-    'read-bank': ("read_data[c][int'(retire_read_index[c])%RetireBanks]",
-                  'read_data[c][0]'),
+    'read-bank': ("bank_row_hi[int'(retire_read_index[c])%RetireBanks] : "
+                  "bank_row_lo[int'(retire_read_index[c])%RetireBanks]",
+                  'bank_row_hi[0] : bank_row_lo[0]'),
     'pc': ('result.pc = u.pc[PcW-1:1];', "result.pc = u.pc[PcW-1:1] ^ 1'b1;"),
     'rvfi-identity': ('result.rvfi_inst = u.rvfi_inst;', 'result.rvfi_inst = u.inst;'),
     'serial-immediate': ('serial_imm <= allocation[s].uop.imm[11:0];',

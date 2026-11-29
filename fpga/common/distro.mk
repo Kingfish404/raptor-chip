@@ -48,6 +48,7 @@ $(PYTHON) $(COMMON_DIR)/scripts/distro.py --board '$(BOARD_DIR)' --distro '$(1)'
 	--clock-mhz $(CLOCK_MHZ) \
 	--root-device '$(UBUNTU_ROOT_DEVICE)' --systemd-target '$(UBUNTU_SYSTEMD_TARGET)' \
 	--board-build-root '$(BUILD_ROOT)' \
+	$(if $(filter 1,$(ETH_DMA)),--eth-dma 1) \
 	$(if $(UBUNTU_KERNEL_DIR),--kernel-dir '$(UBUNTU_KERNEL_DIR)') \
 	$(if $(UBUNTU_BOARD_BUILD),--board-build '$(UBUNTU_BOARD_BUILD)') \
 	$(if $(4),--ssh-key '$(4)')

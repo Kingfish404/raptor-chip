@@ -6,7 +6,8 @@
 module rapt_vpu_move #(
     parameter int VLEN=128,
     parameter int AddrBits=$clog2(32*VLEN/8),
-    parameter int OffsetBits=$clog2(VLEN)+4
+    parameter int OffsetBits=$clog2(VLEN)+4,
+    parameter int ELEN=64
 ) (
     input logic clock,
     reset,
@@ -29,6 +30,7 @@ module rapt_vpu_move #(
     output logic vr_rsp_ready,
     input logic [63:0] vr_rdata
 );
+  localparam logic [1:0] ChunkSize = ELEN == 64 ? 2'd3 : 2'd2;
   typedef enum logic [2:0] {
     IDLE,
     CHECK,
@@ -41,7 +43,7 @@ module rapt_vpu_move #(
   state_t state;
   logic [31:0] insn_q;
   logic [1:0] sew_q;
-  logic [OffsetBits-1:0] offset_q, limit;
+  logic [OffsetBits-1:0] offset_q, limit, next_offset;
   logic [63:0] data_q;
   logic legal, vill_q;
   logic [4:0] count_mask;
@@ -55,7 +57,9 @@ module rapt_vpu_move #(
   assign done_valid = !reset && state == DONE;
   assign vr_valid = !reset && (state == READ_REQ || state == WRITE_REQ);
   assign vr_write = state == WRITE_REQ;
-  assign vr_size = sew_q;
+  // vstart is in SEW elements. Peel the restart prefix until a full chunk fits.
+  assign vr_size = offset_q[ChunkSize-1:0] == '0 ? ChunkSize : sew_q;
+  assign next_offset = offset_q + (OffsetBits'(1) << vr_size);
   assign vr_addr = AddrBits'((vr_write ? int'(insn_q[11:7]) : int'(insn_q[24:20]))
       *(VLEN/8)+int'(offset_q));
   assign vr_wdata = data_q;
@@ -93,8 +97,8 @@ module rapt_vpu_move #(
         end
         WRITE_REQ: if (vr_valid && vr_ready) state <= WRITE_RSP;
         WRITE_RSP: if (vr_rsp_valid && vr_rsp_ready) begin
-        offset_q <= offset_q+(OffsetBits'(1) << sew_q);
-        state <= offset_q+(OffsetBits'(1) << sew_q) >= limit ? DONE : READ_REQ;
+        offset_q <= next_offset;
+        state <= next_offset >= limit ? DONE : READ_REQ;
       end
         DONE: if (done_valid && done_ready) state <= IDLE;
         default: state <= IDLE;

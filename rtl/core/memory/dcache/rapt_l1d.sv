@@ -204,6 +204,14 @@ module rapt_l1d #(
   assign lsu_l1d.miss_wake = mshr_wake || (lsu_l1d.wvalid && lsu_l1d.wready);
   wire [XLEN-1:0] mshr_inv_addr = mshr_evict_valid ? mshr_evict_addr
       : store_inv_pending_q ? store_inv_addr_q : lsu_l1d.waddr;
+  // When there is no store, B can query the merge table's existing line CAM.
+  // Only store_valid/store_fire authorize changes to the table.
+`ifdef RAPT_LSU_HUM
+  logic [XLEN-1:0] b_paddr;
+  wire [XLEN-1:0] mshr_store_addr = lsu_l1d.wvalid ? lsu_l1d.waddr : b_paddr;
+`else
+  wire [XLEN-1:0] mshr_store_addr = lsu_l1d.waddr;
+`endif
   if (`RAPT_L1D_MSHRS > 0) begin : g_mshr
     rapt_l1d_mshr #(
         .Xlen(XLEN),
@@ -249,7 +257,7 @@ module rapt_l1d #(
         .store_valid(lsu_l1d.wvalid),
         .store_fire(store_mshr_fire),
         .store_alloc(store_to_mshr && !store_mshr_match),
-        .store_addr(lsu_l1d.waddr),
+        .store_addr(mshr_store_addr),
         .store_data(lsu_l1d.wdata << (lsu_l1d.waddr[L1dOffsetBits-1:0] * 8)),
         .store_strobe(lsu_l1d.walu[XLEN/8-1:0] << lsu_l1d.waddr[L1dOffsetBits-1:0]),
         .store_match(store_mshr_match),
@@ -261,11 +269,12 @@ module rapt_l1d #(
         .prefetch_version(pf_version),
         .prefetch_accept(mshr_pf_accept)
     );
-    localparam int MshrIdW = `RAPT_L1D_MSHRS > 1 ? $clog2(`RAPT_L1D_MSHRS) : 1;
+    localparam int MshrCount = `RAPT_L1D_MSHRS > 0 ? `RAPT_L1D_MSHRS : 1;
+    localparam int MshrIdW   = `RAPT_L1D_MSHRS > 1 ? $clog2(`RAPT_L1D_MSHRS) : 1;
     // Track issued reads until installation or invalidation. Unissued requests
     // and a fill that already owns the port are checked separately below.
-    logic [`RAPT_L1D_MSHRS-1:0] mshr_track_valid, mshr_track_clear, store_line_match;
-    logic [XLEN-1:L1dLineOffset] mshr_track_line[`RAPT_L1D_MSHRS];
+    logic [MshrCount-1:0] mshr_track_valid, mshr_track_clear, store_line_match;
+    logic [XLEN-1:L1dLineOffset] mshr_track_line[MshrCount];
     for (genvar i = 0; i < `RAPT_L1D_MSHRS; i++) begin : g_mshr_track_clear
       wire track_fill_hit = mshr_fill_valid && mshr_fill_ready
           && mshr_track_line[i] == mshr_fill_addr[XLEN-1:L1dLineOffset];
@@ -316,7 +325,7 @@ module rapt_l1d #(
     wire sva_nonmerge_store_issues = !MergeStores && WriteBack && cacheable_w
         && !lsu_l1d.wzero && !vector_write_precise && !lsu_bus_write_pending_q
         && (local_store_ready || (l1d_bus.awvalid && !wb_valid));
-    wire [`RAPT_L1D_MSHRS-1:0] sva_mshr_live_sent =
+    wire [MshrCount-1:0] sva_mshr_live_sent =
         misses.valid & misses.sent & ~misses.killed & ~misses.installed;
     wire sva_mshr_track_live = MergeStores || ((mshr_track_valid & ~sva_mshr_live_sent) == '0);
     `RAPT_SVA_IMPLY(clock, reset, L1D_NONMERGE_STORE_MSHR_SAFE, sva_nonmerge_store_issues,
@@ -539,7 +548,7 @@ module rapt_l1d #(
   rapt_pkg::mem_context_t ptw_request_context;
   logic tlb_hit;
   logic [XLEN-1:10] dtlb_ptag;
-  logic [6:0] dtlb_pte;
+  rapt_pkg::tlb_flags_t dtlb_pte;
 
   logic stlb_mmu;  // PTW was started for a store (vs load)
   logic stlb_hit;
@@ -1099,10 +1108,15 @@ module rapt_l1d #(
   logic [L1D_N_WAYS-1:0] load_way_data_ready;
   assign load_read_early = l1d_state == IDLE && lsu_l1d.rvalid;
 `ifdef RAPT_LSU_HUM
+  // In LD_D and LD_A the held A request has already captured its translation.
+  // Only IDLE can admit a new A lookup or start its walk. lookup_valid remains
+  // owned by A (it updates replacement state, not the combinational hit).
+  wire b_lookup = lsu_l1d.rvalid_b && lsu_l1d.rcontext_b.mmu_en && !b_armed && !ptw_busy
+      && (l1d_state == LD_D || l1d_state == LD_A || (l1d_state == IDLE && !lsu_l1d.rvalid));
   logic b_read_early;
   // Choose an address before store/victim arbitration. A blocked read is
   // harmless: the original arbitration still controls response ownership.
-  assign b_read_early = lsu_l1d.rvalid_b
+  assign b_read_early = lsu_l1d.rvalid_b && (!lsu_l1d.rcontext_b.mmu_en || b_lookup)
       && (l1d_state == LD_D || (l1d_state == LD_A
           && cacheable_r && !load_perm_denied_q
           && |load_way_hit && !(|(load_way_hit & ~load_way_data_ready)))
@@ -1302,6 +1316,11 @@ module rapt_l1d #(
       || `RAPT_DSTLB_POLICY < 0 || `RAPT_DSTLB_POLICY > 2) begin : g_invalid_dtlb_policy
     initial $fatal(1, "RAPT_DTLB_POLICY and RAPT_DSTLB_POLICY must be 0, 1 or 2");
   end
+`ifndef RAPT_LSU_HUM
+  wire b_lookup = 1'b0;
+`endif
+  wire [XLEN-1:12] lookup_vpn = b_lookup ? lsu_l1d.raddr_b[XLEN-1:12] : lsu_l1d.raddr[XLEN-1:12];
+  wire [8:0] lookup_asid = b_lookup ? lsu_l1d.rcontext_b.asid : lsu_l1d.rcontext.asid;
   rapt_data_tlb #(
       .XLEN(XLEN),
       .WAYS(`RAPT_DTLB_WAYS),
@@ -1321,15 +1340,15 @@ module rapt_l1d #(
       .sfence_asid(cmu_bcast.sfence_asid),
       .sfence_all_vpn(cmu_bcast.sfence_all_vpn),
       .sfence_all_asid(cmu_bcast.sfence_all_asid),
-      .lookup_vtag(lsu_l1d.raddr[XLEN-1:12]),
+      .lookup_vtag(lookup_vpn),
       .lookup_valid(l1d_state == IDLE && load_admit && lsu_l1d.rcontext.mmu_en
           && !(exu_l1d.mmu_en && exu_l1d.valid) && !mis_align_load
           && !cmu_bcast.flush_pipe && !fence_clear_busy && !wb_hold && !local_store_ready
           && !(WriteBack && coherent_write)
           && (!lsu_l1d.atomic_lock || !exu_l1d.reservation_blocked)),
-      .lookup_asid(lsu_l1d.rcontext.asid),
+      .lookup_asid(lookup_asid),
 `ifdef RAPT_H_EXTENSION
-      .lookup_mode(load_tlb_mode),
+      .lookup_mode(b_lookup ? 2'b00 : load_tlb_mode),
       .g_perm(dtlb_g_perm),
 `endif
       .hit(raw_tlb_hit),
@@ -1714,8 +1733,7 @@ module rapt_l1d #(
   //  cycle, so use that response cycle to pre-read a best-effort B request.
   //  The same channel remains available while A waits on a miss refill
   //  (LD_D). If A drains before B can be armed, B may use an otherwise idle
-  //  cycle so its pending IOQ owner cannot strand. Bare mode only
-  //  (!mmu_en): under MMU the B vaddr is untranslated, so it is not served.
+  //  cycle so its pending IOQ owner cannot strand.
   //
   //  Data hazards: a fill, merge write, or writeback scan can own the SRAM
   //  read port. Only arm B when the port is free, and confirm that the
@@ -1726,28 +1744,41 @@ module rapt_l1d #(
   logic b_sram_ready;
   assign b_idx_in
       = lsu_l1d.raddr_b[L1D_LEN+L1D_LINE_LEN+L1dOffsetBits-1:L1D_LINE_LEN+L1dOffsetBits];
-  assign b_arm_ok = (l1d_state == LD_D || (l1d_state == LD_A && data_hit)
-                  || (l1d_state == IDLE && !load_speculate && !b_armed))
-                  && lsu_l1d.rvalid_b && !lsu_l1d.rcontext_b.mmu_en
-                  && !l1d_update && !fence_clear_busy && !wb_hold
-                  && rapt_pkg::addr_cacheable(
-      lsu_l1d.raddr_b
-  ) && !cmu_bcast.flush_pipe;
+  wire b_priv_ok = lsu_l1d.rcontext_b.eff_priv == `RAPT_PRIV_U ? dtlb_pte.user_page
+      : (lsu_l1d.rcontext_b.eff_priv == `RAPT_PRIV_S && (!dtlb_pte.user_page
+          || lsu_l1d.rcontext_b.sum));
+  wire b_page_ok = L1dLineOffset + L1D_LEN <= 12 && raw_tlb_hit && dtlb_pte.accessed
+      && (dtlb_pte.readable || (lsu_l1d.rcontext_b.mxr && dtlb_pte.execute))
+      && b_priv_ok && dtlb_pbmt == 0 && dtlb_verdict[VUniform] && dtlb_verdict[VRead]
+      && dtlb_verdict[VMapped] && dtlb_verdict[VCacheable] && !dtlb_verdict[VDevice]
+      && !dtlb_verdict[VWidth32] && dtlb_verdict[VRefill];
+  wire b_epoch_change = cmu_bcast.mem_context_invalidate || cmu_bcast.sfence_valid
+      || cmu_bcast.fence_time || pmp_flush || hgatp_dtlb_flush;
+  wire b_vm_hazard = b_epoch_change || csr_bcast.eff_data_guest || wb_busy || wb_state != WB_IDLE
+      || lsu_l1d.wvalid || store_mshr_pending || lsu_bus_write_pending_q || store_inv_pending_q
+      || l1d_bus.posted_busy || external_write_valid_i || external_write_pending_i
+      || coherent_write || line_clearing || mshr_fill_valid || writeback_error;
+  wire b_bare_arm = !lsu_l1d.rcontext_b.mmu_en && rapt_pkg::addr_cacheable(lsu_l1d.raddr_b)
+      && (l1d_state == LD_D || (l1d_state == LD_A && data_hit)
+          || (l1d_state == IDLE && !lsu_l1d.rvalid));
+  wire b_vm_arm = b_lookup && (l1d_state != LD_A || data_hit);
+  assign b_arm_ok = lsu_l1d.rvalid_b && !b_armed && (b_bare_arm || b_vm_arm)
+      && !l1d_update && !fence_clear_busy && !wb_hold && !cmu_bcast.flush_pipe;
 
+  logic b_translation_ok_q;
+  wire [PADDR_BITS-1:0] b_bare_pa = PADDR_BITS'(rapt_pkg::canonical_paddr(lsu_l1d.raddr_b));
+  wire [PADDR_BITS-1:0] b_translated_pa = PADDR_BITS'({dtlb_ptag, lsu_l1d.raddr_b[11:0]});
+  wire [PADDR_BITS-1:0] b_lookup_pa = b_lookup ? b_translated_pa : b_bare_pa;
   always_ff @(posedge clock) begin
-    if (reset || cmu_bcast.flush_pipe) begin
-      b_armed  <= 1'b0;
-      b_addr_r <= '0;
-    end else begin
-      b_armed <= b_arm_ok;
-      if (b_arm_ok) b_addr_r <= lsu_l1d.raddr_b;
+    b_armed <= !reset && b_arm_ok;
+    if (b_arm_ok) begin
+      b_addr_r <= lsu_l1d.raddr_b;
+      b_tag <= b_lookup_pa[PADDR_BITS-1:L1dLineOffset+L1D_LEN];
+      b_translation_ok_q <= !b_lookup || (b_page_ok && !b_vm_hazard);
     end
   end
 
-  // B-side decode + tag compare (parallel to A's, on the registered B addr)
-  logic [XLEN-1:0] b_paddr;
-  assign b_paddr = rapt_pkg::canonical_paddr(b_addr_r);
-  assign b_tag = b_paddr[PADDR_BITS-1:L1D_LEN+L1D_LINE_LEN+L1dOffsetBits];
+  assign b_paddr = XLEN'({b_tag, b_idx, b_off, b_addr_r[L1dOffsetBits-1:0]});
   assign b_idx = b_addr_r[L1D_LEN+L1D_LINE_LEN+L1dOffsetBits-1:L1D_LINE_LEN+L1dOffsetBits];
   assign b_off = b_addr_r[L1D_LINE_LEN+L1dOffsetBits-1:L1dOffsetBits];
   logic [L1D_N_WAYS-1:0] b_way_data_ready;
@@ -1788,18 +1819,16 @@ module rapt_l1d #(
   end
 
   // Complete only while the held request is unchanged and no write raced us.
-  assign lsu_l1d.rready_b = b_armed
-                         && lsu_l1d.rvalid_b
-                         && (lsu_l1d.raddr_b == b_addr_r)
-                         && |b_way_hit
-                         && b_sram_ready && !l1d_update && !fence_clear_busy
-                         && !cmu_bcast.flush_pipe;
-  assign lsu_l1d.rretry_b = b_armed
-                         && lsu_l1d.rvalid_b
-                         && (lsu_l1d.raddr_b == b_addr_r)
-                         && (!(|b_way_hit) || !b_sram_ready || l1d_update
-                             || fence_clear_busy)
-                         && !cmu_bcast.flush_pipe;
+  wire b_response = b_armed && lsu_l1d.rvalid_b && lsu_l1d.raddr_b == b_addr_r
+      && !cmu_bcast.flush_pipe;
+  wire b_mshr_conflict = MergeStores ? store_mshr_match : (mshr_busy || mshr_fill_owned);
+  wire b_legacy_conflict = l1d_state == LD_D
+      && l1d_addr[XLEN-1:L1dLineOffset] == b_paddr[XLEN-1:L1dLineOffset];
+  wire b_hit_ok = b_translation_ok_q && b_sram_ready && !l1d_update && !fence_clear_busy
+      && (!lsu_l1d.rcontext_b.mmu_en || (!b_vm_hazard && !b_mshr_conflict && !b_legacy_conflict
+          && rapt_pkg::addr_cacheable(b_paddr)));
+  assign lsu_l1d.rready_b = b_response && b_hit_ok;
+  assign lsu_l1d.rretry_b = b_response && !b_hit_ok;
   assign lsu_l1d.rdata_b = b_data;
 `else
   assign lsu_l1d.rready_b = 1'b0;

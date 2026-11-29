@@ -25,10 +25,12 @@ BUILD_ROOT ?= $(BOARD_DIR)/build ## Output root; each configuration gets its own
 HW_TARGET ?= ## JTAG target glob for load, e.g. */0ABC01A (empty: the only target)
 TRACE ?= 0 ## Set to 1 to dump the focused boot AXI waveform in sim
 VECTOR ?= auto ## V extension (auto follows the preset; 0 disables; 1 enables)
+ETH_DMA ?= 0 ## Enable 64-bit AXI4-Master Ethernet Ring DMA (0|1)
 VECTOR_DEVICE_TEST ?= 0 ## Include the MMIO fault-test peripheral (requires V)
 # A trailing `## doc` leaves a space in the value; strip it before quoting.
 $(foreach v,PYTHON XLEN NHARTS RAPT_CONFIG MEMORY CLOCK_MHZ RAM_BYTES USE_RESET_BUTTON DDR_PART \
-	CROSS VIVADO JOBS BUILD_ROOT HW_TARGET TRACE VECTOR VECTOR_DEVICE_TEST $(BOARD_VARIABLES),\
+	CROSS VIVADO JOBS BUILD_ROOT HW_TARGET TRACE VECTOR ETH_DMA VECTOR_DEVICE_TEST \
+	$(BOARD_VARIABLES),\
 	$(eval $(v) := $(strip $($(v)))))
 
 NATIVE_BUILD = $(PYTHON) $(COMMON_DIR)/scripts/native_build.py --board '$(BOARD_DIR)' \
@@ -38,6 +40,7 @@ NATIVE_BUILD = $(PYTHON) $(COMMON_DIR)/scripts/native_build.py --board '$(BOARD_
 	--cross '$(CROSS)' --vivado '$(VIVADO)' --jobs $(JOBS) --build-root '$(BUILD_ROOT)' \
 	$(if $(DDR_PART),--ddr-part '$(DDR_PART)') \
 	$(if $(HW_TARGET),--hw-target '$(HW_TARGET)') \
+	$(if $(filter 1,$(ETH_DMA)),--eth-dma 1) \
 	$(if $(filter 1,$(VECTOR_DEVICE_TEST)),--vector-device-test) \
 	$(if $(filter 1,$(TRACE)),--trace) $(BOARD_OPTIONS)
 

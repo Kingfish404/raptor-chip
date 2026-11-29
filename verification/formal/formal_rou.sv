@@ -264,7 +264,14 @@ module formal_rou_retire_properties #(
     cover (past_valid && rob_entry_busy[retire_read_index[0]]
         && rob_serializing[retire_read_index[0]] && serial_imm != 0 && !reset);
   end
+  wire [IndexBits-1:0] head = retire_read_index[0];
+  wire [IndexBits-1:0] tail = rob_alloc[0];
   for (genvar e = 0; e < Entries; e++) begin : g_history
+    // Allocation and retirement move opposite ends of one circular interval.
+    wire at_or_after_head = IndexBits'(e) >= head;
+    wire before_tail = IndexBits'(e) < tail;
+    wire in_use = head == tail ? (|rob_entry_busy) :
+        head < tail ? at_or_after_head && before_tail : at_or_after_head || before_tail;
     wire [StorageBits-1:0] data;
     RetireT stored;
     if (BankStorage) begin : g_bank
@@ -333,6 +340,7 @@ module formal_rou_retire_properties #(
           stored_rvfi_instruction : assert (stored.rvfi_inst == expected_rvfi[e]);
 `endif
         end
+        busy_interval : assert (rob_entry_busy[e] == in_use);
         live_owner_known : assert (!rob_entry_busy[e] || known[e]);
         if (known[e])
           serial_flag :
@@ -340,10 +348,11 @@ module formal_rou_retire_properties #(
               || expected[e].execute.sys.fence_i
               || (expected[e].execute.sys.fence
                   && expected[e].execute.sys.kind != rapt_pkg::SYS_CBO_ZERO)));
-        if (rob_entry_busy[e] && rob_serializing[e])
+        if (rob_entry_busy[e] && rob_serializing[e]) begin
           serial_admission_blocked : assert (serialize_in_flight);
-        if (rob_entry_busy[e] && rob_serializing[e])
+          serial_sole_owner : assert (rob_entry_busy == (Entries'(1) << e));
           serialized_immediate : assert (serial_imm == expected_imm[e]);
+        end
       end
     end
   end

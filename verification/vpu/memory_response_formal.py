@@ -240,7 +240,7 @@ def main():
     mutations = []
     if args.ownership_only:
         for field, signal in (("tag", "tag_q"), ("index", "index_q"),
-                              ("field", "field_q"), ("probe", "probe_q")):
+                              ("field", "field_q"), ("probe", "mem_probe")):
             source = DUT.read_text()
             old = f"mem_rsp_{field} == {signal}"
             assert source.count(old) == 1

@@ -324,9 +324,36 @@ class DistroTests(unittest.TestCase):
                 systemd_target="default", distro="alpine",
             )
             bargs = ubuntu.bootargs(args)
-            self.assertIn(",vers=3,tcp,nolock,rsize=32768,wsize=32768 ", bargs)
+            self.assertIn(
+                ",vers=3,tcp,nolock,nocto,actimeo=3600,lookupcache=all,rsize=32768,wsize=32768 ",
+                bargs,
+            )
         self.assertIn("98-raptor-proxy.conf", ubuntu.RAPTOR_BOOT_ENV_SH)
         self.assertIn("SetEnv http_proxy=", ubuntu.RAPTOR_BOOT_ENV_SH)
+        self.assertIn("vfs_cache_pressure=10", ubuntu.RAPTOR_BOOT_ENV_SH)
+        self.assertIn("/var/cache/apt", ubuntu.RAPTOR_BOOT_ENV_SH)
+        self.assertIn("vm.vfs_cache_pressure = 10", ubuntu.PERF_SYSCTL_CONF)
+        self.assertIn("raptor-ramcache.service", ubuntu.RAPTOR_MINIMAL_TARGET)
+
+    def test_ramcache_daemon_builds_and_warms_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tree = tmp_path / "tree"
+            (tree / "sub").mkdir(parents=True)
+            (tree / "sub/hot.bin").write_bytes(b"R" * 8192)
+            (tree / "sub/skip.a").write_bytes(b"A" * 4096)
+            host_cc = ubuntu.shutil.which("gcc")
+            if host_cc is not None:
+                host_bin = tmp_path / "raptor-ramcache-host"
+                ubuntu.run([host_cc, "-O2", "-Wall", "-Wextra", "-Werror",
+                            str(ubuntu.REPO / "linux/distro-boot/raptor_ramcache.c"),
+                            "-o", str(host_bin)])
+                ubuntu.run([str(host_bin), "--oneshot", "--total-mb", "16",
+                            "--pin-mb", "4", "--root", str(tree)])
+            if ubuntu.shutil.which("riscv64-linux-gnu-gcc") is not None:
+                rv_bin = ubuntu.build_ramcache_daemon(tmp_path / "raptor-ramcache")
+                self.assertIsNotNone(rv_bin)
+                self.assertTrue(rv_bin.is_file())
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux termios2")
     def test_exact_upload_baud_and_console_restore(self):

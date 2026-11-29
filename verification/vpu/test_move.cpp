@@ -50,6 +50,8 @@ int main(int argc,char** argv){
             check(bool(d.done_trap)==bool(invalid),"move trap mismatch");
             check(mem==expected,"move bytes mismatch");check(!pending,"completion before drain");
             if(invalid||src==dst||(start<<sew)>=n*rb)check(requests==before,"no-op/illegal VRF access");
+            if (!invalid && src != dst && start == 0)
+                check(requests - before == 2 * n * rb / (TEST_ELEN / 8), "whole move chunk count");
             for(unsigned b=0;b<9;++b){tick();check(d.done_valid&&bool(d.done_trap)==bool(invalid),"unstable completion");}
             d.done_ready=1;tick();d.done_ready=0;++cases;
         }

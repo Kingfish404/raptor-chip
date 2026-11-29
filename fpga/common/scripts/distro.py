@@ -345,9 +345,10 @@ def is_openrc_rootfs(path):
 def ramroot_fstab(server, host_export, *, openrc=False):
     ip = str(ipaddress.IPv4Address(server))
     export = validate_nfs_path(host_export)
-    opts = ("vers=3,tcp,rsize=32768,wsize=32768,noauto,nolock"
+    cache_opts = "vers=3,tcp,nocto,actimeo=3600,lookupcache=all,rsize=32768,wsize=32768"
+    opts = (f"{cache_opts},noauto,nolock"
             if openrc else
-            "vers=3,tcp,rsize=32768,wsize=32768,_netdev,nofail,x-systemd.automount")
+            f"{cache_opts},_netdev,nofail,x-systemd.automount")
     return (
         "# RAM-resident rootfs (loaded into DDR4); host NFS mounted only at /mnt/host.\n"
         "tmpfs /tmp tmpfs mode=1777,nosuid,nodev 0 0\n"
@@ -363,6 +364,18 @@ def build_smp_check(output_bin, cross="riscv64-linux-gnu-"):
     output_bin.parent.mkdir(parents=True, exist_ok=True)
     run([cc, "-O2", "-static", "-pthread", "-march=rv64gc", "-mabi=lp64d",
          str(src), "-o", str(output_bin)])
+    output_bin.chmod(0o755)
+    return output_bin
+
+
+def build_ramcache_daemon(output_bin, cross="riscv64-linux-gnu-"):
+    cc = shutil.which(cross + "gcc") or shutil.which("riscv64-linux-gnu-gcc")
+    src = REPO / "linux/distro-boot/raptor_ramcache.c"
+    if cc is None or not src.is_file():
+        return None
+    output_bin.parent.mkdir(parents=True, exist_ok=True)
+    run([cc, "-O2", "-static", "-s", "-march=rv64gc", "-mabi=lp64d",
+         "-Wall", "-Wextra", "-Werror", str(src), "-o", str(output_bin)])
     output_bin.chmod(0o755)
     return output_bin
 
@@ -545,10 +558,28 @@ RAPTOR_MINIMAL_TARGET = (
     "Description=Raptor Minimal Fast-Boot Target (SSH + Serial + Network + APT)\n"
     "DefaultDependencies=no\n"
     "Requires=local-fs.target systemd-tmpfiles-setup.service raptor-boot-env.service\n"
-    "Wants=systemd-journald.service ssh.service raptor-console.service remote-fs.target\n"
+    "Wants=systemd-journald.service ssh.service raptor-console.service "
+    "raptor-ramcache.service remote-fs.target\n"
     "After=local-fs.target systemd-tmpfiles-setup.service raptor-boot-env.service "
     "ssh.service raptor-console.service\n"
     "AllowIsolate=yes\n"
+)
+
+RAPTOR_RAMCACHE_SERVICE = (
+    "[Unit]\n"
+    "Description=Raptor 512 MiB DDR4 Hot Working-Set Cache and Pin Daemon\n"
+    "DefaultDependencies=no\n"
+    "After=local-fs.target raptor-boot-env.service ssh.service\n"
+    "Conflicts=shutdown.target\n"
+    "Before=shutdown.target\n"
+    "ConditionPathExists=/usr/local/sbin/raptor-ramcache\n\n"
+    "[Service]\n"
+    "Type=simple\n"
+    "LimitMEMLOCK=infinity\n"
+    "OOMScoreAdjust=-500\n"
+    "ExecStart=/usr/local/sbin/raptor-ramcache\n"
+    "Restart=on-failure\n"
+    "RestartSec=5\n"
 )
 
 RAPTOR_CONSOLE_SERVICE = (
@@ -667,6 +698,43 @@ fi
 if [ -w /proc/sys/kernel/perf_user_access ]; then
     echo 2 > /proc/sys/kernel/perf_user_access || true
 fi
+
+for kv in vfs_cache_pressure=10 swappiness=0 dirty_background_ratio=15 \\
+          dirty_ratio=30 dirty_expire_centisecs=6000 dirty_writeback_centisecs=1500; do
+    key="${kv%=*}"
+    val="${kv#*=}"
+    [ -w "/proc/sys/vm/$key" ] && echo "$val" > "/proc/sys/vm/$key" || true
+done
+
+if grep -q ' / nfs' /proc/mounts 2>/dev/null; then
+    mount_tmpfs_once() {
+        dir="$1"
+        opts="$2"
+        mkdir -p "$dir"
+        if ! awk -v d="$dir" '$2 == d && $3 == "tmpfs" {found=1} END {exit !found}' /proc/mounts; then
+            mount -t tmpfs -o "$opts" tmpfs "$dir" 2>/dev/null || true
+        fi
+    }
+    mount_tmpfs_once /var/tmp "size=128M,mode=1777,nosuid,nodev"
+    mount_tmpfs_once /var/log "size=64M,mode=0755,nosuid,nodev"
+    mkdir -p /var/log/apt /var/log/journal /var/log/private
+    chmod 0700 /var/log/private 2>/dev/null || true
+    touch /var/log/wtmp /var/log/btmp /var/log/lastlog 2>/dev/null || true
+    chmod 0600 /var/log/btmp 2>/dev/null || true
+    if [ -d /etc/apt ]; then
+        mount_tmpfs_once /var/cache/apt/archives "size=256M,mode=0755,nosuid,nodev"
+        mkdir -p /var/cache/apt/archives/partial
+    fi
+fi
+
+if [ -f /etc/os-release ]; then
+    mkdir -p /run
+    pretty=$(sed -n 's/^PRETTY_NAME="\\(.*\\)"$/\\1/p' /etc/os-release | head -n 1)
+    [ -n "$pretty" ] || pretty="Linux"
+    printf 'Welcome to %s (%s %s %s)\\n\\n' \\
+        "$pretty" "$(uname -o 2>/dev/null || uname -s)" "$(uname -r)" "$(uname -m)" \\
+        > /run/motd.dynamic 2>/dev/null || true
+fi
 """
 
 ALPINE_BOOT_ENV_INITD = """\
@@ -685,7 +753,27 @@ start() {
 }
 """
 
-PERF_SYSCTL_CONF = "kernel.perf_user_access = 2\n"
+ALPINE_RAMCACHE_INITD = """\
+#!/sbin/openrc-run
+description="Raptor 512 MiB DDR4 Hot Working-Set Cache and Pin Daemon"
+command="/usr/local/sbin/raptor-ramcache"
+command_background="yes"
+pidfile="/run/raptor-ramcache.pid"
+
+depend() {
+    after sshd raptor-boot-env
+}
+"""
+
+PERF_SYSCTL_CONF = (
+    "kernel.perf_user_access = 2\n"
+    "vm.vfs_cache_pressure = 10\n"
+    "vm.swappiness = 0\n"
+    "vm.dirty_background_ratio = 15\n"
+    "vm.dirty_ratio = 30\n"
+    "vm.dirty_expire_centisecs = 6000\n"
+    "vm.dirty_writeback_centisecs = 1500\n"
+)
 
 RAPTOR_APPS_PROFILE_SH = (
     'case ":$PATH:" in\n'
@@ -721,12 +809,11 @@ FAST_SSH_CONF = (
     "LoginGraceTime 600\n"
     "MaxStartups 64:30:128\n"
     "UseDNS no\n"
-    "GSSAPIAuthentication no\n"
     "KexAlgorithms curve25519-sha256\n"
     "Ciphers chacha20-poly1305@openssh.com,aes128-ctr,aes128-gcm@openssh.com\n"
 )
 
-FAST_SSH_CONF_ALPINE = FAST_SSH_CONF.replace("GSSAPIAuthentication no\n", "")
+FAST_SSH_CONF_ALPINE = FAST_SSH_CONF
 
 FAST_APT_CONF = (
     'Acquire::ForceIPv4 "true";\n'
@@ -1007,8 +1094,9 @@ def bootargs(args):
                 "unaligned_scalar_speed=fast unaligned_vector_speed=fast" + unit_arg)
     server = str(ipaddress.IPv4Address(args.server))
     root = validate_nfs_path(args.rootfs)
+    nfs_opts = "vers=3,tcp,nolock,nocto,actimeo=3600,lookupcache=all,rsize=32768,wsize=32768"
     return (f"console=ttyS0,115200 earlycon=sbi root=/dev/nfs "
-            f"nfsroot={server}:{root},vers=3,tcp,nolock,rsize=32768,wsize=32768 "
+            f"nfsroot={server}:{root},{nfs_opts} "
             "rw ip=dhcp init=/sbin/init net.ifnames=0 random.trust_bootloader=on "
             "unaligned_scalar_speed=fast unaligned_vector_speed=fast" + unit_arg)
 
@@ -1158,6 +1246,17 @@ def board_services(tree):
                    "92-unattended-upgrades", "95-hwe-eol"):
         overlay_file(tree, "etc/update-motd.d/" + script,
                      "# Disabled by the Raptor serial/NFS profile.\n", 0o644)
+    # raptor-boot-env pre-renders /run/motd.dynamic at boot so PAM displays the
+    # native Ubuntu MOTD banner without spawning run-parts on every SSH login.
+    for pam_name in ("etc/pam.d/sshd", "etc/pam.d/login"):
+        pam_file = tree / pam_name
+        if pam_file.is_file():
+            pam_txt = re.sub(
+                r"(?m)^(\s*session\s+optional\s+pam_motd\.so\s+motd=/run/motd\.dynamic)\s*$",
+                r"\1 noupdate",
+                pam_file.read_text(),
+            )
+            overlay_file(tree, pam_name, pam_txt)
     # Explicit apt operations need package indexes and verification, but not
     # desktop catalogs, command suggestions, Pro news/caches or MOTD refreshes.
     # Keep debconf, needrestart and package-maintainer hooks intact.
@@ -1192,9 +1291,13 @@ def board_services(tree):
     overlay_file(tree, "etc/systemd/system/raptor-minimal.target", RAPTOR_MINIMAL_TARGET)
     overlay_file(tree, "etc/systemd/system/raptor-console.service", RAPTOR_CONSOLE_SERVICE)
     overlay_file(tree, "etc/systemd/system/raptor-boot-env.service", RAPTOR_BOOT_ENV_SERVICE)
+    overlay_file(tree, "etc/systemd/system/raptor-ramcache.service", RAPTOR_RAMCACHE_SERVICE)
     overlay_link(tree, "etc/systemd/system/sysinit.target.wants/raptor-boot-env.service",
                  "/etc/systemd/system/raptor-boot-env.service")
+    overlay_link(tree, "etc/systemd/system/multi-user.target.wants/raptor-ramcache.service",
+                 "/etc/systemd/system/raptor-ramcache.service")
     overlay_file(tree, "usr/local/sbin/raptor-boot-env", RAPTOR_BOOT_ENV_SH, 0o755)
+    build_ramcache_daemon(tree / "usr/local/sbin/raptor-ramcache")
     overlay_file(tree, "etc/sysctl.d/90-raptor-perf.conf", PERF_SYSCTL_CONF)
     overlay_file(tree, "etc/profile.d/raptor-apps.sh", RAPTOR_APPS_PROFILE_SH)
     overlay_file(tree, "etc/systemd/system/ssh.service.d/02-raptor-fast.conf",
@@ -1330,14 +1433,17 @@ def alpine_board_services(stage, args):
                  "::shutdown:/sbin/openrc shutdown\n")
     overlay_file(stage, "usr/local/sbin/raptor-boot-env", RAPTOR_BOOT_ENV_SH, 0o755)
     overlay_file(stage, "etc/init.d/raptor-boot-env", ALPINE_BOOT_ENV_INITD, 0o755)
+    overlay_file(stage, "etc/init.d/raptor-ramcache", ALPINE_RAMCACHE_INITD, 0o755)
     overlay_file(stage, "etc/sysctl.d/90-raptor-perf.conf", PERF_SYSCTL_CONF)
     overlay_file(stage, "etc/profile.d/raptor-apps.sh", RAPTOR_APPS_PROFILE_SH)
     overlay_file(stage, "etc/ssh/sshd_config.d/01-raptor-timeout.conf", FAST_SSH_CONF_ALPINE)
     build_smp_check(stage / "usr/local/bin/raptor-smp-check", args.cross)
+    ramcache_bin = build_ramcache_daemon(stage / "usr/local/sbin/raptor-ramcache", args.cross)
+    default_svcs = ("sshd", "raptor-ramcache", "local") if ramcache_bin else ("sshd", "local")
     runlevels = {
         "sysinit": ("devfs", "dmesg", "mdev"),
         "boot": ("bootmisc", "hostname", "sysctl", "urandom", "raptor-boot-env"),
-        "default": ("sshd", "local"),
+        "default": default_svcs,
         "shutdown": ("killprocs", "mount-ro", "savecache"),
     }
     for lvl, svcs in runlevels.items():

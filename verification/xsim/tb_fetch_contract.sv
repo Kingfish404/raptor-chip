@@ -272,6 +272,39 @@ module tb_fetch_tage_query;
     #1;
     check(aux_taken == second && request_aux_taken == first, "independent position selects");
   endtask
+  task automatic check_matching_providers(input bit warm);
+    // Give the short history a strong taken bias, then allocate a longer
+    // history for the same PC and train it toward fallthrough.
+    init = 1;
+    tick(1);
+    init = 0;
+    r_ghr = 0;
+    if (warm) begin
+      update_pc = B;
+      update_en = 1;
+      update_taken = 0;
+      update_mispred = 0;
+      tick((1 << dut.UResetLog) + 1);
+    end
+    update_pc = A;
+    update_en = 1;
+    update_taken = 1;
+    update_mispred = 1;
+    tick(1);
+    update_mispred = 0;
+    tick(3);
+    update_taken = 0;
+    update_mispred = 1;
+    tick(1);
+    update_mispred = 0;
+    tick(6);
+    update_en = 0;
+    tick(1);
+    check(!rd_taken, "long-history provider learns fallthrough");
+    r_ghr[8] = 1;
+    tick(1);
+    check(rd_taken == warm, "shorter matches learn during cold fill and specialize after aging");
+  endtask
   initial begin
     tick(4);
     reset = 0;
@@ -298,6 +331,8 @@ module tb_fetch_tage_query;
     aux_pc = A;
     tick(1);
     directions(0, 1);
+    check_matching_providers(0);
+    check_matching_providers(1);
     $display("PASS: WFE TAGE query RV%0d, positional address stage and stalled packet ownership",
              XLEN);
     $finish;

@@ -100,6 +100,7 @@ module tb_predict_history_pipeline;
   idu_bpu_if idu_bpu ();
   rapt_recovery_if recovery ();
   logic execute_recover = 0;
+  logic [XLEN-1:0] indirect_pc = 'h5000;
   logic [63:0] execute_ghr = 0, snapshot_ghr;
   logic [7:0] execute_phr = 0, snapshot_phr;
   rapt_idu idu (.*);
@@ -126,6 +127,21 @@ module tb_predict_history_pipeline;
     tick(1);
     ifu_idu.valid[0] = 0;
     #1;
+  endtask
+
+  task automatic check_indirect_target(input logic [XLEN-1:0] target, expected);
+    ifu_bpu.nextpc = indirect_pc;
+    tick(1);
+    rou_cmu.slot[0].valid = 1;
+    rou_cmu.slot[0].jren = 1;
+    rou_cmu.slot[0].pc = indirect_pc;
+    rou_cmu.next_pc = target;
+    rou_cmu.flush_pipe = !ifu_bpu.taken || ifu_bpu.npc != target;
+    tick(1);
+    rou_cmu.slot[0] = '0;
+    rou_cmu.flush_pipe = 0;
+    tick(1);
+    check(ifu_bpu.taken && ifu_bpu.npc == expected, "retired indirect target prediction");
   endtask
 
   initial begin
@@ -308,6 +324,32 @@ module tb_predict_history_pipeline;
         bpu.gshare == 64'ha && bpu.u_history.decode_ghr == 64'ha
               && bpu.phr == 8'h5 && bpu.u_history.decode_phr == 8'h5,
         "execute-recovery overwrites fetch and decode watermarks");
+    // Repeated deltas qualify on the third target. Changes of direction or
+    // a prediction outside the current page fall back to the last target.
+    check_indirect_target('h1200, 'h1200);
+    check_indirect_target('h1240, 'h1240);
+    check_indirect_target('h1280, 'h12c0);
+    ifu_bpu.pc_update = 0;
+    ifu_bpu.nextpc = 'h6000;
+    tick(2);
+    check(ifu_bpu.taken && ifu_bpu.npc == 'h12c0, "disabled indirect lookup must hold");
+    ifu_bpu.pc_update = 1;
+    check_indirect_target('h12c0, 'h1300);  // Correct prediction retires without a flush.
+    check_indirect_target('h1280, 'h1280);
+    check_indirect_target('h1240, 'h1200);
+    check_indirect_target('h1200, 'h11c0);
+    check_indirect_target('h1080, 'h1080);
+    check_indirect_target('h1040, 'h1040);
+    check_indirect_target('h1000, 'h1000);
+    check_indirect_target('h1000, 'h1000);
+    check_indirect_target('h1f40, 'h1f40);
+    check_indirect_target('h1f80, 'h1f80);
+    check_indirect_target('h1fc0, 'h1fc0);
+    check_indirect_target('h2000, 'h2000);
+    check_indirect_target('h2040, 'h2040);
+    check_indirect_target('h2080, 'h20c0);
+    indirect_pc = 'h5020;
+    check_indirect_target('h20c0, 'h20c0);
     $display("PASS: history IDU/BPU/CMU boundaries, trap/clear, and branch direction metadata");
     $finish;
   end

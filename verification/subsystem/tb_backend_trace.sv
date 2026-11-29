@@ -312,7 +312,7 @@ module tb_backend_trace;
       if (dut.vector_response_valid
           && dut.g_completion_guard[rapt_pkg::IntegerSystemPort].accepted) begin
         if (dut.vector_trap && $test$plusargs("VECTOR_STORE_FAULT")) begin
-          if (dut.vector_cause != XLEN'(7) || dut.vector_tval != XLEN'('h80001008)
+          if (dut.vector_cause != XLEN'(7) || dut.vector_tval != XLEN'(32'sh80001008)
               || dut.vpu.u_vpu.vstart != 2 || vector_write_wait < 12)
             $fatal(
                 1,
@@ -322,16 +322,17 @@ module tb_backend_trace;
                 dut.vpu.u_vpu.vstart,
                 vector_write_wait
             );
-          if (external_memory.memory_model.read_any(
-                  32'h80001000
-              ) != XLEN'(5) || external_memory.memory_model.read_any(
-                  32'h80001004
-              ) != XLEN'(5) || external_memory.memory_model.read_any(
-                  32'h80001008
-              ) != '0)
-            $fatal(1, "vector store fault modified the wrong elements");
+          // fault.bin forms its RV64 base with a sign-extending LUI and stores
+          // three e32 elements. Check their bytes independently of the AXI width.
+          for (int b = 0; b < 12; b++) begin
+            if (external_memory.memory_model.rd_byte(
+                    32'h80001000 + b
+                ) != ((b == 0 || b == 4) ? 8'd5 : 8'd0))
+              $fatal(1, "vector store fault prefix mismatch at byte %0d", b);
+          end
           vector_fault_seen = 1;
-          $display("PASS vector store fault vstart=2 tval=80001008 wait=%0d", vector_write_wait);
+          $display("PASS vector store fault vstart=2 tval=%h wait=%0d", dut.vector_tval,
+                   vector_write_wait);
           $finish;
         end else if (dut.vector_trap) $fatal(1, "unexpected vector trap: %h", dut.vector_cause);
         vector_completed++;

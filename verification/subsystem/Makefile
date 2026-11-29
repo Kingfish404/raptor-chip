@@ -153,10 +153,11 @@ vector-core-smoke: vector-smoke-data
 VECTOR_RAPT_CONFIG ?= $(CONFIG)
 VECTOR_DEFINES ?=
 
+# This AXI top selects XLEN through RAPT_RV64. ISA64 applies the RNP harness guard.
 .PHONY: vector-axi-build
 vector-axi-build:
 	$(MAKE) -C "$(RAPTOR_HOME)/sim/tb" verilator-build RAPT_CONFIG=$(VECTOR_RAPT_CONFIG) \
-	  TOP=tb_vector_axi \
+	  TOP=tb_vector_axi ISA64=0 \
 	  DEFINES="$(VECTOR_DEFINES) RAPT_ASSERT_EN $(if $(filter 64,$(XLEN)),RAPT_RV64,)" \
 	  VL_MDIR="$(BUILD_DIR)/vector-axi$(XLEN)/vl" VERILATOR_JOBS=$(VERILATOR_JOBS)
 
@@ -165,6 +166,16 @@ RISCV_OBJCOPY ?= riscv64-unknown-elf-objcopy
 VECTOR_ABI := $(if $(filter 64,$(XLEN)),lp64d,ilp32d)
 VECTOR_NPC ?= $(RAPTOR_HOME)/sim/build/$(CONFIG)/riscv$(XLEN)-npc-sim
 VECTOR_REFERENCE ?= $(NEMU_HOME)/build/ref/riscv$(XLEN)_ref_defconfig/riscv$(XLEN)-nemu-interpreter-so
+
+.PHONY: vector-pmp-na4
+vector-pmp-na4: vector-smoke-data
+	$(MAKE) vector-axi-build BUILD_DIR="$(BUILD_DIR)/na4" \
+	  VECTOR_DEFINES="$(VECTOR_DEFINES) RAPT_PMP_GRANULARITY_LOG2=2"
+	$(RISCV_CC) -march=rv$(XLEN)gcv -mabi=$(VECTOR_ABI) -nostdlib -nostartfiles \
+	  -Wl,-Ttext=0x80000000 -Wl,--no-relax vector_pmp_na4.S -o "$(BUILD_DIR)/na4/pmp.elf"
+	$(RISCV_OBJCOPY) -O binary -j .text "$(BUILD_DIR)/na4/pmp.elf" "$(BUILD_DIR)/na4/pmp.bin"
+	"$(BUILD_DIR)/na4/vector-axi$(XLEN)/vl/tb_vector_axi" +IMG="$(BUILD_DIR)/na4/pmp.bin" \
+	  +MROM="$(BUILD_DIR)/vector-smoke/boot.bin" +MAX_CYCLES=100000
 
 .PHONY: vector-catalog-diff
 vector-catalog-diff: vector-smoke-data
@@ -317,11 +328,11 @@ vector-read-fof-data: vector-smoke-data
 vector-read-fof-smoke: vector-read-fof-data vector-axi-build
 	"$(BUILD_DIR)/vector-axi$(XLEN)/vl/tb_vector_axi" \
 	  +IMG="$(BUILD_DIR)/vector-smoke/read-fof.bin" +MROM="$(BUILD_DIR)/vector-smoke/boot.bin" \
-	  +MAX_CYCLES=100000 +VECTOR_R_FAULT=80001040 +VECTOR_R_FAULT_ONCE
+	  +MAX_CYCLES=100000 +VECTOR_R_FAULT=80001040
 	"$(BUILD_DIR)/vector-axi$(XLEN)/vl/tb_vector_axi" \
 	  +IMG="$(BUILD_DIR)/vector-smoke/read-fof-first.bin" \
 	  +MROM="$(BUILD_DIR)/vector-smoke/boot.bin" +MAX_CYCLES=100000 \
-	  +VECTOR_R_FAULT=80001038 +VECTOR_R_FAULT_ONCE
+	  +VECTOR_R_FAULT=80001038
 
 # Exercise an RV32 64-bit element when the second word's write response fails.
 

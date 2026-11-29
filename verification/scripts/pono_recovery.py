@@ -18,9 +18,9 @@ OSS = ROOT / 'third_party/oss-cad-suite'
 MUTATIONS = {
     'port-mask': ('localparam int Port = active_port(leaf - 1);',
                   'localparam int Port = leaf - 1;'),
-    'held-tie': ('tree_age[2*node] <= tree_age[2*node+1]',
-                 'tree_age[2*node] < tree_age[2*node+1]'),
-    'owner-generation': ('owner_generation[owner] == generation', "1'b1"),
+    'held-tie': ('tree_order[2*node] <= tree_order[2*node+1]',
+                 'tree_order[2*node] < tree_order[2*node+1]'),
+    'owner-generation': ('owner_generation[owner_q] == generation_q', "1'b1"),
 }
 
 

@@ -135,12 +135,9 @@ module rapt_ioq_operands #(
   wire [Entries-1:0] age_need_data = age_rotate(phys_need_data);
   wire [Entries-1:0] age_is_store = age_rotate(is_store);
 
-  // Decoupled Load/Store AGU arbitration (no bank contention):
-  //   Port 0 (Load AGU): prioritizes oldest ready Load addr, then Store addr,
-  //     then alloc-edge Load/Store addr, then store data.
-  //   Port 1 (Store-Addr/Data AGU): prioritizes head store data (retirement
-  //     unblock), then oldest ready Store addr, then Load addr, then younger
-  //     store data, then alloc-edge Store/Load addr.
+  // Port 0 prefers load addresses. Port 1 prefers head store data, then
+  // store addresses. Either port takes remaining resident work before an
+  // allocation-edge address. A single port gives head store data priority.
   always_comb begin
     logic [Entries-1:0] age_addr_avail, age_data_rem;
     logic [Slots-1:0] alloc_addr_rem;
@@ -170,6 +167,8 @@ module rapt_ioq_operands #(
       automatic logic [IndexBits-1:0] win_idx;
       automatic logic [11:0] win_imm;
       automatic logic [PhysBits-1:0] win_alloc_src;
+      logic [Entries-1:0] preferred_addr, addr_class, data_class, selected_age, age_class;
+      logic [Slots-1:0] preferred_alloc, alloc_class, selected_alloc;
       prefer_store = (ReadPorts >= 2) && (p == 1);
       free_space = 1'b0;
       free_slot = '0;
@@ -188,77 +187,41 @@ module rapt_ioq_operands #(
         end
       end
       port_cache_slot = free_space ? free_slot : evict_slot;
-      port_found = 1'b0;
-      port_is_addr = 1'b0;
-      port_is_alloc = 1'b0;
+      // Select an eligible class before encoding its oldest member. Both
+      // preference and fallback see the same availability. The next port
+      // considers only the remaining entries.
+      preferred_addr = age_addr_avail & (prefer_store ? age_is_store : ~age_is_store);
+      addr_class = |preferred_addr ? preferred_addr : age_addr_avail;
+      for (int age = 0; age < Entries; age++) begin
+        data_class[age] = age_data_rem[age] && (free_space || IndexBits'(age) < max_evict_age);
+      end
+      port_is_addr = |addr_class && !((prefer_store || ReadPorts == 1) && data_class[0]);
+      age_class = port_is_addr ? addr_class : data_class;
+      selected_age = age_class & (~age_class + Entries'(1));
       win_age = '0;
-      win_idx = head;
+      for (int age = 0; age < Entries; age++) begin
+        win_age |= {IndexBits{selected_age[age]}} & IndexBits'(age);
+      end
+      if (port_is_addr) age_addr_avail &= ~selected_age;
+      else age_data_rem &= ~selected_age;
+
+      for (int s = 0; s < Slots; s++) begin
+        preferred_alloc[s] = alloc_addr_rem[s] && (alloc_is_store[s] == prefer_store);
+      end
+      alloc_class = |preferred_alloc ? preferred_alloc : alloc_addr_rem;
+      port_is_alloc = !(|age_class) && (|alloc_class);
+      selected_alloc = alloc_class & (~alloc_class + Slots'(1));
+      if (port_is_alloc) alloc_addr_rem &= ~selected_alloc;
+      port_found = (|age_class) || port_is_alloc;
+      port_is_addr |= port_is_alloc;
+      win_idx = '0;
       win_imm = '0;
       win_alloc_src = '0;
-      // Head store data has top priority on Store-AGU (or single-port) to unblock retire.
-      if ((prefer_store || ReadPorts == 1)
-          && age_data_rem[0] && (free_space || IndexBits'(0) < max_evict_age)) begin
-        port_found = 1'b1;
-        port_is_addr = 1'b0;
-        win_age = '0;
-        age_data_rem[0] = 1'b0;
-      end
-      // Primary class address pass: Load on Port 0, Store on Port 1.
-      for (int age = 0; age < Entries; age++) begin
-        if (!port_found && age_addr_avail[age] && (age_is_store[age] == prefer_store)) begin
-          port_found = 1'b1;
-          port_is_addr = 1'b1;
-          win_age = IndexBits'(age);
-          age_addr_avail[age] = 1'b0;
-        end
-      end
-      // Secondary class address fallback: keep both AGUs utilized.
-      for (int age = 0; age < Entries; age++) begin
-        if (!port_found && age_addr_avail[age]) begin
-          port_found = 1'b1;
-          port_is_addr = 1'b1;
-          win_age = IndexBits'(age);
-          age_addr_avail[age] = 1'b0;
-        end
-      end
-      // Head store data fallback on Port 0 if Port 1 didn't take it.
-      if (!port_found && age_data_rem[0] && (free_space || IndexBits'(0) < max_evict_age)) begin
-        port_found = 1'b1;
-        port_is_addr = 1'b0;
-        win_age = '0;
-        age_data_rem[0] = 1'b0;
-      end
-      for (int age = 1; age < Entries; age++) begin
-        automatic logic data_cache_ok;
-        data_cache_ok = free_space || IndexBits'(age) < max_evict_age;
-        if (!port_found && age_data_rem[age] && data_cache_ok) begin
-          port_found = 1'b1;
-          port_is_addr = 1'b0;
-          win_age = IndexBits'(age);
-          age_data_rem[age] = 1'b0;
-        end
-      end
-      // Idle read ports steal allocation-edge base reads (matching class first).
       for (int s = 0; s < Slots; s++) begin
-        if (!port_found && alloc_addr_rem[s] && (alloc_is_store[s] == prefer_store)) begin
-          port_found = 1'b1;
-          port_is_addr = 1'b1;
-          port_is_alloc = 1'b1;
-          win_idx = alloc_index[s];
-          win_imm = alloc_immediate[s];
-          win_alloc_src = alloc_sources[s][0];
-          alloc_addr_rem[s] = 1'b0;
-        end
-      end
-      for (int s = 0; s < Slots; s++) begin
-        if (!port_found && alloc_addr_rem[s]) begin
-          port_found = 1'b1;
-          port_is_addr = 1'b1;
-          port_is_alloc = 1'b1;
-          win_idx = alloc_index[s];
-          win_imm = alloc_immediate[s];
-          win_alloc_src = alloc_sources[s][0];
-          alloc_addr_rem[s] = 1'b0;
+        if (port_is_alloc && selected_alloc[s]) begin
+          win_idx |= alloc_index[s];
+          win_imm |= alloc_immediate[s];
+          win_alloc_src |= alloc_sources[s][0];
         end
       end
       if (!port_is_alloc) win_idx = port_found ? age_index(win_age) : head;
@@ -317,28 +280,42 @@ module rapt_ioq_operands #(
   // bank conflicts.
   logic [Xlen-1:0] entry_addr_q[Entries];
   logic [Entries-1:0] entry_cacheable_q;
+  // Decode PMA once per address producer. Carry the bit through the same
+  // priority mux as its address so simultaneous writes keep identical ownership.
+  wire bank_cacheable[AllocationBanks], read_cacheable[ReadPorts];
+  wire relay_cacheable = rapt_pkg::addr_cacheable(relay_addr);
+  for (genvar b = 0; b < AllocationBanks; b++) begin : g_bank_pma
+    assign bank_cacheable[b] = rapt_pkg::addr_cacheable(bank_addr[b]);
+  end
+  for (genvar p = 0; p < ReadPorts; p++) begin : g_read_pma
+    assign read_cacheable[p] = rapt_pkg::addr_cacheable(request_sum[p]);
+  end
   for (genvar e = 0; e < Entries; e++) begin : g_address
-    logic entry_write;
+    logic entry_write, entry_cacheable;
     logic [Xlen-1:0] entry_write_val;
     always_comb begin
       entry_write = 1'b0;
       entry_write_val = '0;
+      entry_cacheable = 1'b0;
       if (bank_alloc_valid[e % AllocationBanks]
           && bank_alloc_index[e % AllocationBanks] == IndexBits'(e)
           && bank_addr_valid[e % AllocationBanks]) begin
         entry_write = 1'b1;
         entry_write_val = bank_addr[e % AllocationBanks];
+        entry_cacheable = bank_cacheable[e % AllocationBanks];
       end
       for (int p = 0; p < ReadPorts; p++) begin
         if (request_valid[p] && request_addr[p] && read_valid[p]
             && request_index[p] == IndexBits'(e)) begin
           entry_write = 1'b1;
           entry_write_val = request_sum[p];
+          entry_cacheable = read_cacheable[p];
         end
       end
       if (relay_valid && relay_index == IndexBits'(e)) begin
         entry_write = 1'b1;
         entry_write_val = relay_addr;
+        entry_cacheable = relay_cacheable;
       end
     end
     assign addr_storage[e] = entry_addr_q[e];
@@ -355,7 +332,7 @@ module rapt_ioq_operands #(
       end
       if (entry_write) begin
         entry_addr_q[e] <= entry_write_val;
-        entry_cacheable_q[e] <= rapt_pkg::addr_cacheable(entry_write_val);
+        entry_cacheable_q[e] <= entry_cacheable;
         prepared[e] <= 1'b1;
       end
       if (reset || flush || (retire && head == IndexBits'(e))) prepared[e] <= 1'b0;

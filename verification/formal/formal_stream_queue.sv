@@ -23,7 +23,7 @@ module formal_stream_queue #(
   localparam int Banks = Depth % Lanes == 0 ? Lanes : 2 ** $clog2(Lanes);
   localparam bit BankPayload = Depth > 1 && Depth % Banks == 0;
   localparam bit BlockPayload = `RAPT_FPGA_STREAM_BRAM && !ReclaimSameCycle
-      && InWidth == OutWidth && InWidth >= 4 && Depth >= 2 * InWidth
+      && InWidth == OutWidth && InWidth >= 4 && Depth > 2 * InWidth
       && (Depth & (Depth - 1)) == 0 && (InWidth & (InWidth - 1)) == 0;
   ItemT out_data[OutWidth], reference_data[OutWidth];
   logic in_ready[InWidth], out_valid[OutWidth];

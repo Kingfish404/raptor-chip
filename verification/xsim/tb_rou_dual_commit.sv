@@ -757,6 +757,25 @@ rapt_cmu dut_cmu (
     end
   endtask
 
+  task automatic expect_serial_handoff;
+    reset_dut();
+    dispatch_one(make_alu_uop(32'h8000_0000, 32'h0010_0093, 5'd1), 6'd33, 6'd1, RobW'(0));
+    dispatch_one(make_alu_uop(32'h8000_0004, 32'h0020_0113, 5'd2), 6'd34, 6'd2, RobW'(1));
+    rnu_rou.slot[0] = '0;
+    rnu_rou.slot[0].uop = make_sret_uop(32'h8000_0008);
+    rnu_rou.valid[0] = 1'b1;
+    tick(1);
+    rnu_rou.valid[0] = 1'b0;
+    writeback_alu_one(RobW'(0), 32'h8000_0004);
+    check(rou_cmu.slot[0].valid && !dut_rou.deq_fire[0], "serial passed an incomplete owner");
+    tick(1);
+    writeback_alu_one(RobW'(1), 32'h8000_0008);
+    check(rou_cmu.slot[0].valid && dut_rou.deq_fire[0], "last retire missed serial admission");
+    tick(1);
+    check(dut_rou.rob_head == RobW'(2) && dut_rou.serialize_in_flight,
+          "serial handoff lost head ownership");
+  endtask
+
   task automatic expect_slot0_store_blocks_dual;
     begin
       reset_dut();
@@ -779,34 +798,26 @@ rapt_cmu dut_cmu (
     end
   endtask
 
-  task automatic expect_slot1_branch_serializes_flush;
+  task automatic expect_slot1_branch_flush;
     begin
       reset_dut();
       dispatch_one(make_alu_uop(32'h8000_2000, 32'h0040_0213, 5'd4), 6'd36, 6'd4, RobW'(0));
       dispatch_one(make_branch_uop(32'h8000_2004, 32'h0002_0863), '0, '0, RobW'(1));
       writeback_alu_pair(32'h8000_2004, 32'h8000_2080, 1'b1);
 
-      check(commit_fire, "slot0 did not commit before serializing slot1 branch");
-      check(rou_cmu.slot[0].valid, "serialized branch pair missing slot0 commit");
-      check(!rou_cmu.slot[1].valid, "mispredicting slot1 branch incorrectly dual committed");
-      check(!rou_cmu.flush_pipe, "slot1 branch flushed before reaching ROB head");
-
-      tick(1);
-      check(rou_cmu.rob_head == RobW'(1), "ROB head did not advance to serialized branch");
-      check(commit_fire && rou_cmu.slot[0].valid, "serialized branch did not commit at ROB head");
-      check(!rou_cmu.slot[1].valid, "serialized branch unexpectedly used slot1 commit");
-      check(rou_cmu.flush_pipe, "serialized branch mispredict did not flush");
-      check(rou_cmu.ben, "serialized branch did not drive branch metadata");
-      check(rou_cmu.btaken, "serialized branch did not drive taken metadata");
-      check(rou_cmu.slot[0].pc == 32'h8000_2004, "serialized branch pc mismatch");
-      check(rou_cmu.slot[0].npc == 32'h8000_2080, "serialized branch target mismatch");
-      check(cmu_bcast.flush_pipe, "CMU broadcast missing serialized branch flush");
+      check(commit_fire && rou_cmu.slot[0].valid, "missing older ALU commit");
+      check(rou_cmu.slot[1].valid && dut_cmu.count == 2, "missing slot1 branch commit");
+      check(rou_cmu.slot[0].pc == 32'h8000_2000, "older ALU pc mismatch");
+      check(rou_cmu.slot[1].pc == 32'h8000_2004, "slot1 branch pc mismatch");
+      check(rou_cmu.slot[1].npc == 32'h8000_2080, "slot1 branch target mismatch");
+      check(rou_cmu.flush_pipe && cmu_bcast.flush_pipe, "slot1 branch did not flush");
+      check(rou_cmu.ben && rou_cmu.btaken, "slot1 branch metadata mismatch");
       check(cmu_bcast.rpc == 32'h8000_2004, "CMU broadcast selected wrong branch rpc");
       check(cmu_bcast.cpc == 32'h8000_2080, "CMU broadcast selected wrong branch target");
 
       tick(1);
       check(rou_cmu.rob_head == RobW'(0), "flush did not reset ROB head");
-      check(!rou_cmu.slot[0].valid, "ROU still reports commit after serialized branch flush");
+      check(!rou_cmu.slot[0].valid, "ROU still reports commit after branch flush");
       check(!cmu_bcast.flush_pipe, "CMU flush did not clear after one cycle");
     end
   endtask
@@ -1222,10 +1233,9 @@ rapt_cmu dut_cmu (
       check(dut_rou.rob_entry[2].state == ROB_DP,
             "recovery fence discarded pending ROB state before flush");
 
-      tick(1);
-      check(rou_cmu.flush_pipe && rou_cmu.slot[0].valid,
-            "pending branch did not flush at precise retirement boundary");
-      check(rou_cmu.slot[0].pc == 32'h8004_0004, "pending branch retired from the wrong ROB entry");
+      check(rou_cmu.flush_pipe && rou_cmu.slot[1].valid,
+            "pending branch did not flush with its older retiring neighbor");
+      check(rou_cmu.slot[1].pc == 32'h8004_0004, "pending branch retired from the wrong ROB entry");
       check(recovery.preserve_fetch, "clean recovery owner did not preserve target fetch");
       tick(1);
       check(!dut_rou.recovery_pending, "full flush did not clear recovery request");
@@ -1431,6 +1441,7 @@ rapt_cmu dut_cmu (
     begin
       reset_dut();
       u = make_store_uop(XLEN'('h8000_2000), 32'h0040_a00f);
+      u.execute.sys.valid = 1'b1;
       u.execute.sys.fence = 1'b1;
       u.execute.sys.kind = rapt_pkg::SYS_CBO_ZERO;
       dispatch_one(u, '0, '0, RobW'(0));
@@ -1783,8 +1794,9 @@ rapt_cmu dut_cmu (
     expect_debug_halt_orders_clean();
     expect_precise_debug();
     expect_basic_dual_commit();
+    expect_serial_handoff();
     expect_slot0_store_blocks_dual();
-    expect_slot1_branch_serializes_flush();
+    expect_slot1_branch_flush();
     expect_checkpoint_direction_mismatch();
     expect_dual_checkpoint_capture();
     expect_correct_branch_releases_checkpoint();

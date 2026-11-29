@@ -24,9 +24,10 @@ module rapt_stream_queue #(
   localparam int PtrBits = rapt_pkg::index_bits(Depth);
   // Registered-capacity boundaries avoid a combinational ready path through
   // the banked RAM prefetch. Equal power-of-two lane counts give each bank at
-  // most one read and one write per cycle.
+  // most one read and one write per cycle. Two-row banks use the asynchronous
+  // path below, avoiding a registered read and wide write-collision bypass.
   localparam bit BlockPayload = `RAPT_FPGA_STREAM_BRAM && !ReclaimSameCycle &&
-      InWidth == OutWidth && InWidth >= 4 && Depth >= 2 * InWidth &&
+      InWidth == OutWidth && InWidth >= 4 && Depth > 2 * InWidth &&
       (Depth & (Depth - 1)) == 0 && (InWidth & (InWidth - 1)) == 0;
   localparam int Lanes = InWidth > OutWidth ? InWidth : OutWidth;
   // The bank count must divide Depth: otherwise a group crossing the physical

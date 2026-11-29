@@ -20,6 +20,8 @@ module tb_ioq_operand_reads #(
   logic [11:0] immediate[Entries];
   logic [Entries-1:0] base_ready, data_ready, base_wake, data_wake;
   logic [Entries-1:0] needs_data;
+  wire [Entries-1:0] is_store = needs_data;
+  wire alloc_is_store[Slots];
   logic relay_valid;
   logic [IndexBits-1:0] relay_index;
   logic [Xlen-1:0] relay_addr;
@@ -34,6 +36,7 @@ module tb_ioq_operand_reads #(
   logic alloc_base_ready[Slots];
   logic [11:0] alloc_immediate[Slots];
   for (genvar s = 0; s < Slots; s++) begin : g_no_alloc_steal
+    assign alloc_is_store[s] = needs_data[alloc_index[s]];
     assign alloc_base_ready[s] = 1'b0;
     assign alloc_immediate[s] = '0;
   end
@@ -44,6 +47,7 @@ module tb_ioq_operand_reads #(
       .ReadPorts(ReadPorts),
       .Xlen(Xlen),
       .PhysBits(PhysBits),
+      .StoreValues(2),
       .IndexBits(IndexBits)
   ) dut (
       .*
@@ -65,6 +69,10 @@ module tb_ioq_operand_reads #(
       for (int s = 0; s < Slots; s++) if (alloc_valid[s]) entry_valid[alloc_index[s]] = 1;
     end
     #1;
+    for (int e = 0; e < Entries; e++) begin
+      if (entry_valid[e] && prepared[e] && addr_cacheable[e] != rapt_pkg::addr_cacheable(addr[e]))
+        $fatal(1, "address and PMA classification disagree at entry %0d", e);
+    end
   endtask
   task automatic check(input logic condition, input string message);
     if (!condition) $fatal(1, "%s", message);
@@ -176,7 +184,7 @@ module tb_ioq_operand_reads #(
     immediate[0] = 12'(-12);
     relay_valid = 1;
     relay_addr = value(9) - Xlen'(12);
-    // A same-bank allocation must not overwrite the relay's owned sum.
+    // Different entries may prepare in parallel, even in the same allocation bank.
     alloc_valid[0] = 1;
     alloc_index[0] = 2;
     alloc_sources[0][0] = 20;
@@ -187,7 +195,7 @@ module tb_ioq_operand_reads #(
     relay_valid = 0;
     clear_alloc();
     check(prepared[0] && addr[0] == value(9) - Xlen'(12), "relay sum lost its entry owner");
-    check(!prepared[2], "same-bank allocation overwrote the relay preparation");
+    check(prepared[2] && addr[2] == value(20), "concurrent allocation lost its address");
     repeat (3) tick();
     check(prepared[2] && addr[2] == value(20), "displaced allocation lost its physical source");
     check(head_data_ready && head_data == 0, "physical zero data required a PRF read");

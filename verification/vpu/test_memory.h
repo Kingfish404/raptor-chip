@@ -14,6 +14,7 @@ static void memory_fixture() {
     data_expected = data_ram;
     hash_word(0x4d454d465854); // Fixed data pattern and initialization version.
     fault_address = UINT64_MAX; non_idempotent_address = UINT64_MAX;
+    fault_wide_only = false;
     fault_actual_only = false; non_idempotent = false; fault_page = false;
 #ifdef VPU_SPIKE
     spike->data_memory = data_ram; spike->data_fault = UINT64_MAX; spike->data_non_idempotent = false; spike->data_page_fault = false;
@@ -116,7 +117,86 @@ static void test_vector_probe_failures() {
 }
 #endif
 
+static constexpr unsigned beat_bytes = std::min(TEST_XLEN, TEST_ELEN) / 8;
+
+static void test_coalesced_memory() {
+    const unsigned reg_base = 8 * TEST_VLEN / 8;
+    for (bool store : {false, true})
+    for (unsigned width : {0u, 1u, 2u})
+    for (unsigned scenario : {0u, 1u, 2u}) {
+        memory_fixture();
+        const unsigned bytes = 1u << width;
+        const unsigned vl = configure((width << 3) | 3, 37);
+        // An unaligned memory base never aligns with the VRF. With an aligned
+        // base, an unaligned restart peels elements and then reaches wide beats.
+        const unsigned start = scenario == 2 ? 3 : 0;
+        const uint64_t base = data_base + (scenario == 1 ? 3 * bytes : 0);
+        write_csr(8, start);
+        for (unsigned i = start; i < vl; ++i)
+            transfer_expected(store, reg_base + i * bytes, base + i * bytes, bytes);
+        const auto r = command(mem_insn(store, width), base);
+        require(!r.trap && r.dirty, "coalesced memory completion");
+        unsigned i = start;
+        for (const auto& req : bus_log) {
+            if (req.probe) continue;
+            const unsigned offset = i * bytes;
+            const auto addr = base + offset;
+            const bool fits = (vl - i) * bytes >= beat_bytes;
+            const bool aligned = addr % beat_bytes == 0 && offset % beat_bytes == 0;
+            const unsigned expected = fits && aligned ? beat_bytes : bytes;
+            require(req.index == i && req.addr == addr && req.write == store
+                        && (1u << req.size) == expected, "coalesced data beat");
+            i += expected / bytes;
+        }
+        require(i == vl, "coalesced memory length");
+        compare_data("coalesced memory bytes");
+    }
+
+    // A width-specific bus error can clear at EEW. Complete every native
+    // access in that case, including the element that began a FOF instruction.
+    for (unsigned mode : {0u, 1u, 2u}) {
+        memory_fixture();
+        const bool store = mode == 1;
+        const unsigned vl = configure(3, 16);
+        fault_address = data_base;
+        fault_actual_only = true;
+        fault_wide_only = true;
+        for (unsigned i = 0; i < vl; ++i)
+            transfer_expected(store, reg_base + i, data_base + i, 1);
+        const auto r = command(mem_insn(store, 0, 1, 0, mode == 2 ? 16 : 0), data_base);
+        require(!r.trap && r.dirty && bus_log.size() == vl + 2, "wide-only fault recovery");
+        require(bus_log[0].probe && !bus_log[1].probe && (1u << bus_log[1].size) == beat_bytes,
+                "fault on actual wide beat");
+        for (unsigned i = 0; i < vl; ++i) {
+            const auto& req = bus_log[i + 2];
+            require(req.index == i && req.size == 0 && !req.probe, "native replay order");
+        }
+        require(read_csr(8) == 0 && read_csr(0xc20) == vl, "wide-only fault CSRs");
+        compare_data("wide-only fault recovery");
+    }
+
+    for (bool late : {false, true})
+    for (unsigned mode : {0u, 1u, 2u}) {
+        memory_fixture();
+        configure(3, 16);
+        const bool store = mode == 1, fof = mode == 2;
+        const unsigned fail = 4;
+        set_memory_fault(data_base + fail, late);
+        for (unsigned i = 0; i < fail; ++i)
+            transfer_expected(store, reg_base + i, data_base + i, 1);
+        const auto r = command(mem_insn(store, 0, 1, 0, fof ? 16 : 0), data_base);
+        require(r.trap == !fof && (fof || (r.cause == (store ? 7u : 5u)
+                    && r.tval == data_base + fail)), "sub-beat protection fault");
+        const auto& last = bus_log.back();
+        require(!last.probe && last.size == 0 && last.index == fail, "fault replay at EEW");
+        require(read_csr(8) == (fof ? 0 : fail) && read_csr(0xc20) == (fof ? fail : 16),
+                "precise coalesced fault CSRs");
+        compare_data("coalesced fault prefix");
+    }
+}
+
 static void test_vector_memory() {
+    test_coalesced_memory();
     const unsigned rb = TEST_VLEN/8;
     // Memory EEW and SEW are deliberately independent; indexed EEW is the
     // index width. Fields occupy max(1, EMUL) architectural registers each.
@@ -156,7 +236,9 @@ static void test_vector_memory() {
                     const auto insn = mem_insn(store,width,fields,mop,mop&1 ? 24 : mop==2 ? 3 : 0,!masked);
                     const auto oldreq = bus_requests;
                     check_success(insn,base,uint64_t(stride));
-                    require(bus_requests-oldreq == active*fields*(fields>1 ? 2 : 1), "memory transaction count");
+                    if (mop || masked || fields > 1 || (1u << size) >= beat_bytes)
+                        require(bus_requests - oldreq == active * fields * (fields > 1 ? 2 : 1),
+                                "element memory transaction count");
                 }
             }
         }

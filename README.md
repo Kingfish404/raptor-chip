@@ -78,7 +78,7 @@ Selected benchmark results for the configurations below. FPGA run Linux with a 5
 | Linux sim | default/RV64 | 1.52-2.15 | 3.3654 | 1.6573x | 4.01/3.11, 0.54/0.44, 0.24/0.23 |
 | Linux sim | default-w4/RV64 | 1.66-2.43 | 3.8553 | 1.9116x | 4.37/3.38, 0.58/0.46, 0.29/0.24 |
 | FPGA, KU5P | default/RV64 | 1.34-1.93 | 3.3514 | 1.0477x | 1.58/1.43, 0.21/0.16, 0.06/0.10 |
-| FPGA, KU15P | default-w4/RV64 | 1.46-2.16 | 3.9803 | 1.2319x | 1.75/1.46, 0.23/0.17, 0.06/0.10 |
+| FPGA, KU15P | default-w4/RV64 | 1.46-2.16 | 3.9803 | 1.2319x | 1.65/1.52, 0.23/0.17, 0.06/0.10 |
 
 All figures are measured directly on RTL (Verilator or FPGA; no architectural models).
 DMIPS/MHz reports strict (`-O3 -fno-inline`) to standard (`-O3 -fno-inline-functions`) with
@@ -175,30 +175,35 @@ flowchart TB
       FE <-->|"IDU -> RNU<br/>BRQ recovery<br/>CMU flush / redirect / BPU training"| BE
     end
     subgraph MEM["rapt_memory"]
-      direction LR
+      direction TB
+      subgraph SHMEM["Shared TLB & PMP"]
+        direction LR
+        L2TLB["Shared L2 TLB 512 | 4-way"]
+        PMPC["PMP x8 | TOR / NAPOT | 4 KiB<br/>fetch / load-store / PTW checks"]
+      end
       subgraph IMEM["I-side"]
+        direction TB
+        ITLB["ITLB 16 | fully associative"]
         L1I["L1I 16 KiB | 4-way | 64 B<br/>hit-under-PF | 8-entry FDIP<br/>sequential pre-read"]
-        ITLB["ITLB 16<br/>fully associative"]
-        IPTW["IPTW<br/>Sv32 / Sv39"]
+        IPTW["IPTW | Sv32 / Sv39"]
+        ITLB --- L1I
       end
       subgraph DMEM["D-side"]
-        L1D["L1D 16 KiB | 4-way | 64 B<br/>VIPT | write-back | deg-2 PF<br/>4 MSHRs | 2 writeback buffers"]
+        direction TB
         DTLB["DTLB 64 | 2-way<br/>load / store replicas"]
-        DPTW["DPTW<br/>Sv32 / Sv39 | Svade"]
+        L1D["L1D 16 KiB | 4-way | 64 B<br/>VIPT | write-back | deg-2 PF<br/>4 MSHRs | 2 writeback buffers"]
+        DPTW["DPTW | Sv32 / Sv39 | Svade"]
+        DTLB --- L1D
       end
-      L2TLB["Shared L2 TLB 512<br/>4-way"]
-      PMPC["PMP x8 | TOR / NAPOT | 4 KiB<br/>fetch / load-store / PTW checks"]
-      BUS["rapt_bus | request IDs<br/>D / PTW > MSHR > L1I"]
-      L1I --- ITLB
-      L1D --- DTLB
-      ITLB & DTLB -. miss .-> L2TLB
-      L2TLB -. I miss .-> IPTW
-      L2TLB -. D miss .-> DPTW
-      PMPC -.-> L1I & L1D & IPTW & DPTW
-      L1I & L1D & IPTW & DPTW --> BUS
+      BUS["rapt_bus | request IDs | D / PTW > MSHR > L1I"]
+      L2TLB <-. I miss .-> ITLB
+      L2TLB -. I walk .-> IPTW
+      L2TLB <-. D miss .-> DTLB
+      L2TLB -. D walk .-> DPTW
+      PMPC -. check .-> L1I & IPTW & DPTW & L1D
+      L1I & IPTW & DPTW & L1D --> BUS
     end
-    PIPE <-->|"IFU <-> L1I | LSU <-> L1D<br/>CSR -> PMP / satp"| MEM
-    VPU <-->|"translated data access"| L1D
+    PIPE <-->|"IFU <-> L1I<br/>LSU & VPU <-> L1D<br/>CSR -> PMP / satp"| MEM
   end
   subgraph CLU["rapt | cluster interconnect"]
     direction LR

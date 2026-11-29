@@ -796,7 +796,8 @@ module tb_lsu_l1d_io_split;
   localparam int LsuTbSqSize = 4;
   `include "tb_lsu_cache_harness.svh"
   logic [1:0] attr0, attr1;
-  int delay_count, data_reads, io_reads, ptw_reads;
+  int delay_count, data_reads, io_reads;
+  logic [1:0] visited_leaf;
   logic pending_ptw;
   logic [63:0] response_data;
   assign l1d_bus.rready = l1d_bus.arvalid && delay_count == 0;
@@ -805,7 +806,7 @@ module tb_lsu_l1d_io_split;
       delay_count <= 0;
       data_reads <= 0;
       io_reads <= 0;
-      ptw_reads <= 0;
+      visited_leaf <= '0;
       l1d_bus.rvalid <= 0;
       l1d_bus.ptw_rvalid <= 0;
     end else begin
@@ -815,7 +816,10 @@ module tb_lsu_l1d_io_split;
         pending_ptw <= l1d_bus.ar_ptw;
         delay_count <= 3;
         if (l1d_bus.ar_ptw) begin
-          ptw_reads <= ptw_reads + 1;
+          if (l1d_bus.araddr[63:12] == 'h80003) begin
+            check(l1d_bus.araddr[11:4] == 0, "walked an unexpected leaf PTE");
+            visited_leaf[l1d_bus.araddr[3]] <= 1;
+          end
           case (l1d_bus.araddr[63:12])
             'h80001: response_data <= ('h80002000 >> 2) | 1;
             'h80002: response_data <= ('h80003000 >> 2) | 1;
@@ -839,6 +843,55 @@ module tb_lsu_l1d_io_split;
       end
     end
   end
+  task automatic check_user_replay;
+    logic [XLEN-1:0] va;
+    int reads_before;
+    va = 'h40000020;
+    reads_before = data_reads;
+    csr_bcast.priv = `RAPT_PRIV_S;
+    exu_ioq_bcast.valid = 1;
+    exu_ioq_bcast.wen = 1;
+    exu_ioq_bcast.alu = 6'(`RAPT_SW_WSTRB);
+    exu_ioq_bcast.dest = 7;
+    exu_ioq_bcast.tval = va;
+    exu_ioq_bcast.sq_waddr = 'h81000020;
+    exu_ioq_bcast.sq_wdata = 17;
+    tick(1);
+    exu_ioq_bcast.valid = 0;
+    exu_ioq_bcast.wen = 0;
+    cmu_bcast.mem_context_invalidate = 1;
+    csr_bcast.priv = `RAPT_PRIV_U;
+    tick(1);
+    cmu_bcast.mem_context_invalidate = 0;
+    exu_lsu.rvalid_b = 1;
+    exu_lsu.raddr_b = va;
+    exu_lsu.ralu_b = `RAPT_ALU_LW__;
+    #1;
+    check((|dut.sq_valid) && exu_lsu.rretry_b && !exu_lsu.rready_b && !lsu_l1d.rvalid_b,
+          "younger U load failed to retry the resident S store");
+    tick(1);
+    exu_lsu.rvalid_b = 0;
+    exu_lsu.raddr = va;
+    exu_lsu.ralu = `RAPT_ALU_LW__;
+    exu_lsu.rvalid = 1;
+    #1;
+    check(!exu_lsu.rready && !lsu_l1d.rvalid, "A bypassed the older S store");
+    rou_lsu.store = 1;
+    rou_lsu.valid = 1;
+    rou_lsu.dest = 7;
+    rou_lsu.sq_vaddr = va;
+    tick(1);
+    rou_lsu.valid = 0;
+    rou_lsu.store = 0;
+    cmu_bcast.rob_head = 8;
+    for (int n = 0; n < 100 && !exu_lsu.rready; n++) tick(1);
+    check(
+        dut.sq_valid == 0 && exu_lsu.rready && exu_lsu.trap
+          && exu_lsu.cause == `RAPT_CAUSE_LOAD_PAGE_FAULT && exu_lsu.tval == va,
+        "A replay failed to report the user load page fault after store drain");
+    check(data_reads == reads_before, "denied U access issued a data read");
+    exu_lsu.rvalid = 0;
+  endtask
   initial begin
     for (int a = 0; a < 3; a++) begin
       for (int b = 0; b < 3; b++) begin
@@ -883,7 +936,7 @@ module tb_lsu_l1d_io_split;
             end else check(exu_lsu.rdata == 64'h5555555555555555, "split merge changed");
             check(io_reads == 0, "IO side effect escaped");
             check(data_reads == (a == 2 ? 0 : b == 2 ? 1 : 2), "wrong number of ordinary reads");
-            check(ptw_reads == (a == 2 ? 3 : 6), "test did not walk both required pages");
+            check(visited_leaf == (a == 2 ? 2'b01 : 2'b11), "wrong split translation leaves");
             tick(1);
             exu_lsu.rvalid = 0;
             tick(4);
@@ -892,6 +945,7 @@ module tb_lsu_l1d_io_split;
           if (c == 199) fail("mixed-page IO split timeout");
           tick(1);
         end
+        if (a == 0 && b == 0) check_user_replay();
       end
     end
     $display("PASS: real SQ/L1D split over all PMA/NC/IO page pairs, precise tval, zero IO reads");
@@ -978,9 +1032,13 @@ module tb_lsu_lr_sq_forward;
     exu_lsu.raddr_b = TestAddr;
     exu_lsu.ralu_b = `RAPT_ALU_LW__;
     #1;
-    check(exu_lsu.rready_b, "MMU-enabled HUM load did not forward from SQ");
-    check(exu_lsu.rdata_b == StoreData, "MMU-enabled HUM SQ forwarding returned wrong data");
-    check(!lsu_l1d.rvalid_b, "MMU-enabled forwarded HUM load unexpectedly reached L1D");
+    check(exu_lsu.rretry_b && !exu_lsu.rready_b && !lsu_l1d.rvalid_b,
+          "translated B load must retry an SQ conflict");
+    exu_lsu.rvalid = 1;
+    #1;
+    check(exu_lsu.rready && exu_lsu.rdata == StoreData && !lsu_l1d.rvalid,
+          "same-context translated A load must forward from SQ");
+    exu_lsu.rvalid = 0;
     exu_lsu.rvalid_b = 1'b0;
 `endif
 
@@ -1415,8 +1473,11 @@ module tb_lsu_sq_random;
           break;
         end
       end
-      // A store handed off this cycle blocks every load, whatever its address.
-      allocation_conflict = exu_ioq_bcast.valid && exu_ioq_bcast.wen;
+      // Aligned stores in this model cover one word. The shared handoff hint
+      // checks the word offsets of both query ports, including the idle B port.
+      allocation_conflict = exu_ioq_bcast.valid && exu_ioq_bcast.wen
+          && (exu_ioq_bcast.tval[11:2] == probe_addr[11:2]
+              || exu_ioq_bcast.tval[11:2] == exu_lsu.raddr_b[11:2]);
       if (allocation_conflict || (match >= 0 &&
           (store_epoch[match] != context_epoch || model_vaddr[match][31:2] != probe_addr[31:2]))) begin
         check(!exu_lsu.rready && !lsu_l1d.rvalid, "unresolved address identity bypassed SQ");
@@ -1499,9 +1560,7 @@ module tb_lsu_sq_random;
     check(!lsu_l1d.rvalid, "DMMU load entered L1D during same-cycle SQ allocation handoff");
     exu_lsu.raddr = 32'h4040_000c;
     #1;
-    // The allocation hint is address-independent: every load waits one cycle.
-    check(!lsu_l1d.rvalid,
-          "DMMU load with a different page offset entered L1D during SQ allocation");
+    check(lsu_l1d.rvalid, "disjoint translated load stalled during SQ handoff");
     reset = 1'b1;
     tick(1);
     init_lsu_inputs(1'b0, 32'h5a5a_a5a5, `RAPT_ALU_LW__);
