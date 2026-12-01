@@ -49,8 +49,6 @@ module rapt_ieu #(
 `ifdef RAPT_V_EXTENSION
     input logic vector_issue_ready,
     output IssueT vector_issue,
-    output logic vector_issue_valid,
-    output logic [19:0] vector_issue_imm,
 `endif
 `ifdef RAPT_H_EXTENSION
     input logic hmem_issue_ready,
@@ -111,10 +109,6 @@ module rapt_ieu #(
   IssueT alq_issue[NumIntegerPorts];
   IssueT alq_execute[NumIntegerPorts];
   IssueT brq_issue[1];
-`ifdef RAPT_V_EXTENSION
-  logic alq_sys_valid_pre_rr;
-  rapt_pkg::uop_t alq_sys_uop_pre_rr;
-`endif
   for (genvar p = 0; p < NumIntegerPorts; p++) begin : g_alq_issue_cast
     always_comb begin
       alq_issue[p] = '0;
@@ -210,14 +204,6 @@ module rapt_ieu #(
         `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, IEU_ALQ_RR_VALID,
                         alq_execute[p].valid, rr_ops_valid)
       end
-`ifdef RAPT_V_EXTENSION
-      wire sys_rr_younger =
-      `RAPT_ROB_YOUNGER(alq_rr_q[IntegerSystemPort].dest, cancel_owner, cancel_head)
-      ;
-      assign alq_sys_valid_pre_rr = alq_rr_q[IntegerSystemPort].valid
-          && !reset && !(cancel_valid && sys_rr_younger);
-      assign alq_sys_uop_pre_rr = alq_rr_q[IntegerSystemPort].uop;
-`endif
 
       IssueT brq_rr_q;
       logic [PLEN-1:0] brq_rr_pr1_q, brq_rr_pr2_q;
@@ -291,14 +277,6 @@ module rapt_ieu #(
         `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, IEU_ALQ_RR_VALID,
                         alq_execute[p].valid, rr_ops_valid)
       end
-`ifdef RAPT_V_EXTENSION
-      wire sys_combo_younger =
-      `RAPT_ROB_YOUNGER(alq_issue[IntegerSystemPort].dest, cancel_owner, cancel_head)
-      ;
-      assign alq_sys_valid_pre_rr = alq_issue[IntegerSystemPort].valid
-          && !reset && !(cancel_valid && sys_combo_younger);
-      assign alq_sys_uop_pre_rr = alq_issue[IntegerSystemPort].uop;
-`endif
 
       wire [BrqIdxBits-1:0] brq_sel_idx = brq_issue_raw[0].entry_index;
       wire [PLEN-1:0] brq_pr1 = brq_src_regs[brq_sel_idx][0];
@@ -337,10 +315,6 @@ module rapt_ieu #(
             && !(cancel_valid && younger);
       end
     end
-`ifdef RAPT_V_EXTENSION
-    assign alq_sys_valid_pre_rr = alq_execute[IntegerSystemPort].valid;
-    assign alq_sys_uop_pre_rr = alq_execute[IntegerSystemPort].uop;
-`endif
     assign iss_branch = brq_issue[0];
   end
 
@@ -430,8 +404,6 @@ module rapt_ieu #(
     vector_issue = alq_execute[IntegerSystemPort];
     vector_issue.valid &= vector_issue.uop.execute.vector;
   end
-  assign vector_issue_valid = alq_sys_valid_pre_rr && alq_sys_uop_pre_rr.execute.vector;
-  assign vector_issue_imm = alq_sys_uop_pre_rr.imm[19:0];
 `endif
 `ifdef RAPT_H_EXTENSION
   always_comb begin
@@ -443,30 +415,39 @@ module rapt_ieu #(
   end
 `endif
 
-  // ROU admits one serializing system instruction at a time. Capture its
-  // CSR address on ALQ admission, before wake/issue arbitration. The CSR value
-  // is still read live at execution; counters and read-modify-write data are
-  // not sampled early. This removes the ALQ-select -> CSR-address decode path.
-  logic [NumSlots-1:0] csr_dispatch_valid;
-  logic [11:0] csr_dispatch_addr, csr_read_addr_q;
-  for (genvar s = 0; s < NumSlots; s++) begin : g_csr_address
-    assign csr_dispatch_valid[s] = disp_alq.accept[s] && dispatch[s].uop.execute.sys.valid;
+`ifdef RAPT_SVA_ACTIVE
+  // Timestamp reads have no register dependency. Once in the ALQ an older read
+  // must win the shared system port before any younger timestamp read.
+  function automatic logic timestamp_read(input rapt_pkg::uop_t u);
+    return !u.execute.sys.valid && (|u.execute.sys.csr_csw) && u.imm[11:0] inside {
+      `RAPT_CSR_TIME___, `RAPT_CSR_CYCLE__,
+    `RAPT_CSR_MCYCLE_
+    };
+  endfunction
+  wire timestamp_issue = alq_issue[IntegerSystemPort].valid && timestamp_read(
+      alq_issue[IntegerSystemPort].uop
+  );
+  for (genvar e = 0; e < ROB_SIZE; e++) begin : g_timestamp_order
+    localparam result_owner_t Owner = result_owner_t'(e);
+    logic pending;
+    wire result_owner_t distance = Owner - cancel_head;
+    wire issued_younger = result_owner_t'(alq_issue[IntegerSystemPort].dest - cancel_head)
+        > distance;
+    always_ff @(posedge clock) begin
+      if (reset || cmu_bcast.flush_pipe
+          || (cancel_valid && distance > result_owner_t'(cancel_owner - cancel_head)))
+        pending <= 1'b0;
+      else begin
+        if (timestamp_issue && alq_issue[IntegerSystemPort].dest == Owner) pending <= 1'b0;
+        for (int s = 0; s < NumSlots; s++)
+        if (disp_alq.accept[s] && dispatch[s].dest == Owner)
+          pending <= timestamp_read(dispatch[s].uop);
+      end
+    end
+    `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, CSR_TIMESTAMP_OLDEST,
+                    timestamp_issue && pending, !issued_younger)
   end
-  always_comb begin
-    csr_dispatch_addr = '0;
-    for (int s = 0; s < NumSlots; s++)
-    csr_dispatch_addr |= {12{csr_dispatch_valid[s]}} & dispatch[s].uop.imm[11:0];
-  end
-  always_ff @(posedge clock) begin
-    if (reset || cmu_bcast.flush_pipe) csr_read_addr_q <= '0;
-    else if (|csr_dispatch_valid) csr_read_addr_q <= csr_dispatch_addr;
-  end
-  `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, CSR_DISPATCH_ONE, 1'b1,
-                  $onehot0(csr_dispatch_valid))
-  `RAPT_SVA_IMPLY(
-      clock, reset || cmu_bcast.flush_pipe, CSR_ISSUE_ADDRESS,
-      alq_execute[IntegerSystemPort].valid && alq_execute[IntegerSystemPort].uop.execute.sys.valid,
-      csr_read_addr_q == alq_execute[IntegerSystemPort].uop.imm[11:0])
+`endif
 
   logic [$clog2(ALQ_SIZE):0] occ_alq;
   logic [$clog2(BRQ_SIZE):0] occ_brq;
@@ -647,12 +628,10 @@ module rapt_ieu #(
       end
       rapt_ieu_pipe_alu_csr #(
           .CompletionT(system_result_t),
-          .UseDispatchCsrAddress(1'b1),
           .XLEN    (XLEN)
       ) u_pipe_alu_csr (
           .cmu_bcast (cmu_bcast),
           .iss       (scalar_issue),
-          .csr_read_addr(csr_read_addr_q),
           .csr_bcast (csr_bcast),
           .exu_csr   (exu_csr),
           .wb_alu_csr(result)

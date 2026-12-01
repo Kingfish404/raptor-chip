@@ -277,6 +277,8 @@ $(eval $(call DIRECTED_TEST,l1i-width-window,l1i_width_window,tb_l1i_width_windo
 $(eval $(call DIRECTED_TEST,ifu-l1i-wide-rv32 ifu-l1i-wide-rv64,$$(subst -,_,$$@),tb_ifu_l1i_stream,,-d RAPT_ASSERT_EN -d RAPT_TEST_ALL_32 $$(if $$(findstring rv64,$$@),-d RAPT_RV64)))
 $(eval $(call DIRECTED_TEST,ifu-response-stage-rv32 ifu-response-stage-rv64,$$(subst -,_,$$@),tb_ifu_response_stage,,-d RAPT_ASSERT_EN -d RAPT_FETCH_RESPONSE_STAGE=1 $$(if $$(findstring rv64,$$@),-d RAPT_RV64)))
 $(eval $(call DIRECTED_TEST,frontend-recovery,frontend_recovery,tb_frontend_recovery,,-d RAPT_ASSERT_EN -d RAPT_DECODE_WIDTH=4))
+$(eval $(call XLEN_TEST,rename-ahead,tb_rename_ahead,,-d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_PRESET,verilator-rename-ahead-rv32 verilator-rename-ahead-rv64,default-w4-l2))
 $(eval $(call DIRECTED_TEST,rename-random,rename_random,tb_rename_random,,-d RAPT_ASSERT_EN -d RAPT_DECODE_WIDTH=4 -d RAPT_RENAME_WIDTH=3 -d RAPT_COMMIT_WIDTH=4,+SEED=$$(VERILATOR_DIRECTED_SEED)))
 $(eval $(call DIRECTED_TEST,rename-random-bram-rv32 rename-random-bram-rv64,$$(subst -,_,$$@),tb_rename_random,,-d RAPT_ASSERT_EN -d RAPT_FPGA_STREAM_BRAM=1 -d RAPT_DECODE_WIDTH=4 -d RAPT_RENAME_WIDTH=4 -d RAPT_COMMIT_WIDTH=4 $$(if $$(findstring rv64,$$@),-d RAPT_RV64),+SEED=$$(VERILATOR_DIRECTED_SEED)))
 $(eval $(call DIRECTED_TEST,rename-random-rv64,rename_random_rv64,tb_rename_random,,-d RAPT_ASSERT_EN -d RAPT_RV64 -d RAPT_DECODE_WIDTH=4 -d RAPT_RENAME_WIDTH=3 -d RAPT_COMMIT_WIDTH=4,+SEED=$$(VERILATOR_DIRECTED_SEED)))
@@ -305,6 +307,8 @@ $(eval $(call DIRECTED_TEST,iq-ordered-head iq-ordered-head-rv64,$$(subst -,_,$$
 $(eval $(call DIRECTED_TEST,iq-repair-three,iq_repair_three,tb_iq_reclaim_random,,-d RAPT_ASSERT_EN -d RAPT_INTEGER_ISSUE_PORTS=3 -d RAPT_DISPATCH_WIDTH=4 -GEntries=7 -GRebalance=1,+SEED=$$(VERILATOR_DIRECTED_SEED)))
 $(eval $(call DIRECTED_TEST,iq-repair-six-rv64,iq_repair_six_rv64,tb_iq_reclaim_random,,-d RAPT_ASSERT_EN -d RAPT_RV64 -d RAPT_INTEGER_ISSUE_PORTS=6 -d RAPT_DISPATCH_WIDTH=4 -GEntries=11 -GRebalance=1,+SEED=$$(VERILATOR_DIRECTED_SEED)))
 $(eval $(call XLEN_TEST,btb-lookup-reset,tb_btb_lookup_reset))
+$(eval $(call XLEN_TEST,tage-bimodal-alias,tb_tage_bimodal_alias))
+$(eval $(call XLEN_TEST,bpu-pc-isolation,tb_bpu_pc_isolation,,-d RAPT_ASSERT_EN))
 $(eval $(call DIRECTED_TEST,btb-storage-rv32 btb-storage-rv64,$$(subst -,_,$$@),tb_btb_storage,,$$(if $$(findstring rv64,$$@),-d RAPT_RV64)))
 $(eval $(call DIRECTED_TEST,predict-history,predict_history,tb_predict_history, "$$(RAPTOR_HOME)/verification/formal/formal_predict_history.sv",,+SEED=$$(VERILATOR_DIRECTED_SEED)))
 $(eval $(call DIRECTED_TEST,l1d-load-pbmt,l1d_load_pbmt,tb_l1d_load_pbmt,,-d RAPT_RV64 -d RAPT_ASSERT_EN))
@@ -320,7 +324,9 @@ $(eval $(call DIRECTED_TEST,csr-pmp-address-rv64,csr_pmp_address_rv64,tb_csr_pmp
 $(eval $(call DIRECTED_TEST,ptw-kill-drain-rv64,ptw_kill_drain_rv64,tb_ptw_kill_drain,,-d RAPT_RV64 -d RAPT_ASSERT_EN))
 $(eval $(call DIRECTED_TEST,idu-m-encodings-rv32 idu-m-encodings-rv64,$$(subst -,_,$$@),tb_idu_m_encodings,,$$(if $$(findstring rv64,$$@),-d RAPT_RV64)))
 $(eval $(call DIRECTED_TEST,idu-bit-immediates-rv32 idu-bit-immediates-rv64,$$(subst -,_,$$@),tb_idu_bit_immediates,,$$(if $$(findstring rv64,$$@),-d RAPT_RV64)))
-$(eval $(call DIRECTED_TEST,zexth-decode-alu-rv32 zexth-decode-alu-rv64,$$(subst -,_,$$@),tb_zexth_decode_alu,,$$(if $$(findstring rv64,$$@),-d RAPT_RV64)))
+$(eval $(call XLEN_TEST,zexth-decode-alu,tb_zexth_decode_alu,,-d RAPT_NO_ZKN))
+$(eval $(call XLEN_TEST,ieu-zkn,tb_ieu_zkn,,-d RAPT_ZKN))
+$(eval $(call DIRECTED_TEST,ieu-zkn-disabled-rv64,ieu_zkn_disabled_rv64,tb_ieu_zkn,,-d RAPT_RV64 -d RAPT_NO_ZKN))
 $(eval $(call DIRECTED_TEST,csr-write-intent-rv32 csr-write-intent-rv64,$$(subst -,_,$$@),tb_csr_write_intent,,$$(if $$(findstring rv64,$$@),-d RAPT_RV64)))
 $(eval $(call DIRECTED_TEST,half-axi-write-rv32 half-axi-write-rv64,$$(subst -,_,$$@),tb_half_axi_write,,-d RAPT_ASSERT_EN $$(if $$(findstring rv64,$$@),-d RAPT_RV64)))
 $(eval $(call DIRECTED_TEST,rou-fp-ooo-rv32 rou-fp-ooo-rv64,$$(subst -,_,$$@),tb_rou_dual_commit,,-d RAPT_ASSERT_EN -d RAPT_TEST_FP_OOO -d RAPT_TEST_FP_IRQ_COMPOSE $$(if $$(findstring rv64,$$@),-d RAPT_RV64)))
@@ -525,3 +531,25 @@ $(eval $(call XLEN_TEST,l1i-partial-window,tb_l1i_partial_window,,-d RAPT_ASSERT
 $(eval $(call XLEN_TEST,l1i-window-8way,tb_l1i_width_window,,-d RAPT_ASSERT_EN -GWays=8))
 $(eval $(call DIRECTED_PRESET,verilator-l1i-window-8way-rv32 \
     verilator-l1i-window-8way-rv64,default-w4))
+
+# FPGA-realistic KU15P SoC scene (SYNTHESIS + LUTRAM + 34-bit High-PA + Eth DMA + Sv39/RVV/Zkn).
+FPGA_SOC_SCENE_SOURCES := \
+  "$(VERIFY_HOME)/xsim/rapt_native_map_pkg.sv" \
+  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_native_uart.sv" \
+  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_native_bus.sv" \
+  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_axi4_dma_arb.sv" \
+  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_eth_axi_dma.sv" \
+  "$(RAPTOR_HOME)/fpga/mlk-cu08-ku15p/rtl/rapt_cu08_eth_dma.sv" \
+  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_native_soc.sv"
+FPGA_SOC_SCENE_DEFINES := \
+  -d RAPT_RV64 -d SYNTHESIS -d RAPT_FPGA_LUTRAM=1 -d RAPT_FPGA_DSP=1 \
+  -d RAPT_PMEM_MB=4096 -d RAPT_PADDR_BITS=34 -d RAPT_V_EXTENSION \
+  -d NATIVE_WITH_DDR -d NATIVE_WITH_ETH_DMA
+verilator-fpga-soc-scene verilator-fpga-soc-scene-w4-l2: \
+  VERILATOR_DIRECTED_FLAGS += -j 16 --build-jobs 16 --output-split 20000 \
+    --output-split-cfuncs 2000 -Wno-UNOPTFLAT -CFLAGS -O0
+$(eval $(call DIRECTED_TEST,fpga-soc-scene,fpga_soc_scene,tb_fpga_soc_scene,\
+  $$(FPGA_SOC_SCENE_SOURCES),$$(FPGA_SOC_SCENE_DEFINES)))
+$(eval $(call DIRECTED_TEST,fpga-soc-scene-w4-l2,fpga_soc_scene_w4_l2,tb_fpga_soc_scene,\
+  $$(FPGA_SOC_SCENE_SOURCES),$$(FPGA_SOC_SCENE_DEFINES)))
+$(eval $(call DIRECTED_PRESET,verilator-fpga-soc-scene-w4-l2,default-w4-l2))

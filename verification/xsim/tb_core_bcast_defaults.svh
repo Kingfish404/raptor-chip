@@ -23,16 +23,15 @@ task automatic init_cmu_bcast_defaults;
     cmu_bcast.flush_redirect = 1'b0;
     cmu_bcast.fetch_context_stable = 1'b0;
     cmu_bcast.redirect_pc = '0;
+    cmu_bcast.mem_context_invalidate = 1'b0;
     cmu_bcast.time_trap = 1'b0;
     cmu_bcast.rob_head = '0;
   end
 endtask
 
-task automatic init_csr_bcast_defaults(
-    input logic [1:0] priv_value,
-    input logic [XLEN-1:0] vector_base,
-  input bit unused_pmp_mode_off_value
-);
+task automatic init_csr_bcast_defaults(input logic [1:0] priv_value,
+                                       input logic [XLEN-1:0] vector_base,
+                                       input bit unused_pmp_mode_off_value);
   begin
     csr_bcast.priv = priv_value;
     csr_bcast.satp_ppn = '0;

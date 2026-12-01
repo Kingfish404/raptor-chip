@@ -8,7 +8,7 @@ module formal_zkt_mul (
     reset,
     flush,
     in_valid,
-    input [4:0] in_op,
+    input [5:0] in_op,
     input in_word,
     input [7:0] in_tag,
     input [`RAPT_XLEN-1:0] a0,
@@ -34,6 +34,7 @@ module formal_zkt_mul (
       .in_a(a0),
       .in_b(b0),
       .in_ready(ready0),
+      .div_ready(),
       .out_valid(valid0),
       .out_tag(tag0),
       .out_r()
@@ -53,6 +54,7 @@ module formal_zkt_mul (
       .in_a(a1),
       .in_b(b1),
       .in_ready(ready1),
+      .div_ready(),
       .out_valid(valid1),
       .out_tag(tag1),
       .out_r()
@@ -60,7 +62,7 @@ module formal_zkt_mul (
   reg past_valid = 0;
   reg expected1, expected2;
   reg [7:0] expected_tag1, expected_tag2;
-  reg [4:0] expected_op1, expected_op2;
+  reg [5:0] expected_op1, expected_op2;
   reg expected_word1, expected_word2;
   always @(posedge clock) begin
     past_valid <= 1;
@@ -86,6 +88,12 @@ module formal_zkt_mul (
       expected_word2 <= expected_word1;
     end
     if (past_valid) begin
+      assert (!left_dut.div_active && !right_dut.div_active);
+      assert (!left_dut.div_out_valid && !right_dut.div_out_valid);
+      assert (left_dut.m1_v == expected1 && right_dut.m1_v == expected1);
+      assert (left_dut.m2_v == expected2 && right_dut.m2_v == expected2);
+      if (expected1) assert (left_dut.m1_tag == expected_tag1 && right_dut.m1_tag == expected_tag1);
+      if (expected2) assert (left_dut.m2_tag == expected_tag2 && right_dut.m2_tag == expected_tag2);
       assert (ready0 && ready1);
       assert (valid0 == valid1);
       assert (valid0 == expected2);

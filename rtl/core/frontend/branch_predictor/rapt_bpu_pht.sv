@@ -14,10 +14,12 @@ module rapt_bpu_pht #(
     parameter int GHR_LEN = 64,
     parameter int PHR_LEN = 8,
     parameter int DEPTH   = `RAPT_PHT_SIZE,
-    parameter int IDX_LEN = $clog2(DEPTH)
+    parameter int IDX_LEN = $clog2(DEPTH),
+    parameter bit PcIsolation = (`RAPT_BPU_PC_ISOLATION != 0)
 ) (
     `RAPT_BPU_DIRP_PORTS
 );
+  localparam int PcW = `RAPT_PC_BITS_OF(XLEN);
   /* verilator lint_off UNUSEDSIGNAL */
   /* verilator lint_off UNUSEDPARAM */
   // GHR/PHR and update_mispred are intentionally unused.
@@ -34,8 +36,10 @@ module rapt_bpu_pht #(
   logic [1:0]         up_cur_ctr;
   logic [1:0]         up_next_ctr;
 
-  assign rd_idx_w = raddr[IDX_LEN-1+1:1];
-  assign up_idx_w = update_pc[IDX_LEN-1+1:1];
+  assign rd_idx_w = (PcIsolation && IDX_LEN > 1)
+      ? IDX_LEN'({raddr[PcW-1], raddr[IDX_LEN-1:1]}) : raddr[IDX_LEN:1];
+  assign up_idx_w = (PcIsolation && IDX_LEN > 1)
+      ? IDX_LEN'({update_pc[PcW-1], update_pc[IDX_LEN-1:1]}) : update_pc[IDX_LEN:1];
 
   if (DEPTH > 32) begin : g_grouped_valid
     logic [IDX_LEN-1:0] valid_idx[2];

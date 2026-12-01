@@ -163,7 +163,7 @@ vector-axi-build:
 
 RISCV_CC ?= riscv64-unknown-elf-gcc
 RISCV_OBJCOPY ?= riscv64-unknown-elf-objcopy
-VECTOR_ABI := $(if $(filter 64,$(XLEN)),lp64d,ilp32d)
+VECTOR_ABI = $(if $(filter 64,$(XLEN)),lp64d,ilp32d)
 VECTOR_NPC ?= $(RAPTOR_HOME)/sim/build/$(CONFIG)/riscv$(XLEN)-npc-sim
 VECTOR_REFERENCE ?= $(NEMU_HOME)/build/ref/riscv$(XLEN)_ref_defconfig/riscv$(XLEN)-nemu-interpreter-so
 
@@ -176,6 +176,35 @@ vector-pmp-na4: vector-smoke-data
 	$(RISCV_OBJCOPY) -O binary -j .text "$(BUILD_DIR)/na4/pmp.elf" "$(BUILD_DIR)/na4/pmp.bin"
 	"$(BUILD_DIR)/na4/vector-axi$(XLEN)/vl/tb_vector_axi" +IMG="$(BUILD_DIR)/na4/pmp.bin" \
 	  +MROM="$(BUILD_DIR)/vector-smoke/boot.bin" +MAX_CYCLES=100000
+
+# Run against a matching NPC and NEMU reference. The benchmark reports warm
+# kernel cycles including call/return. The compute rows contain 32 instructions.
+.PHONY: vector-stream-bench vector-page-cache-diff vector-retire-diff
+vector-stream-bench: STREAM_CASES := bare $(if $(filter 64,$(XLEN)),sv39)
+vector-page-cache-diff: override XLEN := 64
+vector-page-cache-diff: STREAM_CASES := cache
+vector-retire-diff: STREAM_CASES := retire
+vector-stream-bench vector-page-cache-diff vector-retire-diff: vector-smoke-data
+	@test -x "$(VECTOR_NPC)" && test -f "$(VECTOR_REFERENCE)"
+	@set -e -o pipefail; for mode in $(STREAM_CASES); do \
+	  src=vector_stream_bench.S; flags=(); \
+	  if [[ $$mode == cache ]]; then src=vector_page_cache.S; fi; \
+	  if [[ $$mode == sv39 ]]; then flags+=(-DBENCH_SV39); fi; \
+	  if [[ $$mode == retire ]]; then src=vector_retire.S; fi; \
+	  out="$(abspath $(BUILD_DIR))/vector-smoke/stream-$$mode"; \
+	  $(RISCV_CC) -march=rv$(XLEN)gcv -mabi=$(VECTOR_ABI) -nostdlib -nostartfiles "$${flags[@]}" \
+	    -Wl,-Ttext=0x80000000,-e,_start,--no-relax "$$src" -o "$$out.elf"; \
+	  $(RISCV_OBJCOPY) -O binary -j .text "$$out.elf" "$$out.bin"; \
+	  (cd "$(abspath $(BUILD_DIR))" && "$(abspath $(VECTOR_NPC))" -b -n --no-lightsss \
+	    -t 1200 -d "$(abspath $(VECTOR_REFERENCE))" -r vector-smoke/boot.bin "$$out.bin") \
+	    >"$$out.log" 2>&1 || { tail -30 "$$out.log"; exit 1; }; \
+	  grep 'HIT GOOD TRAP' "$$out.log"; \
+	  if [[ $$mode == bare || $$mode == sv39 ]]; then \
+	    for row in copy512 copy4096 copy512off2 copy4096off2 memset4096 strlen4096 move32 add32 compare32; do \
+	      grep -E "^$$row [[:xdigit:]]{$(if $(filter 64,$(XLEN)),16,8)}" "$$out.log"; \
+	    done; \
+	  fi; \
+	done
 
 .PHONY: vector-catalog-diff
 vector-catalog-diff: vector-smoke-data

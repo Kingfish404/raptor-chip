@@ -65,9 +65,9 @@ module rapt_cu08_top (
   MMCME4_ADV #(
       .BANDWIDTH("OPTIMIZED"),
       .CLKIN1_PERIOD(10.0),
-      .DIVCLK_DIVIDE(1),
-      .CLKFBOUT_MULT_F(12.0),
-      .CLKOUT0_DIVIDE_F(1200.0 / (ClockHz / 1.0e6)),
+      .DIVCLK_DIVIDE(`NATIVE_MMCM_DIV),
+      .CLKFBOUT_MULT_F(`NATIVE_MMCM_MULT),
+      .CLKOUT0_DIVIDE_F(`NATIVE_MMCM_OUT_DIV),
       .STARTUP_WAIT("FALSE")
   ) pll (
       .CLKIN1(clk_ref),
@@ -105,6 +105,14 @@ module rapt_cu08_top (
   end
   wire reset = !reset_release[2];
   logic ddr_ready, writeback_error;
+  logic soc_reset_s0_q = 1'b1;
+  logic soc_reset_s1_q = 1'b1;
+  (* max_fanout = 64 *) logic soc_reset_q = 1'b1;
+  always_ff @(posedge clk) begin
+    soc_reset_s0_q <= reset || !ddr_ready;
+    soc_reset_s1_q <= soc_reset_s0_q;
+    soc_reset_q <= soc_reset_s1_q;
+  end
   axi4_if ddr ();
 `ifdef NATIVE_WITH_DDR
   // Avoid "memory": it is reserved by the MIG calibration BMM parser.
@@ -149,7 +157,7 @@ module rapt_cu08_top (
   axi4_if replay ();
   rapt_replay_jtag_port replay_transport (
       .clk,
-      .reset(reset || !ddr_ready),
+      .reset(soc_reset_q),
       .bus(replay)
   );
 `endif
@@ -168,7 +176,7 @@ module rapt_cu08_top (
 
   rapt_eth_stream32_adapter cm005_io_adapt (
       .clk,
-      .reset(reset || !ddr_ready),
+      .reset(soc_reset_q),
       .rx32_data(cm_cpu_rx_data),
       .rx32_last_be(cm_cpu_rx_last_be),
       .rx32_valid(cm_cpu_rx_valid),
@@ -190,7 +198,6 @@ module rapt_cu08_top (
   );
 `elsif NATIVE_WITH_ETH_DMA
   axi4_if soc_ddr ();
-  axi4_if eth_dma ();
   wire eth_ext_wr_valid;
   wire [63:0] eth_ext_wr_first, eth_ext_wr_last;
   wire [31:0] bridge_rdata, dma_rdata;
@@ -200,113 +207,42 @@ module rapt_cu08_top (
   wire [3:0] cm_cpu_rx_last_be, cm_cpu_tx_last_be;
   wire cm_cpu_rx_valid, cm_cpu_rx_last, cm_cpu_rx_ready;
   wire cm_cpu_tx_valid, cm_cpu_tx_last, cm_cpu_tx_ready;
-  wire [7:0] dma_rx_data, dma_tx_data;
-  wire dma_rx_valid, dma_rx_last, dma_rx_ready;
-  wire dma_tx_valid, dma_tx_last, dma_tx_ready;
-  wire dma_enabled;
-
   always_ff @(posedge clk) begin
     if (peripheral_rd) dma_rd_sel <= (peripheral_raddr[15:12] == 4'h2);
   end
   assign peripheral_rdata = dma_rd_sel ? dma_rdata : bridge_rdata;
   assign peripheral_irq   = dma_irq;
 
-  rapt_axi4_dma_arb eth_ddr_arb (
+  rapt_cu08_eth_dma dma (
       .clk,
-      .reset(reset || !ddr_ready),
-      .m0(soc_ddr),
-      .m1(eth_dma),
-      .out(ddr)
-  );
-
-  rapt_eth_stream32_adapter cm005_dma_adapt (
-      .clk,
-      .reset(reset || !dma_enabled),
-      .rx32_data(cm_cpu_rx_data),
-      .rx32_last_be(cm_cpu_rx_last_be),
-      .rx32_valid(cm_cpu_rx_valid),
-      .rx32_last(cm_cpu_rx_last),
-      .rx32_ready(cm_cpu_rx_ready),
-      .rx8_data(dma_rx_data),
-      .rx8_valid(dma_rx_valid),
-      .rx8_last(dma_rx_last),
-      .rx8_ready(dma_rx_ready),
-      .tx8_data(dma_tx_data),
-      .tx8_valid(dma_tx_valid),
-      .tx8_last(dma_tx_last),
-      .tx8_ready(dma_tx_ready),
-      .tx32_data(cm_cpu_tx_data),
-      .tx32_last_be(cm_cpu_tx_last_be),
-      .tx32_valid(cm_cpu_tx_valid),
-      .tx32_last(cm_cpu_tx_last),
-      .tx32_ready(cm_cpu_tx_ready)
-  );
-
-  rapt_eth_axi_dma #(
-      .RingDepth(64),
-      .RxFcsBytes(0)
-  ) cu08_eth_dma (
-      .clk,
-      .reset(reset || !ddr_ready),
-      .clocks_ready(1'b1),
-      .rd(peripheral_rd && (peripheral_raddr[15:12] == 4'h2)),
-      .wr(peripheral_wr && (peripheral_waddr[15:12] == 4'h2)),
-      .raddr({4'h0, peripheral_raddr[11:0]}),
-      .waddr({4'h0, peripheral_waddr[11:0]}),
-      .wdata(peripheral_wdata),
-      .wstrb(peripheral_wstrb),
+      .reset(soc_reset_q),
+      .peripheral_rd,
+      .peripheral_wr,
+      .peripheral_raddr,
+      .peripheral_waddr,
+      .peripheral_wdata,
+      .peripheral_wstrb,
       .rdata(dma_rdata),
       .irq(dma_irq),
-      .enabled(dma_enabled),
-      .mdio_control(),
-      .mdio_input(1'b1),
-      .mac_rx_data(dma_rx_data),
-      .mac_rx_valid(dma_rx_valid),
-      .mac_rx_last(dma_rx_last),
-      .mac_rx_error(1'b0),
-      .mac_rx_ready(dma_rx_ready),
-      .mac_tx_data(dma_tx_data),
-      .mac_tx_valid(dma_tx_valid),
-      .mac_tx_last(dma_tx_last),
-      .mac_tx_ready(dma_tx_ready),
-      .m_axi_awid(eth_dma.awid),
-      .m_axi_awaddr(eth_dma.awaddr),
-      .m_axi_awlen(eth_dma.awlen),
-      .m_axi_awsize(eth_dma.awsize),
-      .m_axi_awburst(eth_dma.awburst),
-      .m_axi_awcache(eth_dma.awcache),
-      .m_axi_awvalid(eth_dma.awvalid),
-      .m_axi_awready(eth_dma.awready),
-      .m_axi_wdata(eth_dma.wdata),
-      .m_axi_wstrb(eth_dma.wstrb),
-      .m_axi_wlast(eth_dma.wlast),
-      .m_axi_wvalid(eth_dma.wvalid),
-      .m_axi_wready(eth_dma.wready),
-      .m_axi_bid(eth_dma.bid),
-      .m_axi_bresp(eth_dma.bresp),
-      .m_axi_bvalid(eth_dma.bvalid),
-      .m_axi_bready(eth_dma.bready),
-      .m_axi_arid(eth_dma.arid),
-      .m_axi_araddr(eth_dma.araddr),
-      .m_axi_arlen(eth_dma.arlen),
-      .m_axi_arsize(eth_dma.arsize),
-      .m_axi_arburst(eth_dma.arburst),
-      .m_axi_arcache(eth_dma.arcache),
-      .m_axi_arvalid(eth_dma.arvalid),
-      .m_axi_arready(eth_dma.arready),
-      .m_axi_rid(eth_dma.rid),
-      .m_axi_rdata(eth_dma.rdata),
-      .m_axi_rresp(eth_dma.rresp),
-      .m_axi_rlast(eth_dma.rlast),
-      .m_axi_rvalid(eth_dma.rvalid),
-      .m_axi_rready(eth_dma.rready),
-      .ext_wr_valid_o(eth_ext_wr_valid),
-      .ext_wr_first_o(eth_ext_wr_first),
-      .ext_wr_last_o(eth_ext_wr_last)
+      .eth_ext_wr_valid,
+      .eth_ext_wr_first,
+      .eth_ext_wr_last,
+      .cm_cpu_rx_data,
+      .cm_cpu_rx_last_be,
+      .cm_cpu_rx_valid,
+      .cm_cpu_rx_last,
+      .cm_cpu_rx_ready,
+      .cm_cpu_tx_data,
+      .cm_cpu_tx_last_be,
+      .cm_cpu_tx_valid,
+      .cm_cpu_tx_last,
+      .cm_cpu_tx_ready,
+      .cpu_ddr(soc_ddr),
+      .ddr
   );
 `endif
   // The forwarder runs before DDR calibration and independently of CPU reset.
-  // Its fixed 50 MHz system clock shares the native core PLL; PHY clocks remain
+  // Its system clock shares the native core PLL; PHY clocks remain
   // local to each CM005 port. Only the board power/reset domain resets it.
   (* keep_hierarchy = "yes" *)
   rapt_cm005_bridge cm005_bridge (
@@ -402,7 +338,7 @@ module rapt_cu08_top (
       .RomFile(`NATIVE_ROM_FILE)
   ) soc (
       .clk(clk),
-      .reset(reset || !ddr_ready),
+      .reset(soc_reset_q),
       .uart_rx(serial_rx),
       .uart_tx(serial_tx),
       .writeback_error(writeback_error),
@@ -444,7 +380,7 @@ module rapt_cu08_top (
       .replay,
 `endif
       .clk,
-      .reset(reset || !ddr_ready),
+      .reset(soc_reset_q),
       .peripheral_rd,
       .peripheral_wr,
       .peripheral_raddr,

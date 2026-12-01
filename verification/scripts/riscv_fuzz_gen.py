@@ -97,6 +97,20 @@ RVV_VX_OPS = [
 ]
 RVV_VI_OPS = ["vadd.vi", "vrsub.vi", "vxor.vi", "vand.vi", "vor.vi", "vsll.vi", "vsrl.vi", "vsra.vi"]
 RVV_RED_OPS = ["vredsum.vs", "vredand.vs", "vredor.vs", "vredxor.vs", "vredmin.vs", "vredmax.vs"]
+RVV_CMP_VV = ["vmseq.vv", "vmsne.vv", "vmsltu.vv", "vmslt.vv", "vmsleu.vv", "vmsle.vv"]
+ZKN_R_ALL = ["pack", "packh", "xperm8", "xperm4", "clmul", "clmulh", "clmulr"]
+ZKN_U_ALL = ["brev8", "sha256sig0", "sha256sig1", "sha256sum0", "sha256sum1"]
+ZKN_R_64 = ["packw", "aes64es", "aes64esm", "aes64ds", "aes64dsm", "aes64ks2"]
+ZKN_U_64 = ["sha512sig0", "sha512sig1", "sha512sum0", "sha512sum1"]
+ZKN_AES32 = ["aes32esi", "aes32esmi", "aes32dsi", "aes32dsmi"]
+ZKN_SHA512_32 = [
+    "sha512sig0h",
+    "sha512sig0l",
+    "sha512sig1h",
+    "sha512sig1l",
+    "sha512sum0r",
+    "sha512sum1r",
+]
 
 # Registers:
 #   x0  = zero
@@ -279,19 +293,37 @@ def gen_csr_transition(rng, regs):
     return [f"  {rng.choice(CSRI_OPS)} {rd}, {csr}, {rng.randint(0, 31)}"]
 
 
+def gen_zkn_op(rng, xlen, regs):
+    rd, rs1, rs2 = rand_reg(rng, regs), rand_reg(rng, regs), rand_reg(rng, regs)
+    if xlen == 64:
+        kind = rng.choice(["r", "u", "ks1i"])
+        if kind == "r":
+            return f"  {rng.choice(ZKN_R_ALL + ZKN_R_64)} {rd}, {rs1}, {rs2}"
+        if kind == "u":
+            return f"  {rng.choice(ZKN_U_ALL + ZKN_U_64)} {rd}, {rs1}"
+        return f"  aes64ks1i {rd}, {rs1}, {rng.randint(0, 10)}"
+    kind = rng.choice(["r", "u", "aes32"])
+    if kind == "r":
+        return f"  {rng.choice(ZKN_R_ALL + ZKN_SHA512_32)} {rd}, {rs1}, {rs2}"
+    if kind == "u":
+        return f"  {rng.choice(ZKN_U_ALL + ['zip', 'unzip'])} {rd}, {rs1}"
+    return f"  {rng.choice(ZKN_AES32)} {rd}, {rs1}, {rs2}, {rng.randint(0, 3)}"
+
+
 def gen_rvv_block(rng, regs, xlen):
     sew_choices = ["e8", "e16", "e32"] + (["e64"] if xlen == 64 else [])
     sew = rng.choice(sew_choices)
     lmul = rng.choice(["m1", "m2"])
     tail = rng.choice(["ta", "tu"])
     mask = rng.choice(["ma", "mu"])
-    avl = rng.choice([1, 2, 3, 4, 7, 8, 16])
+    avl = rng.choice([1, 2, 3, 4, 7, 8, 16, 23, 31])
     rd_vl = rand_reg(rng, regs)
     step = 2 if lmul == "m2" else 1
     vregs = [f"v{i}" for i in range(0, 32, step)]
+    vregs_nz = [f"v{i}" for i in range(step, 32, step)]
     seq = [f"  vsetivli {rd_vl}, {avl}, {sew}, {lmul}, {tail}, {mask}"]
-    for _ in range(rng.randint(3, 5)):
-        kind = rng.choice(["vv", "vx", "vi", "red", "vload", "vstore"])
+    for _ in range(rng.randint(3, 6)):
+        kind = rng.choice(["vv", "vx", "vi", "red", "vload", "vstore", "vcsr", "vfof_cmp", "vmv"])
         vd, vs2, vs1 = rng.choice(vregs), rng.choice(vregs), rng.choice(vregs)
         if kind == "vv":
             seq.append(f"  {rng.choice(RVV_VV_OPS)} {vd}, {vs2}, {vs1}")
@@ -304,10 +336,45 @@ def gen_rvv_block(rng, regs, xlen):
             seq.append(f"  {op} {vd}, {vs2}, {imm}")
         elif kind == "red" and lmul == "m1":
             seq.append(f"  {rng.choice(RVV_RED_OPS)} {vd}, {vs2}, {vs1}")
+        elif kind == "vcsr":
+            rd = rand_reg(rng, regs)
+            vcsr = rng.choice(["vl", "vtype", "vlenb", "vstart", "vxrm", "vcsr"])
+            if vcsr == "vstart" and rng.random() < 0.4:
+                seq.append(f"  csrrwi {rd}, vstart, 0")
+            elif vcsr == "vxrm" and rng.random() < 0.4:
+                seq.append(f"  csrrwi {rd}, vxrm, {rng.randint(0, 3)}")
+            else:
+                seq.append(f"  csrr {rd}, {vcsr}")
+        elif kind == "vfof_cmp" and lmul == "m1":
+            vd_nz = rng.choice(vregs_nz)
+            rd1, rd2 = rand_reg(rng, regs), rand_reg(rng, regs)
+            off = rng.choice([0, 1, 3, 8, 16, 32])
+            seq.append(f"  addi {rd1}, {VSP_REG}, {off}")
+            seq.append(f"  vle{sew[1:]}ff.v {vd_nz}, ({rd1})")
+            seq.append(f"  {rng.choice(RVV_CMP_VV)} v0, {vd_nz}, {vs1}")
+            seq.append(f"  csrr {rd1}, vl")
+            seq.append(f"  vfirst.m {rd2}, v0")
+        elif kind == "vmv":
+            vd_nz = rng.choice(vregs_nz)
+            sub = rng.choice(["vv", "vx", "vi", "merge"])
+            if sub == "vv":
+                seq.append(f"  vmv.v.v {vd}, {vs1}")
+            elif sub == "vx":
+                seq.append(f"  vmv.v.x {vd}, {rand_reg(rng, regs)}")
+            elif sub == "vi":
+                seq.append(f"  vmv.v.i {vd}, {rng.randint(-16, 15)}")
+            else:
+                seq.append(f"  vmerge.vvm {vd_nz}, {vs2}, {vs1}, v0")
         elif kind == "vload":
-            seq.append(f"  vle{sew[1:]}.v {vd}, ({VSP_REG})")
+            off = rng.choice([0, 8, 16, 24])
+            rd1 = rand_reg(rng, regs)
+            seq.append(f"  addi {rd1}, {VSP_REG}, {off}")
+            seq.append(f"  vle{sew[1:]}.v {vd}, ({rd1})")
         else:
-            seq.append(f"  vse{sew[1:]}.v {vd}, ({VSP_REG})")
+            off = rng.choice([0, 8, 16, 24])
+            rd1 = rand_reg(rng, regs)
+            seq.append(f"  addi {rd1}, {VSP_REG}, {off}")
+            seq.append(f"  vse{sew[1:]}.v {vd}, ({rd1})")
     return seq
 
 
@@ -330,6 +397,7 @@ def generate_program(
     enable_fp=False,
     enable_amo=False,
     enable_traps=False,
+    enable_zkn=False,
 ):
     """Generate one random test program as assembly text."""
     lines = []
@@ -340,7 +408,7 @@ def generate_program(
     lines.append(
         f"# XLEN={xlen}, length={length}, boundary={boundary_dict}, "
         f"csr={csr_fuzz}, rvv={enable_rvv}, morph={morph}, "
-        f"fp={enable_fp}, amo={enable_amo}, traps={enable_traps}"
+        f"fp={enable_fp}, amo={enable_amo}, traps={enable_traps}, zkn={enable_zkn}"
     )
     lines.append("")
     lines.append(".section .text")
@@ -405,6 +473,8 @@ def generate_program(
         categories.append(("trap_ecall", 3))
     if enable_rvv:
         categories.append(("rvv", 12))
+    if enable_zkn:
+        categories.append(("zkn", 10))
 
     pool = []
     for cat, weight in categories:
@@ -448,6 +518,8 @@ def generate_program(
             seq = gen_rvv_block(rng, regs, xlen)
             lines.extend(seq)
             i += len(seq) - 1
+        elif cat == "zkn":
+            lines.append(gen_zkn_op(rng, xlen, regs))
         elif cat == "call_ret":
             # Forward call + return to stress RAS and indirect jump prediction
             lbl_fn = f".Lfn{call_counter}"
@@ -553,6 +625,7 @@ def main():
     parser.add_argument("--fp", action="store_true")
     parser.add_argument("--amo", action="store_true")
     parser.add_argument("--traps", action="store_true")
+    parser.add_argument("--zkn", action="store_true")
     args = parser.parse_args()
 
     is_sota = args.profile in ("sota", "industrial")
@@ -578,6 +651,7 @@ def main():
             enable_fp=enable_fp,
             enable_amo=enable_amo,
             enable_traps=enable_traps,
+            enable_zkn=args.zkn,
         )
         with open(os.path.join(args.outdir, f"fuzz_{i:04d}.S"), "w") as f:
             f.write(prog)
@@ -585,7 +659,7 @@ def main():
     print(
         f"[fuzz-gen] {args.num} programs written to {args.outdir}/ "
         f"(profile={args.profile}, fp={enable_fp}, amo={enable_amo}, "
-        f"traps={enable_traps}, rvv={args.rvv})"
+        f"traps={enable_traps}, rvv={args.rvv}, zkn={args.zkn})"
     )
     manifest = os.path.join(args.outdir, "manifest.txt")
     with open(manifest, "w") as f:

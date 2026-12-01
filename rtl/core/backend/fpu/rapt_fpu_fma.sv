@@ -128,7 +128,8 @@ endmodule
 // Product is consumed after operand normalization in the second pipeline stage.
 module rapt_fpu_fma_pipeline #(
     parameter bit TARGET_DOUBLE = 1'b0,
-    parameter bit MultiFormat = 1'b0
+    parameter bit MultiFormat = 1'b0,
+    parameter bit BankMagnitude = 1'b0
 ) (
     input  logic        clock,
     input  logic        reset,
@@ -749,6 +750,26 @@ module rapt_fpu_fma_pipeline #(
     end
   end
 
+  // The leading-one encoder and normalizer consume the same magnitude one
+  // cycle apart. On FPGA both can read the history as the next value arrives.
+  if (BankMagnitude) begin : g_magnitude_ram
+    logic [4:0] write_ptr, encoder_ptr, normalize_ptr;
+    logic [WorkBits-1:0] words[32];
+    always_ff @(posedge clock) begin
+      if (reset) write_ptr <= '0;
+      else write_ptr <= write_ptr + 1'b1;
+      encoder_ptr <= write_ptr;
+      normalize_ptr <= encoder_ptr;
+      if (s2_valid_q) words[write_ptr] <= s3_magnitude_c;
+    end
+    assign s3_magnitude_q = words[encoder_ptr];
+    assign s4_magnitude_q = words[normalize_ptr];
+  end else begin : g_magnitude_registers
+    always_ff @(posedge clock) begin
+      if (s2_valid_q) s3_magnitude_q <= s3_magnitude_c;
+      if (s3_valid_q) s4_magnitude_q <= s3_magnitude_q;
+    end
+  end
   always_comb s4_leading_one_c = find_leading_one(s3_magnitude_q);
 
   assign ready = !reset && !flush;
@@ -824,7 +845,6 @@ module rapt_fpu_fma_pipeline #(
       s2_rounding_mode_q <= align_rounding_mode_q;
     end
     if (s2_valid_q) begin
-      s3_magnitude_q <= s3_magnitude_c;
       s3_common_base_q <= s2_common_base_q;
       s3_result_sign_q <= s3_result_sign_c;
       s3_zero_sign_q <= s2_result_sign_q;
@@ -835,7 +855,6 @@ module rapt_fpu_fma_pipeline #(
       s3_rounding_mode_q <= s2_rounding_mode_q;
     end
     if (s3_valid_q) begin
-      s4_magnitude_q <= s3_magnitude_q;
       s4_leading_one_q <= s4_leading_one_c;
       s4_common_base_q <= s3_common_base_q;
       s4_result_sign_q <= s3_result_sign_q;

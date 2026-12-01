@@ -424,14 +424,71 @@ module tb_cache_stream #(
     end
     $fatal(1, "cache stream did not drain");
   endtask
-  task automatic registered_local_store;
+  task automatic resident_store_hit;
     #1;
-    if (lsu_l1d.wready || !dut.store_accept || l1d_bus.wvalid)
-      $fatal(1, "local store did not stop at the acknowledgement register");
-    @(negedge clock);
-    if (!lsu_l1d.wready || lsu_l1d.werr || l1d_bus.wvalid)
-      $fatal(1, "local store acknowledgement was not registered");
+    if (!lsu_l1d.wready || !dut.local_store_ready || lsu_l1d.werr || l1d_bus.wvalid)
+      $fatal(1, "resident write-back hit did not acknowledge locally");
   endtask
+  task automatic store_miss_prefetch;
+    localparam logic [XLEN-1:0] Base = XLEN'('h80074400);
+    localparam logic [XLEN-1:0] Target = Base + XLEN'(LineBytes);
+    bit seen;
+    seen = 0;
+    @(negedge clock);
+    lsu_l1d.wvalid = 1;
+    lsu_l1d.waddr = Base | XLEN'(4095 - LineBytes + 1);
+    lsu_l1d.wdata = 8;
+    lsu_l1d.walu = 1;
+    #1;
+    if (!dut.bus_store_offer || dut.store_pf_train)
+      $fatal(1, "cold last-line store tried to prefetch across the page");
+    lsu_l1d.waddr = Base;
+    for (int i = 0; i < 10000; i++) begin
+      #1;
+      if (lsu_l1d.wready) break;
+      @(negedge clock);
+    end
+    check_store_response : assert (lsu_l1d.wready && !lsu_l1d.werr);
+    @(negedge clock);
+    lsu_l1d.wvalid = 0;
+    for (int i = 0; i < 10000 && !seen; i++) begin
+      #1;
+      if (l1d_bus.arvalid && l1d_bus.rready && l1d_bus.ar_mshr && l1d_bus.araddr == Target) begin
+        if (l1d_bus.noallocate) $fatal(1, "prefetch lost inclusive directory ownership");
+        seen = 1;
+      end
+      @(negedge clock);
+    end
+    if (!seen) $fatal(1, "cold store did not prefetch the following RAM line");
+    idle();
+    load(Target, ram[index_of(Target)], 1);
+    $display("PASS: cold store prefetch installs an inclusive RAM line RV%0d", XLEN);
+  endtask
+
+  task automatic adjacent_store_hits;
+    localparam logic [XLEN-1:0] Base = XLEN'('h80075100);
+    logic [XLEN-1:0] expected[2];
+    for (int i = 0; i < 2; i++) begin
+      expected[i] = ram[index_of(Base+XLEN'(i*LineBytes))];
+      load(Base + XLEN'(i * LineBytes), expected[i]);
+    end
+    @(negedge clock);
+    for (int i = 0; i < 8; i++) begin
+      automatic int word_index = i / 2 % 2;
+      automatic int lane = i % WordBytes;
+      lsu_l1d.wvalid = 1;
+      lsu_l1d.waddr = Base + XLEN'(word_index * LineBytes + lane);
+      lsu_l1d.walu = 1;
+      lsu_l1d.wdata = XLEN'(128 + i);
+      expected[word_index][8*lane+:8] = 8'(128 + i);
+      resident_store_hit();
+      @(negedge clock);
+    end
+    lsu_l1d.wvalid = 0;
+    for (int i = 0; i < 2; i++) load(Base + XLEN'(i * LineBytes), expected[i], 1);
+    $display("PASS: eight consecutive resident byte stores RV%0d", XLEN);
+  endtask
+
   task automatic store_response_hit_transition;
     logic [XLEN-1:0] base;
     base = XLEN'('h80078000);
@@ -519,7 +576,7 @@ module tb_cache_stream #(
       @(negedge clock);
     end
     if (!lsu_l1d.wready) $fatal(1, "probe test store timed out addr=%h", addr);
-    if (require_local && !accepted_local)
+    if (require_local && !(accepted_local || dut.local_store_ready))
       $fatal(1, "other-victim setup store did not dirty locally addr=%h", addr);
     @(posedge clock);
     @(negedge clock);
@@ -598,7 +655,7 @@ module tb_cache_stream #(
     lsu_l1d.wdata = XLEN == 64 ? XLEN'('hcafebabe) : XLEN'('ha5);
     lsu_l1d.walu = XLEN == 64 ? 8'h0f : 8'h01;
     lsu_l1d.wvalid = 1;
-    registered_local_store();
+    resident_store_hit();
     @(posedge clock);
     @(negedge clock);
     lsu_l1d.waddr = XLEN'('h80000000) + XLEN'(ColdStoreOffset);
@@ -649,7 +706,7 @@ module tb_cache_stream #(
     lsu_l1d.wdata = expected;
     lsu_l1d.walu = 8'({WordBytes{1'b1}});
     lsu_l1d.wvalid = 1;
-    registered_local_store();
+    resident_store_hit();
     @(posedge clock);
     @(negedge clock);
     lsu_l1d.wvalid = 0;
@@ -1078,6 +1135,15 @@ module tb_cache_stream #(
       pmp_update.mode_napot[entry_id] = kind != 1;
       @(negedge clock);
       pmp_update.cfg_we = 0;
+      if (dut.StorePrefetch) begin
+        // The SQ has already authorized the store itself. The speculative
+        // read still needs permission on its own physical page.
+        lsu_l1d.wvalid = 1;
+        lsu_l1d.waddr = base + XLEN'(4096);
+        #1;
+        if (dut.store_pf_train) $fatal(1, "store trained a PMP-denied prefetch");
+        lsu_l1d.wvalid = 0;
+      end
       invalidate(base + XLEN'(4096 - LineBytes));
       idle();
       load(base + XLEN'(4096 - LineBytes), ram[index_of(base+XLEN'(4096-LineBytes))]);
@@ -1282,6 +1348,8 @@ module tb_cache_stream #(
     if (WriteBack && L2WriteBack) begin
       int before_probe_req;
       int clean_before, dirty_before, ack_before;
+      if (dut.StorePrefetch) store_miss_prefetch();
+      adjacent_store_hits();
       store_response_hit_transition();
       clean_probe_with_pending_victim();
       clean_probe_with_other_dirty_victim();
@@ -1498,7 +1566,7 @@ module tb_cache_stream #(
       lsu_l1d.wdata = XLEN'('h76543210);
       lsu_l1d.walu = 8'({WordBytes{1'b1}});
       lsu_l1d.wvalid = 1;
-      registered_local_store();
+      resident_store_hit();
       @(negedge clock);
       lsu_l1d.wvalid = 0;
       repeat (4) @(negedge clock);
@@ -1588,7 +1656,7 @@ module tb_cache_stream #(
       @(negedge clock);
       lsu_l1d.wdata = XLEN'('h24681357);
       lsu_l1d.wvalid = 1;
-      registered_local_store();
+      resident_store_hit();
       @(negedge clock);
       lsu_l1d.wvalid = 0;
       repeat (4) @(negedge clock);

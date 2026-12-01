@@ -75,6 +75,9 @@ trait MicroOP {
   def ALU_ADD_UW  = "111101"
   def ALU_SLLI_UW = "111110"
 
+  // Zkn (Zbkb / Zbkx / Zkne / Zknd / Zknh Scalar Cryptography)
+  def ALU_ZKN     = "111111"
+
   // w: word 32, h: half 16, b: byte 8, d: doubleword 64
   def LSU_LB_ = "000000"
   def LSU_LH_ = "000001"

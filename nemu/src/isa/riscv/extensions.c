@@ -14,6 +14,7 @@ uint64_t riscv_isa_supported(void)
   supported |= NEMU_ISA_EXT_ZVBB;
   supported |= NEMU_ISA_EXT_ZICCLSM_VECTOR;
   supported |= NEMU_ISA_EXT_SMSTATEEN_PREVIEW;
+  supported |= NEMU_ISA_EXT_ZKN;
 #ifdef CONFIG_RV_F
   supported |= NEMU_ISA_EXT_ZVFHMIN;
 #endif

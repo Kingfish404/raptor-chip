@@ -48,6 +48,79 @@ static inline bool sstc_enabled(void)
   return (CSR(CSR_MENVCFGH) >> 31) != 0;
 #endif
 }
+
+static inline bool riscv_zkn_enabled(void)
+{
+  return !ISDEF(CONFIG_MODE_SYSTEM) || (riscv_isa_extensions & NEMU_ISA_EXT_ZKN) != 0;
+}
+
+static inline uint8_t zkn_rol8(uint8_t x, unsigned sh)
+{
+  return (uint8_t)((x << sh) | (x >> (8 - sh)));
+}
+
+static inline uint8_t zkn_gf_mul(uint8_t a, uint8_t b)
+{
+  uint8_t p = 0;
+  for (int i = 0; i < 8; i++) {
+    if (b & 1) p ^= a;
+    uint8_t hi = a & 0x80;
+    a = (uint8_t)(a << 1);
+    if (hi) a ^= 0x1b;
+    b >>= 1;
+  }
+  return p;
+}
+
+static inline uint8_t zkn_gf_inv(uint8_t x)
+{
+  uint8_t r = 1, base = x, exp = 254;
+  while (exp) {
+    if (exp & 1) r = zkn_gf_mul(r, base);
+    base = zkn_gf_mul(base, base);
+    exp >>= 1;
+  }
+  return x == 0 ? 0 : r;
+}
+
+static inline uint8_t zkn_sbox(uint8_t x)
+{
+  uint8_t q = zkn_gf_inv(x);
+  return (uint8_t)(q ^ zkn_rol8(q, 1) ^ zkn_rol8(q, 2) ^ zkn_rol8(q, 3) ^ zkn_rol8(q, 4) ^ 0x63);
+}
+
+static inline uint8_t zkn_isbox(uint8_t s)
+{
+  uint8_t q = (uint8_t)(zkn_rol8(s, 1) ^ zkn_rol8(s, 3) ^ zkn_rol8(s, 6) ^ 0x05);
+  return zkn_gf_inv(q);
+}
+
+static inline uint32_t zkn_mix_col(uint32_t col)
+{
+  uint8_t b0 = col & 0xff, b1 = (col >> 8) & 0xff;
+  uint8_t b2 = (col >> 16) & 0xff, b3 = (col >> 24) & 0xff;
+  uint8_t r0 = zkn_gf_mul(b0, 2) ^ zkn_gf_mul(b1, 3) ^ b2 ^ b3;
+  uint8_t r1 = b0 ^ zkn_gf_mul(b1, 2) ^ zkn_gf_mul(b2, 3) ^ b3;
+  uint8_t r2 = b0 ^ b1 ^ zkn_gf_mul(b2, 2) ^ zkn_gf_mul(b3, 3);
+  uint8_t r3 = zkn_gf_mul(b0, 3) ^ b1 ^ b2 ^ zkn_gf_mul(b3, 2);
+  return (uint32_t)r0 | ((uint32_t)r1 << 8) | ((uint32_t)r2 << 16) | ((uint32_t)r3 << 24);
+}
+
+static inline uint32_t zkn_imix_col(uint32_t col)
+{
+  uint8_t b0 = col & 0xff, b1 = (col >> 8) & 0xff;
+  uint8_t b2 = (col >> 16) & 0xff, b3 = (col >> 24) & 0xff;
+  uint8_t r0 = zkn_gf_mul(b0, 14) ^ zkn_gf_mul(b1, 11) ^ zkn_gf_mul(b2, 13) ^ zkn_gf_mul(b3, 9);
+  uint8_t r1 = zkn_gf_mul(b0, 9) ^ zkn_gf_mul(b1, 14) ^ zkn_gf_mul(b2, 11) ^ zkn_gf_mul(b3, 13);
+  uint8_t r2 = zkn_gf_mul(b0, 13) ^ zkn_gf_mul(b1, 9) ^ zkn_gf_mul(b2, 14) ^ zkn_gf_mul(b3, 11);
+  uint8_t r3 = zkn_gf_mul(b0, 11) ^ zkn_gf_mul(b1, 13) ^ zkn_gf_mul(b2, 9) ^ zkn_gf_mul(b3, 14);
+  return (uint32_t)r0 | ((uint32_t)r1 << 8) | ((uint32_t)r2 << 16) | ((uint32_t)r3 << 24);
+}
+
+static inline uint32_t zkn_ror32(uint32_t x, unsigned sh)
+{
+  return (x >> sh) | (x << (32 - sh));
+}
 word_t riscv_hart_mip_value(const riscv_CPU_state *hart)
 {
   word_t value = (hart->sr[CSR_MIP] & ~(word_t)riscv_virtual_irq_mask()) |
@@ -1216,6 +1289,95 @@ static int decode_exec(Decode *s)
       if ((x >> (i * 8)) & 0xff) result |= (word_t)0xff << (i * 8);
     }
     R(rd) = result; });
+  INSTPAT("0110100 00111 ????? 101 ????? 00100 11", brev8, I, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else {
+      word_t x = src1, result = 0;
+      for (unsigned b = 0; b < sizeof(word_t); b++) {
+        uint8_t byte = (x >> (b * 8)) & 0xff, rev = 0;
+        for (unsigned i = 0; i < 8; i++) rev |= ((byte >> i) & 1u) << (7 - i);
+        result |= (word_t)rev << (b * 8);
+      }
+      R(rd) = result;
+    } });
+  INSTPAT("0001000 000?? ????? 001 ????? 00100 11", sha256, I, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else {
+      uint32_t x = (uint32_t)src1, w = 0;
+      switch ((s->isa.inst >> 20) & 3u) {
+        case 0: w = zkn_ror32(x, 2) ^ zkn_ror32(x, 13) ^ zkn_ror32(x, 22); break;
+        case 1: w = zkn_ror32(x, 6) ^ zkn_ror32(x, 11) ^ zkn_ror32(x, 25); break;
+        case 2: w = zkn_ror32(x, 7) ^ zkn_ror32(x, 18) ^ (x >> 3); break;
+        default: w = zkn_ror32(x, 17) ^ zkn_ror32(x, 19) ^ (x >> 10); break;
+      }
+      R(rd) = SEXT(w, 32);
+    } });
+#ifndef CONFIG_RV64
+  INSTPAT("0000100 01111 ????? 001 ????? 00100 11", zip, I, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else {
+      uint32_t x = (uint32_t)src1, res = 0;
+      for (unsigned i = 0; i < 16; i++) {
+        res |= ((x >> i) & 1u) << (2 * i);
+        res |= ((x >> (i + 16)) & 1u) << (2 * i + 1);
+      }
+      R(rd) = res;
+    } });
+  INSTPAT("0000100 01111 ????? 101 ????? 00100 11", unzip, I, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else {
+      uint32_t x = (uint32_t)src1, res = 0;
+      for (unsigned i = 0; i < 16; i++) {
+        res |= ((x >> (2 * i)) & 1u) << i;
+        res |= ((x >> (2 * i + 1)) & 1u) << (i + 16);
+      }
+      R(rd) = res;
+    } });
+#else
+  INSTPAT("0011000 00000 ????? 001 ????? 00100 11", aes64im, I, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else {
+      uint64_t lo = zkn_imix_col((uint32_t)src1);
+      uint64_t hi = zkn_imix_col((uint32_t)(src1 >> 32));
+      R(rd) = lo | (hi << 32);
+    } });
+  INSTPAT("0011000 1???? ????? 001 ????? 00100 11", aes64ks1i, I, {
+    unsigned rnum = (s->isa.inst >> 20) & 0xfu;
+    if (!riscv_zkn_enabled() || rnum > 10) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else {
+      static const uint8_t rcon[11] = {
+        0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36, 0x00
+      };
+      uint32_t t = (uint32_t)(src1 >> 32);
+      if (rnum != 10) t = zkn_ror32(t, 8);
+      uint32_t sub = (uint32_t)zkn_sbox(t & 0xff) |
+                     ((uint32_t)zkn_sbox((t >> 8) & 0xff) << 8) |
+                     ((uint32_t)zkn_sbox((t >> 16) & 0xff) << 16) |
+                     ((uint32_t)zkn_sbox((t >> 24) & 0xff) << 24);
+      sub ^= rcon[rnum];
+      R(rd) = (uint64_t)sub | ((uint64_t)sub << 32);
+    } });
+  INSTPAT("0001000 001?? ????? 001 ????? 00100 11", sha512, I, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else {
+      uint64_t x = src1, w = 0;
+      switch ((s->isa.inst >> 20) & 3u) {
+        case 0:
+          w = ((x >> 28) | (x << 36)) ^ ((x >> 34) | (x << 30)) ^ ((x >> 39) | (x << 25));
+          break;
+        case 1:
+          w = ((x >> 14) | (x << 50)) ^ ((x >> 18) | (x << 46)) ^ ((x >> 41) | (x << 23));
+          break;
+        case 2:
+          w = ((x >> 1) | (x << 63)) ^ ((x >> 8) | (x << 56)) ^ (x >> 7);
+          break;
+        default:
+          w = ((x >> 19) | (x << 45)) ^ ((x >> 61) | (x << 3)) ^ (x >> 6);
+          break;
+      }
+      R(rd) = w;
+    } });
+#endif
   INSTPAT_CASE_END(grp_opimm)
 
   INSTPAT_CASE(0b01100, grp_op) // OP + RV32M
@@ -1271,6 +1433,134 @@ static int decode_exec(Decode *s)
     R(rd) = ((word_t)src1 >> shamt) | (src1 << ((sizeof(word_t) * 8 - shamt) & (sizeof(word_t) * 8 - 1))); });
 #ifndef CONFIG_RV64
   INSTPAT("0000100 00000 ????? 100 ????? 01100 11", zext.h, R, R(rd) = (word_t)(uint16_t)src1);
+  INSTPAT("0000100 ????? ????? 100 ????? 01100 11", pack, R, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else R(rd) = ((src1 & 0xffffu) | ((src2 & 0xffffu) << 16)); });
+#else
+  INSTPAT("0000100 ????? ????? 100 ????? 01100 11", pack, R, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else R(rd) = ((src1 & 0xffffffffull) | ((src2 & 0xffffffffull) << 32)); });
+#endif
+  INSTPAT("0000100 ????? ????? 111 ????? 01100 11", packh, R, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else R(rd) = (src1 & 0xffu) | ((src2 & 0xffu) << 8); });
+  INSTPAT("0010100 ????? ????? 010 ????? 01100 11", xperm4, R, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else {
+      word_t res = 0;
+      unsigned lanes = sizeof(word_t) * 2;
+      for (unsigned i = 0; i < lanes; i++) {
+        unsigned idx = (src2 >> (4 * i)) & 0xfu;
+        if (idx < lanes) res |= ((src1 >> (4 * idx)) & 0xfu) << (4 * i);
+      }
+      R(rd) = res;
+    } });
+  INSTPAT("0010100 ????? ????? 100 ????? 01100 11", xperm8, R, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else {
+      word_t res = 0;
+      unsigned lanes = sizeof(word_t);
+      for (unsigned i = 0; i < lanes; i++) {
+        unsigned idx = (src2 >> (8 * i)) & 0xffu;
+        if (idx < lanes) res |= ((src1 >> (8 * idx)) & 0xffu) << (8 * i);
+      }
+      R(rd) = res;
+    } });
+#ifndef CONFIG_RV64
+  INSTPAT("??10001 ????? ????? 000 ????? 01100 11", aes32esi, R, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else {
+      unsigned bs = (s->isa.inst >> 30) & 3u;
+      uint32_t t = zkn_sbox((src2 >> (8 * bs)) & 0xffu);
+      R(rd) = src1 ^ ((t << (8 * bs)) | (bs ? (t >> (32 - 8 * bs)) : 0));
+    } });
+  INSTPAT("??10011 ????? ????? 000 ????? 01100 11", aes32esmi, R, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else {
+      unsigned bs = (s->isa.inst >> 30) & 3u;
+      uint32_t t = zkn_mix_col(zkn_sbox((src2 >> (8 * bs)) & 0xffu));
+      R(rd) = src1 ^ ((t << (8 * bs)) | (bs ? (t >> (32 - 8 * bs)) : 0));
+    } });
+  INSTPAT("??10101 ????? ????? 000 ????? 01100 11", aes32dsi, R, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else {
+      unsigned bs = (s->isa.inst >> 30) & 3u;
+      uint32_t t = zkn_isbox((src2 >> (8 * bs)) & 0xffu);
+      R(rd) = src1 ^ ((t << (8 * bs)) | (bs ? (t >> (32 - 8 * bs)) : 0));
+    } });
+  INSTPAT("??10111 ????? ????? 000 ????? 01100 11", aes32dsmi, R, {
+    if (!riscv_zkn_enabled()) { s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc); }
+    else {
+      unsigned bs = (s->isa.inst >> 30) & 3u;
+      uint32_t t = zkn_imix_col(zkn_isbox((src2 >> (8 * bs)) & 0xffu));
+      R(rd) = src1 ^ ((t << (8 * bs)) | (bs ? (t >> (32 - 8 * bs)) : 0));
+    } });
+  INSTPAT("0101000 ????? ????? 000 ????? 01100 11", sha512sum0r, R, {
+    if (!riscv_zkn_enabled()) s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc);
+    else R(rd) = (src1 << 25) ^ (src1 << 30) ^ (src1 >> 28) ^ (src2 >> 7) ^ (src2 >> 2) ^ (src2 << 4); });
+  INSTPAT("0101001 ????? ????? 000 ????? 01100 11", sha512sum1r, R, {
+    if (!riscv_zkn_enabled()) s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc);
+    else R(rd) = (src1 << 23) ^ (src1 >> 14) ^ (src1 >> 18) ^ (src2 >> 9) ^ (src2 << 18) ^ (src2 << 14); });
+  INSTPAT("0101010 ????? ????? 000 ????? 01100 11", sha512sig0l, R, {
+    if (!riscv_zkn_enabled()) s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc);
+    else R(rd) = (src1 >> 1) ^ (src1 >> 7) ^ (src1 >> 8) ^ (src2 << 31) ^ (src2 << 25) ^ (src2 << 24); });
+  INSTPAT("0101110 ????? ????? 000 ????? 01100 11", sha512sig0h, R, {
+    if (!riscv_zkn_enabled()) s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc);
+    else R(rd) = (src1 >> 1) ^ (src1 >> 7) ^ (src1 >> 8) ^ (src2 << 31) ^ (src2 << 24); });
+  INSTPAT("0101011 ????? ????? 000 ????? 01100 11", sha512sig1l, R, {
+    if (!riscv_zkn_enabled()) s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc);
+    else R(rd) = (src1 << 3) ^ (src1 >> 6) ^ (src1 >> 19) ^ (src2 >> 29) ^ (src2 << 26) ^ (src2 << 13); });
+  INSTPAT("0101111 ????? ????? 000 ????? 01100 11", sha512sig1h, R, {
+    if (!riscv_zkn_enabled()) s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc);
+    else R(rd) = (src1 << 3) ^ (src1 >> 6) ^ (src1 >> 19) ^ (src2 >> 29) ^ (src2 << 13); });
+#else
+  INSTPAT("0011001 ????? ????? 000 ????? 01100 11", aes64es, R, {
+    if (!riscv_zkn_enabled()) s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc);
+    else {
+      uint8_t st[16];
+      for (int i = 0; i < 8; i++) { st[i] = (src1 >> (8 * i)) & 0xff; st[8 + i] = (src2 >> (8 * i)) & 0xff; }
+      static const uint8_t idx[8] = {0, 5, 10, 15, 4, 9, 14, 3};
+      uint64_t r = 0;
+      for (int i = 0; i < 8; i++) r |= (uint64_t)zkn_sbox(st[idx[i]]) << (8 * i);
+      R(rd) = r;
+    } });
+  INSTPAT("0011011 ????? ????? 000 ????? 01100 11", aes64esm, R, {
+    if (!riscv_zkn_enabled()) s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc);
+    else {
+      uint8_t st[16];
+      for (int i = 0; i < 8; i++) { st[i] = (src1 >> (8 * i)) & 0xff; st[8 + i] = (src2 >> (8 * i)) & 0xff; }
+      static const uint8_t idx[8] = {0, 5, 10, 15, 4, 9, 14, 3};
+      uint64_t r = 0;
+      for (int i = 0; i < 8; i++) r |= (uint64_t)zkn_sbox(st[idx[i]]) << (8 * i);
+      R(rd) = (uint64_t)zkn_mix_col((uint32_t)r) | ((uint64_t)zkn_mix_col((uint32_t)(r >> 32)) << 32);
+    } });
+  INSTPAT("0011101 ????? ????? 000 ????? 01100 11", aes64ds, R, {
+    if (!riscv_zkn_enabled()) s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc);
+    else {
+      uint8_t st[16];
+      for (int i = 0; i < 8; i++) { st[i] = (src1 >> (8 * i)) & 0xff; st[8 + i] = (src2 >> (8 * i)) & 0xff; }
+      static const uint8_t idx[8] = {0, 13, 10, 7, 4, 1, 14, 11};
+      uint64_t r = 0;
+      for (int i = 0; i < 8; i++) r |= (uint64_t)zkn_isbox(st[idx[i]]) << (8 * i);
+      R(rd) = r;
+    } });
+  INSTPAT("0011111 ????? ????? 000 ????? 01100 11", aes64dsm, R, {
+    if (!riscv_zkn_enabled()) s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc);
+    else {
+      uint8_t st[16];
+      for (int i = 0; i < 8; i++) { st[i] = (src1 >> (8 * i)) & 0xff; st[8 + i] = (src2 >> (8 * i)) & 0xff; }
+      static const uint8_t idx[8] = {0, 13, 10, 7, 4, 1, 14, 11};
+      uint64_t r = 0;
+      for (int i = 0; i < 8; i++) r |= (uint64_t)zkn_isbox(st[idx[i]]) << (8 * i);
+      R(rd) = (uint64_t)zkn_imix_col((uint32_t)r) | ((uint64_t)zkn_imix_col((uint32_t)(r >> 32)) << 32);
+    } });
+  INSTPAT("0111111 ????? ????? 000 ????? 01100 11", aes64ks2, R, {
+    if (!riscv_zkn_enabled()) s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc);
+    else {
+      uint32_t w0 = (uint32_t)(src1 >> 32) ^ (uint32_t)src2;
+      uint32_t w1 = w0 ^ (uint32_t)(src2 >> 32);
+      R(rd) = (uint64_t)w0 | ((uint64_t)w1 << 32);
+    } });
 #endif
 
   // Zbs Extension
@@ -1369,8 +1659,11 @@ static int decode_exec(Decode *s)
   INSTPAT("0010000 ????? ????? 100 ????? 01110 11", sh2add.uw, R, R(rd) = ((word_t)(uint32_t)src1 << 2) + src2);
   INSTPAT("0010000 ????? ????? 110 ????? 01110 11", sh3add.uw, R, R(rd) = ((word_t)(uint32_t)src1 << 3) + src2);
   INSTPAT("0000100 ????? ????? 000 ????? 01110 11", add.uw, R, R(rd) = (word_t)(uint32_t)src1 + src2);
-  // Zbb Extension (RV64 only)
+  // Zbb / Zbkb Extension (RV64 only)
   INSTPAT("0000100 00000 ????? 100 ????? 01110 11", zext.h, R, R(rd) = (word_t)(uint16_t)src1);
+  INSTPAT("0000100 ????? ????? 100 ????? 01110 11", packw, R, {
+    if (!riscv_zkn_enabled()) s->dnpc = isa_raise_intr(MCA_ILLEGAL_INS, s->pc);
+    else R(rd) = SEXT(((src1 & 0xffffu) | ((src2 & 0xffffu) << 16)), 32); });
   INSTPAT("0110000 ????? ????? 001 ????? 01110 11", rolw, R, {
     uint32_t x = (uint32_t)src1; unsigned shamt = src2 & 31;
     R(rd) = SEXT((x << shamt) | (x >> ((32 - shamt) & 31)), 32); });

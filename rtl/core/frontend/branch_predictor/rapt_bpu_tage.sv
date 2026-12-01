@@ -34,7 +34,8 @@ module rapt_bpu_tage #(
     // Nonzero: aux_pc is the fetch-block PC and every candidate halfword
     // position 1..AuxPositions is looked up; the late decoded aux_position
     // selects the direction instead of steering a table address.
-    parameter int AuxPositions = 0
+    parameter int AuxPositions = 0,
+    parameter bit PcIsolation = (`RAPT_BPU_PC_ISOLATION != 0)
 ) (
     `RAPT_BPU_DIRP_PORTS,
     input logic [`RAPT_PC_BITS_OF(XLEN)-1:0] aux_pc,
@@ -55,11 +56,16 @@ module rapt_bpu_tage #(
   localparam int BimSize = 1 << BIM_LEN;  // 256
   localparam int TabSize = 1 << IDX_LEN;  // 128
 
-  // Tagged tables: tag widths and history lengths (geometric)
-  localparam int TagLen1 = 7;
-  localparam int TagLen2 = 7;
-  localparam int TagLen3 = 8;
-  localparam int Hist1 = 4;
+  // Tagged tables: hash widths, stored tag widths (with optional un-hashed
+  // pc[PcW-1] MSB for User/Kernel isolation), and geometric history lengths.
+  localparam int HashTagLen1 = 7;
+  localparam int HashTagLen2 = 7;
+  localparam int HashTagLen3 = 8;
+  localparam int TagLen1 = HashTagLen1 + int'(PcIsolation);
+  localparam int TagLen2 = HashTagLen2 + int'(PcIsolation);
+  localparam int TagLen3 = HashTagLen3 + int'(PcIsolation);
+  localparam int ReadPcMsb = BIM_LEN > IDX_LEN + HashTagLen3 ? BIM_LEN : IDX_LEN + HashTagLen3;
+  localparam int Hist1 = 5;
   localparam int Hist2 = 18;
   localparam int Hist3 = 64;
 
@@ -93,8 +99,11 @@ module rapt_bpu_tage #(
   localparam int ValidReads = 2 + AuxPorts;
   logic bim_valid_rd, bim_valid_aux[AuxPorts], bim_valid_up;
   logic t1_valid_rd, t1_valid_aux[AuxPorts], t1_valid_up, t1_u_up;
+  logic t1_u_read[ValidReads];
   logic t2_valid_rd, t2_valid_aux[AuxPorts], t2_valid_up, t2_u_up;
+  logic t2_u_read[ValidReads];
   logic t3_valid_rd, t3_valid_aux[AuxPorts], t3_valid_up, t3_u_up;
+  logic t3_u_read[ValidReads];
   logic [BIM_LEN-1:0] aux_bim_index[AuxPorts];
   logic [IDX_LEN-1:0] aux_t1_index[AuxPorts], aux_t2_index[AuxPorts], aux_t3_index[AuxPorts];
 
@@ -123,14 +132,14 @@ module rapt_bpu_tage #(
     end
     return r;
   endfunction
-  function automatic logic [TagLen1-1:0] fold_h1_tag(input logic [GHR_LEN-1:0] g);
-    logic [TagLen1-1:0] csr1;
-    logic [TagLen1-2:0] csr2;
+  function automatic logic [HashTagLen1-1:0] fold_h1_tag(input logic [GHR_LEN-1:0] g);
+    logic [HashTagLen1-1:0] csr1;
+    logic [HashTagLen1-2:0] csr2;
     csr1 = '0;
     csr2 = '0;
     for (int i = 0; i < Hist1; i++) begin
-      csr1[i%TagLen1] = csr1[i%TagLen1] ^ g[i];
-      csr2[i%(TagLen1-1)] = csr2[i%(TagLen1-1)] ^ g[i];
+      csr1[i%HashTagLen1] = csr1[i%HashTagLen1] ^ g[i];
+      csr2[i%(HashTagLen1-1)] = csr2[i%(HashTagLen1-1)] ^ g[i];
     end
     return csr1 ^ {csr2, 1'b0};
   endfunction
@@ -140,14 +149,14 @@ module rapt_bpu_tage #(
     for (int i = 0; i < Hist2; i++) r[i%IDX_LEN] = r[i%IDX_LEN] ^ g[i];
     return r;
   endfunction
-  function automatic logic [TagLen2-1:0] fold_h2_tag(input logic [GHR_LEN-1:0] g);
-    logic [TagLen2-1:0] csr1;
-    logic [TagLen2-2:0] csr2;
+  function automatic logic [HashTagLen2-1:0] fold_h2_tag(input logic [GHR_LEN-1:0] g);
+    logic [HashTagLen2-1:0] csr1;
+    logic [HashTagLen2-2:0] csr2;
     csr1 = '0;
     csr2 = '0;
     for (int i = 0; i < Hist2; i++) begin
-      csr1[i%TagLen2] = csr1[i%TagLen2] ^ g[i];
-      csr2[i%(TagLen2-1)] = csr2[i%(TagLen2-1)] ^ g[i];
+      csr1[i%HashTagLen2] = csr1[i%HashTagLen2] ^ g[i];
+      csr2[i%(HashTagLen2-1)] = csr2[i%(HashTagLen2-1)] ^ g[i];
     end
     return csr1 ^ {csr2, 1'b0};
   endfunction
@@ -157,14 +166,14 @@ module rapt_bpu_tage #(
     for (int i = 0; i < Hist3; i++) r[i%IDX_LEN] = r[i%IDX_LEN] ^ g[i];
     return r;
   endfunction
-  function automatic logic [TagLen3-1:0] fold_h3_tag(input logic [GHR_LEN-1:0] g);
-    logic [TagLen3-1:0] csr1;
-    logic [TagLen3-2:0] csr2;
+  function automatic logic [HashTagLen3-1:0] fold_h3_tag(input logic [GHR_LEN-1:0] g);
+    logic [HashTagLen3-1:0] csr1;
+    logic [HashTagLen3-2:0] csr2;
     csr1 = '0;
     csr2 = '0;
     for (int i = 0; i < Hist3; i++) begin
-      csr1[i%TagLen3] = csr1[i%TagLen3] ^ g[i];
-      csr2[i%(TagLen3-1)] = csr2[i%(TagLen3-1)] ^ g[i];
+      csr1[i%HashTagLen3] = csr1[i%HashTagLen3] ^ g[i];
+      csr2[i%(HashTagLen3-1)] = csr2[i%(HashTagLen3-1)] ^ g[i];
     end
     return csr1 ^ {csr2, 1'b0};
   endfunction
@@ -180,29 +189,37 @@ module rapt_bpu_tage #(
     end
     return r;
   endfunction
-  function automatic logic [TagLen1-1:0] fold_phr_t1_tag(input logic [PHR_LEN-1:0] p);
-    logic [TagLen1-1:0] r;
+  function automatic logic [HashTagLen1-1:0] fold_phr_t1_tag(input logic [PHR_LEN-1:0] p);
+    logic [HashTagLen1-1:0] r;
     r = '0;
-    for (int i = 0; i < PHR_LEN; i++) r[i%TagLen1] = r[i%TagLen1] ^ p[i];
+    for (int i = 0; i < PHR_LEN; i++) r[i%HashTagLen1] = r[i%HashTagLen1] ^ p[i];
     return r;
   endfunction
-  function automatic logic [TagLen2-1:0] fold_phr_t2_tag(input logic [PHR_LEN-1:0] p);
-    logic [TagLen2-1:0] r;
+  function automatic logic [HashTagLen2-1:0] fold_phr_t2_tag(input logic [PHR_LEN-1:0] p);
+    logic [HashTagLen2-1:0] r;
     r = '0;
-    for (int i = 0; i < PHR_LEN; i++) r[i%TagLen2] = r[i%TagLen2] ^ p[i];
+    for (int i = 0; i < PHR_LEN; i++) r[i%HashTagLen2] = r[i%HashTagLen2] ^ p[i];
     return r;
   endfunction
-  function automatic logic [TagLen3-1:0] fold_phr_t3_tag(input logic [PHR_LEN-1:0] p);
-    logic [TagLen3-1:0] r;
+  function automatic logic [HashTagLen3-1:0] fold_phr_t3_tag(input logic [PHR_LEN-1:0] p);
+    logic [HashTagLen3-1:0] r;
     r = '0;
-    for (int i = 0; i < PHR_LEN; i++) r[i%TagLen3] = r[i%TagLen3] ^ p[i];
+    for (int i = 0; i < PHR_LEN; i++) r[i%HashTagLen3] = r[i%HashTagLen3] ^ p[i];
     return r;
   endfunction
 
   // ---------------- Index/Tag derivation ----------------
-  // PC-only base index for bimodal
+  // Fold the high PC bits already sampled for the tagged tables. Prediction
+  // and retirement use the same bits even when the full PC is available.
+  // Mix the virtual page number into the halfword index. When PcIsolation is
+  // enabled, pc[PcW-1] hard-partitions bimodal MSB and occupies the un-hashed
+  // MSB of T1/T2/T3 tags so GHR/PHR flips can never forge cross-domain hits.
+  localparam int PageOffsetBits = 12;
   function automatic logic [BIM_LEN-1:0] bim_idx(input logic [PcW-1:0] pc);
-    return pc[BIM_LEN-1+1:1];
+    automatic logic [BIM_LEN-1:0] mixed;
+    mixed = pc[BIM_LEN:1] ^ BIM_LEN'(pc[ReadPcMsb:1] >> (PageOffsetBits - 1));
+    if (PcIsolation && BIM_LEN > 1) return {pc[PcW-1], mixed[BIM_LEN-2:0]};
+    return mixed;
   endfunction
   // Tagged: idx = PC_low(IDX_LEN) XOR folded_ghr XOR folded_phr
   function automatic logic [IDX_LEN-1:0] t1_idx(
@@ -211,7 +228,10 @@ module rapt_bpu_tage #(
   endfunction
   function automatic logic [TagLen1-1:0] t1_tag_of(
       input logic [PcW-1:0] pc, input logic [GHR_LEN-1:0] g, input logic [PHR_LEN-1:0] p);
-    return pc[IDX_LEN+TagLen1:IDX_LEN+1] ^ fold_h1_tag(g) ^ fold_phr_t1_tag(p);
+    automatic logic [HashTagLen1-1:0] hash_tag;
+    hash_tag = pc[IDX_LEN+HashTagLen1:IDX_LEN+1] ^ fold_h1_tag(g) ^ fold_phr_t1_tag(p);
+    if (PcIsolation) return TagLen1'({pc[PcW-1], hash_tag});
+    return TagLen1'(hash_tag);
   endfunction
   function automatic logic [IDX_LEN-1:0] t2_idx(
       input logic [PcW-1:0] pc, input logic [GHR_LEN-1:0] g, input logic [PHR_LEN-1:0] p);
@@ -219,7 +239,10 @@ module rapt_bpu_tage #(
   endfunction
   function automatic logic [TagLen2-1:0] t2_tag_of(
       input logic [PcW-1:0] pc, input logic [GHR_LEN-1:0] g, input logic [PHR_LEN-1:0] p);
-    return pc[IDX_LEN+TagLen2:IDX_LEN+1] ^ fold_h2_tag(g) ^ fold_phr_t2_tag(p);
+    automatic logic [HashTagLen2-1:0] hash_tag;
+    hash_tag = pc[IDX_LEN+HashTagLen2:IDX_LEN+1] ^ fold_h2_tag(g) ^ fold_phr_t2_tag(p);
+    if (PcIsolation) return TagLen2'({pc[PcW-1], hash_tag});
+    return TagLen2'(hash_tag);
   endfunction
   function automatic logic [IDX_LEN-1:0] t3_idx(
       input logic [PcW-1:0] pc, input logic [GHR_LEN-1:0] g, input logic [PHR_LEN-1:0] p);
@@ -227,17 +250,24 @@ module rapt_bpu_tage #(
   endfunction
   function automatic logic [TagLen3-1:0] t3_tag_of(
       input logic [PcW-1:0] pc, input logic [GHR_LEN-1:0] g, input logic [PHR_LEN-1:0] p);
-    return pc[IDX_LEN+TagLen3:IDX_LEN+1] ^ fold_h3_tag(g) ^ fold_phr_t3_tag(p);
+    automatic logic [HashTagLen3-1:0] hash_tag;
+    hash_tag = pc[IDX_LEN+HashTagLen3:IDX_LEN+1] ^ fold_h3_tag(g) ^ fold_phr_t3_tag(p);
+    if (PcIsolation) return TagLen3'({pc[PcW-1], hash_tag});
+    return TagLen3'(hash_tag);
   endfunction
 
   // ---------------- Read path (synchronous) ----------------
   // Register raddr / r_ghr / r_phr on `ren`, then read combinationally next
   // cycle.
-  // Only these PC bits participate in the base index or any tagged hash.
-  // Keep the sampling boundary unchanged; zero-filled unused bits are wires.
-  localparam int ReadPcMsb = BIM_LEN > IDX_LEN + TagLen3 ? BIM_LEN : IDX_LEN + TagLen3;
+  // Only these PC bits participate in the base index or any tagged hash, plus
+  // r_pc_hi_q (raddr[PcW-1]) for explicit User/Kernel domain isolation.
   logic [ReadPcMsb:1] r_pc_bits_q;
-  wire [PcW-1:0] r_pc_q = PcW'({r_pc_bits_q, 1'b0});
+  logic r_pc_hi_q;
+  logic [PcW-1:0] r_pc_q;
+  always_comb begin
+    r_pc_q = PcW'({r_pc_bits_q, 1'b0});
+    if (PcIsolation) r_pc_q[PcW-1] = r_pc_hi_q;
+  end
   if (ReadPcMsb >= PcW) begin : g_invalid_read_pc_width
     $error("TAGE PC hash exceeds XLEN");
   end
@@ -247,10 +277,12 @@ module rapt_bpu_tage #(
   always_ff @(posedge clock) begin
     if (reset || init) begin
       r_pc_bits_q <= '0;
+      r_pc_hi_q <= 1'b0;
       r_ghr_q <= '0;
       r_phr_q <= '0;
     end else if (ren) begin
       r_pc_bits_q <= raddr[ReadPcMsb:1];
+      r_pc_hi_q <= raddr[PcW-1];
       r_ghr_q <= r_ghr;
       r_phr_q <= r_phr;
     end
@@ -317,7 +349,8 @@ module rapt_bpu_tage #(
 
   logic any_tagged_hit;
   assign any_tagged_hit = hit1 || hit2 || hit3;
-  assign rd_taken = (any_tagged_hit && provider_weak && (use_alt_ctr >= 0))
+  wire provider_useful = hit3 ? t3_u_read[0] : hit2 ? t2_u_read[0] : t1_u_read[0];
+  assign rd_taken = (any_tagged_hit && !provider_useful && provider_weak && (use_alt_ctr >= 0))
                   ? alt_pred : provider_pred;
 
   if (AuxRead) begin : g_auxiliary_read
@@ -329,7 +362,8 @@ module rapt_bpu_tage #(
     // When the query runs ahead, retain the held packet's first result.
     // Only hashed PC bits distinguish predictions. Upper-PC aliases have
     // identical table addresses; IFU's full-PC check still owns acceptance.
-    wire aux_query_match = r_pc_bits_q == aux_pc[ReadPcMsb:1];
+    wire aux_query_match = (r_pc_bits_q == aux_pc[ReadPcMsb:1])
+        && (!PcIsolation || (r_pc_hi_q == aux_pc[PcW-1]));
     if (AuxPositions > 0) begin : g_saved_query
       // The IFU checks the full PC; this port only identifies table aliases.
       wire unused_aux_pc_bits = ^aux_pc;
@@ -346,13 +380,18 @@ module rapt_bpu_tage #(
       wire [PHR_LEN-1:0] port_phr = AuxPositions > 0 ? r_phr_q : aux_phr;
       if (AuxPositions > 0) begin : g_query_pc
         logic [ReadPcMsb:1] pc_bits_q;
+        logic [PcW-1:0] query_port_pc;
         wire [ReadPcMsb:0] next_pc = {raddr[ReadPcMsb:1], 1'b0}
             + (ReadPcMsb + 1)'(2 * (k + 1));
         always_ff @(posedge clock) begin
           if (ren) pc_bits_q <= next_pc[ReadPcMsb:1];
           if (reset || init) pc_bits_q <= ReadPcMsb'(k + 1);
         end
-        assign port_pc = PcW'({pc_bits_q, 1'b0});
+        always_comb begin
+          query_port_pc = PcW'({pc_bits_q, 1'b0});
+          if (PcIsolation) query_port_pc[PcW-1] = r_pc_hi_q;
+        end
+        assign port_pc = query_port_pc;
       end else begin : g_response_pc
         assign port_pc = aux_pc;
       end
@@ -417,7 +456,8 @@ module rapt_bpu_tage #(
       end
       // "Weak" = ctr in {-1, 0}. With CtrBits=3 signed, those are the two
       // values closest to the decision boundary (sign bit flip).
-      assign aux_provider_weak = (aux_prov_ctr == 3'sd0) || (aux_prov_ctr == -3'sd1);
+      wire aux_useful = aux_hit3 ? t3_u_read[k+1] : aux_hit2 ? t2_u_read[k+1] : t1_u_read[k+1];
+      assign aux_provider_weak = !aux_useful && ( (aux_prov_ctr == 3'sd0) || (aux_prov_ctr == -3'sd1));
 
       logic aux_any_tagged_hit;
       assign aux_any_tagged_hit = aux_hit1 || aux_hit2 || aux_hit3;
@@ -494,6 +534,8 @@ module rapt_bpu_tage #(
     end
   end
   assign up_provider_weak = (up_prov_ctr == 3'sd0) || (up_prov_ctr == -3'sd1);
+
+  wire up_provider_useful = up_hit3 ? t3_u_up : up_hit2 ? t2_u_up : t1_u_up;
 
   // u-bit aging counter (graceful aging fires periodically AND when allocation
   // fails). Use the unused low bits as a free-running counter.
@@ -585,15 +627,12 @@ module rapt_bpu_tage #(
   assign bim_valid_up = bim_read[ValidReads-1];
   logic no_allocation;
   assign no_allocation = do_alloc && !(alloc_t1_ok || alloc_t2_ok || alloc_t3_ok);
-  logic useful_t1, clear_t1;
-  assign useful_t1 = up_hit1 && up_provider == 2'd1
-      && t1_taken_at(up_t1_idx) != bim_taken_at_update()
-      && t1_taken_at(up_t1_idx) == update_taken;
-  assign clear_t1 = alloc_t1 || (no_allocation && up_provider < 2'd1);
-  logic t1_valid_read[ValidReads], t1_u_read[1];
+  // A provider earns usefulness only by beating its actual alternate on a
+  // disagreement. A loss makes the entry replaceable again.
+  wire train_u1 = up_provider == 2'd1 && up_provider_taken != up_alt_taken;
+  wire clear_u1 = alloc_t1 || (no_allocation && up_provider < 2'd1);
+  logic t1_valid_read[ValidReads];
   logic [IDX_LEN-1:0] t1_read_index[ValidReads];
-  wire [IDX_LEN-1:0] t1_useful_read_index[1];
-  assign t1_useful_read_index[0] = up_t1_idx;
   assign t1_read_index[0] = rd_t1_idx;
   assign t1_read_index[ValidReads-1] = up_t1_idx;
   for (genvar k = 0; k < AuxPorts; k++) begin : g_t1_aux
@@ -614,28 +653,23 @@ module rapt_bpu_tage #(
   );
   rapt_bulk_clear_bits #(
       .Entries(TabSize),
-      .ReadPorts(1)
+      .ReadPorts(ValidReads)
   ) u_t1_useful (
       .clock,
       .clear(reset || init || (update_en && u_clear_pulse)),
-      .read_index(t1_useful_read_index),
+      .read_index(t1_read_index),
       .read_bit(t1_u_read),
-      .write_valid(update_en && (useful_t1 || clear_t1)),
+      .write_valid(update_en && (train_u1 || clear_u1)),
       .write_index(up_t1_idx),
-      .write_bit(!clear_t1)
+      .write_bit(!clear_u1 && up_provider_taken == update_taken)
   );
   assign t1_valid_rd = t1_valid_read[0];
   assign t1_valid_up = t1_valid_read[ValidReads-1];
-  assign t1_u_up = t1_u_read[0];
-  logic useful_t2, clear_t2;
-  assign useful_t2 = up_hit2 && up_provider == 2'd2
-      && t2_taken_at(up_t2_idx) != bim_taken_at_update()
-      && t2_taken_at(up_t2_idx) == update_taken;
-  assign clear_t2 = alloc_t2 || (no_allocation && up_provider < 2'd2);
-  logic t2_valid_read[ValidReads], t2_u_read[1];
+  assign t1_u_up = t1_u_read[ValidReads-1];
+  wire train_u2 = up_provider == 2'd2 && up_provider_taken != up_alt_taken;
+  wire clear_u2 = alloc_t2 || (no_allocation && up_provider < 2'd2);
+  logic t2_valid_read[ValidReads];
   logic [IDX_LEN-1:0] t2_read_index[ValidReads];
-  wire [IDX_LEN-1:0] t2_useful_read_index[1];
-  assign t2_useful_read_index[0] = up_t2_idx;
   assign t2_read_index[0] = rd_t2_idx;
   assign t2_read_index[ValidReads-1] = up_t2_idx;
   for (genvar k = 0; k < AuxPorts; k++) begin : g_t2_aux
@@ -656,28 +690,22 @@ module rapt_bpu_tage #(
   );
   rapt_bulk_clear_bits #(
       .Entries(TabSize),
-      .ReadPorts(1)
+      .ReadPorts(ValidReads)
   ) u_t2_useful (
       .clock,
       .clear(reset || init || (update_en && u_clear_pulse)),
-      .read_index(t2_useful_read_index),
+      .read_index(t2_read_index),
       .read_bit(t2_u_read),
-      .write_valid(update_en && (useful_t2 || clear_t2)),
+      .write_valid(update_en && (train_u2 || clear_u2)),
       .write_index(up_t2_idx),
-      .write_bit(!clear_t2)
+      .write_bit(!clear_u2 && up_provider_taken == update_taken)
   );
   assign t2_valid_rd = t2_valid_read[0];
   assign t2_valid_up = t2_valid_read[ValidReads-1];
-  assign t2_u_up = t2_u_read[0];
-  logic useful_t3, clear_t3;
-  assign useful_t3 = up_hit3 && up_provider == 2'd3
-      && t3_taken_at(up_t3_idx) != bim_taken_at_update()
-      && t3_taken_at(up_t3_idx) == update_taken;
-  assign clear_t3 = alloc_t3 || (no_allocation && up_provider < 2'd3);
-  logic t3_valid_read[ValidReads], t3_u_read[1];
+  assign t2_u_up = t2_u_read[ValidReads-1];
+  wire train_u3 = up_provider == 2'd3 && up_provider_taken != up_alt_taken;
+  logic t3_valid_read[ValidReads];
   logic [IDX_LEN-1:0] t3_read_index[ValidReads];
-  wire [IDX_LEN-1:0] t3_useful_read_index[1];
-  assign t3_useful_read_index[0] = up_t3_idx;
   assign t3_read_index[0] = rd_t3_idx;
   assign t3_read_index[ValidReads-1] = up_t3_idx;
   for (genvar k = 0; k < AuxPorts; k++) begin : g_t3_aux
@@ -698,19 +726,19 @@ module rapt_bpu_tage #(
   );
   rapt_bulk_clear_bits #(
       .Entries(TabSize),
-      .ReadPorts(1)
+      .ReadPorts(ValidReads)
   ) u_t3_useful (
       .clock,
       .clear(reset || init || (update_en && u_clear_pulse)),
-      .read_index(t3_useful_read_index),
+      .read_index(t3_read_index),
       .read_bit(t3_u_read),
-      .write_valid(update_en && (useful_t3 || clear_t3)),
+      .write_valid(update_en && (train_u3 || alloc_t3)),
       .write_index(up_t3_idx),
-      .write_bit(!clear_t3)
+      .write_bit(!alloc_t3 && up_provider_taken == update_taken)
   );
   assign t3_valid_rd = t3_valid_read[0];
   assign t3_valid_up = t3_valid_read[ValidReads-1];
-  assign t3_u_up = t3_u_read[0];
+  assign t3_u_up = t3_u_read[ValidReads-1];
   always_ff @(posedge clock) begin
     if (reset || init) begin
       u_age_cnt <= '0;
@@ -719,7 +747,7 @@ module rapt_bpu_tage #(
     end else if (update_en) begin
       if (u_clear_pulse) tables_warm <= 1'b1;
       u_age_cnt <= u_clear_pulse ? '0 : u_age_cnt + 1'b1;
-      if ((up_hit1 || up_hit2 || up_hit3) && up_provider_weak
+      if ((up_hit1 || up_hit2 || up_hit3) && up_provider_weak && !up_provider_useful
           && (up_provider_taken != up_alt_taken)) begin
         if (up_alt_taken == update_taken) begin
           if (use_alt_ctr != UseAltMax) use_alt_ctr <= use_alt_ctr + 1;
@@ -728,17 +756,6 @@ module rapt_bpu_tage #(
     end
   end
 
-  // Helper accessors used in u-bit update (compute taken from current array
-  // value; references resolve before the `always_ff` write).
-  function automatic logic t1_taken_at(input logic [IDX_LEN-1:0] i);
-    return ~t1_ctr[i][CtrBits-1];
-  endfunction
-  function automatic logic t2_taken_at(input logic [IDX_LEN-1:0] i);
-    return ~t2_ctr[i][CtrBits-1];
-  endfunction
-  function automatic logic t3_taken_at(input logic [IDX_LEN-1:0] i);
-    return ~t3_ctr[i][CtrBits-1];
-  endfunction
   function automatic logic bim_taken_at_update();
     return bim_valid_up && bim_data[up_bim_idx][1];
   endfunction

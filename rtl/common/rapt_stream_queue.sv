@@ -171,11 +171,16 @@ module rapt_stream_queue #(
       assign bank_data[b] = words[read_row];
     end
     for (genvar s = 0; s < OutWidth; s++) begin : g_output
-      logic [BankBits:0] bank_sum;
       logic [BankBits-1:0] bank_index;
-      assign bank_sum = {1'b0, head_bank} + (BankBits + 1)'(s);
-      assign bank_index = bank_sum >= (BankBits + 1)'(Banks) ?
-          BankBits'(bank_sum - (BankBits + 1)'(Banks)) : BankBits'(bank_sum);
+      if (Banks == 1) begin : g_single
+        assign bank_index = '0;
+      end else if (Banks == 2 ** BankBits) begin : g_binary
+        assign bank_index = head_bank + BankBits'(s);
+      end else begin : g_modulo
+        wire [BankBits:0] sum = {1'b0, head_bank} + (BankBits + 1)'(s);
+        assign bank_index = sum >= (BankBits + 1)'(Banks) ?
+            BankBits'(sum - (BankBits + 1)'(Banks)) : BankBits'(sum);
+      end
       assign out_data[s] = ItemT'(bank_data[bank_index]);
     end
   end else begin : g_flop_payload

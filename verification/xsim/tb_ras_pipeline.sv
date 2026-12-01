@@ -33,7 +33,7 @@ module tb_ras_pipeline;
   `include "tb_core_bcast_defaults.svh"
 
   task automatic receive(input logic [31:0] inst, input logic [XLEN-1:0] pc, prediction,
-                         input bit trap = 0);
+                         input bit trap);
     while (!ifu_idu.ready[0]) tick(1);
     ifu_idu.slot[0] = '0;
     ifu_idu.slot[0].inst = inst;
@@ -48,7 +48,7 @@ module tb_ras_pipeline;
   endtask
 
   task automatic commit_call(input logic [XLEN-1:0] pc, input bit compressed, input bit flush,
-                             trap = 0);
+                             trap);
     // A control instruction in a non-first retirement slot must select its own
     // original length; its expanded encoding always ends in binary 11.
     rou_cmu.slot[0] = '0;
@@ -56,6 +56,7 @@ module tb_ras_pipeline;
     rou_cmu.slot[1] = '0;
     rou_cmu.slot[1].valid = 1;
     rou_cmu.slot[1].pc = pc;
+    rou_cmu.slot[1].npc = rou_cmu.branch_target_pc;
     rou_cmu.slot[1].inst = compressed && XLEN == 64 ? 32'h000300e7 : 32'h000000ef;
     rou_cmu.slot[1].ras = rapt_pkg::ras_action(rou_cmu.slot[1].inst);
     rou_cmu.slot[1].jen = !(compressed && XLEN == 64);
@@ -75,6 +76,8 @@ module tb_ras_pipeline;
     recovery.pending = 0;
     init_csr_bcast_defaults(`RAPT_PRIV_M, '0, 0);
     rou_cmu.slot = '{default:'0};
+    rou_cmu.data_context_change = 0;
+    rou_cmu.branch_target_pc = 0;
     rou_cmu.next_pc = 0;
     rou_cmu.redirect_pc = 0;
     rou_cmu.btaken = 0;
@@ -112,14 +115,14 @@ module tb_ras_pipeline;
     reset = 0;
     tick(1);
     check(!idu_bpu.ras_valid, "reset RAS empty");
-    receive(32'h00008067, 'h0800, 'h1234);
+    receive(32'h00008067, 'h0800, 'h1234, 0);
     check(idu_bpu.pop_en && !ifu_idu.resteer && idu_rnu.slot[0].pnpc == 'h1234,
           "empty RAS retains original prediction");
     tick(1);
     check(!idu_bpu.ras_valid, "empty pop remains empty");
 
     // Compressed call: return PC is +2, including RV32 C.JAL early resteer.
-    receive(CompressedCall, 'h1000, 'h1002);
+    receive(CompressedCall, 'h1000, 'h1002, 0);
     check(idu_bpu.push_en && !idu_bpu.pop_en && idu_bpu.push_addr == 'h1002,
           "compressed call push");
     if (XLEN == 32) check(idu.redirect && !ifu_idu.resteer, "C.JAL pending correction");
@@ -127,18 +130,20 @@ module tb_ras_pipeline;
     check(idu_bpu.ras_valid && idu_bpu.ras_addr == 'h1002, "early resteer keeps accepted push");
 
     // Repeated fetch predictor requests are observational only, not pops.
-    commit_call('h1000, 1, 0);
+    commit_call('h1000, 1, 0, 0);
     rou_cmu.slot[0].valid = 1;
     rou_cmu.slot[0].jren = 1;
     rou_cmu.slot[0].inst = 32'h00008067;
     rou_cmu.slot[0].ras = rapt_pkg::ras_action(rou_cmu.slot[0].inst);
     rou_cmu.slot[0].pc = 'h2000;
+    rou_cmu.slot[0].npc = 'h1002;
+    rou_cmu.branch_target_pc = 'h1002;
     rou_cmu.next_pc = 'h1002;
     rou_cmu.flush_pipe = 1;
     tick(1);  // Train a RETU entry and commit-pop.
     rou_cmu.slot = '{default:'0};
     rou_cmu.flush_pipe = 0;
-    receive(32'h000000ef, 'h4000, 'h4000);
+    receive(32'h000000ef, 'h4000, 'h4000, 0);
     tick(1);
     ifu_bpu.nextpc = 'h2000;
     ifu_bpu.pc_update = 1;
@@ -150,11 +155,11 @@ module tb_ras_pipeline;
     ifu_bpu.pc_update = 0;
     // Fetch target above remains the BTB's 0x1002, independently of committed
     // or speculative stack position. Restore the compressed call for decode.
-    commit_call('h1000, 1, 1);
+    commit_call('h1000, 1, 1, 0);
 
     // C.JR x1 stalled in decode: neither return action nor early redirect fires.
     idu_rnu.ready = '{default: 0};
-    receive(32'h00008082, 'h2000, 'h2002);
+    receive(32'h00008082, 'h2000, 'h2002, 0);
     repeat (4) begin
       check(!idu_bpu.pop_en && !idu_bpu.push_en && !ifu_idu.resteer, "stalled return side effect");
       tick(1);
@@ -170,7 +175,7 @@ module tb_ras_pipeline;
 
     // Speculation may overwrite all storage; full flush recovers committed data.
     repeat (5) begin
-      receive(32'h000000ef, 'h3000, 'h3000);
+      receive(32'h000000ef, 'h3000, 'h3000, 0);
       tick(1);
     end
     rou_cmu.flush_pipe = 1;
@@ -182,7 +187,7 @@ module tb_ras_pipeline;
     check(idu_bpu.ras_addr == 'h1002, "faulting call must not commit-push");
 
     // JALR x5,x1,3: pop old top, predict (top+imm)&~1, push new link.
-    receive(32'h003082e7, 'h6000, 'h6004);
+    receive(32'h003082e7, 'h6000, 'h6004, 0);
     check(idu_bpu.push_en && idu_bpu.pop_en, "coroutine action");
     check(idu.redirect_pc == 'h1004 && !ifu_idu.resteer, "JALR immediate and low-bit clear");
     tick(1);
@@ -193,6 +198,8 @@ module tb_ras_pipeline;
     rou_cmu.slot[1].inst = 32'h003082e7;
     rou_cmu.slot[1].ras = rapt_pkg::ras_action(rou_cmu.slot[1].inst);
     rou_cmu.slot[1].pc = 'h6000;
+    rou_cmu.slot[1].npc = 'h1004;
+    rou_cmu.branch_target_pc = 'h1004;
     rou_cmu.flush_pipe = 1;
     #1;
     check(cmu_bcast.call && cmu_bcast.ret, "commit coroutine action");
@@ -247,7 +254,7 @@ module tb_ras_pipeline;
     check(idu_bpu.ras_addr == 'h8006, "non-first link accepted once");
     // A held call killed by backend flush must not update speculative state.
     idu_rnu.ready = '{default: 0};
-    receive(32'h000000ef, 'h9000, 'h9000);
+    receive(32'h000000ef, 'h9000, 'h9000, 0);
     rou_cmu.flush_pipe = 1;
     idu_rnu.ready = '{default:1};
     #1;

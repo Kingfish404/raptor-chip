@@ -57,8 +57,8 @@ module rapt_rnu #(
     logic [CheckpointBits-1:0] checkpoint;
   } renamed_t;
   logic [rapt_pkg::index_bits(RIQ_SIZE+1)-1:0] decoded_count;
-  logic [rapt_pkg::index_bits(2*RenameWidth+1)-1:0] renamed_count;
-  assign rnu_rou.empty = decoded_count == 0 && renamed_count == 0;
+  logic renamed_empty;
+  assign rnu_rou.empty = decoded_count == 0 && renamed_empty;
   decoded_t decoded[DecodeWidth], candidate[RenameWidth];
   logic candidate_valid[RenameWidth], candidate_ready[RenameWidth];
   renamed_t renamed[RenameWidth], buffered[RenameWidth];
@@ -71,7 +71,15 @@ module rapt_rnu #(
   logic [CheckpointEntries-1:0] checkpoint_available, checkpoint_live;
   logic checkpoint_found[RenameWidth], checkpoint_allocate_valid[RenameWidth];
   logic [CheckpointBits-1:0] checkpoint_index[RenameWidth], checkpoint_allocate_id[RenameWidth];
+  typedef logic [RNUM-1:1][PLEN-1:0] checkpoint_map_t;
+  checkpoint_map_t slot_post_map[RenameWidth], checkpoint_restore_map;
   logic checkpoint_restore_hit;
+  logic rename_ahead_active_q;
+  logic [PNUM-1:0] ahead_prd_mask_q, allocated_prds;
+  logic [CheckpointEntries-1:0] ahead_ckpt_mask_q, allocated_checkpoints;
+  wire preserve_ahead = recovery.preserve_fetch && rename_ahead_active_q;
+  wire rename_enable = !reset && !cmu_bcast.flush_pipe && !recovery.redirect_valid
+      && (!recovery.pending || rename_ahead_active_q);
   logic [63:0] checkpoint_restore_ghr, checkpoint_allocate_ghr[RenameWidth];
   logic [7:0] checkpoint_restore_phr, checkpoint_allocate_phr[RenameWidth];
   logic checkpoint_restore_conditional, checkpoint_allocate_conditional[RenameWidth];
@@ -112,15 +120,20 @@ module rapt_rnu #(
       .Entries(CheckpointEntries),
       .RenameWidth(RenameWidth),
       .ResolvePorts(ResolvePorts),
-      .CheckpointBits(CheckpointBits)
+      .CheckpointBits(CheckpointBits),
+      .MapBits($bits(checkpoint_map_t))
   ) checkpoints (
       .clock(clock),
       .reset(reset),
       .flush(cmu_bcast.flush_pipe),
+      .redirect(recovery.redirect_valid),
+      .preserve_ahead(preserve_ahead),
+      .ahead_mask(ahead_ckpt_mask_q),
       .available(checkpoint_available),
       .allocate_valid(checkpoint_allocate_valid),
       .allocate_id(checkpoint_allocate_id),
       .allocate_ghr(checkpoint_allocate_ghr),
+      .allocate_map(slot_post_map),
       .allocate_phr(checkpoint_allocate_phr),
       .allocate_conditional(checkpoint_allocate_conditional),
       .release_valid(checkpoint_release.valid),
@@ -129,6 +142,7 @@ module rapt_rnu #(
       .restore_id(recovery.checkpoint),
       .restore_hit(checkpoint_restore_hit),
       .restore_ghr(checkpoint_restore_ghr),
+      .restore_map(checkpoint_restore_map),
       .restore_phr(checkpoint_restore_phr),
       .restore_conditional(checkpoint_restore_conditional),
       .live(checkpoint_live)
@@ -220,6 +234,9 @@ module rapt_rnu #(
       .out_ready(candidate_ready),
       .occupancy(decoded_count)
   );
+  logic buffered_valid[RenameWidth], buffered_ready[RenameWidth];
+  logic [rapt_pkg::index_bits(2*RenameWidth+1)-1:0] renamed_count;
+  assign renamed_empty = renamed_count == 0;
   rapt_stream_queue #(
       .ItemT(renamed_t),
       .Depth(2 * RenameWidth),
@@ -227,18 +244,20 @@ module rapt_rnu #(
       .OutWidth(RenameWidth),
       .ReclaimSameCycle(1'b0)
   ) rename_pipe (
-      .clock(clock),
-      .reset(reset),
-      .flush(cmu_bcast.flush_pipe || recovery.pending),
+      .clock,
+      .reset,
+      .flush(recovery.redirect_valid || (cmu_bcast.flush_pipe && !preserve_ahead)),
       .in_data(renamed),
       .in_valid(renamed_valid),
       .in_ready(renamed_ready),
       .out_data(buffered),
-      .out_valid(rnu_rou.valid),
-      .out_ready(rnu_rou.ready),
+      .out_valid(buffered_valid),
+      .out_ready(buffered_ready),
       .occupancy(renamed_count)
   );
   for (genvar s = 0; s < RenameWidth; s++) begin : g_rnu_slot_out
+    assign rnu_rou.valid[s] = !recovery.pending && buffered_valid[s];
+    assign buffered_ready[s] = !recovery.pending && rnu_rou.ready[s];
     always_comb begin
       rnu_rou.slot[s] = '0;
       rnu_rou.slot[s].uop = buffered[s].uop;
@@ -279,7 +298,7 @@ module rapt_rnu #(
   rapt_rename_admit #(
       .Width(RenameWidth)
   ) admission (
-      .enable(!reset && !cmu_bcast.flush_pipe && !recovery.pending),
+      .enable(rename_enable),
       .valid(candidate_valid),
       .downstream_ready(renamed_ready),
       .destination_needed(destination_needed),
@@ -291,8 +310,18 @@ module rapt_rnu #(
       .checkpoint_stall(pmu_checkpoint_stall)
   );
 
-  // Allocation reads free_q, never these same-cycle releases. The committed
-  // RAT is the only rename recovery source after the precise ROB flush.
+  // The post-slot snapshot includes the link register written by JAL/JALR.
+  for (genvar r = 1; r < RNUM; r++) begin : g_post_map
+    logic [PLEN-1:0] prefix[RenameWidth+1];
+    assign prefix[0] = map_q[r];
+    for (genvar s = 0; s < RenameWidth; s++) begin : g_slot
+      assign prefix[s+1] = renamed_valid[s] && candidate[s].uop.rd == RLEN'(r)
+          ? chosen[s] : prefix[s];
+      assign slot_post_map[s][r] = prefix[s+1];
+    end
+  end
+
+  // Allocation reads free_q, never these same-cycle releases.
   always_comb begin
     free_after_commit = free_q;
     for (int c = 0; c < CommitWidth; c++)
@@ -315,7 +344,8 @@ module rapt_rnu #(
       if (rou_cmu.slot[c].valid && rou_cmu.slot[c].rd != 0 && int'(rou_cmu.slot[c].rd) == r)
         rat_next[r] = rou_cmu.slot[c].prd;
     end
-    free_next = free_after_commit;
+    allocated_prds = '0;
+    allocated_checkpoints = '0;
     // Deliberately no same-cycle commit-to-allocation reuse: PRF retirement
     // and writeback arbitration must never race a newly allocated identity.
     for (int s = 0; s < RenameWidth; s++) begin
@@ -338,30 +368,30 @@ module rapt_rnu #(
       end
       if (renamed_valid[s] && candidate[s].uop.rd != 0) begin
         renamed[s].prd = chosen[s];
-        free_next[chosen[s]] = 1'b0;
+        allocated_prds[chosen[s]] = 1'b1;
       end
       renamed[s].checkpoint_valid = renamed_valid[s] && control_flow(candidate[s].uop);
       renamed[s].checkpoint = checkpoint_chosen[s];
       checkpoint_allocate_valid[s] = renamed[s].checkpoint_valid;
       checkpoint_allocate_id[s] = renamed[s].checkpoint;
+      if (checkpoint_allocate_valid[s]) allocated_checkpoints[checkpoint_chosen[s]] = 1'b1;
       checkpoint_allocate_ghr[s] = 64'(queued_ghr >>
           HistoryPositionBits'(enqueue_position - candidate[s].history_position));
       checkpoint_allocate_phr[s] = 8'(queued_phr >>
           HistoryPositionBits'(enqueue_position - candidate[s].history_position));
       checkpoint_allocate_conditional[s] = candidate[s].uop.execute.branch.conditional;
     end
-    for (int r = 0; r < RNUM; r++) begin
-      map_next[r] = map_q[r];
-      for (int s = 0; s < RenameWidth; s++)
-      if (renamed_valid[s] && int'(candidate[s].uop.rd) == r) map_next[r] = chosen[s];
-    end
-    if (cmu_bcast.flush_pipe) begin
-      // All speculative identities, including those buffered before ROB,
-      // are discarded. Keep only the post-commit architectural identities.
-      free_next = ~arch_allocated_next;
-      for (int r = 0; r < RNUM; r++) begin
-        map_next[r] = rat_next[r];
-      end
+    free_next = free_after_commit & ~allocated_prds;
+    if (cmu_bcast.flush_pipe)
+      free_next = ~(arch_allocated_next | (preserve_ahead ? ahead_prd_mask_q : '0));
+    else if (recovery.redirect_valid) free_next = free_after_commit | ahead_prd_mask_q;
+
+    for (int r = 1; r < RNUM; r++) begin
+      map_next[r] = slot_post_map[RenameWidth-1][r];
+      if (cmu_bcast.flush_pipe && !preserve_ahead) map_next[r] = rat_next[r];
+      else if (recovery.redirect_valid)
+        map_next[r] = checkpoint_restore_hit ? checkpoint_restore_map[r] : rat_next[r];
+      else if (recovery.pending && !rename_ahead_active_q) map_next[r] = rat_next[r];
     end
     free_next[0] = 1'b0;
     map_next[0]  = '0;
@@ -384,10 +414,23 @@ module rapt_rnu #(
       end
     end
   end
+  always_ff @(posedge clock) begin
+    if (reset || cmu_bcast.flush_pipe || recovery.redirect_valid) begin
+      rename_ahead_active_q <= !reset && !cmu_bcast.flush_pipe && checkpoint_restore_hit;
+      ahead_prd_mask_q <= '0;
+      ahead_ckpt_mask_q <= '0;
+    end else if (rename_ahead_active_q) begin
+      ahead_prd_mask_q <= ahead_prd_mask_q | allocated_prds;
+      ahead_ckpt_mask_q <= ahead_ckpt_mask_q | allocated_checkpoints;
+    end
+  end
   for (genvar r = 0; r < RNUM; r++) begin : g_snapshot
     assign map_snapshot[r] = map_q[r];
     assign rat_snapshot[r] = rat_q[r];
 `ifdef RAPT_SVA_ACTIVE
+    for (genvar other = 1; other < r; other++) begin : g_unique
+      `RAPT_SVA(clock, reset, RENAME_MAP_INJECTIVE, map_q[r] != map_q[other])
+    end
     wire mapped_register_allocated = !free_q[map_q[r]];
 `endif
     `RAPT_SVA(clock, reset, RENAME_MAP_ALLOCATED, mapped_register_allocated)
@@ -401,6 +444,12 @@ module rapt_rnu #(
   `RAPT_SVA(clock, reset, RENAME_ARCH_ALLOCATED_MATCHES_RAT,
             arch_allocated_q == arch_allocated_from_rat)
 `endif
-  `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, RENAME_RECOVERY_FENCES_ACCEPT,
-                  recovery.pending, !candidate_valid[0] || !candidate_ready[0])
+  `RAPT_SVA_IMPLY(
+      clock, reset, RENAME_RECOVERY_FENCES_ACCEPT,
+      recovery.redirect_valid || cmu_bcast.flush_pipe || (recovery.pending && !rename_ahead_active_q),
+      !renamed_valid[0])
+  `RAPT_SVA_IMPLY(clock, reset, RENAME_RECOVERY_FENCES_DISPATCH, recovery.pending,
+                  !rnu_rou.valid[0])
+  `RAPT_SVA_IMPLY(clock, reset, RENAME_AHEAD_DISJOINT, cmu_bcast.flush_pipe && preserve_ahead,
+                  (arch_allocated_next & ahead_prd_mask_q) == '0)
 endmodule

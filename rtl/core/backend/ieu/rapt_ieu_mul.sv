@@ -18,13 +18,14 @@ module rapt_ieu_mul #(
     input [TAG_W-1:0] in_tag,
     input in_valid,
     output logic in_ready,
+    output logic div_ready,
     output logic [XLEN-1:0] out_r,
     output logic [TAG_W-1:0] out_tag,
     output logic out_valid
 );
 
 `ifndef RAPT_M_FAST
-  if (1) begin : g_requires_fast_mul
+  if (1'b1) begin : g_requires_fast_mul
     $error("rapt_ieu_mul requires RAPT_M_FAST; the serial fallback is unsupported");
   end
 `endif
@@ -36,11 +37,9 @@ module rapt_ieu_mul #(
   //   then two restoring steps retire per cycle: about
   //   2 + ceil(significant dividend bits / 2) cycles, serial.
   //
-  // MUL and DIV datapaths are split: MUL has its own 2-stage pipe (m1_*, m2_*)
-  // with tag pass-through; DIV runs serial in (div_*) state and blocks new
-  // accepts via `in_ready`. Output mux gives DIV priority (rare emission) to
-  // avoid collisions -- MUL stage-B emission cannot coincide with DIV done
-  // because `in_ready=0` during div_active drains the MUL pipeline first.
+  // MUL results always retire at stage two. The divider holds its result
+  // across a collision. If both MUL stages are full it reserves a writeback
+  // cycle by leaving one launch slot empty.
 
   // ---------------- DIV path (serial) ----------------
   logic [XLEN-1:0] div_s1, div_s2;
@@ -114,7 +113,7 @@ module rapt_ieu_mul #(
       `RAPT_ALU_DIVU__
       || in_op == `RAPT_ALU_REM___ || in_op == `RAPT_ALU_REMU__);
 
-  // DIV result register (held one cycle for output emission)
+  // DIV result register (held until the shared writeback port is available)
   logic [ XLEN-1:0] div_out_r;
   logic [TAG_W-1:0] div_out_tag;
   logic             div_out_valid;
@@ -239,22 +238,22 @@ module rapt_ieu_mul #(
     endcase
   end
 
-  // Accept logic: MUL stream accepts every cycle unless DIV is iterating.
-  assign in_ready = !div_active;
+  assign div_ready = !div_active && !div_out_valid;
+  assign in_ready = in_is_div ? div_ready : !(div_out_valid && m1_v && m2_v);
 
   logic accept_mul, accept_div;
   assign accept_mul = in_valid && in_ready && !in_is_div && !cancel_tags[in_tag];
   assign accept_div = in_valid && in_ready && in_is_div && !cancel_tags[in_tag];
 
-  // ---- Output mux (DIV has priority; see note above) ----
+  wire emit_mul = m2_v && !cancel_tags[m2_tag];
   always_comb begin
-    if (div_out_valid && !cancel_tags[div_out_tag]) begin
-      out_r     = div_out_r;
-      out_tag   = div_out_tag;
-      out_valid = 1'b1;
-    end else if (m2_v && !cancel_tags[m2_tag]) begin
+    if (emit_mul) begin
       out_r     = m2_r;
       out_tag   = m2_tag;
+      out_valid = 1'b1;
+    end else if (div_out_valid && !cancel_tags[div_out_tag]) begin
+      out_r     = div_out_r;
+      out_tag   = div_out_tag;
       out_valid = 1'b1;
     end else begin
       out_r     = '0;
@@ -377,8 +376,7 @@ module rapt_ieu_mul #(
         div_dividend_shifted <= div_two ? div_dividend_shifted << 2 : div_dividend_shifted << 1;
         div_counter <= div_counter + (div_two ? 2 : 1);
       end
-    end else begin
-      // No DIV pending: clear any held DIV emission after one cycle.
+    end else if (!emit_mul || cancel_tags[div_out_tag]) begin
       div_out_valid <= 1'b0;
     end
     if (reset || flush) begin
@@ -391,4 +389,20 @@ module rapt_ieu_mul #(
     end
   end
 
+`ifdef RAPT_SVA_ACTIVE
+  `RAPT_SVA_NEXT(clock, reset || flush, MUL_CAPTURE, accept_mul, m1_v && m1_tag == $past(in_tag))
+  `RAPT_SVA_NEXT(clock, reset || flush, MUL_ADVANCE, m1_v && !cancel_tags[m1_tag],
+                 m2_v && m2_tag == $past(m1_tag))
+  wire finish_div = div_active && !div_norm && int'(div_counter) == XLEN && !cancel_tags[div_tag];
+  `RAPT_SVA_NEXT(clock, reset || flush, DIV_CAPTURE, finish_div,
+                 div_out_valid && div_out_tag == $past(div_tag))
+  `RAPT_SVA_NEXT(clock, reset || flush, DIV_HOLD,
+                 div_out_valid && emit_mul && !cancel_tags[div_out_tag], div_out_valid && $stable
+                 ({div_out_tag, div_out_r}))
+  `RAPT_SVA_IMPLY(clock, reset || flush, MUL_WRITEBACK, emit_mul,
+                  out_valid && {out_tag, out_r} == {m2_tag, m2_r})
+  `RAPT_SVA_IMPLY(clock, reset || flush, DIV_WRITEBACK,
+                  div_out_valid && !emit_mul && !cancel_tags[div_out_tag],
+                  out_valid && {out_tag, out_r} == {div_out_tag, div_out_r})
+`endif
 endmodule

@@ -24,6 +24,10 @@ on:
       - "app/benchmarks/coremark/portme/**"
       - "app/benchmarks/embench/report.py"
       - "app/benchmarks/embench/test_report.py"
+      - "rtl/configs/*/rapt_config.svh"
+      - "sim/gsim/**"
+      - "verification/scripts/config_macro_check.py"
+      - "verification/scripts/config_macro_optional.txt"
   pull_request:
     branches: ["master", "main"]
     paths: *ci-paths
@@ -65,3 +69,7 @@ jobs:
           python3 verification/scripts/test_run_act4.py
       - name: QEMU I/O and DMA bridge tests
         run: python3 -m unittest discover -s tools/qemu_io_bridge -p "test_*.py"
+      - name: RTL preset macro and gsim DSE config parity
+        run: |
+          python3 verification/scripts/config_macro_check.py
+          make -C sim/gsim test

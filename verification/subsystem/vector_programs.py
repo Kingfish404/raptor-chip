@@ -1957,6 +1957,8 @@ _start:
     # A timer arriving during WRS.NTO wakes the hart with interrupts disabled.
     li s0, 19
     li s6, 0x02004000
+    li t0, 128
+    csrw mie, t0
     rdtime t0
     addi t0, t0, 16
     sd t0, 0(s6)
@@ -1971,6 +1973,7 @@ _start:
     csrr t0, mip
     andi t0, t0, 128
     beqz t0, fail
+    csrw mie, zero
     li t0, -1
     sd t0, 0(s6)
     fence iorw, iorw
@@ -2008,6 +2011,9 @@ user_wait_done:
 
 supervisor_setup:
     li s0, 22
+    li t0, 1
+    slli t0, t0, 62
+    csrw 0x30c, t0
     li t0, 0xf0
     csrw menvcfg, t0
     li s7, 0x1020304050607080

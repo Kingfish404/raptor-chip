@@ -41,6 +41,7 @@ module formal_zkt_muldiv (
       .in_a(a0),
       .in_b(b0),
       .in_ready(ready0),
+      .div_ready(),
       .out_valid(valid0),
       .out_tag(tag0),
       .out_r()
@@ -60,6 +61,7 @@ module formal_zkt_muldiv (
       .in_a(a1),
       .in_b(b1),
       .in_ready(ready1),
+      .div_ready(),
       .out_valid(valid1),
       .out_tag(tag1),
       .out_r()

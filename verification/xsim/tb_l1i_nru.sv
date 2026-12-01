@@ -17,6 +17,7 @@ module tb_l1i_nru;
       .L1I_N_WAYS(Ways),
       .CacheLru(0)
   ) dut (
+      .pmp_flush(1'b0),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .l2tlb_req_o(),
       .l2tlb_ready_i(1'b0),
@@ -102,6 +103,15 @@ module tb_l1i_nru;
     victim(1);
     fetch('h80000040);
     victim(2);
+    // A resident word held at the IFU interface must stay cold until the
+    // receiver accepts it, even after the cache has seen its PC for a cycle.
+    ifu_l1i.consumed = 0;
+    ifu_l1i.pc = 'h80000080;
+    repeat (4) @(negedge clock);
+    assert (ifu_l1i.valid && !ifu_l1i.trap)
+    else $fatal(1, "held fetch did not produce a cache hit");
+    victim(2);
+    ifu_l1i.consumed = 1;
     fetch('h80000080);
     victim(0);
     // The fifth conflicting line evicts the cold way, preserving live data.

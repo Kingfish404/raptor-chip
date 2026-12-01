@@ -11,7 +11,8 @@ module rapt_bpu_static #(
     parameter int PHR_LEN = 8,
     // DEPTH: unused here (static predictor has zero state); accepted so
     // every DIRP flavor presents the same parameter list to rapt_bpu.
-    parameter int DEPTH   = `RAPT_PHT_SIZE
+    parameter int DEPTH   = `RAPT_PHT_SIZE,
+    parameter bit PcIsolation = (`RAPT_BPU_PC_ISOLATION != 0)
 ) (
     `RAPT_BPU_DIRP_PORTS
 );

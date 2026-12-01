@@ -189,6 +189,7 @@ module formal_l2_hit_ctrl #(
     input logic start_install_i,
     input logic boom_i,
     input logic lookup_blocked_i,
+    input logic lookup_next_i,
     input logic hit_i,
     input logic probe_needed_i,
     input logic probe_done_i,

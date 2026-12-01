@@ -4,8 +4,9 @@ source [lindex $argv 0]
 set action [lindex $argv 1]
 set sources [file join $out sources]
 set_param general.maxThreads $jobs
-# A MIG calibration ELF that failed to initialize BRAM cannot produce a valid board image.
+# A MIG calibration ELF or Boot ROM hex file that failed to initialize cannot produce a valid image.
 set_msg_config -id {Memdata 28-122} -new_severity ERROR
+set_msg_config -id {Synth 8-4445} -new_severity ERROR
 create_project -force native_board [file join $out vivado] -part $part
 set_property target_language Verilog [current_project]
 set_property simulator_language Mixed [current_project]
@@ -13,10 +14,17 @@ set_property include_dirs [list $sources] [current_fileset]
 if {$action eq "peripheral-synth"} {
     read_verilog -sv [file join $sources soc_sources.sv]
     read_verilog -sv [file join $sources peripheral_top.sv]
+    set xdc [file join $out peripheral.xdc]
+    set fd [open $xdc w]
+    set period [expr {1000.0 / $clock_mhz}]
+    set io_delay [expr {$period * 0.2}]
+    puts $fd "create_clock -name sys -period $period \[get_ports clk\]"
+    set data_inputs {[get_ports -filter {DIRECTION == IN && NAME != clk}]}
+    puts $fd "set_input_delay $io_delay -clock sys $data_inputs"
+    puts $fd "set_output_delay $io_delay -clock sys \[get_ports -filter {DIRECTION == OUT}\]"
+    close $fd
+    read_xdc $xdc
     synth_design -mode out_of_context -top rapt_native_bus_syn_top -part $part
-    create_clock -name sys -period [expr {1000.0 / $clock_mhz}] [get_ports clk]
-    set_input_delay [expr {200.0 / $clock_mhz}] -clock sys [get_ports -filter {DIRECTION == IN && NAME != clk}]
-    set_output_delay [expr {200.0 / $clock_mhz}] -clock sys [get_ports -filter {DIRECTION == OUT}]
     report_utilization -hierarchical -file [file join $out peripheral_utilization.rpt]
     report_timing_summary -file [file join $out peripheral_timing.rpt]
     write_checkpoint -force [file join $out peripheral.dcp]
@@ -26,6 +34,20 @@ if {$action eq "peripheral-synth"} {
     }
     if {!$with_ddr && [llength [get_cells -quiet -hier -filter {REF_NAME =~ RAMB* && NAME =~ *g_ram*}]] == 0} {
         error "Main RAM did not infer block RAM"
+    }
+    if {$with_cm005_dma} {
+        set endpoints [all_registers]
+        set report [file join $out peripheral_paths.rpt]
+        file delete -force $report
+        foreach from [list [get_ports -filter {DIRECTION == IN && NAME != clk}] $endpoints] {
+            foreach to [list [all_outputs] $endpoints] {
+                report_timing -from $from -to $to -max_paths 1 -append -file $report
+            }
+        }
+        set worst [get_timing_paths -delay_type max -max_paths 1]
+        if {![llength $worst] || [get_property SLACK $worst] < 0} {
+            error "Native bus and CM005 DMA missed the requested setup timing"
+        }
     }
     close_project
     exit 0
@@ -57,13 +79,15 @@ if {$action eq "ip-check"} {
     close_project
     exit 0
 }
-set synth_more_opts [list -fanout_limit 24]
+set is_high_density [expr {[info exists high_density] && $high_density}]
+set synth_more_opts [list -fanout_limit [expr {$is_high_density ? 128 : 24}]]
 if {[info exists no_timing_driven] && $no_timing_driven} {
     lappend synth_more_opts -no_timing_driven
 }
 set_property STEPS.SYNTH_DESIGN.ARGS.FLATTEN_HIERARCHY rebuilt [get_runs synth_1]
-set_property STEPS.SYNTH_DESIGN.ARGS.RESOURCE_SHARING off [get_runs synth_1]
-set_property STEPS.SYNTH_DESIGN.ARGS.NO_LC true [get_runs synth_1]
+set_property STEPS.SYNTH_DESIGN.ARGS.RESOURCE_SHARING \
+    [expr {$is_high_density ? "auto" : "off"}] [get_runs synth_1]
+set_property STEPS.SYNTH_DESIGN.ARGS.NO_LC [expr {!$is_high_density}] [get_runs synth_1]
 set_property -name {STEPS.SYNTH_DESIGN.ARGS.MORE OPTIONS} \
     -value [join $synth_more_opts " "] -objects [get_runs synth_1]
 launch_runs synth_1 -jobs $jobs
@@ -108,8 +132,13 @@ if {$use_sys_margin} {
 }
 opt_design
 if {$with_ethernet} {source [file join $sources ethernet_cdc.tcl]}
-place_design -directive ExtraPostPlacementOpt
-phys_opt_design -directive AggressiveExplore
+if {$is_high_density} {
+    place_design -directive Explore
+    phys_opt_design -directive Explore
+} else {
+    place_design -directive ExtraPostPlacementOpt
+    phys_opt_design -directive AggressiveExplore
+}
 if {$use_sys_margin} {
     set route_margin [expr {$sys_setup_margin_ns < 0.2 ? $sys_setup_margin_ns : 0.2}]
     set_clock_uncertainty -setup -from $sys_clk -to $sys_clk $route_margin

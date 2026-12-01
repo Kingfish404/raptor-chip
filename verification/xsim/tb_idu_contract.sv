@@ -105,7 +105,9 @@ module tb_idu_cmo;
           name, " did not use the checked CMO/store path"});
     check(idu_rnu.slot[0].uop.execute.int_op.alu[4:0] == alu, {name, " has wrong LSU operation tag"
           });
-    check(idu_rnu.slot[0].uop.execute.sys.fence, {name, " did not serialize at retirement"});
+    check(idu_rnu.slot[0].uop.execute.sys.fence, {name, " lost CBO fence metadata"});
+    check(idu_rnu.slot[0].uop.execute.sys.valid == (kind != rapt_pkg::SYS_CBO_ZERO), {
+          name, " has incorrect serialization"});
     check(idu_rnu.slot[0].uop.execute.sys.kind == kind, $sformatf(
           "%s system kind=%0d expected=%0d", name, idu_rnu.slot[0].uop.execute.sys.kind, kind));
   endtask
@@ -806,15 +808,16 @@ module tb_idu_privileged;
     for (int priv = 0; priv < 4; priv++) begin
       if (priv != 2) begin
         csr_bcast.priv = 2'(priv);
-        // Nonempty predecessor/successor FENCE domains all use the current
-        // conservative serialization path in M/S/U. Empty HINT cases (such
-        // as PAUSE) are intentionally outside this policy check.
-        for (int pred = 1; pred < 16; pred++) begin
-          for (int succ = 1; succ < 16; succ++) begin
+        // Check every predecessor and successor mask in each privilege mode.
+        for (int pred = 0; pred < 16; pred++) begin
+          for (int succ = 0; succ < 16; succ++) begin
             check_decode(32'h0000000f | (32'(pred) << 24) | (32'(succ) << 20), 1);
             if (!decoded.uop.execute.sys.valid || decoded.uop.execute.memory.store
                 || decoded.uop.execute.sys.fence || decoded.uop.execute.sys.fence_i)
               $fatal(1, "FENCE lost serialization or incorrectly owns SQ");
+            if (decoded.uop.imm[1] != ((pred == 1 && succ == 0)
+                || ((pred & 13) == 0 && (succ & 12) == 0)))
+              $fatal(1, "FENCE drain policy pred=%x succ=%x", pred, succ);
           end
         end
         check_decode(32'h8330000f, 1);  // FENCE.TSO

@@ -71,21 +71,22 @@ Selected benchmark results for the configurations below. FPGA run Linux with a 5
 
 | SW & HW Environment | Preset Config / XLEN | DMIPS/MHz | CM/MHz | Embench-IoT | SPECrate 2006/2017/2026 ((INT/FP)/GHz) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| BM sim | default/RV32 | 1.82-2.29 | 5.8889 | 2.0069x | - |
-| BM sim | default/RV64 | 1.99-2.55 | 5.6685 | 2.0362x | - |
-| BM sim | default-w4/RV64 | 2.46-3.31 | 7.1016 | 2.6969x | - |
-| Linux sim | default/RV32 | 1.29-1.62 | 4.3148 | 1.4714x | - |
-| Linux sim | default/RV64 | 1.52-2.15 | 3.3654 | 1.6573x | 4.01/3.11, 0.54/0.44, 0.24/0.23 |
-| Linux sim | default-w4/RV64 | 1.66-2.43 | 3.8553 | 1.9116x | 4.37/3.38, 0.58/0.46, 0.29/0.24 |
-| FPGA, KU5P | default/RV64 | 1.34-1.93 | 3.3514 | 1.0477x | 1.58/1.43, 0.21/0.16, 0.06/0.10 |
-| FPGA, KU15P | default-w4/RV64 | 1.46-2.16 | 3.9803 | 1.2319x | 1.65/1.52, 0.23/0.17, 0.06/0.10 |
+| BM sim | default/RV32 | 1.81-2.28 | 5.8632 | 2.0134x | - |
+| BM sim | default/RV64 | 2.00-2.62 | 5.6396 | 2.0487x | - |
+| BM sim | default-w4/RV64 | 2.46-3.33 | 7.0254 | 2.7078x | - |
+| Linux sim | default/RV32 | 1.32-1.65 | 4.4489 | 1.5275x | - |
+| Linux sim | default/RV64 | 1.56-2.15 | 3.4355 | 1.7278x | 4.14/3.25, 0.49/0.45, 0.24/0.23 |
+| Linux sim | default-w4/RV64 | 1.74-2.44 | 3.9872 | 2.1133x | 4.59/3.55, 0.55/0.51, 0.31/0.26 |
+| FPGA, KU5P | default/RV64 | 1.51-2.15 | 3.8925 | 1.1991x | 1.58/1.43, 0.21/0.16, 0.06/0.10 |
+| FPGA, KU15P | default-w4/RV64 | 1.70-2.47 | 4.6844 | 1.4154x | 1.65/1.52, 0.23/0.17, 0.06/0.10 |
 
 All figures are measured directly on RTL (Verilator or FPGA; no architectural models).
 DMIPS/MHz reports strict (`-O3 -fno-inline`) to standard (`-O3 -fno-inline-functions`) with
-`-mno-strict-align`; Embench-IoT is the 19-workload geomean vs KU5P (50 MHz scaling); KU15P
-(`default-w4 / RV64`) scores 2 / 2 (SC/MC, 1 hart) in Geekbench 5.4.1 Preview. SPEC CPU
-2006/2017/2026 scores (`-O2 -march=rv64gc`; not official SPEC submissions) use RTL Linux
-SimPoint in simulation and `test`-set IPC on no-L2 DDR4 FPGA -- see
+`-mno-strict-align`; Embench-IoT is the 19-workload geomean vs KU5P (50 MHz scaling); KU5P
+(`default`) and KU15P (`default-w4-l2`) both score 2 / 2 (SC/MC, 1 hart @ 50 MHz) in
+Geekbench 5.4.1 Preview (`+18.6%` SC / `+17.9%` MC geomean throughput on `default-w4-l2`).
+SPEC CPU 2006/2017/2026 scores (`-O2 -march=rv64gc`; not official SPEC submissions) use RTL
+Linux SimPoint in simulation and `test`-set IPC on no-L2 DDR4 FPGA -- see
 [Performance Evaluation](./docs/performance.md) for details.
 
 ### PPA

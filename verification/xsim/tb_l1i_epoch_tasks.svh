@@ -27,28 +27,31 @@
   rapt_l2tlb #(
       .Entries(L2Entries)
   ) shared_tlb (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock(clock),
       .reset(reset),
-      .flush(cmu_bcast.fence_time),
+      .flush(`RAPT_SFENCE_SELECTIVE == 0 && cmu_bcast.fence_time),
       .req_i(l2_req),
       .ready_o(l2_ready),
       .rsp_o(l2_rsp),
       .cancel(1'b0),
-      .sfence_valid(1'b0),
-      .sfence_vpn('0),
-      .sfence_asid('0),
-      .sfence_all_vpn(1'b1),
-      .sfence_all_asid(1'b1)
+      .sfence_valid(cmu_bcast.sfence_valid),
+      .sfence_vpn(cmu_bcast.sfence_vpn),
+      .sfence_asid(cmu_bcast.sfence_asid),
+      .sfence_all_vpn(cmu_bcast.sfence_all_vpn),
+      .sfence_all_asid(cmu_bcast.sfence_all_asid)
   );
   rapt_l1i #(
       .L2Tlb(L2Tlb)
   ) dut (
+      .pmp_flush(1'b0),
       .l2tlb_req_o(l2_req[0]),
       .l2tlb_ready_i(l2_ready[0]),
       .l2tlb_rsp_i(l2_rsp[0]),
       .io_authorized(1'b0),
       .io_start(),
       .io_owner_pc(),
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock(clock),
       .cmu_bcast(cmu_bcast),
       .ifu_l1i(ifu_l1i),

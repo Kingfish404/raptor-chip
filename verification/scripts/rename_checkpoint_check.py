@@ -42,10 +42,12 @@ def main():
     }
     (args.output / "results.json").write_text(json.dumps(results, indent=2) + "\n")
     if args.mode in ("prove", "all"):
-        for entries, width, ports in ((1, 1, 1), (3, 2, 2), (4, 3, 2)):
-            name = f"prove-{entries}-{width}-{ports}"
+        cases = ((1, 1, 1, 0), (3, 2, 2, 0), (4, 3, 2, 0), (3, 2, 2, 1), (4, 3, 2, 1))
+        for entries, width, ports, lutram in cases:
+            name = f"prove-{entries}-{width}-{ports}" + ("-lutram" if lutram else "")
             command = (
-                f"read_slang {includes} --single-unit -DFORMAL --top formal_rename_checkpoint "
+                f"read_slang {includes} --single-unit -DFORMAL -DRAPT_FPGA_LUTRAM={lutram} "
+                "--top formal_rename_checkpoint "
                 f"-GEntries={entries} -GRenameWidth={width} -GResolvePorts={ports} "
                 f"{' '.join(map(str, sources))}; "
                 "select -assert-none t:$assert; chformal -assume -lower; "
@@ -57,14 +59,15 @@ def main():
             if "Induction step proven: SUCCESS!" not in output:
                 raise RuntimeError(f"{name}: missing induction success marker")
             results["proofs"].append({"entries": entries, "rename_width": width,
-                                      "resolve_ports": ports, "inductive": True})
+                                      "resolve_ports": ports, "lutram": lutram, "inductive": True})
             print(f"PASS: {name}", flush=True)
     if args.mode in ("synth", "all"):
+        map_bits = 31 * 7  # RV64 wide preset, x1..x31
         for entries in (4, 8, 16):
             name = f"synth-{entries}"
             command = (
                 f"read_slang {includes} --single-unit -DSYNTHESIS --top rapt_rename_checkpoint "
-                f"-GEntries={entries} -GRenameWidth=4 -GResolvePorts=5 "
+                f"-GEntries={entries} -GRenameWidth=4 -GResolvePorts=5 -GMapBits={map_bits} "
                 f"{PACKAGE} {DUT}; "
                 "select -assert-none t:$check t:$assert t:$assume t:$cover; "
                 "synth -top rapt_rename_checkpoint -noabc; abc -g simple; clean; stat; ltp -noff"
@@ -72,7 +75,8 @@ def main():
             output = run_yosys(command, args.output / f"{name}.log", args.timeout)
             row = {
                 "checkpoint_entries": entries, "rename_width": 4, "resolve_ports": 5,
-                "state_bits": entries * 74 + entries * (entries - 1) // 2,
+                "map_bits": map_bits,
+                "state_bits": entries * (74 + map_bits) + entries * (entries - 1) // 2,
                 "generic_cells": int(re.findall(r"^\s*(\d+) cells\s*$", output, re.M)[-1]),
                 "topological_depth": int(re.findall(
                     r"Longest topological path .*\(length=(\d+)\)", output)[-1]),

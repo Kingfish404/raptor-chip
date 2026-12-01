@@ -1,10 +1,7 @@
 `include "rapt.svh"
 
-// Shared set-associative L2 TLB (1-, 2-, or 4-way). VPN low bits select one
-// set; superpage translations are cached as the resolved 4 KiB subpage returned
-// by the PTW. One synchronous row port per way serves I/D lookups and fills
-// with round-robin arbitration and Tree-PLRU replacement. Generations
-// invalidate rows without a tag CAM.
+// Single-port SRAM ways cache base pages. A small associative bank holds
+// resolved superpage fragments so that a fence can match their leaf range.
 module rapt_l2tlb #(
     parameter int Entries = 256,
     parameter int Ways = 1,
@@ -41,7 +38,7 @@ module rapt_l2tlb #(
     $error("L2 TLB sets (Entries / Ways) must be a power of two >= 2");
   end
   typedef struct packed {
-    logic [GenerationBits-1:0] generation;
+    logic [GenerationBits-1:0] generation, asid_epoch;
     logic [VAddrBits-1:12+IndexBits] tag;
     logic [8:0] asid;
     logic [PpnBits-1:0] root;
@@ -57,23 +54,22 @@ module rapt_l2tlb #(
   for (genvar w = 0; w < Ways; w++) begin : g_row_cast
     assign row_q[w] = row_t'(row_bits_q[w]);
   end
-  // Generation zero marks an empty row. Reset and wrap clear one set per
-  // cycle across all ways; backpressure prevents stale hits or fills while
-  // clearing. Separate local/global epochs preserve G=1 across ASID fences.
-  logic [GenerationBits-1:0] local_gen, global_gen;
-  logic local_has_superpage, global_has_superpage;
-  logic clearing;
+  // All rows carry the full-fence generation. Local rows also carry their
+  // owner's epoch. Epoch zero is reserved while recycling an ASID.
+  logic [GenerationBits-1:0] global_gen;
+  logic [GenerationBits-1:0] request_epoch, fence_epoch, read_epoch_q;
+  logic clearing, sweeping, sweep_pending;
   logic [IndexBits-1:0] clear_index, port_index;
   if (GenerationBits < 1) begin : g_bad_generation
     $error("L2 TLB requires at least one generation bit");
   end
   logic prefer_d, owner, owner_q, response_q, valid_q;
   rapt_pkg::l2tlb_req_t selected;
-  logic [IndexBits-1:0] lookup_index_q;
-  logic [VAddrBits-1:12+IndexBits] lookup_tag_q;
-  logic [8:0] lookup_asid_q;
-  logic [PpnBits-1:0] lookup_root_q;
-  logic lookup_pbmte_q, lookup_sbe_q;
+  logic [IndexBits-1:0] read_index_q;
+  row_t key_q, incoming;
+  logic fill_pending, fence_pending, fence_all_asid_q;
+  logic [Ways-1:0] hint_q;
+  logic [Ways-1:0] live_way, same_key, way_hit, fence_match;
   logic [IndexBits-1:0] index;
   logic canonical, root_encodable, encodable;
 
@@ -99,7 +95,6 @@ module rapt_l2tlb #(
 
   logic [PlruBits-1:0] plru[Sets];
   logic [WayBits-1:0] fill_way;
-  assign fill_way = (Ways == 1) ? '0 : plru_victim(3'(plru[index]));
 
   assign owner = req_i[1].valid && (!req_i[0].valid || prefer_d);
   assign selected = req_i[owner];
@@ -120,20 +115,26 @@ module rapt_l2tlb #(
   localparam int WideChunks = RowWords / WideWords;
   localparam int TailWords = RowWords % WideWords;
   logic [BankSelectBits-1:0] read_bank;
-  wire port_available = !clearing && !reset && !flush && !cancel && !sfence_valid;
-  wire port_en = port_available
-      && selected.valid && (!selected.fill || encodable);
-  // A resolved superpage can have cached fragments in several sets. Use a
-  // generation advance when any affected class may have such fragments.
-  wire sfence_set_clear = !reset && !clearing && !flush && sfence_valid
-      && !sfence_all_vpn && !local_has_superpage
-      && (!sfence_all_asid || !global_has_superpage);
-  /* verilator lint_off UNUSEDSIGNAL */
-  row_t write_row;
-  /* verilator lint_on UNUSEDSIGNAL */
-  logic [RowWords*32-1:0] write_bits;
-  assign write_row = '{
-          generation: selected.pte.global_mapping ? global_gen : local_gen,
+  wire port_available = !reset && !clearing && !flush && !cancel && !sfence_valid
+      && !fence_pending && !fill_pending && !sweeping && !sweep_pending;
+  wire accept = port_available && selected.valid;
+  wire fill = accept && selected.fill && encodable;
+  wire base_fill = fill && selected.level == 0;
+  wire direct_write = Ways == 1 && base_fill;
+  wire fill_read = fill && !direct_write;
+  wire fence_read = !reset && !clearing && !flush && sfence_valid && !sfence_all_vpn;
+  wire sweep_read = sweeping && !reset && !clearing && !fence_read;
+  wire read_port = sweep_read || fence_read || (accept && !selected.fill) || fill_read;
+  wire full_fence = flush || (sfence_valid && sfence_all_vpn && sfence_all_asid);
+  wire asid_fence = sfence_valid && sfence_all_vpn && !sfence_all_asid;
+  wire wrap = full_fence && (&global_gen);
+  wire asid_wrap = !flush && asid_fence && (&fence_epoch);
+  wire commit_fill = fill_pending && !reset && !cancel && !flush && !sfence_valid;
+  wire write_base = commit_fill && key_q.level == 0;
+  wire [8:0] read_asid = fence_read ? sfence_asid : selected.asid;
+  assign incoming = '{
+          generation: global_gen,
+          asid_epoch: request_epoch,
           tag: selected.vtag[VAddrBits-1:12+IndexBits],
           asid: selected.asid,
           root: PpnBits'(selected.root),
@@ -144,21 +145,132 @@ module rapt_l2tlb #(
           pbmt: selected.pbmt,
           level: selected.level
       };
-  wire clear_row = clearing || sfence_set_clear;
-  wire row_wen = clear_row || selected.fill;
-  assign write_bits = clear_row ? '0 : (RowWords * 32)'(write_row);
-  assign port_index = clearing ? clear_index : sfence_set_clear ? sfence_vpn[IndexBits-1:0] : index;
+
+  // Partition initialization over the existing set scrub. Each bank has
+  // one indexed write port and no reset on its payload bits.
+  localparam int EpochBankDepth = Sets < 512 ? Sets : 512;
+  localparam int EpochIndexBits = $clog2(EpochBankDepth);
+  localparam int EpochBanks = 512 / EpochBankDepth;
+  logic [GenerationBits-1:0] request_bank[EpochBanks], fence_bank[EpochBanks];
+  logic [GenerationBits-1:0] row_bank[Ways][EpochBanks], resident_epoch[Ways];
+  wire [GenerationBits-1:0] owner_epoch = request_bank[int'(selected.asid) / EpochBankDepth];
+  wire restart_epoch = fill && !selected.pte.global_mapping && owner_epoch == 0;
+  wire [8:0] epoch_owner = asid_fence ? sfence_asid : selected.asid;
+  assign request_epoch = owner_epoch == 0 ? GenerationBits'(1) : owner_epoch;
+  assign fence_epoch = fence_bank[int'(sfence_asid) / EpochBankDepth];
+  for (genvar b = 0; b < EpochBanks; b++) begin : g_epoch_bank
+    logic [GenerationBits-1:0] asid_gen[EpochBankDepth];
+    assign request_bank[b] = asid_gen[EpochIndexBits'(selected.asid)];
+    assign fence_bank[b] = asid_gen[EpochIndexBits'(sfence_asid)];
+    for (genvar w = 0; w < Ways; w++) begin : g_read_owner
+      assign row_bank[w][b] = asid_gen[EpochIndexBits'(row_q[w].asid)];
+    end
+    wire update = int'(epoch_owner) / EpochBankDepth == b
+        && (restart_epoch || (!flush && asid_fence && fence_epoch != 0));
+    wire [EpochIndexBits-1:0] offset = clearing
+        ? EpochIndexBits'(clear_index) : EpochIndexBits'(epoch_owner);
+    always_ff @(posedge clock) begin
+      if (clearing || update)
+        asid_gen[offset] <= clearing || restart_epoch ? GenerationBits'(1) : fence_epoch + 1'b1;
+    end
+  end
+
+  // A wrapped ASID stays at zero until its first subsequent fill. Sweep all
+  // zero-epoch owners before reopening admission. Another wrap restarts the
+  // sweep, and an incoming VA fence takes its usual two edges during a sweep.
+  always_ff @(posedge clock) begin
+    sweep_pending <= sweep_read;
+    if (reset || (!clearing && wrap)) begin
+      clearing <= 1'b1;
+      sweeping <= 1'b0;
+      clear_index <= '0;
+      global_gen <= GenerationBits'(1);
+    end else if (clearing) begin
+      if (&clear_index) clearing <= 1'b0;
+      clear_index <= clear_index + 1'b1;
+    end else begin
+      if (full_fence) global_gen <= global_gen + 1'b1;
+      if (asid_wrap) begin
+        sweeping <= 1'b1;
+        clear_index <= '0;
+      end else if (sweep_read) begin
+        if (&clear_index) sweeping <= 1'b0;
+        clear_index <= clear_index + 1'b1;
+      end
+    end
+  end
+
+  always_ff @(posedge clock) begin
+    fill_pending <= fill_read;
+    fence_pending <= fence_read;
+    response_q <= accept && !selected.fill;
+    if (reset) prefer_d <= 1'b0;
+    else if (accept) prefer_d <= !owner;
+    if (read_port) begin
+      key_q <= incoming;
+      key_q.tag <= fence_read ? sfence_vpn[VAddrBits-13:IndexBits] : incoming.tag;
+      key_q.asid <= read_asid;
+      read_epoch_q <= fence_read ? fence_epoch : request_epoch;
+      read_index_q <= port_index;
+      fence_all_asid_q <= sfence_all_asid;
+      owner_q <= owner;
+      valid_q <= canonical && root_encodable;
+    end
+  end
+
+  assign port_index = clearing || sweep_read ? clear_index : fence_read ? sfence_vpn[IndexBits-1:0]
+      : (fence_pending || fill_pending) ? read_index_q : index;
   if (Banks == 1) begin : g_one_bank
     assign read_bank = '0;
   end else begin : g_many_banks
     always_ff @(posedge clock) begin
-      if (port_en && !selected.fill) read_bank <= BankSelectBits'(index >> BankBits);
+      if (read_port) read_bank <= BankSelectBits'(port_index >> BankBits);
     end
   end
+
+  always_comb begin
+    fill_way = plru_victim(3'(plru[read_index_q]));
+    for (int w = Ways - 1; w >= 0; w--) begin
+      if (!live_way[w]) fill_way = WayBits'(w);
+    end
+    for (int w = 0; w < Ways; w++) begin
+      if (same_key[w]) fill_way = WayBits'(w);
+    end
+  end
+
   for (genvar way = 0; way < Ways; way++) begin : g_way
     logic [RowWords*32-1:0] bank_rdata[Banks];
-    wire way_port_en = clear_row
-        || (port_en && (!selected.fill || fill_way == WayBits'(way)));
+    assign resident_epoch[way] = row_bank[way][int'(row_q[way].asid)/EpochBankDepth];
+    wire is_global = row_q[way].pte.global_mapping;
+    wire class_live = row_q[way].generation == global_gen;
+    wire asid_match = row_q[way].asid == key_q.asid;
+    wire epoch_match = row_q[way].asid_epoch == read_epoch_q;
+    wire context_match = row_q[way].tag == key_q.tag && row_q[way].root == key_q.root
+        && row_q[way].pbmte == key_q.pbmte && row_q[way].sbe == key_q.sbe;
+    assign live_way[way] = hint_q[way] && class_live
+        && (is_global || row_q[way].asid_epoch == resident_epoch[way]);
+    assign way_hit[way] = hint_q[way] && class_live && context_match
+        && (is_global || (asid_match && epoch_match));
+    assign same_key[way] = way_hit[way] && is_global == key_q.pte.global_mapping;
+    assign fence_match[way] = row_q[way].tag == key_q.tag
+        && (fence_all_asid_q || (!is_global && asid_match));
+    wire install = direct_write || (write_base && fill_way == WayBits'(way));
+    wire remove_row = (fence_pending && fence_match[way])
+        || (commit_fill && key_q.level != 0 && same_key[way])
+        || (sweep_pending && !is_global && resident_epoch[way] == 0);
+    // Retire clears in the validity RAM so the single payload port can read
+    // the next set on the same edge, including for back-to-back VA fences.
+    wire row_wen = install;
+    wire way_port_en = read_port || row_wen;
+    wire [RowWords*32-1:0] write_bits = install
+        ? (RowWords*32)'(direct_write ? incoming : key_q) : '0;
+    logic way_valid_hint[Sets];
+    wire [IndexBits-1:0] hint_index = clearing ? clear_index
+        : direct_write ? index : read_index_q;
+    always_ff @(posedge clock) begin
+      if (clearing || install || remove_row) way_valid_hint[hint_index] <= install;
+      if (read_port) hint_q[way] <= way_valid_hint[port_index];
+    end
     assign row_bits_q[way] = bank_rdata[read_bank][RowBits-1:0];
     for (genvar bank = 0; bank < Banks; bank++) begin : g_payload_bank
       wire bank_en = !reset && way_port_en
@@ -200,141 +312,101 @@ module rapt_l2tlb #(
     end
   end
 
-  logic [Ways-1:0] way_hit;
-  logic [WayBits-1:0] hit_way;
-  logic any_hit;
+  logic cam_hit_q;
+  row_t cam_row_q;
+  if (1'b1) begin : g_superpage_cam
+    localparam int Fragments = 16;
+    logic [Fragments-1:0] valid, match_vec, duplicates, clear_mask;
+    logic [VAddrBits-1:12] vpn[Fragments];
+    row_t rows[Fragments], result;
+    logic [3:0] rr, slot, slot_q;
+    logic [Fragments-1:0] duplicates_q;
+    for (genvar i = 0; i < Fragments; i++) begin : g_fragment
+      wire global_mapping = rows[i].pte.global_mapping;
+      assign match_vec[i] = valid[i] && vpn[i] == selected.vtag[VAddrBits-1:12]
+          && rows[i].root == incoming.root && rows[i].pbmte == selected.pbmte
+          && rows[i].sbe == selected.sbe && (global_mapping || rows[i].asid == selected.asid);
+      assign duplicates[i] = match_vec[i] && global_mapping == selected.pte.global_mapping;
+      assign clear_mask[i] = rapt_pkg::tlb_sfence_match(
+          27'(vpn[i]), rows[i].level, rows[i].asid, global_mapping, sfence_vpn, sfence_asid,
+          sfence_all_vpn, sfence_all_asid, XLEN == 64
+      );
+    end
+    always_comb begin
+      result = '0;
+      slot = rr;
+      for (int i = Fragments - 1; i >= 0; i--) begin
+        if (match_vec[i]) result = rows[i];
+        if (!valid[i]) slot = 4'(i);
+      end
+      for (int i = 0; i < Fragments; i++) begin
+        if (duplicates[i]) slot = 4'(i);
+      end
+    end
+    always_ff @(posedge clock) begin
+      if (fill_read) begin
+        slot_q <= slot;
+        duplicates_q <= duplicates;
+      end
+      if (accept && !selected.fill) begin
+        cam_hit_q <= |match_vec;
+        cam_row_q <= result;
+      end
+      if (reset || clearing || flush || wrap) begin
+        rr <= '0;
+        valid <= '0;
+      end else if (sfence_valid) valid <= valid & ~clear_mask;
+      else if (direct_write) valid <= valid & ~duplicates;
+      else if (commit_fill) begin
+        valid <= valid & ~duplicates_q;
+        if (key_q.level != 0) begin
+          valid[slot_q] <= 1'b1;
+          vpn[slot_q] <= {key_q.tag, read_index_q};
+          rows[slot_q] <= key_q;
+          if (!(|duplicates_q)) rr <= slot_q + 1'b1;
+        end
+      end
+    end
+  end
+
+  wire cam_live = cam_hit_q && cam_row_q.generation == global_gen
+      && (cam_row_q.pte.global_mapping || cam_row_q.asid_epoch == read_epoch_q);
   row_t hit_row;
+  logic [WayBits-1:0] hit_way;
   always_comb begin
     hit_way = '0;
-    for (int w = Ways - 1; w >= 0; w--) begin
-      automatic logic [GenerationBits-1:0] row_target_gen;
-      row_target_gen = row_q[w].pte.global_mapping ? global_gen : local_gen;
-      way_hit[w] = valid_q && row_q[w].generation == row_target_gen
-          && row_q[w].tag == lookup_tag_q
-          && (row_q[w].pte.global_mapping || row_q[w].asid == lookup_asid_q)
-          && row_q[w].root == lookup_root_q && row_q[w].pbmte == lookup_pbmte_q
-          && row_q[w].sbe == lookup_sbe_q;
+    for (int w = 0; w < Ways; w++) begin
       if (way_hit[w]) hit_way = WayBits'(w);
     end
-    any_hit = |way_hit;
-    hit_row = row_q[hit_way];
+    hit_row = cam_live ? cam_row_q : row_q[hit_way];
     ready_o = '0;
     if (port_available) ready_o[owner] = 1'b1;
     for (int p = 0; p < 2; p++) begin
       rsp_o[p] = '0;
-      rsp_o[p].valid = response_q && owner_q == 1'(p)
-          && port_available;
-      rsp_o[p].hit = any_hit;
+      rsp_o[p].valid = response_q && owner_q == 1'(p) && port_available;
+      rsp_o[p].hit = valid_q && (cam_live || (|way_hit));
       rsp_o[p].ptag = (XLEN-10)'(hit_row.ptag);
       rsp_o[p].pte = hit_row.pte;
       rsp_o[p].pbmt = hit_row.pbmt;
       rsp_o[p].level = hit_row.level;
     end
   end
-
-  always_ff @(posedge clock) begin
-    if (reset || flush || cancel || sfence_valid || clearing) begin
-      response_q <= 1'b0;
-      prefer_d <= 1'b0;
-      valid_q <= 1'b0;
-      owner_q <= 1'b0;
-      lookup_index_q <= '0;
-    end else begin
-      response_q <= 1'b0;
-      if (selected.valid) begin
-        prefer_d <= !owner;
-        if (!selected.fill) begin
-          valid_q <= canonical && root_encodable;
-          lookup_index_q <= index;
-          lookup_tag_q <= selected.vtag[VAddrBits-1:12+IndexBits];
-          lookup_asid_q <= selected.asid;
-          lookup_root_q <= PpnBits'(selected.root);
-          lookup_pbmte_q <= selected.pbmte;
-          lookup_sbe_q <= selected.sbe;
-          owner_q <= owner;
-          response_q <= 1'b1;
-        end
-      end
-    end
-  end
   if (Ways > 1) begin : g_plru
+    wire touch = response_q && valid_q && (|way_hit) && port_available;
+    wire [IndexBits-1:0] update_index = clearing ? clear_index : read_index_q;
+    wire [WayBits-1:0] update_way = write_base ? fill_way : hit_way;
     always_ff @(posedge clock) begin
-      if (reset) begin
-        for (int s = 0; s < Sets; s++) plru[s] <= '0;
-      end else if (!clearing && !cancel && !sfence_valid) begin
-        if (response_q && any_hit)
-          plru[lookup_index_q] <= plru_update(3'(plru[lookup_index_q]), 2'(hit_way));
-        if (selected.valid && selected.fill)
-          plru[index] <= plru_update(3'(plru[index]), 2'(fill_way));
-      end
+      if (clearing || write_base || touch)
+        plru[update_index] <= clearing ? '0 : plru_update(3'(plru[read_index_q]), 2'(update_way));
     end
   end else begin : g_no_plru
     for (genvar s = 0; s < Sets; s++) begin : g_plru_zero
       assign plru[s] = '0;
     end
   end
-  always_ff @(posedge clock) begin
-    if (reset) begin
-      local_gen <= {{(GenerationBits - 1) {1'b0}}, 1'b1};
-      global_gen <= {{(GenerationBits - 1) {1'b0}}, 1'b1};
-      local_has_superpage <= 1'b0;
-      global_has_superpage <= 1'b0;
-      clearing <= 1'b1;
-      clear_index <= '0;
-    end else if (clearing) begin
-      if (clear_index == IndexBits'(Sets - 1)) clearing <= 1'b0;
-      else clear_index <= clear_index + 1'b1;
-    end else if (flush) begin
-      local_has_superpage  <= 1'b0;
-      global_has_superpage <= 1'b0;
-      if ((&local_gen) || (&global_gen)) begin
-        local_gen   <= {{(GenerationBits - 1) {1'b0}}, 1'b1};
-        global_gen  <= {{(GenerationBits - 1) {1'b0}}, 1'b1};
-        clearing    <= 1'b1;
-        clear_index <= '0;
-      end else begin
-        local_gen  <= local_gen + 1'b1;
-        global_gen <= global_gen + 1'b1;
-      end
-    end else if (sfence_valid) begin
-      if (!sfence_set_clear) begin
-        if ((&local_gen) || (sfence_all_asid && (&global_gen))) begin
-          local_gen <= {{(GenerationBits - 1) {1'b0}}, 1'b1};
-          global_gen <= {{(GenerationBits - 1) {1'b0}}, 1'b1};
-          local_has_superpage <= 1'b0;
-          global_has_superpage <= 1'b0;
-          clearing <= 1'b1;
-          clear_index <= '0;
-        end else begin
-          local_gen <= local_gen + 1'b1;
-          local_has_superpage <= 1'b0;
-          if (sfence_all_asid) begin
-            global_gen <= global_gen + 1'b1;
-            global_has_superpage <= 1'b0;
-          end
-        end
-      end
-    end else if (port_en && selected.fill && selected.level != 2'd0) begin
-      if (selected.pte.global_mapping) global_has_superpage <= 1'b1;
-      else local_has_superpage <= 1'b1;
-    end
-  end
 `ifdef RAPT_SVA_ACTIVE
-  logic [GenerationBits-1:0] sva_local_gen_q, sva_global_gen_q;
-  always_ff @(posedge clock) begin
-    sva_local_gen_q  <= local_gen;
-    sva_global_gen_q <= global_gen;
-  end
-  wire l2tlb_gen_fence = (flush || (sfence_valid && !sfence_set_clear)) && !clearing;
-  wire l2tlb_gen_advanced = (local_gen != sva_local_gen_q) || clearing;
-  wire l2tlb_cancel_only = cancel && !flush && !sfence_valid && !clearing;
-  wire l2tlb_gen_preserved = local_gen == sva_local_gen_q && global_gen == sva_global_gen_q;
-  wire l2tlb_asid_fence = sfence_valid && !flush && !sfence_all_asid && !clearing;
-  wire l2tlb_global_kept = (global_gen == sva_global_gen_q) || clearing;
+  wire asid_only = asid_fence && !flush && !clearing && !wrap;
 `endif
-  `RAPT_SVA_NEXT(clock, reset, L2TLB_FENCE_ADVANCES_GENERATION, l2tlb_gen_fence, l2tlb_gen_advanced)
-  `RAPT_SVA_NEXT(clock, reset, L2TLB_ASID_FENCE_KEEPS_GLOBAL, l2tlb_asid_fence, l2tlb_global_kept)
-  `RAPT_SVA_NEXT(clock, reset, L2TLB_CANCEL_PRESERVES_ENTRIES, l2tlb_cancel_only,
-                 l2tlb_gen_preserved)
+  `RAPT_SVA_NEXT(clock, reset, L2TLB_ASID_KEEPS_SHARED_EPOCHS, asid_only, $stable(global_gen))
   `RAPT_SVA_IMPLY(clock, reset, L2TLB_CLEARING_BLOCKS_REQUESTS, clearing, ready_o == 0)
 endmodule

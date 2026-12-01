@@ -37,6 +37,34 @@ module formal_recovery_pending #(
       .*
   );
 
+  // Exercise both sides of the ROB integration contract with the same hostile
+  // inputs. Qualify only new candidates; the held owner can expire at any time.
+  logic qualified[Ports], accepted_pending;
+  logic [IndexBits-1:0] accepted_owner;
+  logic [Xlen-1:0] accepted_target;
+  logic [GenerationBits-1:0] accepted_generation;
+  for (genvar p = 0; p < Ports; p++) begin : g_qualify
+    wire [IndexBits-1:0] index = candidate_index[p];
+    assign qualified[p] = candidate_valid[p] && int'(index) < Entries
+        && live[index] && owner_generation[index] == candidate_generation[p];
+  end
+  rapt_recovery_pending #(
+      .Entries(Entries),
+      .Ports(Ports),
+      .Xlen(Xlen),
+      .GenerationBits(GenerationBits),
+      .IndexBits(IndexBits),
+      .PortMask(PortMask),
+      .CandidatesValidated(1'b1)
+  ) accepted_dut (
+      .candidate_valid(qualified),
+      .pending(accepted_pending),
+      .owner(accepted_owner),
+      .target(accepted_target),
+      .generation(accepted_generation),
+      .*
+  );
+
   logic ref_pending, next_ref_pending;
   (* keep *) logic [6:0] activated;
   logic [IndexBits-1:0] ref_owner, next_ref_owner;
@@ -143,6 +171,9 @@ module formal_recovery_pending #(
           && candidate_generation[p] == generation && candidate_target[p] != target;
     end
     correct = !past_valid || pending == ref_pending;
+    if (past_valid)
+      correct &= {accepted_pending, accepted_owner, accepted_target, accepted_generation}
+          == {pending, owner, target, generation};
     if (past_valid && (pending || ref_pending))
       correct &= owner == ref_owner && target == ref_target && generation == ref_generation;
   end

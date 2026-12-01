@@ -118,6 +118,7 @@ module rapt_vpu #(
     A_RSP,
     B_REQ,
     B_RSP,
+    FILL_WORD,
     WRITE_REQ,
     WRITE_RSP,
     FINISH,
@@ -147,7 +148,11 @@ module rapt_vpu #(
     FT_REQ,
     FT_RSP,
     FR_START,
-    FR_RUN
+    FR_RUN,
+    ROW_FILL,
+    ROW_A_REQ,
+    ROW_B_REQ,
+    ROW_WRITE
   } state_t;
   state_t state;
   command_t command_in, engine_command, command_q;
@@ -219,7 +224,12 @@ module rapt_vpu #(
   logic [127:0] md_full_product, fixed_product_q;
   logic [63:0] a_input, b_input;
   logic [63:0] a_q, b_q, alu_result, scalar_b;
-  logic packed_logic;
+  logic packed_op, packed_q, packed_old;
+  logic [3:0] packed_count;
+  logic [7:0] packed_range, packed_predicate_q, packed_predicate, packed_enable;
+  logic [7:0] packed_compare, packed_compare_mask, packed_mask_data, packed_byte_enable;
+  logic [63:0] packed_result;
+  logic [7:0] cached_predicate;
   logic mask_q, enabled_q, merge_skip_reads;
   logic mask_cache_hit, mask_cache_bit, mask_event, mask_value;
   logic
@@ -257,6 +267,12 @@ module rapt_vpu #(
   logic [AddrBits-1:0] s_vr_addr;
   logic [XLEN-1:0] s_value;
   logic d_scalar_move, d_element_index;
+  localparam bit MoveRowCopy = Banks == 2 && BankBits == 64 && VLEN >= 128;
+  localparam bit RowSimd = PackLogic && Banks == 2 && BankBits == 64 && VLEN == 128;
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [63:0] row_a_hi_q;
+  /* verilator lint_on UNUSEDSIGNAL */
+  logic c_row_access, c_row_write;
   logic d_move, c_ready, c_done, c_trap, c_vr_valid, c_vr_write, c_vr_rsp_ready;
   logic [AddrBits-1:0] c_vr_addr;
   logic [1:0] c_vr_size;
@@ -789,7 +805,7 @@ module rapt_vpu #(
       .Zvbb(Zvbb)
   ) u_alu (
       .funct6(d_alu_op),
-      .sew(packed_logic ? 2'd3 : d_narrow ? a_size_q : d_size_q),
+      .sew(d_narrow ? a_size_q : d_size_q),
       .a(a_q),
       .b(b_q),
       .mask_bit(d_carry && command_q.insn[25] ? 1'b0 : mask_q),
@@ -832,22 +848,111 @@ module rapt_vpu #(
       default: return value;
     endcase
   endfunction
-  // Logical e8 vector-vector operations have no cross-byte carries. Process
-  // full aligned groups only; the ordinary element path handles all edges.
-  assign packed_logic = PackLogic && command_q.insn[6:0] == 7'h57
-      && command_q.insn[14:12] == 3'b000 && command_q.insn[25]
-      && (d_alu_op == 6'h09 || d_alu_op == 6'h0a || d_alu_op == 6'h0b)
-      && sew_q == 0 && index_q[2:0] == 0
-      && index_q + IndexBits'(8) <= IndexBits'(vl);
+  // Only same-width OPIV and lane-local Zvbb operations use the packed word/row datapaths.
+  always_comb begin
+    packed_op = 1'b0;
+    if (PackLogic && VLEN >= 64 && d_integer && !d_narrow && !d_widen && !d_fixed && !d_carry) begin
+      if (command_q.insn[14:12] inside {3'd0, 3'd3, 3'd4}) begin
+        case (d_alu_op)
+          6'h00, 6'h02, 6'h03, 6'h04, 6'h05, 6'h06, 6'h07, 6'h09, 6'h0a, 6'h0b,
+          6'h17, 6'h18, 6'h19, 6'h1a, 6'h1b, 6'h1c, 6'h1d, 6'h1e, 6'h1f,
+          6'h25, 6'h28, 6'h29:
+            packed_op = 1'b1;
+          6'h01, 6'h14, 6'h15:
+            packed_op = Zvbb;
+          default: packed_op = 1'b0;
+        endcase
+      end else if (Zvbb && command_q.insn[14:12] == 3'd2 && command_q.insn[31:26] == 6'h12) begin
+        packed_op = d_alu_op inside {6'h30, 6'h31, 6'h32};
+      end
+    end
+  end
+  wire row_simd_op = RowSimd && packed_op && command_q.insn[25] && !d_mask_result
+      && !fp_recognized;
+  wire row_single_source = !d_vs2 || !d_src_vector
+      || (OptimizeOperandReads && command_q.insn[24:20] == command_q.insn[19:15]);
+  wire [IndexBits-1:0] next_word = index_q + IndexBits'(packed_count);
+  wire [IndexBits-1:0] next_row_index = index_q + (IndexBits'(packed_count) << 1);
+  assign packed_count = 4'd8 >> sew_q;
+  for (genvar i = 0; i < 8; i++) begin : g_range
+    wire [IndexBits-1:0] lane = index_q | IndexBits'(i);
+    assign packed_range[i] = i < packed_count && lane >= IndexBits'(vstart)
+        && lane < IndexBits'(vl);
+  end
+  assign packed_predicate = command_q.insn[25] ? '1 : packed_predicate_q;
+  assign packed_enable = packed_range & (d_merge ? 8'hff : packed_predicate);
+  assign packed_compare_mask = packed_enable << index_q[2:0];
+  assign packed_old = packed_q && d_mask_result
+      && (sew_q != 0 || !command_q.insn[25] || packed_range != 8'hff);
+  assign packed_mask_data = (old_q[7:0] & ~packed_compare_mask)
+      | ((packed_compare << index_q[2:0]) & packed_compare_mask);
+  localparam int HiBank = Banks > 1 ? 1 : 0;
+  /* verilator lint_off UNUSEDSIGNAL */
+  wire [63:0] bank_lo64 = 64'(bank_rdata[0]);
+  wire [63:0] bank_hi64 = 64'(bank_rdata[HiBank]);
+  /* verilator lint_on UNUSEDSIGNAL */
+  wire [63:0] packed_vs2_lo = (RowSimd && state == ROW_FILL) ? 64'd0
+      : (RowSimd && state == ROW_WRITE)
+      ? (!d_vs2 ? 64'd0 : row_single_source ? bank_lo64 : a_q) : a_q;
+  wire [63:0] packed_op_lo = (RowSimd && state == ROW_WRITE)
+      ? (d_src_vector ? bank_lo64 : b_q) : b_q;
+  rapt_vpu_packed_alu #(
+      .Zvbb(Zvbb)
+  ) u_packed_alu (
+      .funct6(d_alu_op),
+      .sew(sew_q),
+      .vs2(packed_vs2_lo),
+      .operand(packed_op_lo),
+      .broadcast(!d_src_vector),
+      .predicate(packed_predicate),
+      .active_lanes(packed_enable),
+      .result(packed_result),
+      .comparison(packed_compare),
+      .byte_enable(packed_byte_enable)
+  );
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [63:0] packed_result_hi;
+  logic [7:0] packed_byte_enable_hi;
+  /* verilator lint_on UNUSEDSIGNAL */
+  if (RowSimd) begin : g_row_simd
+    /* verilator lint_off UNUSEDSIGNAL */
+    logic [7:0] packed_range_hi, unused_compare_hi;
+    /* verilator lint_on UNUSEDSIGNAL */
+    for (genvar i = 0; i < 8; i++) begin : g_range_hi
+      wire [IndexBits-1:0] lane_hi = next_word | IndexBits'(i);
+      assign packed_range_hi[i] = i < packed_count && lane_hi >= IndexBits'(vstart)
+          && lane_hi < IndexBits'(vl);
+    end
+    wire [63:0] packed_vs2_hi = (state == ROW_FILL || !d_vs2) ? 64'd0
+        : row_single_source ? bank_hi64 : row_a_hi_q;
+    wire [63:0] packed_op_hi = (state == ROW_WRITE && d_src_vector) ? bank_hi64 : b_q;
+    rapt_vpu_packed_alu #(
+        .Zvbb(Zvbb)
+    ) u_packed_alu_hi (
+        .funct6(d_alu_op),
+        .sew(sew_q),
+        .vs2(packed_vs2_hi),
+        .operand(packed_op_hi),
+        .broadcast(!d_src_vector),
+        .predicate(8'hff),
+        .active_lanes(packed_range_hi),
+        .result(packed_result_hi),
+        .comparison(unused_compare_hi),
+        .byte_enable(packed_byte_enable_hi)
+    );
+  end else begin : g_no_row_simd
+    assign packed_result_hi = 64'd0;
+    assign packed_byte_enable_hi = 8'd0;
+  end
   logic elem_bit;
   assign elem_bit = elem_rdata[{3'b0, index_q[2:0]}];
-  assign a_input = packed_logic ? elem_rdata
+  assign a_input = packed_q ? elem_rdata
       : (d_mask_logic || d_iota) ? {63'b0, elem_bit}
       : resize_operand(elem_rdata, a_size_q, d_a_signed);
   assign b_size = d_gather16 ? 2'd1 : sew_q;
   assign gather_index = d_src_vector ? b_q : command_q.insn[14:12] == 3
       ? 64'(command_q.insn[19:15]) : 64'(command_q.rs1);
-  assign b_input = packed_logic ? elem_rdata
+  assign b_input = packed_q ? elem_rdata
       : d_mask_logic ? {63'b0, elem_bit} : resize_operand(elem_rdata, b_size, d_b_signed);
   rapt_vpu_divsqrt #(
       .ELEN(ELEN)
@@ -902,9 +1007,9 @@ module rapt_vpu #(
       ? convert_result : fp_divsqrt ? div_result : fp_result[d_size_q[0]];
   assign selected_fp_flags = if_recognized ? if_flags[if_select] : fp_convert
       ? convert_flags : fp_divsqrt ? div_flags : fp_flags[d_size_q[0]];
-  assign execute_state = ft_recognized ? FT_ROUTE : fp_recognized ? (fp_old ? OLD_REQ
-      : FP_START) : d_mask_result ? MASK_WRITE_START : d_mac ? OLD_REQ : d_muldiv
-      ? MULDIV_START : WRITE_REQ;
+  assign execute_state = packed_q ? (packed_old ? OLD_REQ : WRITE_REQ)
+      : ft_recognized ? FT_ROUTE : fp_recognized ? (fp_old ? OLD_REQ : FP_START)
+      : d_mask_result ? MASK_WRITE_START : d_mac ? OLD_REQ : d_muldiv ? MULDIV_START : WRITE_REQ;
   assign prefix_value = !prefix_seen_q && (command_q.insn[16:15] == 3
       || (command_q.insn[16:15] == 2 ? a_q[0] : !a_q[0]));
   rapt_vpu_mask_write #(
@@ -947,6 +1052,23 @@ module rapt_vpu #(
       .full_product(md_full_product)
   );
 
+  wire idle_is_config = engine_command.insn[6:0] == 7'h57
+      && engine_command.insn[14:12] == 3'b111
+      && (!engine_command.insn[31] || engine_command.insn[31:30] == 2'b11
+          || engine_command.insn[31:25] == 7'b1000000);
+  wire idle_cfg_fast = state == IDLE && engine_valid && engine_ready
+      && vector_enabled && idle_is_config;
+  /* verilator lint_off UNUSEDSIGNAL */
+  wire [31:0] cfg_insn = idle_cfg_fast ? engine_command.insn : command_q.insn;
+  /* verilator lint_on UNUSEDSIGNAL */
+  wire row_decode_legal = state == DECODE && enabled_q && !d_illegal && !fp_recognized
+      && row_simd_op && !vtype[XLEN-1] && !bad_group;
+  wire row_decode_zero = row_decode_legal && XLEN'(vstart) >= vl;
+  wire row_fill_done = RowSimd && state == ROW_FILL && (&bank_ready)
+      && XLEN'(next_row_index) >= vl;
+  wire row_write_done = RowSimd && state == ROW_WRITE && (&bank_rsp_valid)
+      && XLEN'(next_row_index) >= vl;
+
   always_comb begin
     // RV32 scalar operands sign-extend when a vector element is wider.
     scalar_b = 64'($signed(command_q.rs1));
@@ -961,16 +1083,16 @@ module rapt_vpu #(
         || (d_mask_prefix && (vstart != 0
         || command_q.insn[11:7] == command_q.insn[24:20]
         || (!command_q.insn[25] && command_q.insn[11:7] == 0)));
-    cfg_type = XLEN'(command_q.insn[30:20]);
+    cfg_type = XLEN'(cfg_insn[30:20]);
     cfg_avl = command_q.rs1;
-    cfg_max = command_q.insn[19:15] == 0 && command_q.insn[11:7] != 0;
-    cfg_keep = command_q.insn[19:15] == 0 && command_q.insn[11:7] == 0;
-    if (command_q.insn[31:30] == 2'b11) begin
-      cfg_type = XLEN'(command_q.insn[29:20]);
-      cfg_avl = XLEN'(command_q.insn[19:15]);
+    cfg_max = cfg_insn[19:15] == 0 && cfg_insn[11:7] != 0;
+    cfg_keep = cfg_insn[19:15] == 0 && cfg_insn[11:7] == 0;
+    if (cfg_insn[31:30] == 2'b11) begin
+      cfg_type = XLEN'(cfg_insn[29:20]);
+      cfg_avl = XLEN'(cfg_insn[19:15]);
       cfg_max = 0;
       cfg_keep = 0;
-    end else if (command_q.insn[31]) cfg_type = command_q.rs2;
+    end else if (cfg_insn[31]) cfg_type = command_q.rs2;
     csr_operand = command_q.insn[14] ? XLEN'(command_q.insn[19:15]) : command_q.rs1;
     csr_write = command_q.insn[13:12] == 1 || command_q.insn[19:15] != 0;
     csr_wdata = csr_operand;
@@ -987,8 +1109,8 @@ module rapt_vpu #(
   ) u_csr (
       .clock(clock),
       .reset(reset),
-      .vector_enabled(enabled_q),
-      .cfg_valid(state == DECODE && d_config),
+      .vector_enabled(idle_cfg_fast ? vector_enabled : enabled_q),
+      .cfg_valid(idle_cfg_fast || (state == DECODE && d_config)),
       .cfg_vtype(cfg_type),
       .cfg_avl(cfg_avl),
       .cfg_avl_max(cfg_max),
@@ -1001,7 +1123,8 @@ module rapt_vpu #(
       .csr_wdata(csr_wdata),
       .csr_rdata(csr_rdata),
       .csr_illegal(csr_illegal),
-      .exec_valid(state == FINISH || (state == MEMORY_RUN && m_done && m_update)
+      .exec_valid(state == FINISH || row_decode_zero || row_fill_done || row_write_done
+          || (state == MEMORY_RUN && m_done && m_update)
           || (state == REDUCE_RUN && r_done && !r_trap)
           || (state == FR_RUN && fr_done && !fr_trap)
           || (state == MOVE_RUN && c_done && !c_trap)
@@ -1046,6 +1169,7 @@ module rapt_vpu #(
   );
   rapt_vpu_move #(
       .VLEN(VLEN),
+      .RowCopy(MoveRowCopy),
       .ELEN(ELEN)
   ) u_move (
       .clock(clock),
@@ -1059,6 +1183,8 @@ module rapt_vpu #(
       .done_valid(c_done),
       .done_ready(state == MOVE_RUN),
       .done_trap(c_trap),
+      .row_access(c_row_access),
+      .row_write(c_row_write),
       .vr_valid(c_vr_valid),
       .vr_ready(elem_ready),
       .vr_write(c_vr_write),
@@ -1163,23 +1289,28 @@ module rapt_vpu #(
   // Mask-result instructions may write v0. Bypass caching for vd=v0 so the
   // current instruction always observes the architectural predicate there.
   // Compression's selection register cannot overlap vd after geometry checks.
+  localparam bit WideMaskFetch = VLEN >= 64;
+  wire [2:0] mask_byte_sel = WideMaskFetch ? index_q[5:3] : 3'd0;
+  wire [7:0] live_mask_byte = elem_rdata[mask_byte_sel*8+:8];
   rapt_vpu_predicate_cache #(
       .IndexBits(IndexBits),
-      .Enable(CachePredicate)
+      .Enable(CachePredicate),
+      .WideWord(WideMaskFetch)
   ) u_predicate_cache (
       .clock(clock),
       .reset(reset),
       .clear(state == IDLE && engine_valid && engine_ready),
       .index(index_q),
       .fill(state == MASK_RSP && elem_rsp_valid && command_q.insn[11:7] != 0),
-      .fill_data(elem_rdata[7:0]),
+      .fill_data(elem_rdata),
       .hit(mask_cache_hit),
+      .byte_value(cached_predicate),
       .bit_value(mask_cache_bit)
   );
   assign mask_event = (state == MASK_RSP && elem_rsp_valid)
       || (state == NEXT_ELEMENT && XLEN'(index_q) < vl
       && (d_compress || !command_q.insn[25]) && command_q.insn[11:7] != 0 && mask_cache_hit);
-  assign mask_value = state == MASK_RSP ? elem_rdata[{3'b0, index_q[2:0]}] : mask_cache_bit;
+  assign mask_value = state == MASK_RSP ? live_mask_byte[index_q[2:0]] : mask_cache_bit;
   always_ff @(posedge clock) begin
     if (reset) host_pending <= 0;
     else begin
@@ -1189,14 +1320,14 @@ module rapt_vpu #(
   end
   always_comb begin
     elem_valid = 0;
-    elem_write = state == WRITE_REQ;
+    elem_write = state == WRITE_REQ || state == FILL_WORD;
     elem_size = d_size_q;
     elem_addr = '0;
     elem_wdata = fp_recognized ? fp_result_q : (d_compress || d_slide || d_gather) ? a_q
         : d_iota ? 64'(iota_count_q) : d_element_index ? 64'(index_q) : d_fixed
         ? fixed_result : d_extend ? a_q : d_muldiv ? md_result_q : alu_result;
     elem_rsp_ready = state == MASK_RSP || state == A_RSP || state == B_RSP
-        || state == OLD_RSP || state == WRITE_RSP || state == SCALAR_RSP
+        || state == OLD_RSP || state == FILL_WORD || state == WRITE_RSP || state == SCALAR_RSP
         || state == FT_RSP;
     case (state)
       FT_REQ: begin
@@ -1216,9 +1347,9 @@ module rapt_vpu #(
       end
       MASK_REQ: begin
         elem_valid = 1;
-        elem_size = 0;
-        elem_addr = AddrBits'((d_compress ? int'(command_q.insn[19:15])*(VLEN/8)
-            : 0)+(int'(index_q) >> 3));
+        elem_size = WideMaskFetch ? 2'd3 : 2'd0;
+        elem_addr = AddrBits'((d_compress ? int'(command_q.insn[19:15])*(VLEN/8) : 0)
+            + (WideMaskFetch ? ((int'(index_q) >> 6) << 3) : (int'(index_q) >> 3)));
       end
       A_REQ: begin
         elem_valid = 1;
@@ -1226,20 +1357,25 @@ module rapt_vpu #(
             + ((d_mask_logic || d_iota) ? (int'(index_q) >> 3)
                 : ((d_gather ? int'(gather_index) : d_slide ? int'(slide_index)
                     : int'(index_q)) << a_size_q)));
-        elem_size = packed_logic ? 2'd3 : (d_mask_logic || d_iota) ? 0 : a_size_q;
+        elem_size = packed_q ? 2'd3 : (d_mask_logic || d_iota) ? 0 : a_size_q;
       end
       B_REQ: begin
         elem_valid = 1;
         elem_addr = AddrBits'(int'(command_q.insn[19:15])*(VLEN/8)
             + (d_mask_logic ? (int'(index_q) >> 3) : (int'(index_q) << b_size)));
-        elem_size = packed_logic ? 2'd3 : d_mask_logic ? 0 : b_size;
+        elem_size = packed_q ? 2'd3 : d_mask_logic ? 0 : b_size;
       end
-      OLD_REQ, WRITE_REQ: begin
+      OLD_REQ, FILL_WORD, WRITE_REQ: begin
         elem_valid = 1;
-        if (state == WRITE_REQ && packed_logic) elem_size = 2'd3;
         elem_addr = AddrBits'(int'(command_q.insn[11:7])*(VLEN/8)
             + ((ft_recognized ? int'(ft_destination_index) : d_compress
                 ? int'(iota_count_q) : int'(index_q)) << d_size_q));
+        if (packed_q) begin
+          elem_size = d_mask_result ? 2'd0 : 2'd3;
+          elem_wdata = d_mask_result ? {56'b0, packed_mask_data} : packed_result;
+          if (d_mask_result)
+            elem_addr = AddrBits'(int'(command_q.insn[11:7]) * (VLEN / 8) + (int'(index_q) >> 3));
+        end
       end
       default: ;
     endcase
@@ -1300,6 +1436,7 @@ module rapt_vpu #(
       elem_rsp_ready = host_pending && host_rsp_ready;
     end
   end
+  wire packed_write = packed_q && !d_mask_result && (state == WRITE_REQ || state == FILL_WORD);
   rapt_vpu_element #(
       .VLEN(VLEN),
       .BankBits(BankBits),
@@ -1314,6 +1451,7 @@ module rapt_vpu #(
       .req_addr(elem_addr),
       .req_size(elem_size),
       .req_wdata(elem_wdata),
+      .req_byte_enable(packed_write ? packed_byte_enable : '1),
       .rsp_valid(elem_rsp_valid),
       .rsp_ready(elem_rsp_ready),
       .rsp_rdata(elem_rdata),
@@ -1327,6 +1465,42 @@ module rapt_vpu #(
       .bank_rsp_ready(bank_rsp_ready),
       .bank_rdata(bank_rdata)
   );
+  logic [Banks-1:0][RowBits-1:0] copy_row;
+  assign copy_row = {Banks{RowBits'(c_vr_addr >> 4)}};
+  wire row_vrf_write = RowSimd
+      && (state == ROW_FILL || (state == ROW_WRITE && (&bank_rsp_valid)));
+  wire row_vrf_access = RowSimd
+      && (state == ROW_A_REQ || state == ROW_B_REQ || state == ROW_FILL || state == ROW_WRITE);
+  logic [Banks-1:0] row_vrf_valid, row_vrf_rsp_ready;
+  logic [Banks-1:0][RowBits-1:0] row_vrf_row;
+  logic [Banks-1:0][BankBits-1:0] row_vrf_wdata;
+  logic [Banks-1:0][BankBits/8-1:0] row_vrf_be;
+  if (RowSimd) begin : g_row_vrf_mux
+    wire [4:0] row_reg_off = 5'((int'(index_q) << sew_q) >> 4);
+    wire [RowBits-1:0] simd_row_sel = state == ROW_A_REQ
+        ? RowBits'(command_q.insn[24:20] + row_reg_off)
+        : state == ROW_B_REQ
+        ? RowBits'(command_q.insn[19:15] + row_reg_off)
+        : RowBits'(command_q.insn[11:7] + row_reg_off);
+    wire row_b_ready = !d_vs2 || (&bank_rsp_valid);
+    wire row_vrf_read = state == ROW_A_REQ || (state == ROW_B_REQ && row_b_ready);
+    assign row_vrf_valid = row_vrf_read ? 2'b11
+        : row_vrf_write ? {|packed_byte_enable_hi, |packed_byte_enable} : 2'b00;
+    assign row_vrf_rsp_ready = (state == ROW_B_REQ && d_vs2) || state == ROW_WRITE ? 2'b11 : 2'b00;
+    assign row_vrf_row = {2{simd_row_sel}};
+    assign row_vrf_wdata = {packed_result_hi, packed_result};
+    assign row_vrf_be = {packed_byte_enable_hi, packed_byte_enable};
+  end else begin : g_no_row_vrf_mux
+    assign row_vrf_valid = '0;
+    assign row_vrf_rsp_ready = '0;
+    assign row_vrf_row = '0;
+    assign row_vrf_wdata = '0;
+    assign row_vrf_be = '0;
+  end
+  wire [Banks-1:0] vrf_req_write = c_row_access ? {Banks{c_row_write}}
+      : row_vrf_access ? {Banks{row_vrf_write}} : bank_write;
+  wire [Banks-1:0] vrf_rsp_ready = c_row_access ? {Banks{c_row_write}}
+      : row_vrf_access ? row_vrf_rsp_ready : bank_rsp_ready;
   rapt_vpu_vrf #(
       .VLEN(VLEN),
       .BankBits(BankBits),
@@ -1335,14 +1509,14 @@ module rapt_vpu #(
       .sram_ctrl_i(sram_ctrl_i),
       .clock(clock),
       .reset(reset),
-      .req_valid(bank_valid),
+      .req_valid(c_row_access ? '1 : row_vrf_access ? row_vrf_valid : bank_valid),
       .req_ready(bank_ready),
-      .req_write(bank_write),
-      .req_row(bank_row),
-      .req_wdata(bank_wdata),
-      .req_be(bank_be),
+      .req_write(vrf_req_write),
+      .req_row(c_row_access ? copy_row : row_vrf_access ? row_vrf_row : bank_row),
+      .req_wdata(c_row_access ? bank_rdata : row_vrf_access ? row_vrf_wdata : bank_wdata),
+      .req_be(c_row_access ? '1 : row_vrf_access ? row_vrf_be : bank_be),
       .rsp_valid(bank_rsp_valid),
-      .rsp_ready(bank_rsp_ready),
+      .rsp_ready(vrf_rsp_ready),
       .rsp_rdata(bank_rdata)
   );
 
@@ -1356,6 +1530,7 @@ module rapt_vpu #(
       a_size_q <= 0;
       d_size_q <= 0;
       a_q <= '0;
+      row_a_hi_q <= '0;
       b_q <= '0;
       md_result_q <= 0;
       old_q <= 0;
@@ -1367,17 +1542,27 @@ module rapt_vpu #(
       prefix_seen_q <= 0;
       iota_count_q <= 0;
       enabled_q <= 0;
+      packed_q <= 0;
+      packed_predicate_q <= '0;
     end else begin
       case (state)
         IDLE:
         if (engine_valid && engine_ready) begin
           instruction_q <= engine_command.insn;
+          packed_q <= 0;
           enabled_q <= vector_enabled;
           result_q <= '0;
           saturated_q <= 0;
           prefix_seen_q <= 0;
           iota_count_q <= 0;
-          state <= DECODE;
+          if (idle_cfg_fast) begin
+            result_q.rd <= engine_command.insn[11:7];
+            result_q.value <= cfg_result;
+            result_q.dirty <= csr_dirty;
+            state <= COMPLETE;
+          end else begin
+            state <= DECODE;
+          end
         end
         DECODE: begin
           if (!enabled_q || (d_illegal && !fp_recognized) || (fp_recognized && !fp_legal)) begin
@@ -1398,7 +1583,28 @@ module rapt_vpu #(
             mask_q <= 1;
             state <= FT_ROUTE;
           end else if (fr_recognized) state <= FR_START;
-          else if (d_integer || fp_recognized) state <= CHECK;
+          else if (row_simd_op) begin
+            if (vtype[XLEN-1] || bad_group) begin
+              result_q.trap <= 1;
+              result_q.cause <= XLEN'(2);
+              result_q.tval <= XLEN'(command_q.insn);
+              state <= COMPLETE;
+            end else if (XLEN'(vstart) >= vl) begin
+              result_q.dirty <= csr_dirty;
+              state <= COMPLETE;
+            end else begin
+              index_q <= IndexBits'(vstart) & ~(IndexBits'(15) >> vtype[4:3]);
+              sew_q <= vtype[4:3];
+              a_size_q <= g_a_size;
+              d_size_q <= g_d_size;
+              a_q <= '0;
+              row_a_hi_q <= '0;
+              b_q <= scalar_b;
+              mask_q <= 1;
+              if (!d_vs2) state <= d_src_vector ? ROW_B_REQ : ROW_FILL;
+              else state <= ROW_A_REQ;
+            end
+          end else if (d_integer || fp_recognized) state <= CHECK;
           else if (d_memory) state <= MEMORY_START;
           else if (d_mask_scan) state <= SCAN_START;
           else if (d_scalar_move) state <= SCALAR_CHECK;
@@ -1446,7 +1652,10 @@ module rapt_vpu #(
             result_q.tval <= XLEN'(command_q.insn);
             state <= COMPLETE;
           end else begin
-            index_q <= IndexBits'(vstart);
+            packed_q <= packed_op;
+            if (packed_op && XLEN'(vstart) < vl)
+              index_q <= IndexBits'(vstart) & ~(IndexBits'(7) >> vtype[4:3]);
+            else index_q <= IndexBits'(vstart);
             sew_q <= vtype[4:3];
             a_size_q <= g_a_size;
             d_size_q <= g_d_size;
@@ -1461,6 +1670,7 @@ module rapt_vpu #(
           else if (d_compress || !command_q.insn[25]) begin
             if (!mask_cache_hit || command_q.insn[11:7] == 0) state <= MASK_REQ;
           end
+          else if (packed_q && d_alu_op == 6'h17 && !d_src_vector) state <= FILL_WORD;
           else if (ft_recognized) state <= FT_ROUTE;
           else if (d_gather) state <= d_src_vector ? B_REQ : GATHER_ROUTE;
           else if (d_slide) state <= SLIDE_ROUTE;
@@ -1495,7 +1705,7 @@ module rapt_vpu #(
               && command_q.insn[24:20] == command_q.insn[19:15]) begin
             b_q <= b_input;
             state <= execute_state;
-          end else if (merge_skip_reads && !mask_q) state <= execute_state;
+          end else if (!packed_q && merge_skip_reads && !mask_q) state <= execute_state;
           else state <= d_src_vector ? B_REQ : execute_state;
         end
         B_REQ: if (elem_valid && elem_ready) state <= B_RSP;
@@ -1508,7 +1718,7 @@ module rapt_vpu #(
         OLD_RSP:
         if (elem_rsp_valid) begin
           old_q <= elem_rdata;
-          state <= fp_recognized ? FP_START : MULDIV_START;
+          state <= packed_q ? WRITE_REQ : fp_recognized ? FP_START : MULDIV_START;
         end
         FT_ROUTE: begin
           fp_element_flags <= 0;
@@ -1559,6 +1769,13 @@ module rapt_vpu #(
           index_q <= index_q + 1'b1;
           state   <= NEXT_ELEMENT;
         end
+        // vmv.v.x/i has no VRF input. Replace each acknowledged write with
+        // the next word, retaining the range mask for restart and tail bytes.
+        FILL_WORD:
+        if (elem_ready) begin
+          if (XLEN'(next_word) >= vl) state <= WRITE_RSP;
+          else index_q <= next_word;
+        end
         WRITE_REQ:
         if (elem_valid && elem_ready) begin
           if (d_fixed) saturated_q <= saturated_q || fixed_saturated;
@@ -1569,7 +1786,7 @@ module rapt_vpu #(
           if (fp_recognized) result_q.fflags <= result_q.fflags | fp_element_flags;
           if (d_iota || d_compress)
             iota_count_q <= iota_count_q + (d_compress ? IndexBits'(1) : IndexBits'(a_q[0]));
-          index_q <= index_q + (packed_logic ? IndexBits'(8) : IndexBits'(1));
+          index_q <= index_q + (packed_q ? IndexBits'(packed_count) : IndexBits'(1));
           state <= ft_scalar ? FINISH : NEXT_ELEMENT;
         end
         FINISH: begin
@@ -1626,6 +1843,35 @@ module rapt_vpu #(
           result_q.dirty <= csr_dirty;
           state <= COMPLETE;
         end
+        ROW_FILL:
+        if (&bank_ready) begin
+          if (XLEN'(next_row_index) >= vl) begin
+            result_q.dirty <= csr_dirty;
+            state <= COMPLETE;
+          end else begin
+            index_q <= next_row_index;
+          end
+        end
+        ROW_A_REQ:
+        if (&bank_ready) state <= row_single_source ? ROW_WRITE : ROW_B_REQ;
+        ROW_B_REQ:
+        if ((!d_vs2 || (&bank_rsp_valid)) && (&bank_ready)) begin
+          if (d_vs2) begin
+            a_q <= bank_lo64;
+            row_a_hi_q <= bank_hi64;
+          end
+          state <= ROW_WRITE;
+        end
+        ROW_WRITE:
+        if (&bank_rsp_valid) begin
+          if (XLEN'(next_row_index) >= vl) begin
+            result_q.dirty <= csr_dirty;
+            state <= COMPLETE;
+          end else begin
+            index_q <= next_row_index;
+            state <= d_vs2 ? ROW_A_REQ : ROW_B_REQ;
+          end
+        end
         COMPLETE: if (result_ready) state <= IDLE;
         default: state <= IDLE;
       endcase
@@ -1633,7 +1879,12 @@ module rapt_vpu #(
       // predicate routing, including carry/merge and inactive elements.
       if (mask_event) begin
         mask_q <= mask_value;
-        if (!mask_value && !d_merge && !d_carry && !(ft_recognized && ft_operation == 0)) begin
+        if (packed_q) begin
+          packed_predicate_q <= (state == MASK_RSP ? live_mask_byte : cached_predicate)
+              >> index_q[2:0];
+          state <= d_vs2 ? A_REQ : (d_src_vector ? B_REQ : execute_state);
+        end else if (!mask_value && !d_merge && !d_carry
+            && !(ft_recognized && ft_operation == 0)) begin
           index_q <= index_q + 1'b1;
           state <= NEXT_ELEMENT;
         end else if (ft_recognized) state <= FT_ROUTE;
@@ -1654,11 +1905,16 @@ module rapt_vpu #(
   // Consequent extracted so the SVA macro argument stays short and the
   // formatter cannot rejoin it past the column limit.
   logic vpu_writes_authorized;
-  assign vpu_writes_authorized = state == WRITE_REQ || state == MEMORY_RUN
+  assign vpu_writes_authorized = state == WRITE_REQ || state == FILL_WORD || state == MEMORY_RUN
       || state == MASK_WRITE_RUN || state == REDUCE_RUN || state == FR_RUN
       || state == MOVE_RUN || state == SCALAR_REQ;
   `RAPT_SVA_IMPLY(clock, reset, VPU_WRITES_AUTHORIZED,
                   elem_valid && elem_ready && elem_write && owner_busy, vpu_writes_authorized)
+  `RAPT_SVA_IMPLY(clock, reset, VPU_MOVE_ROW_OWNED, c_row_access,
+                  state == MOVE_RUN && owner_busy && (&bank_ready))
+  `RAPT_SVA_IMPLY(clock, reset, VPU_MOVE_ROW_DATA, c_row_access && c_row_write, &bank_rsp_valid)
+  `RAPT_SVA_IMPLY(clock, reset, VPU_SIMD_ROW_OWNED, row_vrf_access,
+                  owner_busy && !c_row_access && !elem_valid)
   `RAPT_SVA_IMPLY(clock, reset, VPU_MEMORY_AUTHORIZED, mem_valid, owner_busy && state == MEMORY_RUN)
   `RAPT_SVA_IMPLY(clock, reset, VPU_FPR_COMPLETION_KIND, rsp_valid && rsp_fp_write,
                   !rsp_trap && rsp_fp_dirty && rsp_result == 0)

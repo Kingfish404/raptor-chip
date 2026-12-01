@@ -112,27 +112,27 @@ interface rou_cmu_if #(
 `endif
   } slot_t;
   slot_t slot[Width];
-  logic [`RAPT_PC_BITS_OF(XLEN)-1:0] next_pc, redirect_pc;
+  logic [`RAPT_PC_BITS_OF(XLEN)-1:0] next_pc, branch_target_pc, redirect_pc;
   logic btaken, ben, jen, jren, atomic_sc;
   logic fence_time, fence_i, flush_pipe, flush_redirect, time_trap;
   logic sfence_valid, sfence_all_vpn, sfence_all_asid;
   logic [26:0] sfence_vpn;
   logic [8:0] sfence_asid;
-  logic fetch_context_stable;
+  logic data_context_change, fetch_context_stable;
   logic cbo_inval;
   logic [XLEN-1:6] cbo_block;
   logic [$clog2(`RAPT_ROB_SIZE)-1:0] rob_head;
   modport out(
-      output slot, next_pc, redirect_pc, btaken, ben, jen, jren, atomic_sc,
+      output slot, next_pc, branch_target_pc, redirect_pc, btaken, ben, jen, jren, atomic_sc,
       fence_time, fence_i, sfence_valid, sfence_all_vpn, sfence_all_asid, sfence_vpn,
       sfence_asid, cbo_inval, cbo_block, flush_pipe, flush_redirect,
-      fetch_context_stable, time_trap, rob_head
+      data_context_change, fetch_context_stable, time_trap, rob_head
   );
   modport in(
-      input slot, next_pc, redirect_pc, btaken, ben, jen, jren, atomic_sc,
+      input slot, next_pc, branch_target_pc, redirect_pc, btaken, ben, jen, jren, atomic_sc,
       fence_time, fence_i, sfence_valid, sfence_all_vpn, sfence_all_asid, sfence_vpn,
       sfence_asid, cbo_inval, cbo_block, flush_pipe, flush_redirect,
-      fetch_context_stable, time_trap, rob_head
+      data_context_change, fetch_context_stable, time_trap, rob_head
   );
 endinterface
 

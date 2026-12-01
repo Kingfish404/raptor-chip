@@ -286,6 +286,35 @@ module tb_l2_owned_read;
     tick(1);
   endtask
 
+  // Backpressure the primary R while the last secondary leaves its list. A
+  // same-line Release arriving in this window changes the data and ownership.
+  task automatic run_staged_release;
+    logic [IdW-1:0] outer_id;
+    logic [XLEN-1:0] outer_addr;
+    logic [7:0] outer_len;
+    start_case();
+    axi_s.rready = 1'b0;
+    send_l2_ar(LineAddr, 4'h2);
+    accept_l2_downstream_ar(outer_id, outer_addr, outer_len);
+    send_l2_ar(DirtyAddr, 4'h1);
+    for (int beat = 0; beat < LineBeats; beat++)
+      return_l2_downstream_r(outer_id, XLEN'('h1000 + beat), beat == LineBeats - 1);
+    for (int cycle = 0; cycle < 64 && !dut.ms_secondary_stage_valid; cycle++) tick(1);
+    check(dut.ms_secondary_stage_valid && !dut.ms_secondary_queue_valid[0],
+          "stalled primary did not leave the last secondary staged");
+    release_beat(LineAddr, DirtyWord, 0);
+    expect_word(4'h2, XLEN'('h1000), 1'b1);
+    for (int beat = 1; beat < LineBeats; beat++) begin
+      check(dut.ms_secondary_stage_valid && dut.ms_slot_valid[0],
+            "secondary lost its slot during a same-set Release");
+      release_beat(LineAddr, DirtyWord, beat);
+    end
+    wait_release_ack();
+    expect_word(4'h1, DirtyWord, 1'b1);
+    finish_context();
+    $display("PASS: staged secondary observes intervening ReleaseData, XLEN=%0d", XLEN);
+  endtask
+
   task automatic expect_writeback(input logic [XLEN-1:0] addr, input logic [XLEN-1:0] base_data,
                                   input logic [XLEN-1:0] dirty_data);
     logic [IdW-1:0] write_id;
@@ -408,6 +437,7 @@ module tb_l2_owned_read;
     run_secondary(1'b1, 1'b1);
     run_queued_grants();
     run_invalid_way_first();
+    run_staged_release();
     run_replacement_metadata();
     $display("PASS: owned Get coherence across primary/secondary/C paths, XLEN=%0d", XLEN);
     $finish;

@@ -25,6 +25,7 @@ module rapt_lsu_sq #(
     input logic [2:0][1:0] sq_wpbmt,
     input rapt_pkg::mem_context_t sq_context,
     input logic sq_acquire,
+    input logic sq_atomic,
     rou_lsu_if.in rou_lsu,
 
     csr_bcast_if.in csr_bcast,
@@ -154,6 +155,7 @@ module rapt_lsu_sq #(
   logic sq_alloc_ready;
   logic sq_commit_fire;
   logic sq_drain_fire;
+  logic skip_write_q, merged_write_q;
   logic [SQ_SIZE-1:0] sq_commit_oh, sq_drain_oh;
 
   assign sq_alloc_fire  = completion_accept && exu_ioq_bcast.valid && exu_ioq_bcast.wen;
@@ -259,11 +261,11 @@ module rapt_lsu_sq #(
   // state one cycle later. The next committed entry can then reach the bus
   // as soon as the previous transaction has returned B. Split stores retain
   // ownership until their final beat; an error cancels remaining beats.
-  assign sq_drain_fire = lsu_l1d.wvalid && lsu_l1d.wready
+  assign sq_drain_fire = skip_write_q || (lsu_l1d.wvalid && lsu_l1d.wready
       && (lsu_l1d.werr
           || (state_store == LS_S_V && (!ma_store_span || lsu_l1d.wzero))
           || (state_store == LS_S_HI_V && !ma_store_third)
-          || state_store == LS_S_X_V);
+          || state_store == LS_S_X_V));
 
   logic [SQ_SIZE-1:0] sq_alloc_oh;
   logic [SQ_SIZE-1:0] sq_flush_clear_oh;
@@ -287,7 +289,30 @@ module rapt_lsu_sq #(
   // publishes it; flush can discard speculation without enabling these words.
   // Partitioning the write enables across three local one-hot vectors keeps
   // every enable cone local to its entry and eliminates sq_tail decode muxes.
+  wire incoming_typed = (|sq_wpbmt) || !rapt_pkg::addr_cacheable(exu_ioq_bcast.sq_waddr);
+  logic [SQ_SIZE-1:0] sq_typed;
+  // Keep forwarding payload immutable. A younger store may subsume its
+  // predecessor only when every byte fits in one ordinary physical RAM word.
+  localparam int WordBytes = XLEN / 8;
+  wire [3:0] alloc_bytes = rapt_pkg::store_bytes(exu_ioq_bcast.alu[4:0], 4'd0);
+  wire [WordOffBits-1:0] alloc_offset = exu_ioq_bcast.sq_waddr[WordOffBits-1:0];
+  wire [WordBytes-1:0] alloc_lanes = WordBytes'((1 << alloc_bytes) - 1) << alloc_offset;
+  wire alloc_mergeable = !sq_atomic && !sq_acquire && !incoming_typed
+      && !rapt_pkg::addr_device(exu_ioq_bcast.sq_waddr)
+      && !(XLEN == 32 && exu_ioq_bcast.sq_fp64) && alloc_bytes != 0
+      && 5'(alloc_bytes) + 5'(alloc_offset) <= 5'(WordBytes);
+  logic [WordBytes-1:0] sq_merge_lanes[SQ_SIZE];
+  logic [SQ_SIZE-1:0] sq_pair_word;
+
   for (genvar i = 0; i < SQ_SIZE; i++) begin : g_sq_payload_write
+    localparam int Previous = (i + SQ_SIZE - 1) % SQ_SIZE;
+    always_ff @(posedge clock) begin
+      if (sq_tail_pa_oh[i] && !sq_valid[i]) begin
+        sq_merge_lanes[i] <= alloc_mergeable ? alloc_lanes : '0;
+        sq_pair_word[i] <= alloc_mergeable && (|sq_merge_lanes[Previous])
+            && sq_paddr[Previous][XLEN-1:WordOffBits] == exu_ioq_bcast.sq_waddr[XLEN-1:WordOffBits];
+      end
+    end
     always_ff @(posedge clock) begin
       if (sq_tail_va_oh[i] && !sq_valid[i]) begin
         sq_vaddr[i]        <= exu_ioq_bcast.tval;
@@ -305,6 +330,7 @@ module rapt_lsu_sq #(
         sq_paddr_hi[i]      <= sq_waddr_hi[XLEN-1:WordOffBits];
         sq_paddr_third[i]   <= sq_waddr_third[XLEN-1:WordOffBits];
         sq_pbmt[i]          <= sq_wpbmt;
+        sq_typed[i]         <= incoming_typed;
         sq_entry_context[i] <= sq_context;
       end
       if (sq_tail_wd_oh[i] && !sq_valid[i]) begin
@@ -405,15 +431,7 @@ module rapt_lsu_sq #(
   // A typed or uncacheable store cannot satisfy an untranslated load by VA
   // forwarding: the load may be an IO access whose external read has a side
   // effect. Disable forwarding while any noncacheable/typed store is resident.
-  logic sq_has_typed_store;
-  always_comb begin
-    sq_has_typed_store = sq_forward_pending &&
-        ((|sq_wpbmt) || !rapt_pkg::addr_cacheable(exu_ioq_bcast.sq_waddr));
-    for (int i = 0; i < SQ_SIZE; i++) begin
-      sq_has_typed_store |= sq_valid[i] &&
-          ((|sq_pbmt[i]) || !rapt_pkg::addr_cacheable(sq_paddr[i]));
-    end
-  end
+  wire sq_has_typed_store = (|(sq_valid & sq_typed)) || (sq_forward_pending && incoming_typed);
   logic [XLEN-1:0] sq_fwd_data;
 `ifdef RAPT_LSU_HUM
   localparam int ForwardPorts = 2;
@@ -1016,6 +1034,56 @@ module rapt_lsu_sq #(
   assign cbo_zero_active = walu == `RAPT_CBO_ZERO_WALU && state_store_next == LS_S_V;
   assign cbo_zero_addr = {waddr[XLEN-1:6], 6'b0};
 
+  // Make this decision before offering a new head. Once valid goes high
+  // even an unacknowledged bus write can already own downstream state.
+  wire pair_ready = (!lsu_l1d.wvalid || sq_drain_fire) && wvalid
+      && state_store_next == LS_S_V && sq_valid[sq_follow_next]
+      && sq_committed[sq_head_next] && sq_committed[sq_follow_next]
+      && !sq_context_invalidated && !sq_stale_context[sq_head_next]
+      && !sq_stale_context[sq_follow_next] && sq_pair_word[sq_follow_next];
+  wire [WordBytes-1:0] older_lanes = sq_merge_lanes[sq_head_next];
+  wire [WordBytes-1:0] younger_lanes = sq_merge_lanes[sq_follow_next];
+  wire [WordBytes-1:0] pair_lanes = older_lanes | younger_lanes;
+  wire covered = !(|(older_lanes & ~younger_lanes));
+  // Enumerate the aligned scalar writes the existing L1D/bus can encode.
+  // The lane sets are already known to belong to one physical RAM word.
+  logic [WordOffBits-1:0] pair_offset;
+  logic [7:0] pair_strobe;
+  always_comb begin
+    pair_offset = '0;
+    pair_strobe = '0;
+    for (int bytes = 2; bytes <= WordBytes; bytes *= 2) begin
+      for (int start = 0; start < WordBytes; start += bytes) begin
+        if (pair_lanes == WordBytes'(((1 << bytes) - 1) << start)) begin
+          pair_offset = WordOffBits'(start);
+          pair_strobe = 8'((1 << bytes) - 1);
+        end
+      end
+    end
+  end
+  wire [XLEN-1:0] older_word = wdata << (8 * waddr[WordOffBits-1:0]);
+  wire [XLEN-1:0] younger_word = sq_wdata[sq_follow_next]
+      << (8 * sq_paddr[sq_follow_next][WordOffBits-1:0]);
+  logic [XLEN-1:0] pair_word;
+  for (genvar b = 0; b < WordBytes; b++) begin : g_merge_byte
+    assign pair_word[b*8+:8] = younger_lanes[b] ? younger_word[b*8+:8] : older_word[b*8+:8];
+  end
+  wire merged_ack = merged_write_q && lsu_l1d.wvalid && lsu_l1d.wready && !lsu_l1d.werr;
+  wire merge_offer = pair_ready && !covered && (|pair_strobe) && !merged_ack;
+  // A covered predecessor needs no write. For a combined offer both owners
+  // stay forwardable through its response. On success the following entry
+  // returns its credit without issuing again. On error it gets its own write.
+  wire skip_write = merged_ack || (pair_ready && covered);
+  always_ff @(posedge clock) begin
+    if (reset) begin
+      skip_write_q <= 1'b0;
+      merged_write_q <= 1'b0;
+    end else if (!lsu_l1d.wvalid || lsu_l1d.wready) begin
+      skip_write_q <= skip_write;
+      merged_write_q <= merge_offer;
+    end
+  end
+
   // Capture the next head/beat, including a commit on this edge. No entry is
   // popped into this view: forwarding, empty and fence checks keep seeing it.
   // A response can select the following beat or owner on the same edge, so
@@ -1025,7 +1093,7 @@ module rapt_lsu_sq #(
       lsu_l1d.wvalid <= 1'b0;
       lsu_l1d.wmore <= 1'b0;
     end else begin
-      lsu_l1d.wvalid <= wvalid;
+      lsu_l1d.wvalid <= wvalid && !skip_write;
       lsu_l1d.wmore <= sq_valid[sq_follow_next] && !sq_drain_oh[sq_follow_next]
           && (sq_committed[sq_follow_next] || sq_commit_oh[sq_follow_next]);
     end
@@ -1034,17 +1102,20 @@ module rapt_lsu_sq #(
     lsu_l1d.wzero <= cbo_zero_active;
     lsu_l1d.wpbmt <= (state_store_next == LS_S_HI_V) ? sq_pbmt[sq_head_next][1]
         : (state_store_next == LS_S_X_V) ? sq_pbmt[sq_head_next][2] : sq_pbmt[sq_head_next][0];
-    lsu_l1d.waddr <= cbo_zero_active ? cbo_zero_addr
+    if (!lsu_l1d.wvalid || lsu_l1d.wready) begin
+      lsu_l1d.waddr <= merge_offer ? {waddr[XLEN-1:WordOffBits], pair_offset}
+        : cbo_zero_active ? cbo_zero_addr
         : (state_store_next == LS_S_HI_V) ? ma_waddr_hi
         : (state_store_next == LS_S_X_V) ? ma_waddr_third
         : ma_store_span_next ? ma_waddr_lo : waddr;
-    lsu_l1d.walu <= cbo_zero_active ? CboBusWstrb
+      lsu_l1d.walu <= merge_offer ? pair_strobe : cbo_zero_active ? CboBusWstrb
         : (state_store_next == LS_S_HI_V) ? ma_walu_hi
         : (state_store_next == LS_S_X_V) ? ma_walu_third : ma_walu_lo;
-    lsu_l1d.wdata <= cbo_zero_active ? '0
+      lsu_l1d.wdata <= merge_offer ? pair_word >> (8 * pair_offset) : cbo_zero_active ? '0
         : (state_store_next == LS_S_HI_V) ? ma_wdata_hi
         : (state_store_next == LS_S_X_V) ? ma_wdata_third
         : ma_store_span_next ? ma_wdata_lo : wdata;
+    end
   end
 
   // ==========================================================================
@@ -1107,6 +1178,14 @@ module rapt_lsu_sq #(
   `RAPT_SVA_IMPLY(clock, reset, LSU_SQ_DRAIN_VALID, sq_drain_fire,
                   (sq_valid[sq_head] && sq_committed[sq_head]))
 
+`ifdef RAPT_SVA_ACTIVE
+  wire sq_skip_committed_ok = !lsu_l1d.wvalid && !ma_store_span
+      && state_store == LS_S_V && sq_valid[sq_head] && sq_committed[sq_head];
+  wire sq_merged_owners_ok = lsu_l1d.wvalid && !ma_store_span && !lsu_l1d.wzero
+      && lsu_l1d.wpbmt == '0 && sq_committed[sq_head] && sq_committed[sq_head+SQLen'(1)];
+  `RAPT_SVA_IMPLY(clock, reset, LSU_SQ_SKIP_COMMITTED, skip_write_q, sq_skip_committed_ok)
+  `RAPT_SVA_IMPLY(clock, reset, LSU_SQ_MERGED_OWNERS, merged_write_q, sq_merged_owners_ok)
+`endif
   // HANDSHAKE: a load/AMO blocked by an older partial store must not complete
   // via a stale L1D rready from a request that was never issued.
   // MA_DONE returns an already admitted split load. A concurrent store handoff

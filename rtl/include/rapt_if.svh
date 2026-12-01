@@ -465,10 +465,8 @@ interface cmu_bcast_if #(
   logic fetch_context_stable;
   logic time_trap;
 
-  // Branch/jump and atomic retirement preserve memory address identity.
+  // Successful retirement changes data address identity only for specific system events.
   logic mem_context_invalidate;
-  assign mem_context_invalidate = fence_time
-      || (flush_pipe && (time_trap || !(ben || jen || jren || atomic_retired)));
 
   // Registered commit-redirect target (Phase 1): frontend fetch redirect PC.
   logic [PcBits-1:0] redirect_pc;
@@ -490,7 +488,7 @@ interface cmu_bcast_if #(
       output rpc, cpc, ben, jen, jren, btaken, atomic_retired, call, ret, rvc,
       output fence_time, fence_i, sfence_valid, sfence_all_vpn, sfence_all_asid, sfence_vpn,
       sfence_asid, cbo_inval, cbo_block, flush_pipe, flush_redirect,
-      fetch_context_stable, time_trap,
+      fetch_context_stable, time_trap, mem_context_invalidate,
       output redirect_pc,
       output rob_head
   );

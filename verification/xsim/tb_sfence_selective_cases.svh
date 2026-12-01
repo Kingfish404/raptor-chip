@@ -2,6 +2,10 @@
 // The including fixture supplies put(), probe(), clear_all(), and fence().
 int checked_cases = 0;
 
+task automatic put(input int unsigned vpn, input int owner, input bit global_bit, input int level);
+  put_with_maintenance(vpn, owner, global_bit, level, 0, 0);
+endtask
+
 task automatic populate_mask_case;
   clear_all();
   put(0, 0, 0, 0);
@@ -51,8 +55,8 @@ task automatic run_selective_cases;
   end
 
   // Supplied VA need not equal any cached 4 KiB fragment of the leaf.
-  for (int level = 1; level <= (XLEN == 64 ? 2 : 1); level++) begin
-    span = 1 << (XLEN == 64 ? 9 * level : 10);
+  for (int level = 1; level <= (XLEN == 64 ? 3 : 1); level++) begin
+    span = level == 3 ? 16 : 1 << (XLEN == 64 ? 9 * level : 10);
     base = 'h40000;
     clear_all();
     put(base + 1, 7, 0, level);
@@ -107,17 +111,34 @@ task automatic run_selective_cases;
   sfence_all_asid = 0;
   sfence_vpn = 9;
   sfence_asid = 9;
-  put(4, 7, 0, 0, 1, 0);
+  put_with_maintenance(4, 7, 0, 0, 1, 0);
   probe(1, 7, expect_survive(1, 7, 0, 0, 0, 0, 9, 9), 0, 0);
   probe(4, 7, 0, 0, 0);
   put(4, 7, 0, 0);
   probe(4, 7, 1, 0, 0);
   // The unconditional flush used for PMP changes overrides selective scope.
-  put(5, 7, 0, 0, 1, 1);
+  put_with_maintenance(5, 7, 0, 0, 1, 1);
   probe(1, 7, 0, 0, 0);
   probe(4, 7, 0, 0, 0);
   probe(5, 7, 0, 0, 0);
   checked_cases++;
+
+  // Same-set parent and child pages with randomized high VPN/ASID bits.
+  // The low bits collide in each fixture; direct mapping has only one slot.
+  if (CanKeepSameVpn) begin
+    repeat (64) begin
+      base = $urandom_range(0, 'hffff) << 1;
+      target_asid = $urandom_range(0, 511);
+      resident_asid = target_asid ^ 256;
+      clear_all();
+      put(base, resident_asid, 0, 0);
+      put(base + 256, target_asid, 0, 0);
+      fence(1'($urandom), 0, 27'(base + 256), 9'(target_asid));
+      probe(base, resident_asid, 1, 0, 0);
+      probe(base + 256, target_asid, 0, 0, 0);
+      checked_cases++;
+    end
+  end
 
   // A bounded valid vector has no epoch wrap. Repeated fences must never
   // revive an old entry, even when fills are interspersed with invalidations.
@@ -135,7 +156,7 @@ task automatic run_selective_cases;
     for (int n = 0; n < 1024; n++) begin
       put(2, 7, 1, 0);
       fence(1, 0, 9, 9);
-      probe(1, 7, 0, 0, 0);
+      probe(1, 7, 1, 0, 0);
       probe(2, 500, expect_survive(2, 7, 1, 0, 1, 0, 9, 9), 1, 0);
     end
     checked_cases++;

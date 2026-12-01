@@ -135,6 +135,8 @@ module tb_predict_history_pipeline;
     rou_cmu.slot[0].valid = 1;
     rou_cmu.slot[0].jren = 1;
     rou_cmu.slot[0].pc = indirect_pc;
+    rou_cmu.slot[0].npc = target;
+    rou_cmu.branch_target_pc = target;
     rou_cmu.next_pc = target;
     rou_cmu.flush_pipe = !ifu_bpu.taken || ifu_bpu.npc != target;
     tick(1);
@@ -148,6 +150,8 @@ module tb_predict_history_pipeline;
     recovery.pending = 0;
     init_csr_bcast_defaults(`RAPT_PRIV_M, '0, 0);
     rou_cmu.slot = '{default:'0};
+    rou_cmu.data_context_change = 0;
+    rou_cmu.branch_target_pc = 0;
     rou_cmu.next_pc = 0;
     rou_cmu.redirect_pc = 0;
     rou_cmu.btaken = 0;
@@ -325,7 +329,7 @@ module tb_predict_history_pipeline;
               && bpu.phr == 8'h5 && bpu.u_history.decode_phr == 8'h5,
         "execute-recovery overwrites fetch and decode watermarks");
     // Repeated deltas qualify on the third target. Changes of direction or
-    // a prediction outside the current page fall back to the last target.
+    // a prediction outside the current 64 KiB region fall back to the last target.
     check_indirect_target('h1200, 'h1200);
     check_indirect_target('h1240, 'h1240);
     check_indirect_target('h1280, 'h12c0);
@@ -338,18 +342,86 @@ module tb_predict_history_pipeline;
     check_indirect_target('h1280, 'h1280);
     check_indirect_target('h1240, 'h1200);
     check_indirect_target('h1200, 'h11c0);
-    check_indirect_target('h1080, 'h1080);
-    check_indirect_target('h1040, 'h1040);
-    check_indirect_target('h1000, 'h1000);
-    check_indirect_target('h1000, 'h1000);
-    check_indirect_target('h1f40, 'h1f40);
-    check_indirect_target('h1f80, 'h1f80);
-    check_indirect_target('h1fc0, 'h1fc0);
-    check_indirect_target('h2000, 'h2000);
-    check_indirect_target('h2040, 'h2040);
-    check_indirect_target('h2080, 'h20c0);
+    check_indirect_target('h10080, 'h10080);
+    check_indirect_target('h10040, 'h10040);
+    check_indirect_target('h10000, 'h10000);
+    check_indirect_target('h10000, 'h10000);
+    execute_ghr = 64'h1aaf;
+    execute_recover = 1;
+    tick(1);
+    execute_recover = 0;
+    check(bpu.repeat_hit_q && ifu_bpu.npc == 'h10000,
+          "stable indirect site spans fetched history contexts");
+    check(bpu.itt_rtag_q == (indirect_pc[14:6] ^ execute_ghr[13:5]),
+          "ITT samples post-redirect history on the BTB lookup edge");
+    // A younger instruction retires with a correctly predicted JALR. The
+    // commit-group successor lies past the jump target.
+    rou_cmu.slot[0].valid = 1;
+    rou_cmu.slot[0].jren = 1;
+    rou_cmu.slot[0].pc = indirect_pc;
+    rou_cmu.slot[0].npc = 'h10000;
+    rou_cmu.slot[1].valid = 1;
+    rou_cmu.slot[1].pc = 'h10000;
+    rou_cmu.next_pc = 'h10004;
+    tick(1);
+    rou_cmu.slot = '{default: '0};
+    tick(1);
+    check(ifu_bpu.taken && ifu_bpu.npc == 'h10000, "co-retirement preserves jump target");
+    ifu_bpu.nextpc = indirect_pc + 'h8000;
+    tick(1);
+    check(!bpu.repeat_hit_q, "repeated-target steering requires the full site address");
+    check_indirect_target('h1ff40, 'h1ff40);
+    check_indirect_target('h1ff80, 'h1ff80);
+    check_indirect_target('h1ffc0, 'h1ffc0);
+    check_indirect_target('h20000, 'h20000);
+    check_indirect_target('h20040, 'h20040);
+    check_indirect_target('h20080, 'h200c0);
     indirect_pc = 'h5020;
-    check_indirect_target('h20c0, 'h20c0);
+    check_indirect_target('h200c0, 'h200c0);
+    // Train a backward branch whose high index bits participate in the hash.
+    // Decode consumes the first fetched iteration exactly as its update arrives.
+    reset = 1;
+    tick(1);
+    reset = 0;
+    rou_cmu.slot[0].valid = 1;
+    rou_cmu.slot[0].ben = 1;
+    rou_cmu.slot[0].btaken = 1;
+    rou_cmu.slot[0].pc = 'h1084;
+    rou_cmu.slot[0].npc = 'h1080;
+    rou_cmu.branch_target_pc = 'h1080;
+    rou_cmu.next_pc = 'h1080;
+    tick(1);
+    rou_cmu.slot[0] = '0;
+    ifu_bpu.nextpc = 'h1084;
+    ifu_bpu.history_valid = 1;
+    ifu_bpu.history_pc = 15'('h1084 >> 1);
+    ifu_bpu.history_taken = 1;
+`ifdef RAPT_FETCH_LOOKAHEAD
+    if (!`RAPT_FETCH_RESPONSE_STAGE && rapt_pkg::DecodeWidth > 1) begin
+      ifu_bpu.aux_pc = 'h1080;
+      ifu_bpu.aux_position = 1;  // Second halfword after the packet base.
+    end else ifu_bpu.aux_pc = 'h1084;
+`endif
+    receive(32'hfe000ee3, 'h1084, 'h1080, 1);  // beq x0,x0,-4
+    check(idu_bpu.history_valid && bpu.f2d_count == 0 && bpu.f2d_pop_has_loop,
+          "empty loop queue forwards directly to decode");
+    check(bpu.lp_cur_iter == 2, "primary query sees the pending iteration");
+`ifdef RAPT_FETCH_LOOKAHEAD
+    check(bpu.lp_aux_cur_iter == 2, "auxiliary query sees the pending iteration");
+`endif
+    tick(1);
+    ifu_bpu.history_valid = 0;
+    check(bpu.f2d_count == 0 && bpu.decode_iter[0] == 2 && bpu.fetch_iter[0] == 2,
+          "new loop slot advances both counters once");
+    check(
+        bpu.ckpt_has_loop[0] && bpu.ckpt_slot[0] == 0
+          && bpu.ckpt_iter_before[0] == 1 && bpu.ckpt_iter[0][0] == 2,
+        "checkpoint retains the bypassed slot and its before/after counts");
+    check(bpu.lp_cur_iter == 3, "consecutive fetch forwards its iteration");
+    execute_recover = 1;
+    tick(1);
+    execute_recover = 0;
+    check(!bpu.lp_upd_valid_q && bpu.f2d_count == 0, "recovery discards pending fetch");
     $display("PASS: history IDU/BPU/CMU boundaries, trap/clear, and branch direction metadata");
     $finish;
   end

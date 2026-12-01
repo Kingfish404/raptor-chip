@@ -19,7 +19,7 @@ module rapt_l2_hit_ctrl #(
     input  logic probe_commit_i,
     input  logic data_recheck_i,
     input  logic data_advance_i,
-    input  logic more_beats_i,
+    input  logic lookup_next_i,
     input  logic install_ready_i,
     input  logic capture_addr_valid_i,
     input  logic [XLEN-1:0] capture_addr_i,
@@ -70,7 +70,7 @@ module rapt_l2_hit_ctrl #(
           phase_q <= probe_needed_i ? PROBE : DATA;
         PROBE: if (probe_done_i) phase_q <= PROBE_COMMIT;
         PROBE_COMMIT: if (probe_commit_i) phase_q <= LOOKUP;
-        DATA: if (data_recheck_i || (data_advance_i && more_beats_i))
+        DATA: if (data_recheck_i || (data_advance_i && lookup_next_i))
           phase_q <= LOOKUP;
         INSTALL_READ: if (!boom_i) phase_q <= LOOKUP;
                       else if (install_ready_i) phase_q <= DATA;

@@ -129,7 +129,6 @@ module tb_uop_instruction_metadata;
       .XLEN(X)
   ) execute (
       .iss(issued),
-      .csr_read_addr(12'b0),
       .csr_bcast(csr_bcast),
       .cmu_bcast(cmu_bcast),
       .exu_csr(exu_csr),

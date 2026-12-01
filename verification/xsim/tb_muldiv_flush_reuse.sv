@@ -112,7 +112,7 @@ module tb_muldiv_flush_reuse #(
       input logic [4:0] alu, input logic [XLEN-1:0] op1, input logic [XLEN-1:0] op2,
       input logic [$clog2(`RAPT_ROB_SIZE)-1:0] dest, input logic [`RAPT_PHY_LEN-1:0] prd,
       input logic [`RAPT_REG_LEN-1:0] rd, input logic [XLEN-1:0] pc, input logic word_op,
-      input logic [`RAPT_PHY_LEN-1:0] wait_pr1 = '0);
+      input logic [`RAPT_PHY_LEN-1:0] wait_pr1);
     begin
       check(disp.free_found[0], "MULDIV queue had no free dispatch slot");
       dispatch[0].uop = '0;
@@ -252,7 +252,7 @@ module tb_muldiv_flush_reuse #(
       end
       if (mode == 2)
         dispatch_md(`RAPT_ALU_MUL___, XLEN'(6), XLEN'(7), RobBits'(20), `RAPT_PHY_LEN'(17), 5'd5,
-                    XLEN'('h80003000), 0);
+                    XLEN'('h80003000), 0, '0);
       dispatch_md(`RAPT_ALU_MUL___, XLEN'(0), XLEN'(mode == 2 ? 2 : 7), RobBits'(21),
                   `RAPT_PHY_LEN'(18), 5'd6, XLEN'('h80003004), 0, `RAPT_PHY_LEN'(17));
       exu_rou.valid = 0;
@@ -301,7 +301,7 @@ module tb_muldiv_flush_reuse #(
         endcase
         expected = op == 0 ? product[XLEN-1:0] : product[2*XLEN-1:XLEN];
         dispatch_md(alu, a, b, RobBits'(24 + op), `RAPT_PHY_LEN'(26 + op), 5'(9 + op),
-                    XLEN'('h80007000 + 4 * op), 0);
+                    XLEN'('h80007000 + 4 * op), 0, '0);
         count = 0;
         repeat (20) begin
           #1;
@@ -316,6 +316,77 @@ module tb_muldiv_flush_reuse #(
     zkt_window = 0;
   endtask
 
+  // Each request gets a unique PC. Use it to index the architectural oracle
+  // independently of the FU tag and MDQ slot, both of which are reused.
+  localparam int StreamSize = 256;
+  localparam int GenBits = $bits(dispatch[0].generation);
+  bit tracking;
+  bit live[StreamSize];
+  logic [XLEN-1:0] reference[StreamSize];
+  int completions, overtakes;
+
+  always @(posedge clock) begin
+    if (tracking && exu_wb_mul.valid) begin
+      automatic int n = int'((exu_wb_mul.pc - 'h8000_8000) >> 2);
+      check(n < StreamSize && n >= 0 && live[n], "unexpected writeback");
+      check(
+          exu_wb_mul.generation == GenBits'(n / 4) && exu_wb_mul.dest == RobBits'(n)
+            && exu_wb_mul.prd == `RAPT_PHY_LEN'(1 + n % 28)
+            && exu_wb_mul.rd == 5'(1 + n % 30),
+          "writeback metadata mismatch");
+      check(exu_wb_mul.result == reference[n], "mixed MDQ stream arithmetic mismatch");
+      if (n > 1 && live[0]) overtakes++;
+      live[n] = 0;
+      completions++;
+    end
+  end
+
+  task automatic mixed_mdq_stream;
+    logic [XLEN-1:0] a, b;
+    logic signed [2*XLEN-1:0] product;
+    logic [4:0] op;
+    bit word_op;
+    tracking = 1;
+    for (int n = 0; n < StreamSize; n++) begin
+      int choice;
+      while (!disp.free_found[0]) tick(1);
+      n1_next_source = 40 + 2 * int'(disp.free_idx[0]);
+      choice = n < 2 ? 3 : n < 20 ? n % 3 : int'($urandom_range(4));
+      a = n < 2 ? '1 : XLEN'({$urandom, $urandom});
+      b = n < 2 ? XLEN'(7) : XLEN'({$urandom, $urandom});
+      word_op = choice == 2 && XLEN == 64;
+      case (choice)
+        3: begin
+          op = `RAPT_ALU_DIVU__;
+          reference[n] = b == 0 ? '1 : a / b;
+        end
+        4: begin
+          op = `RAPT_ALU_REMU__;
+          reference[n] = b == 0 ? a : a % b;
+        end
+        default: begin
+          op = choice == 1 ? `RAPT_ALU_MULH__ : `RAPT_ALU_MUL___;
+          product = $signed(a) * $signed(b);
+          reference[n] = choice == 1 ? product[2*XLEN-1:XLEN] : product[XLEN-1:0];
+          if (word_op) reference[n] = XLEN'($signed(product[31:0]));
+        end
+      endcase
+      live[n] = 1;
+      dispatch[0].generation = GenBits'(n / 4);
+      dispatch_md(op, a, b, RobBits'(n), `RAPT_PHY_LEN'(1 + n % 28), 5'(1 + n % 30),
+                  XLEN'('h8000_8000 + 4 * n), word_op, '0);
+    end
+    tick(3 * XLEN + 16);
+    check(completions == StreamSize && overtakes >= 4, "missing MDQ retirements or overtakes");
+    $display("PASS mixed MDQ RV%0d completions=%0d overtakes=%0d", XLEN, completions, overtakes);
+    tracking = 0;
+  endtask
+
+  initial begin
+    #500000;
+    $fatal(1, "MDQ stream timeout");
+  end
+
   assign disp.rs_idx[0] = disp.free_idx[0];
   initial begin
     int writeback_count;
@@ -326,7 +397,7 @@ module tb_muldiv_flush_reuse #(
     tick(1);
 
     dispatch_md(`RAPT_ALU_DIV___, XLEN'(32'h7000_0000), XLEN'(7), RobBits'(3), `RAPT_PHY_LEN'(17),
-                5'd5, XLEN'(32'h8000_1000), 1'b0);
+                5'd5, XLEN'(32'h8000_1000), 1'b0, '0);
     tick(1);
     tick(5);
     check(!exu_wb_mul.valid, "old DIV completed before the flush probe");
@@ -340,7 +411,7 @@ module tb_muldiv_flush_reuse #(
           "MULDIV flush did not release the original MDQ slot");
 
     dispatch_md(`RAPT_ALU_MUL___, XLEN'(6), XLEN'(7), RobBits'(9), `RAPT_PHY_LEN'(21), 5'd8,
-                XLEN'(32'h8000_2000), 1'b0);
+                XLEN'(32'h8000_2000), 1'b0, '0);
 
     writeback_count = 0;
     for (int cycle = 0; cycle < 48; cycle++) begin
@@ -367,7 +438,7 @@ module tb_muldiv_flush_reuse #(
     // W-form DIV/REM must normalize operands to 32 bits before iterating,
     // then sign-extend the 32-bit architectural result to XLEN.
     dispatch_md(`RAPT_ALU_REM___, 64'hf641_b4b4_2611_af1e, 64'hfc6a_47a7_3bc8_996b, RobBits'(10),
-                `RAPT_PHY_LEN'(22), 5'd18, 64'h8000_3000, 1'b1);
+                `RAPT_PHY_LEN'(22), 5'd18, 64'h8000_3000, 1'b1, '0);
     writeback_count = 0;
     for (int cycle = 0; cycle < 80; cycle++) begin
       #1;
@@ -380,7 +451,7 @@ module tb_muldiv_flush_reuse #(
     check(writeback_count == 1, "RV64 REMW did not complete exactly once");
 
     dispatch_md(`RAPT_ALU_DIVU__, 64'h0123_4567_89ab_cdef, 64'hdead_beef_0000_0000, RobBits'(11),
-                `RAPT_PHY_LEN'(23), 5'd19, 64'h8000_4000, 1'b1);
+                `RAPT_PHY_LEN'(23), 5'd19, 64'h8000_4000, 1'b1, '0);
     writeback_count = 0;
     for (int cycle = 0; cycle < 80; cycle++) begin
       #1;
@@ -394,7 +465,7 @@ module tb_muldiv_flush_reuse #(
     check(writeback_count == 1, "RV64 DIVUW did not complete exactly once");
 
     dispatch_md(`RAPT_ALU_REMU__, 64'hffff_ffff_d109_5000, 64'h0000_0000_ffff_ffff, RobBits'(12),
-                `RAPT_PHY_LEN'(24), 5'd20, 64'h8000_5000, 1'b1);
+                `RAPT_PHY_LEN'(24), 5'd20, 64'h8000_5000, 1'b1, '0);
     writeback_count = 0;
     for (int cycle = 0; cycle < 80; cycle++) begin
       #1;
@@ -408,7 +479,7 @@ module tb_muldiv_flush_reuse #(
     check(writeback_count == 1, "RV64 REMUW did not complete exactly once");
 
     dispatch_md(`RAPT_ALU_REMU__, 64'hffff_ffff_d109_5000, 64'h1234_5678_0000_0000, RobBits'(13),
-                `RAPT_PHY_LEN'(25), 5'd21, 64'h8000_6000, 1'b1);
+                `RAPT_PHY_LEN'(25), 5'd21, 64'h8000_6000, 1'b1, '0);
     writeback_count = 0;
     for (int cycle = 0; cycle < 80; cycle++) begin
       #1;
@@ -422,6 +493,7 @@ module tb_muldiv_flush_reuse #(
     check(writeback_count == 1, "RV64 REMUW divide-by-zero did not complete exactly once");
 `endif
 
+    if (!CheckOperandIndependence) mixed_mdq_stream();
     if (CheckOperandIndependence) begin
       mdq_wakeup_cases();
       check(paired_mdq_issues >= 6 && paired_mdq_completions >= 5 && differing_mdq_issues >= 6,

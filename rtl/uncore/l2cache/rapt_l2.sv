@@ -656,7 +656,8 @@ module rapt_l2 #(
   if (BoomBankedStore && ID_W < $clog2(BoomMshrs)) begin : g_invalid_boom_id_width
     $error("BOOM L2 refill context IDs must fit the complete MSHR table");
   end
-  localparam int SecondaryPayloadBits = XLEN + ID_W + 17;
+  localparam int SecondaryCanSource = XLEN + ID_W + 17;
+  localparam int SecondaryPayloadBits = SecondaryCanSource + 1;
   localparam int SecondaryLenLsb = ID_W + XLEN + 7;
   localparam int SecondaryBurstLsb = SecondaryLenLsb + 8;
   logic [BoomMshrs-1:0] ms_slot_valid, ms_slot_done;
@@ -687,6 +688,7 @@ module rapt_l2 #(
   logic [BoomNormalMshrs-1:0] ms_late_response_pending;
   logic ms_late_response_active, ms_late_response_candidate, ms_late_response_issue;
   logic [2:0] ms_late_response_slot, ms_late_response_active_slot;
+  logic [BoomNormalMshrs-1:0] ms_can_source_q;
   logic ms_source_active, ms_source_start, ms_source_secondary_start;
   logic ms_source_read_pending, ms_source_data_valid;
   logic ms_source_read_request, ms_source_read_fire, ms_source_read_capture;
@@ -721,11 +723,8 @@ module rapt_l2 #(
   // Same-tag secondaries reuse the MSHR metadata, including nested C updates.
   logic [BoomNormalMshrs-1:0] ms_meta_clients, ms_meta_dirty, ms_meta_valid;
   logic [TagBits-1:0] ms_meta_tag[BoomNormalMshrs];
-  logic [TagBits-1:0] ms_replay_meta_tag;
   logic [1:0] ms_meta_state[BoomNormalMshrs];
   logic ms_replay_needs_directory, ms_replay_use_metadata;
-  logic ms_replay_meta_clients, ms_replay_meta_dirty;
-  logic [1:0] ms_replay_meta_state;
   logic [2:0] ms_free_slot, ms_retire_slot, ms_complete_slot, ms_early_slot, ms_peek_slot;
   logic [2:0] ms_failed_early_retry_slot, ms_refill_retry_slot;
   logic [2:0] ms_collector_slot;
@@ -738,7 +737,9 @@ module rapt_l2 #(
   logic ms_early_pending, ms_early_send, ms_early_overlap_state;
   logic blocking_critical_candidate, blocking_last_dir_ready;
   logic ms_secondary_request_valid, ms_secondary_request_ready, ms_secondary_reload_valid;
-  logic ms_secondary_allocate_valid;
+  logic ms_secondary_allocate_valid, ms_secondary_stage_valid;
+  logic [BoomNormalMshrs-1:0] ms_secondary_eligible, ms_secondary_staged;
+  logic ms_secondary_service_ready;
   logic [BoomMshrs-1:0] ms_secondary_schedule_request;
   logic [3*BoomMshrs-1:0] ms_secondary_queue_valid;
   logic [IndexBits-1:0] ms_sched_set[BoomMshrs];
@@ -828,15 +829,12 @@ module rapt_l2 #(
       dir_lookup_hold_clients <= 1'b0;
     end else if (ms_replay_issue && ms_replay_use_metadata) begin
       dir_lookup_hold_valid <= 1'b1;
-      dir_lookup_hold_hit <= ms_replay_meta_state != 2'b00
-          && ms_replay_meta_tag == TagBits'(rapt_pkg::canonical_addr(
-              ms_replay_payload[ID_W+:XLEN]
-          ) >> TagLsb);
+      dir_lookup_hold_hit <= ms_meta_state[int'(ms_replay_slot)] != 2'b00;
       dir_lookup_hold_way <= ms_way[int'(ms_replay_slot)];
-      dir_lookup_hold_tag <= ms_replay_meta_tag;
-      dir_lookup_hold_state <= ms_replay_meta_state;
-      dir_lookup_hold_dirty <= ms_replay_meta_dirty;
-      dir_lookup_hold_clients <= ms_replay_meta_clients;
+      dir_lookup_hold_tag <= ms_meta_tag[int'(ms_replay_slot)];
+      dir_lookup_hold_state <= ms_meta_state[int'(ms_replay_slot)];
+      dir_lookup_hold_dirty <= ms_meta_dirty[int'(ms_replay_slot)];
+      dir_lookup_hold_clients <= ms_meta_clients[int'(ms_replay_slot)];
     end else if (dir_demand_read_valid && dir_read_ready) begin
       dir_lookup_hold_valid <= 1'b0;
     end else if (dir_result_valid && !dir_result_for_aw_q && !dir_result_for_error_q
@@ -919,9 +917,10 @@ module rapt_l2 #(
     BoomBankedStore && release_head_valid, 1'b0, ms_slot_valid[BoomNormalMshrs-1:0]
   };
   for (genvar slot = 0; slot < BoomNormalMshrs; slot++) begin : g_complete_eligible
+    assign ms_secondary_staged[slot] = ms_secondary_stage_valid && ms_secondary_slot == 3'(slot);
     assign ms_complete_eligible[slot] = ms_slot_done[slot] && !ms_installed[slot]
         && !(ms_early_good_accepted[slot] && ms_slot_resp[slot] != 2'b00)
-        && (!ms_secondary_queue_valid[slot] || !ms_early_sent[slot]
+        && ((!ms_secondary_queue_valid[slot] && !ms_secondary_staged[slot]) || !ms_early_sent[slot]
             || (ms_replay_pending && ms_replay_slot == 3'(slot)));
   end
   assign ms_complete_candidate = |ms_complete_eligible;
@@ -966,7 +965,7 @@ module rapt_l2 #(
         ms_failed_early_retry_slot = 3'(slot);
       end
       if (ms_slot_done[slot] && ms_installed[slot] && !ms_secondary_queue_valid[slot]
-          && !ms_late_response_pending[slot]
+          && !ms_secondary_staged[slot] && !ms_late_response_pending[slot]
           && !(ms_late_response_active && ms_late_response_active_slot == 3'(slot))
           && !(ms_replay_pending && ms_replay_slot == 3'(slot))
           && !(ms_replay_active && ms_replay_slot == 3'(slot))
@@ -1030,12 +1029,7 @@ module rapt_l2 #(
   assign ms_source_start = BoomBankedStore && ms_late_response_candidate
       && ms_early_overlap_state && !release_pending && !ms_source_active
       && !ms_late_response_active
-      && source_read_shape(
-      ms_line_addr[int'(ms_late_response_slot)],
-      ms_len[int'(ms_late_response_slot)],
-      ms_size[int'(ms_late_response_slot)],
-      ms_burst[int'(ms_late_response_slot)]
-  );
+      && ms_can_source_q[int'(ms_late_response_slot)];
   // Installed equal-tag secondaries reuse the way; others replay.
   assign ms_source_secondary_start = BoomBankedStore && ms_secondary_reload_valid
       && ms_slot_done[int'(ms_secondary_slot)] && ms_installed[int'(ms_secondary_slot)]
@@ -1043,12 +1037,7 @@ module rapt_l2 #(
       && ms_slot_resp[int'(ms_secondary_slot)] == 2'b00
       && !ms_secondary_needs_ownership
       && !ms_source_active && !ms_late_response_active
-      && source_read_shape(
-      ms_secondary_reload_addr,
-      ms_secondary_reload_payload[SecondaryLenLsb+:8],
-      ms_secondary_reload_payload[ID_W+XLEN+:3],
-      ms_secondary_reload_payload[SecondaryBurstLsb+:2]
-  );
+      && ms_secondary_reload_payload[SecondaryCanSource];
   assign ms_source_start_slot = ms_source_secondary_start ? ms_secondary_slot
       : ms_late_response_slot;
   assign ms_source_start_addr = ms_source_secondary_start ? ms_secondary_reload_addr
@@ -1111,8 +1100,7 @@ module rapt_l2 #(
           || (release_head_valid && release_state == REL_DATA
               && ms_set[int'(ms_complete_slot)] != release_head_addr[IndexMsb:IndexLsb]))
       && !any_write_in_flight
-      && !ms_early_send && !ms_secondary_send && !ms_secondary_capture
-      && !ms_source_secondary_start
+      && !ms_early_send && !ms_secondary_stage_valid
       && dir_write_ready;
   // SinkD's clean line may commit metadata during another blocking miss.
   assign ms_direct_complete = BoomBankedStore && ms_complete_candidate
@@ -1125,9 +1113,13 @@ module rapt_l2 #(
               && ms_set[int'(ms_complete_slot)] != release_head_addr[IndexMsb:IndexLsb]))
       && !cache_install && !burst_active && !any_write_in_flight && !ms_early_send
       && !(rs == R_MISS_R && axi_m.rvalid && axi_m.rid == m_arid && axi_m.rlast)
-      && !release_dir_write_fire && !dir_error_inv && !w_hit_update
-      && !burst_hit_update && !cbo_exact_invalidate && !dir_client_mark
-      && !ms_alloc_invalidate && dir_write_ready;
+      // Writes need a busy write slot or burst. Allocation and client marking need R_HIT.
+      && !cbo_exact_invalidate && dir_write_ready;
+`ifdef RAPT_SVA_ACTIVE
+  wire other_dir_writer = release_dir_write_fire || dir_error_inv || w_hit_update
+      || burst_hit_update || dir_client_mark || ms_alloc_invalidate;
+  `RAPT_SVA_IMPLY(clock, reset, L2_DIRECT_DIR_PORT, ms_direct_complete, !other_dir_writer)
+`endif
   assign ms_retire_valid = BoomBankedStore && rs == R_IDLE && ms_retire_candidate
       && !rs_rvalid && !cache_install && !boom_bank_line_busy && !burst_active
       && !ms_late_response_issue
@@ -1147,21 +1139,10 @@ module rapt_l2 #(
       && !any_write_in_flight
       && !ms_early_send && !ms_secondary_send && !ms_complete_valid
       && (ms_replay_use_metadata || dir_read_ready);
-  always_comb begin
-    ms_replay_meta_tag = ms_meta_tag[int'(ms_replay_slot)];
-    ms_replay_meta_state = ms_meta_state[int'(ms_replay_slot)];
-    ms_replay_meta_clients = ms_meta_clients[int'(ms_replay_slot)];
-    ms_replay_meta_dirty = ms_meta_dirty[int'(ms_replay_slot)];
-    // Include a metadata write accepted on this edge, as directory bypass does.
-    if (dir_write_valid && dir_write_ready
-        && dir_write_set == ms_set[int'(ms_replay_slot)]
-        && dir_write_way == ms_way[int'(ms_replay_slot)]) begin
-      ms_replay_meta_tag = dir_write_tag;
-      ms_replay_meta_state = dir_write_state;
-      ms_replay_meta_clients = dir_write_clients;
-      ms_replay_meta_dirty = dir_write_dirty;
-    end
-  end
+  // Replay owns the read FSM in IDLE with writes drained. An independent
+  // release may stream data, but its directory commit is a separate phase.
+  `RAPT_SVA_IMPLY(clock, reset, L2_REPLAY_METADATA_PORT, ms_replay_issue && ms_replay_use_metadata,
+                  !dir_write_valid && !dir_clear_valid)
   // An Invalid reserved way still requires a refill.
   assign ms_replay_use_metadata = !ms_replay_needs_directory
       && ms_meta_valid[int'(ms_replay_slot)]
@@ -1194,28 +1175,37 @@ module rapt_l2 #(
       end
     end
   end
+  // Pop into a register independently of the read datapath. Recheck the slot
+  // and shared resources at dispatch, including a release arriving after pop.
+  assign ms_secondary_service_ready = !rs_rvalid && !cache_install && !burst_active
+      && !ms_early_send && !ms_late_response_issue && !ms_source_start && !ms_source_active
+      && !ms_replay_pending && !ms_replay_active;
+  assign ms_secondary_reload_valid = ms_secondary_stage_valid && ms_secondary_service_ready
+      && ms_secondary_eligible[int'(ms_secondary_slot)];
+  for (genvar slot = 0; slot < BoomNormalMshrs; slot++) begin : g_secondary_eligible
+    assign ms_secondary_eligible[slot] = ms_slot_done[slot]
+        && (ms_early_sent[slot] || ms_installed[slot])
+        && !(ms_early_good_accepted[slot] && ms_slot_resp[slot] != 2'b00)
+        && !ms_late_response_pending[slot]
+        && !(ms_late_response_active && ms_late_response_active_slot == 3'(slot))
+        && (rs == R_IDLE || (ms_early_overlap_state && ms_installed[slot]
+                             && ms_early_sent[slot] && ms_slot_resp[slot] == 2'b00))
+        && (!release_pending || (release_head_valid
+            && ms_set[slot] != release_head_addr[IndexMsb:IndexLsb]));
+  end
   always_comb begin
     ms_secondary_schedule_request = '0;
     for (int slot = 0; slot < BoomNormalMshrs; slot++) begin
-      ms_secondary_schedule_request[slot] = ms_slot_done[slot]
-          && (ms_early_sent[slot] || ms_installed[slot])
-          && !(ms_early_good_accepted[slot] && ms_slot_resp[slot] != 2'b00)
-          && !ms_late_response_pending[slot]
-          && !(ms_late_response_active && ms_late_response_active_slot == 3'(slot))
-          && ms_secondary_queue_valid[slot]
-          && (rs == R_IDLE
-              || (ms_early_overlap_state && ms_installed[slot]
-                  && ms_early_sent[slot] && ms_slot_resp[slot] == 2'b00))
-          && !rs_rvalid
-          && !cache_install && !burst_active && !ms_early_send
-          && !ms_late_response_issue && !ms_source_start && !ms_source_active
-          && (!release_pending
-              || (release_head_valid
-                  && ms_set[slot] != release_head_addr[IndexMsb:IndexLsb]))
+      ms_secondary_schedule_request[slot] = ms_secondary_eligible[slot]
+          && ms_secondary_queue_valid[slot] && !ms_secondary_stage_valid
           && !ms_replay_pending && !ms_replay_active;
     end
-    ms_secondary_schedule_request[BoomMshrs-1] =
-        release_lookup_candidate || release_dir_write_candidate;
+    // Arbitrate C's turn from queued work. Check the directory and bank
+    // interlocks on the grant, where release_lookup_fire and
+    // release_dir_write_fire consume it. Other eligible slots get their
+    // round-robin turn even when this release is waiting on a resource.
+    ms_secondary_schedule_request[BoomMshrs-1] = release_head_valid
+        && (release_state == REL_IDLE || (release_state == REL_DIRECTORY && release_head_complete));
   end
   assign ms_secondary_accept = BoomBankedStore && axi_s.arvalid && axi_s.arready
       && ms_secondary_match && (!ms_done_any || ms_secondary_release_admit);
@@ -1233,6 +1223,7 @@ module rapt_l2 #(
   end
   always_ff @(posedge clock) begin
     if (reset) begin
+      ms_can_source_q <= '0;
       ms_early_sent <= '0;
       ms_early_good_accepted <= '0;
       ms_prefetch <= '0;
@@ -1284,6 +1275,7 @@ module rapt_l2 #(
         if (rs_rresp == 2'b00) ms_early_good_accepted[int'(ms_early_response_slot_q)] <= 1'b1;
       end
       if (ms_alloc_valid && ms_alloc_ready) begin
+        ms_can_source_q[int'(ms_alloc_slot)] <= source_read_shape(r_addr, r_len, r_size, r_burst);
         ms_set[int'(ms_alloc_slot)] <= r_idx_q;
         ms_line_hi[int'(ms_alloc_slot)] <= r_addr[XLEN-1:IndexMsb+1];
         ms_line_lo[int'(ms_alloc_slot)] <= r_addr[WordOffsetLsb-1:0];
@@ -1419,6 +1411,24 @@ module rapt_l2 #(
   if (BoomBankedStore) begin : g_read_refill_mshrs
     logic [$clog2(BoomMshrs)-1:0] unused_allocate_index;
     logic unused_schedule_valid, unused_reload_from_request, unused_secondary_push_ready;
+    logic pop_valid, pop_needs_directory;
+    logic [2:0] pop_slot;
+    logic [TagBits-1:0] pop_tag;
+    logic [SecondaryPayloadBits-1:0] pop_payload;
+
+    always_ff @(posedge clock) begin
+      if (reset) ms_secondary_stage_valid <= 1'b0;
+      else if (pop_valid) begin
+        ms_secondary_stage_valid <= 1'b1;
+        ms_secondary_slot <= pop_slot;
+        ms_secondary_reload_payload <= pop_payload;
+        ms_secondary_reload_tag <= pop_tag;
+        ms_secondary_reload_needs_directory <= pop_needs_directory;
+      end else if (ms_secondary_reload_valid) ms_secondary_stage_valid <= 1'b0;
+    end
+    `RAPT_SVA_IMPLY(clock, reset, L2_SECONDARY_FREE_STAGE, pop_valid, !ms_secondary_stage_valid)
+    `RAPT_SVA_IMPLY(clock, reset, L2_SECONDARY_OWNS_SLOT, ms_secondary_stage_valid,
+                    ms_slot_valid[int'(ms_secondary_slot)])
     logic [LineSize-1:0] unused_retire_beat_valid;
     rapt_l2_mshr_frontend #(
         .NumMshrs(BoomMshrs),
@@ -1435,6 +1445,7 @@ module rapt_l2 #(
         .request_set(axi_s.araddr[IndexMsb:IndexLsb]),
         .request_tag(TagBits'(rapt_pkg::canonical_addr(axi_s.araddr) >> TagLsb)),
         .request_payload({
+          source_read_shape(axi_s.araddr, axi_s.arlen, axi_s.arsize, axi_s.arburst),
           axi_s.arburst, axi_s.arlen, axi_s.arcache, axi_s.arsize, axi_s.araddr, axi_s.arid
         }),
         .mshr_valid(ms_sched_valid),
@@ -1450,14 +1461,14 @@ module rapt_l2 #(
         .allocate_valid(ms_secondary_allocate_valid),
         .allocate_index(unused_allocate_index),
         .schedule_valid(unused_schedule_valid),
-        .schedule_index(ms_secondary_slot),
+        .schedule_index(pop_slot),
         .schedule_onehot(ms_secondary_schedule_onehot),
         .schedule_stalled(ms_secondary_schedule_stalled),
-        .reload_valid(ms_secondary_reload_valid),
+        .reload_valid(pop_valid),
         .reload_from_request(unused_reload_from_request),
-        .reload_needs_directory(ms_secondary_reload_needs_directory),
-        .reload_tag(ms_secondary_reload_tag),
-        .reload_payload(ms_secondary_reload_payload),
+        .reload_needs_directory(pop_needs_directory),
+        .reload_tag(pop_tag),
+        .reload_payload(pop_payload),
         .secondary_push_ready(unused_secondary_push_ready),
         .secondary_queue_valid(ms_secondary_queue_valid)
     );
@@ -1547,7 +1558,7 @@ module rapt_l2 #(
     assign ms_retire_cache = '0;
     assign ms_secondary_request_ready = 1'b0;
     assign ms_secondary_allocate_valid = 1'b0;
-    assign ms_secondary_reload_valid = 1'b0;
+    assign ms_secondary_stage_valid = 1'b0;
     assign ms_secondary_reload_needs_directory = 1'b0;
     assign ms_secondary_slot = '0;
     assign ms_secondary_queue_valid = '0;
@@ -1586,7 +1597,6 @@ module rapt_l2 #(
   wire dir_install_read = rs == R_INSTALL_READ && !l2_sram_wblock;
   wire dir_crossing_read = rs == R_HIT_DATA && r_selected_resident && !l2_sram_wblock
       && (!rs_rvalid || axi_s.rready) && r_len != 0 && !same_line(r_addr, r_next_addr);
-  wire dir_internal_read = dir_replay_read || dir_install_read || dir_crossing_read;
   always_comb begin
     dir_demand_read_valid = 1'b0;
     dir_read_set = r_idx_q;
@@ -1710,8 +1720,18 @@ module rapt_l2 #(
   assign axi_m.arburst = sel_m_ar ? m_arburst : ms_arburst;
   assign axi_m.arcache = sel_m_ar ? m_arcache : ms_arcache;
   // SinkD backpressure and the directory write queue gate blocking refill R.
+  // In R_MISS_R, direct completion already yields to this final RID.
+  // The hit, allocation, invalidation and forwarded-write paths use other read states.
+  wire blocking_last_dir_busy = release_dir_write_fire || cache_install
+      || dir_error_inv || cbo_exact_invalidate;
+`ifdef RAPT_SVA_ACTIVE
+  wire blocking_refill_last = BoomBankedStore && rs == R_MISS_R && axi_m.rvalid
+      && axi_m.rlast && axi_m.rid == m_arid;
+  `RAPT_SVA_IMPLY(clock, reset, L2_LAST_REFILL_DIR, blocking_refill_last,
+                  dir_write_valid == blocking_last_dir_busy)
+`endif
   assign blocking_last_dir_ready = !BoomBankedStore || !axi_m.rlast
-      || (dir_write_ready && !dir_write_valid);
+      || (dir_write_ready && !blocking_last_dir_busy);
   assign axi_m.rready = ms_sinkd_valid ? ms_rready
       : (rs == R_MISS_R && axi_m.rid == m_arid
          && blocking_last_dir_ready
@@ -1869,23 +1889,29 @@ module rapt_l2 #(
       assign forward_b_after_head[slot] = forward_b_candidate[slot] && WbufPtrW'(slot) >= b_rptr;
     end
   end
+  wire [WbufDepth-1:0] forward_b_segment = |forward_b_after_head
+      ? forward_b_after_head : forward_b_candidate;
+  localparam int ForwardGroupSize = 6;
+  localparam int ForwardGroups = (WbufDepth + ForwardGroupSize - 1) / ForwardGroupSize;
+  logic [ForwardGroups-1:0] forward_group_valid;
+  logic [WbufPtrW-1:0] forward_group_slot[ForwardGroups];
+  for (genvar g = 0; g < ForwardGroups; g++) begin : g_forward_group
+    localparam int Base = g * ForwardGroupSize;
+    localparam int Remaining = WbufDepth - Base;
+    localparam int Width = Remaining < ForwardGroupSize ? Remaining : ForwardGroupSize;
+    wire [Width-1:0] members = forward_b_segment[Base+:Width];
+    assign forward_group_valid[g] = |members;
+    always_comb begin
+      forward_group_slot[g] = '0;
+      for (int i = Width - 1; i >= 0; i--)
+      if (members[i]) forward_group_slot[g] = WbufPtrW'(Base + i);
+    end
+  end
+  assign forward_b_match = |forward_b_candidate;
   always_comb begin
-    forward_b_match = 1'b0;
-    forward_b_slot  = '0;
-    for (int slot = WbufDepth - 1; slot >= 0; slot--) begin
-      if (forward_b_after_head[slot]) begin
-        forward_b_match = 1'b1;
-        forward_b_slot  = WbufPtrW'(slot);
-      end
-    end
-    if (!forward_b_match) begin
-      for (int slot = WbufDepth - 1; slot >= 0; slot--) begin
-        if (forward_b_candidate[slot]) begin
-          forward_b_match = 1'b1;
-          forward_b_slot  = WbufPtrW'(slot);
-        end
-      end
-    end
+    forward_b_slot = '0;
+    for (int g = ForwardGroups - 1; g >= 0; g--)
+    if (forward_group_valid[g]) forward_b_slot = forward_group_slot[g];
   end
   assign forward_replay_b_match = forward_b_match && forward_cache_pending
       && forward_b_slot == forward_log_rsp_slot && axi_m.bresp == 2'b00;
@@ -1942,7 +1968,7 @@ module rapt_l2 #(
           end
         end
         F_DONE:
-        if (axi_m.bvalid && axi_m.bready && forward_replay_b_match) begin
+        if (axi_m.bvalid && axi_m.bready) begin
           forward_cache_pending <= 1'b0;
           forward_log_count <= '0;
           forward_replay_probed_valid <= 1'b0;
@@ -2099,6 +2125,17 @@ module rapt_l2 #(
       // upstream R channel stalls. Do not use it after its line is invalid.
       r_lookup_killed <= 1'b1;
   end
+  // Issue the next SRAM word while delivering the previous one. Restrict
+  // chaining to an uncontended INCR burst within this resident line. A
+  // competing client, blocked bank, or line crossing uses the normal lookup.
+  wire stream_next_word = r_len != 0 && r_burst == 2'b01 && r_size == 3'(ByteOffsetBits)
+      && r_word != L2_LINE_LEN'(LineSize - 1);
+  wire stream_client_ready = !d_client_read_id(r_id) || dir_lookup_clients || r_client_marked;
+  wire stream_hit = BoomBankedStore && rs == R_HIT_DATA && r_selected_resident
+      && (!rs_rvalid || axi_s.rready) && stream_next_word && stream_client_ready
+      && !any_write_in_flight && !axi_s.awvalid && !ms_busy && !ms_source_active
+      && !cache_install && !boom_bank_line_busy && !release_pending && release_state == REL_IDLE
+      && cbo_state == C_IDLE && !cbo_busy;
   // BOOM banks permit separate-bank read/write; legacy banks serialize.
   // A 1RW write on the prior or current cycle stalls R_HIT to refresh rdata.
   assign l2_sram_wblock = BoomBankedStore
@@ -2119,7 +2156,7 @@ module rapt_l2 #(
                           || rs == R_BURST_HIT_READ
                           || rs == R_BURST_HIT_MERGE
                                  && r_fill_cnt != L2_LINE_LEN'(LineSize - 1)
-                          || cbo_state == C_READ || ms_source_read_request);
+                          || cbo_state == C_READ || ms_source_read_request || stream_hit);
       if (XLEN == 64) begin : g_sourcec_64
         assign boom_bank_sourcec_word = source_c_data;
       end else begin : g_sourcec_32
@@ -2178,13 +2215,14 @@ module rapt_l2 #(
                     : cbo_state == C_READ ? cbo_way
                     : rs == R_INSTALL_READ ? install_way
                     : rs == R_STORE_MERGE_READ || rs == R_BURST_HIT_READ
-                        || rs == R_BURST_HIT_MERGE ? r_selected_way
+                        || rs == R_BURST_HIT_MERGE || stream_hit ? r_selected_way
                     : rs == R_EVICT_READ ? victim_way_q : r_hit_way),
           .read_chunk(ms_source_read_request ? ms_source_chunk
                     : 3'((cbo_state == C_READ ? int'(cbo_word)
                           : rs == R_EVICT_READ ? int'(evict_word)
                           : rs == R_BURST_HIT_MERGE ? int'(r_fill_cnt) + 1
-                          : rs == R_BURST_HIT_READ ? int'(r_fill_cnt) : int'(r_word))
+                          : rs == R_BURST_HIT_READ ? int'(r_fill_cnt)
+                          : stream_hit ? int'(r_word) + 1 : int'(r_word))
                          / (64 / XLEN))),
           .read_result_valid(boom_bank_read_result_valid),
           .read_line_data,
@@ -2383,10 +2421,12 @@ module rapt_l2 #(
       && !forward_scalar_head;
   // Non-bufferable scalar stores apply to L2 after successful outer B
   // and any D-client release, preserving older dirty bytes on error.
+  // Child FSMs decode active phases only. Idle is known directly from the
+  // parent register when granting the bank to a forwarded write.
   assign forward_scalar_probe_request = forward_scalar_head && ws == W_B
       && axi_m.bvalid && axi_m.bresp == 2'b00
       && error_lookup_state == E_WRITE && error_lookup_hit_q && error_lookup_clients_q
-      && !forward_scalar_probe_done && rs == R_IDLE && !rs_rvalid
+      && !forward_scalar_probe_done && rs_parent == R_IDLE && !rs_rvalid
       && !cache_install && !ms_busy && cbo_state == C_IDLE
       && release_state == REL_IDLE && !release_pending && !burst_active;
   always_ff @(posedge clock) begin
@@ -2399,14 +2439,13 @@ module rapt_l2 #(
       && axi_m.bvalid && axi_m.bresp == 2'b00
       && error_lookup_state == E_WRITE && error_lookup_hit_q
       && (!error_lookup_clients_q || forward_scalar_probe_done)
-      && rs == R_IDLE && !rs_rvalid && !cache_install && !ms_busy
+      && rs_parent == R_IDLE && !rs_rvalid && !cache_install && !ms_busy
       && cbo_state == C_IDLE && !release_pending && release_state == REL_IDLE && !burst_active
       && !boom_bank_line_busy && dir_write_ready;
   assign forward_scalar_commit = forward_scalar_write_request && bank_write_word_ready;
   assign forward_replay_request = forward_replay_state == F_APPLY
-      && axi_m.bvalid && forward_replay_b_match
       && (!forward_log_rdata.clients || forward_replay_line_probed)
-      && rs == R_IDLE && !rs_rvalid && !cache_install && !ms_busy
+      && rs_parent == R_IDLE && !rs_rvalid && !cache_install && !ms_busy
       && cbo_state == C_IDLE && !release_pending && release_state == REL_IDLE && !burst_active
       && !boom_bank_line_busy && dir_write_ready;
   assign forward_replay_commit = forward_replay_request && bank_write_word_ready;
@@ -2636,13 +2675,17 @@ module rapt_l2 #(
       || ms_late_response_issue || ms_secondary_send || ms_secondary_capture
       || ms_complete_valid || ms_replay_issue || ms_retire_valid || ms_secondary_accept
       || (axi_s.arvalid && axi_s.arready);
-  assign r_idle_burst_branch = rs == R_IDLE && !r_idle_service_blocked && !ms_busy
+  // Every secondary, primary response and retirement owns a valid MSHR.
+  // A burst excludes an incoming AR. A scalar store still yields to AR.
+  assign r_idle_burst_branch = rs == R_IDLE && !ms_busy
       && burst_active && burst_allocate && burst_segment_ready && burst_lookup_ready
       && !rs_rvalid && !cache_install;
-  assign r_idle_store_branch = rs == R_IDLE && !r_idle_service_blocked
+  assign r_idle_store_branch = rs == R_IDLE && !(axi_s.arvalid && axi_s.arready)
       && !r_idle_burst_branch && BoomBankedStore && !ms_busy && ws == W_IDLE
       && wbuf[d_rptr].busy && wbuf[d_rptr].has_w && wbuf[d_rptr].local_miss
       && wbuf[d_rptr].lookup_ready && !rs_rvalid && !cache_install;
+  `RAPT_SVA_IMPLY(clock, reset, L2_LOCAL_WRITE_IDLE, r_idle_store_branch || r_idle_burst_branch,
+                  !r_idle_service_blocked)
   assign r_idle_ar_take = rs == R_IDLE && axi_s.arvalid && axi_s.arready
       && !(ms_source_response_send || ms_early_send || ms_late_response_issue
            || ms_secondary_send || ms_secondary_capture || ms_complete_valid
@@ -2706,15 +2749,9 @@ module rapt_l2 #(
           {
         r_hit_way, r_tag_q, dir_lookup_state, dir_lookup_dirty, 1'b1
       };
-    end else if (rs == R_HIT && !(dir_client_mark && !dir_write_ready)
-                 && (!l2_sram_wblock || r_prefetch_q) && !r_hit_q
-                 && (!r_prefetch_q || ms_alloc_invalidate)
-                 && !(BoomBankedStore && release_pending
-                      && (dir_lookup_clients || dir_lookup_dirty))
-                 && (|r_cache[3:2]) && !any_write_in_flight
-                 && !(axi_s.awvalid && axi_s.awready)) begin
+    end else if (r_hit_blocking_miss || ms_alloc_invalidate) begin
       if (BoomBankedStore) begin
-        evict_capture_valid = dir_lookup_clients || dir_lookup_dirty || ms_alloc_invalidate;
+        evict_capture_valid = 1'b1;
         evict_capture_way_only = !dir_lookup_clients && !dir_lookup_dirty;
         {evict_capture_way, evict_capture_tag, evict_capture_state,
          evict_capture_dirty, evict_capture_clients} =
@@ -2728,8 +2765,10 @@ module rapt_l2 #(
       end
     end
   end
-  assign r_hit_blocking_miss = rs == R_HIT && !r_hit_q && evict_capture_valid
-      && !(BoomBankedStore && !dir_lookup_clients && !dir_lookup_dirty);
+  assign r_hit_blocking_miss = rs == R_HIT && !r_hit_q && !r_prefetch_q
+      && !l2_sram_wblock && |r_cache[3:2] && !any_write_in_flight
+      && !(axi_s.awvalid && axi_s.awready)
+      && (!BoomBankedStore || (!release_pending && (dir_lookup_clients || dir_lookup_dirty)));
   assign refill_beat_fire = rs == R_MISS_R && axi_m.rvalid && axi_m.rready && axi_m.rid == m_arid;
   assign refill_early_fire = refill_beat_fire && !r_store_fill && !r_burst_fill
       && !r_up_done && r_len == 8'd0 && r_fill_cnt == r_word
@@ -3022,7 +3061,7 @@ module rapt_l2 #(
       .probe_commit_i(hit_probe_commit),
       .data_recheck_i(l2_sram_wblock || !r_selected_resident),
       .data_advance_i(!rs_rvalid || axi_s.rready),
-      .more_beats_i(r_len != 8'd0),
+      .lookup_next_i(r_len != 8'd0 && !stream_hit),
       .install_ready_i(!l2_sram_wblock),
       .capture_addr_valid_i(hit_capture_addr_valid),
       .capture_addr_i(hit_capture_addr),
@@ -3633,12 +3672,11 @@ module rapt_l2 #(
   ) && cacheable_line(
       burst_aw_wrap_last
   )));
-  // A banked AW suppresses external AR acceptance and speculative prefetch.
-  // Only replay, installation and a crossing read can claim this directory slot.
+  // A banked AW needs an idle read FSM and no live MSHRs. Those guards
+  // exclude install, crossing and replay lookups at the directory port.
   wire aw_lookup = dir_aw_needs_read || burst_alloc_needs_read;
-  wire aw_directory_available = dir_read_ready && !dir_internal_read;
-  `RAPT_SVA_IMPLY(clock, reset, L2_AW_DIRECTORY_CONTENDERS, aw_lookup,
-                  dir_demand_read_valid == dir_internal_read)
+  `RAPT_SVA_IMPLY(clock, reset, L2_AW_DIRECTORY_CONTENDERS, aw_lookup && axi_s.awready,
+                  !dir_demand_read_valid)
   assign axi_s.awready = wipe_done && dir_ready && !ms_busy && !release_pending
       && !boom_bank_line_busy
       && !forward_cache_pending
@@ -3647,7 +3685,7 @@ module rapt_l2 #(
       && !(rs_parent == R_EVICT_PROBE || evict_valid)
       && !(BoomBankedStore && (boom_queued_miss_or_unknown || rs_parent != R_IDLE || rs_rvalid))
       && !(BoomBankedStore && dir_error_pending)
-      && (!aw_lookup || aw_directory_available)
+      && (!aw_lookup || dir_read_ready)
       && (axi_s.awlen != 0
           ? (!burst_active && !(|wbuf_busy)
               && (!burst_alloc_needs_read || !(|forward_b_pending))
@@ -3746,9 +3784,13 @@ module rapt_l2 #(
       && !cache_install && (!dir_error_hit || dir_write_ready));
   wire drain_b_ready = ws == W_B && (forward_scalar_head ? scalar_b_ready : error_b_ready);
   wire burst_b_ready = !burst_allocate && !burst_aw_pending && burst_w_done;
-  assign axi_m.bready = cbo_state == C_B || rs == R_EVICT_B
-      || (forward_b_match && (!forward_replay_b_match || forward_replay_state == F_DONE))
-      || (burst_active ? burst_b_ready : drain_b_ready);
+  // The matching B stays at the FIFO head until its journal has committed.
+  assign axi_m.bready = forward_replay_state == F_DONE
+      || (forward_replay_state == F_IDLE && !forward_replay_b_match
+          && (cbo_state == C_B || rs == R_EVICT_B || forward_b_match
+              || (burst_active ? burst_b_ready : drain_b_ready)));
+  `RAPT_SVA_IMPLY(clock, reset, L2_REPLAY_HOLDS_B, forward_replay_state != F_IDLE,
+                  axi_m.bvalid && forward_replay_b_match)
   wire burst_forward_b_fire = !burst_aw_pending && burst_w_done && axi_m.bvalid && axi_m.bready;
   assign burst_write_fire = burst_active && axi_s.wvalid && axi_s.wready;
   assign burst_hit_update = burst_write_fire && !burst_allocate

@@ -9,6 +9,10 @@ module formal_rename_checkpoint #(
     input logic clock,
     reset,
     flush,
+    input logic redirect,
+    preserve_ahead,
+    input logic [Entries-1:0] ahead_mask,
+    input logic [3:0] allocate_map[RenameWidth],
     input logic allocate_valid[RenameWidth],
     input logic [CheckpointBits-1:0] allocate_id[RenameWidth],
     input logic [63:0] allocate_ghr[RenameWidth],
@@ -22,11 +26,13 @@ module formal_rename_checkpoint #(
 );
   logic [Entries-1:0] available, live;
   logic restore_hit;
+  logic [3:0] restore_map;
   logic [63:0] restore_ghr;
   logic [7:0] restore_phr;
   logic restore_conditional;
   rapt_rename_checkpoint #(
       .Entries(Entries),
+      .MapBits(4),
       .RenameWidth(RenameWidth),
       .ResolvePorts(ResolvePorts),
       .CheckpointBits(CheckpointBits)
@@ -36,6 +42,7 @@ module formal_rename_checkpoint #(
 
   logic [Entries-1:0] ref_valid, next_valid;
   logic [Entries-1:0] ref_older[Entries], next_older[Entries];
+  logic [3:0] ref_map[Entries], next_map[Entries];
   logic [63:0] ref_ghr[Entries], next_ghr[Entries];
   logic [7:0] ref_phr[Entries], next_phr[Entries];
   logic ref_conditional[Entries], next_conditional[Entries];
@@ -44,16 +51,18 @@ module formal_rename_checkpoint #(
     next_valid = ref_valid;
     for (int e = 0; e < Entries; e++) begin
       next_older[e] = ref_older[e];
+      next_map[e] = ref_map[e];
       next_ghr[e] = ref_ghr[e];
       next_phr[e] = ref_phr[e];
       next_conditional[e] = ref_conditional[e];
     end
+    if (redirect) next_valid &= ~ahead_mask;
     if (restore_valid) begin
       for (int e = 0; e < Entries; e++)
       if (e == int'(restore_id) || ref_older[e][restore_id]) next_valid[e] = 0;
     end
     for (int p = 0; p < ResolvePorts; p++)
-    if (release_valid[p]) begin
+    if (release_valid[p] && !ahead_mask[release_id[p]]) begin
       next_valid[release_id[p]] = 0;
       for (int e = 0; e < Entries; e++) next_older[e][release_id[p]] = 0;
     end
@@ -62,23 +71,26 @@ module formal_rename_checkpoint #(
       next_valid[allocate_id[s]] = 1;
       next_older[allocate_id[s]] = ref_valid;
       for (int p = 0; p < ResolvePorts; p++)
-      if (release_valid[p]) next_older[allocate_id[s]][release_id[p]] = 0;
+      if (release_valid[p] && !ahead_mask[release_id[p]])
+        next_older[allocate_id[s]][release_id[p]] = 0;
       for (int prior = 0; prior < s; prior++)
       if (allocate_valid[prior]) next_older[allocate_id[s]][allocate_id[prior]] = 1;
+      next_map[allocate_id[s]] = allocate_map[s];
       next_ghr[allocate_id[s]] = allocate_ghr[s];
       next_phr[allocate_id[s]] = allocate_phr[s];
       next_conditional[allocate_id[s]] = allocate_conditional[s];
     end
     if (reset || flush) begin
-      next_valid = '0;
-      for (int e = 0; e < Entries; e++) next_older[e] = '0;
+      next_valid = (!reset && preserve_ahead) ? ref_valid & ahead_mask : '0;
     end
+    for (int e = 0; e < Entries; e++) next_older[e] &= next_valid;
   end
 
   always_ff @(posedge clock) begin
     ref_valid <= next_valid;
     for (int e = 0; e < Entries; e++) begin
       ref_older[e] <= next_older[e];
+      ref_map[e] <= next_map[e];
       ref_ghr[e] <= next_ghr[e];
       ref_phr[e] <= next_phr[e];
       ref_conditional[e] <= next_conditional[e];
@@ -100,13 +112,15 @@ module formal_rename_checkpoint #(
         if (ref_older[e][a] && ref_older[a][b]) correct &= ref_older[e][b];
       end
       if (ref_valid[e]) begin
-        correct &= dut.ghr_q[e] == ref_ghr[e];
-        correct &= dut.phr_q[e] == ref_phr[e];
-        correct &= dut.conditional_q[e] == ref_conditional[e];
+        correct &= dut.snapshot_q[e].map == ref_map[e];
+        correct &= dut.snapshot_q[e].ghr == ref_ghr[e];
+        correct &= dut.snapshot_q[e].phr == ref_phr[e];
+        correct &= dut.snapshot_q[e].conditional == ref_conditional[e];
       end
     end
     correct &= restore_hit == (restore_valid && ref_valid[restore_id]);
     if (restore_valid && ref_valid[restore_id]) begin
+      correct &= restore_map == ref_map[restore_id];
       correct &= restore_ghr == ref_ghr[restore_id];
       correct &= restore_phr == ref_phr[restore_id];
       correct &= restore_conditional == ref_conditional[restore_id];
@@ -122,7 +136,7 @@ module formal_rename_checkpoint #(
     for (int s = 0; s < RenameWidth; s++)
     if (allocate_valid[s]) begin
       assume (int'(allocate_id[s]) < Entries && !ref_valid[allocate_id[s]]);
-      assume (!restore_valid);
+      assume (!restore_valid && !redirect && !flush);
       for (int prior = 0; prior < s; prior++)
       if (allocate_valid[prior]) assume (allocate_id[s] != allocate_id[prior]);
     end

@@ -7,6 +7,7 @@ module rapt_vpu_move #(
     parameter int VLEN=128,
     parameter int AddrBits=$clog2(32*VLEN/8),
     parameter int OffsetBits=$clog2(VLEN)+4,
+    parameter bit RowCopy = 0,
     parameter int ELEN=64
 ) (
     input logic clock,
@@ -20,6 +21,8 @@ module rapt_vpu_move #(
     output logic done_valid,
     input logic done_ready,
     output logic done_trap,
+    output logic row_access,
+    output logic row_write,
     output logic vr_valid,
     input logic vr_ready,
     output logic vr_write,
@@ -38,6 +41,7 @@ module rapt_vpu_move #(
     READ_RSP,
     WRITE_REQ,
     WRITE_RSP,
+    WRITE_ROW,
     DONE
   } state_t;
   state_t state;
@@ -55,12 +59,16 @@ module rapt_vpu_move #(
       && (insn_q[24:20] & count_mask) == 0 && (insn_q[11:7] & count_mask) == 0;
   assign cmd_ready = !reset && state == IDLE;
   assign done_valid = !reset && state == DONE;
-  assign vr_valid = !reset && (state == READ_REQ || state == WRITE_REQ);
+  // Both 64-bit banks read one row together. Their synchronous outputs feed
+  // the write ports in the following cycle. Ownership guarantees exclusivity.
+  assign row_write = state == WRITE_ROW;
+  assign row_access = RowCopy && !reset && (row_write || (state == READ_REQ && offset_q[3:0] == 0));
+  assign vr_valid = !reset && !row_access && (state == READ_REQ || state == WRITE_REQ);
   assign vr_write = state == WRITE_REQ;
   // vstart is in SEW elements. Peel the restart prefix until a full chunk fits.
   assign vr_size = offset_q[ChunkSize-1:0] == '0 ? ChunkSize : sew_q;
-  assign next_offset = offset_q + (OffsetBits'(1) << vr_size);
-  assign vr_addr = AddrBits'((vr_write ? int'(insn_q[11:7]) : int'(insn_q[24:20]))
+  assign next_offset = offset_q + (row_access ? OffsetBits'(16) : (OffsetBits'(1) << vr_size));
+  assign vr_addr = AddrBits'(((vr_write || row_write) ? int'(insn_q[11:7]) : int'(insn_q[24:20]))
       *(VLEN/8)+int'(offset_q));
   assign vr_wdata = data_q;
   assign vr_rsp_ready = state == READ_RSP || state == WRITE_RSP;
@@ -90,7 +98,13 @@ module rapt_vpu_move #(
           state <= DONE;
         end else if (offset_q >= limit || insn_q[11:7] == insn_q[24:20]) state <= DONE;
         else state <= READ_REQ;
-        READ_REQ: if (vr_valid && vr_ready) state <= READ_RSP;
+        READ_REQ:
+        if (row_access) state <= WRITE_ROW;
+        else if (vr_valid && vr_ready) state <= READ_RSP;
+        WRITE_ROW: begin
+          offset_q <= next_offset;
+          state <= next_offset >= limit ? DONE : READ_REQ;
+        end
         READ_RSP: if (vr_rsp_valid && vr_rsp_ready) begin
           data_q <= vr_rdata;
           state <= WRITE_REQ;

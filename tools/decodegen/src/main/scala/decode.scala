@@ -285,7 +285,7 @@ class rapt_idu_decoder extends RawModule with Instr with MicroOP {
       MINU__  -> BitPat("b" + "00" + ALU_MINU),  // R
       SEXTB_  -> BitPat("b" + "00" + ALU_SEXTB), // I (unary)
       SEXTH_  -> BitPat("b" + "00" + ALU_SEXTH), // I (unary)
-      ZEXTH_  -> BitPat("b" + "00" + ALU_ZEXTH), // R (PACK rd,rs1,x0)
+      PACK___ -> BitPat("b" + "00" + ALU_ZKN),   // R (PACK / RV32 ZEXT.H)
       REV8_32 -> BitPat("b" + "00" + ALU_REV8),  // I (unary, RV32)
       REV8_64 -> BitPat("b" + "00" + ALU_REV8),  // I (unary, RV64)
       ORC_B_  -> BitPat("b" + "00" + ALU_ORCB),  // I (unary)
@@ -326,7 +326,40 @@ class rapt_idu_decoder extends RawModule with Instr with MicroOP {
       ROLW__  -> BitPat("b" + "00" + ALU_ROL),  // R (W-variant)
       RORW__  -> BitPat("b" + "00" + ALU_ROR),  // R (W-variant)
       RORIW_  -> BitPat("b" + "00" + ALU_ROR),  // I (W-variant)
-      ZEXTH64 -> BitPat("b" + "00" + ALU_ZEXTH) // R (W-variant)
+      PACKW__ -> BitPat("b" + "00" + ALU_ZKN),  // R (PACKW / RV64 ZEXT.H)
+
+      // Zkn (Zbkb / Zbkx / Zkne / Zknd / Zknh Scalar Cryptography)
+      PACKH__     -> BitPat("b" + "00" + ALU_ZKN),
+      BREV8__     -> BitPat("b" + "00" + ALU_ZKN),
+      ZIP____     -> BitPat("b" + "00" + ALU_ZKN),
+      UNZIP__     -> BitPat("b" + "00" + ALU_ZKN),
+      XPERM4_     -> BitPat("b" + "00" + ALU_ZKN),
+      XPERM8_     -> BitPat("b" + "00" + ALU_ZKN),
+      AES64ES     -> BitPat("b" + "00" + ALU_ZKN),
+      AES64ESM    -> BitPat("b" + "00" + ALU_ZKN),
+      AES64DS     -> BitPat("b" + "00" + ALU_ZKN),
+      AES64DSM    -> BitPat("b" + "00" + ALU_ZKN),
+      AES64IM     -> BitPat("b" + "00" + ALU_ZKN),
+      AES64KS1    -> BitPat("b" + "00" + ALU_ZKN),
+      AES64KS2    -> BitPat("b" + "00" + ALU_ZKN),
+      AES32ESI    -> BitPat("b" + "00" + ALU_ZKN),
+      AES32ESMI   -> BitPat("b" + "00" + ALU_ZKN),
+      AES32DSI    -> BitPat("b" + "00" + ALU_ZKN),
+      AES32DSMI   -> BitPat("b" + "00" + ALU_ZKN),
+      SHA256SUM0  -> BitPat("b" + "00" + ALU_ZKN),
+      SHA256SUM1  -> BitPat("b" + "00" + ALU_ZKN),
+      SHA256SIG0  -> BitPat("b" + "00" + ALU_ZKN),
+      SHA256SIG1  -> BitPat("b" + "00" + ALU_ZKN),
+      SHA512SUM0  -> BitPat("b" + "00" + ALU_ZKN),
+      SHA512SUM1  -> BitPat("b" + "00" + ALU_ZKN),
+      SHA512SIG0  -> BitPat("b" + "00" + ALU_ZKN),
+      SHA512SIG1  -> BitPat("b" + "00" + ALU_ZKN),
+      SHA512SUM0R -> BitPat("b" + "00" + ALU_ZKN),
+      SHA512SUM1R -> BitPat("b" + "00" + ALU_ZKN),
+      SHA512SIG0L -> BitPat("b" + "00" + ALU_ZKN),
+      SHA512SIG0H -> BitPat("b" + "00" + ALU_ZKN),
+      SHA512SIG1L -> BitPat("b" + "00" + ALU_ZKN),
+      SHA512SIG1H -> BitPat("b" + "00" + ALU_ZKN)
       //                      rw  |  alu op |
     ),
     BitPat("b" + "00" + ALU_ILL_)
@@ -418,7 +451,7 @@ class rapt_idu_decoder extends RawModule with Instr with MicroOP {
       ROLW__   -> BitPat("b" + "1"), // W
       RORW__   -> BitPat("b" + "1"), // W
       RORIW_   -> BitPat("b" + "1"), // W
-      ZEXTH64  -> BitPat("b" + "1")  // W
+      PACKW__  -> BitPat("b" + "1")  // W
     ),
     BitPat("b" + "0")
   )
@@ -436,7 +469,7 @@ class rapt_idu_decoder extends RawModule with Instr with MicroOP {
   CBO_INVAL -> BitPat("b" + "000 0  0  0  0  1"), // Zicbom
   CBO_CLEAN -> BitPat("b" + "000 0  0  0  0  1"), // Zicbom
   CBO_FLUSH -> BitPat("b" + "000 0  0  0  0  1"), // Zicbom
-  CBO_ZERO -> BitPat("b" + "000 0  0  0  0  1"), // Zicboz
+  CBO_ZERO -> BitPat("b" + "000 0  0  0  0  0"), // Zicboz
 
    SFENCE_VM -> BitPat("b" + "000 0  0  0  0  1"), // N
    SINVAL_VM -> BitPat("b" + "000 0  0  0  0  1"), // N
@@ -885,7 +918,7 @@ class rapt_idu_decoder extends RawModule with Instr with MicroOP {
     MINU__ -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U), // R
     SEXTB_ -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U), // I (unary)
     SEXTH_ -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U), // I (unary)
-    ZEXTH_ -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U), // R (PACK rd,rs1,x0)
+    PACK___ -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U), // R (PACK / RV32 ZEXT.H)
     REV8_32 -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U), // I (unary, RV32)
     REV8_64 -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U), // I (unary, RV64)
     ORC_B_ -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U), // I (unary)
@@ -926,7 +959,40 @@ class rapt_idu_decoder extends RawModule with Instr with MicroOP {
     ROLW__ -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U), // R (W-variant)
     RORW__ -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U), // R (W-variant)
     RORIW_ -> List(1.U, ImmI, 0.U, 1.U, 1.U, 0.U), // I (W-variant)
-    ZEXTH64 -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U)  // R (W-variant)
+    PACKW__ -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U), // R (PACKW / RV64 ZEXT.H)
+
+    // Zkn (Zbkb / Zbkx / Zkne / Zknd / Zknh Scalar Cryptography)
+    PACKH__     -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    BREV8__     -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U),
+    ZIP____     -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U),
+    UNZIP__     -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U),
+    XPERM4_     -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    XPERM8_     -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    AES64ES     -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    AES64ESM    -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    AES64DS     -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    AES64DSM    -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    AES64IM     -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U),
+    AES64KS1    -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U),
+    AES64KS2    -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    AES32ESI    -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    AES32ESMI   -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    AES32DSI    -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    AES32DSMI   -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    SHA256SUM0  -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U),
+    SHA256SUM1  -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U),
+    SHA256SIG0  -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U),
+    SHA256SIG1  -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U),
+    SHA512SUM0  -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U),
+    SHA512SUM1  -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U),
+    SHA512SIG0  -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U),
+    SHA512SIG1  -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 0.U),
+    SHA512SUM0R -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    SHA512SUM1R -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    SHA512SIG0L -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    SHA512SIG0H -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    SHA512SIG1L -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U),
+    SHA512SIG1H -> List(1.U, ImmZero, 0.U, 0.U, 1.U, 1.U)
   )
   val var_decoder = ListLookup(in.inst,
     List(0.U, ImmZero, 0.U(2.W), 0.U, 0.U, 0.U), op_table)

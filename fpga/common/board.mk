@@ -14,7 +14,7 @@ XLEN ?= 64 ## Core XLEN (32|64)
 NHARTS ?= auto ## Number of coherent harts in the cluster (auto follows preset; 1-16)
 RAPT_CONFIG ?= small ## Microarchitecture preset from rtl/configs/
 MEMORY ?= ddr ## Main memory (ddr|bram)
-CLOCK_MHZ ?= 50 ## Core clock in MHz (25|50|100)
+CLOCK_MHZ ?= 50 ## Core clock in MHz (choices depend on board)
 RAM_BYTES ?= 131072 ## Main memory bytes when MEMORY=bram (power of two, 16 KiB-1 MiB)
 USE_RESET_BUTTON ?= 0 ## Drive core reset from the board button (0|1)
 DDR_PART ?= ## DDR4 part for the MIG (empty: board.json)

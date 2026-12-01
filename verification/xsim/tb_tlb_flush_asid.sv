@@ -28,6 +28,9 @@ module tb_tlb_flush_asid #(
       .TlbLru(0),
       .TlbPlru(0)
   ) dut (
+      .lookup_hit_idx(),
+      .fill_idx(),
+      .lookup_level(),
       .sfence_valid(1'b0),
       .sfence_vpn('0),
       .sfence_asid('0),
@@ -38,7 +41,22 @@ module tb_tlb_flush_asid #(
       .fill_mode(2'b00),
 `endif
       .fill_level(2'd0),
-      .*
+      .clock,
+      .reset,
+      .flush,
+      .lookup_valid,
+      .lookup_vtag,
+      .lookup_asid,
+      .hit,
+      .ptag,
+      .pte_flags,
+      .pbmt,
+      .fill_valid,
+      .fill_ptag,
+      .fill_vtag,
+      .fill_asid,
+      .fill_pte,
+      .fill_pbmt
   );
 
   always #5 clock = ~clock;

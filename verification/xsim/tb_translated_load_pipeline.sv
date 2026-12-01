@@ -102,8 +102,8 @@ module tb_translated_load_pipeline;
     csr_bcast.dmmu_en = 1;
     csr_bcast.menvcfg_pbmte = 1;
     dut.u_dtlb.valid[tlb_slot(VA >> 12)] = 1;
-    dut.u_dtlb.vtags[tlb_slot(VA >> 12)] = $bits(dut.u_dtlb.vtags[tlb_slot(VA >> 12)])'(VA >> 12);
-    dut.u_dtlb.ptags[tlb_slot(VA >> 12)] = $bits(dut.u_dtlb.ptags[tlb_slot(VA >> 12)])'(PA >> 12);
+    dut.u_dtlb.vtags[tlb_slot(VA >> 12)] = $bits(dut.u_dtlb.vtags[0])'(VA >> 12);
+    dut.u_dtlb.ptags[tlb_slot(VA >> 12)] = $bits(dut.u_dtlb.ptags[0])'(PA >> 12);
     dut.u_dtlb.asids[tlb_slot(VA >> 12)] = 0;
     dut.u_dtlb.ptes[tlb_slot(VA >> 12)] = flags;
     dut.u_dtlb.pbmts[tlb_slot(VA >> 12)] = pbmt;
@@ -192,7 +192,7 @@ module tb_translated_load_pipeline;
     tick(1);
     check(lsu_l1d.rretry_b && !lsu_l1d.rready_b && !lsu_l1d.trap,
           "denied translated B access did not retry");
-    check(!dut.ptw_req && !dut.mshr_lookup && !l1d_bus.arvalid && dut.l1d_state == dut.IDLE,
+    check(!dut.ptw_req && !dut.mshr_lookup && !l1d_bus.arvalid && dut.l1d_state == 0,
           "B retry acquired a memory owner");
     tick(1);
     lsu_l1d.rvalid_b = 0;

@@ -40,9 +40,10 @@ def read_manifest(path, columns):
 
 
 def audit(root):
-    # rg honors ignored build directories and includes new, untracked sources.
+    # git ls-files honors ignored build directories and includes new, untracked sources.
     names = subprocess.check_output(
-        ["rg", "--files", "rtl", "sim", "verification", "synth", "layout", "tools", "fpga"],
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--",
+         "rtl", "sim", "verification", "synth", "layout", "tools", "fpga"],
         cwd=root, text=True).splitlines()
     texts = {}
     uses = set()

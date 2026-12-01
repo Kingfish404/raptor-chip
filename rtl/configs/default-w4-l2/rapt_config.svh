@@ -120,8 +120,7 @@
 `define RAPT_BRANCH_CHECKPOINTS 24
 `endif
 
-// Unified SQ (Phase A): one queue holds a store from execute to drain
-// (committed coloring), replacing the former split STQ(8)+SQ(8).
+// A store keeps its SQ entry from execute through committed drain.
 `ifndef RAPT_SQ_SIZE
 `define RAPT_SQ_SIZE 16
 `endif

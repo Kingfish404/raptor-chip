@@ -1,6 +1,10 @@
 // Multi-query tree PLRU. Bits record the most recently used child.
 // Only nodes on an accessed leaf's path change. Update ports are applied
 // in ascending order; a higher port wins only on nodes both ports touch.
+`ifndef RAPT_FPGA_LUTRAM
+`define RAPT_FPGA_LUTRAM 0
+`endif
+
 module rapt_cache_plru #(
     parameter int Ways = 4,
     parameter int SetBits = 4,

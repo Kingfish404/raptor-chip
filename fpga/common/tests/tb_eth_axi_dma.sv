@@ -56,7 +56,9 @@ module tb_eth_axi_dma;
   logic ext_wr_valid;
   logic [63:0] ext_wr_first, ext_wr_last;
 
-  rapt_eth_axi_dma dut (
+  rapt_eth_axi_dma #(
+      .RingDepth(64)
+  ) dut (
       .clk,
       .reset,
       .clocks_ready(1'b1),
@@ -118,54 +120,92 @@ module tb_eth_axi_dma;
 
   // Simple 64 KiB byte-addressable AXI4 slave memory
   logic [7:0] mem[65536];
-  logic rd_act, wr_act, b_pend;
+  logic wr_act;
+  typedef struct packed {
+    logic [63:0] addr;
+    logic [7:0] left;
+    int due;
+  } read_burst_t;
+  localparam int Credits = 8;
+  read_burst_t read_queue[Credits];
+  int b_due[Credits];
+  int read_head, read_tail, b_head, b_tail;
+  wire [2:0] read_slot = 3'(read_head);
+  wire [2:0] b_slot = 3'(b_head);
+  wire signed [31:0] read_count = read_tail - read_head;
+  wire signed [31:0] b_count = b_tail - b_head;
+  int max_reads, max_responses;
+  bit guarded_q;
+  logic [63:0] expected_first, expected_last;
   logic [63:0] rd_cur, wr_cur;
   logic [7:0] rd_rem, wr_rem;
   int unsigned ext_wr_pulses;
   int unsigned total_cycles;
 
-  assign arready = !rd_act;
-  assign rvalid  = rd_act;
+  assign arready = read_count < Credits;
+  assign rvalid  = read_count != 0 && int'(total_cycles) >= read_queue[read_slot].due;
   assign rresp   = 2'b00;
   assign rid     = 4'd0;
-  assign rlast   = rd_act && (rd_rem == 8'd0);
+  assign rd_cur = read_queue[read_slot].addr;
+  assign rd_rem = read_queue[read_slot].left;
+  assign rlast = rvalid && rd_rem == 0;
   always_comb begin
     for (int b = 0; b < 8; b++) begin
       rdata_axi[b*8+:8] = mem[rd_cur[15:0]+16'(b)];
     end
   end
 
-  assign awready = !wr_act && !b_pend;
+  // A target may wait for the first write-data beat before accepting AW.
+  assign awready = !wr_act && wvalid;
   assign wready  = wr_act;
-  assign bvalid  = b_pend;
+  assign bvalid  = b_count != 0 && int'(total_cycles) >= b_due[b_slot];
   assign bresp   = 2'b00;
   assign bid     = 4'd0;
 
-  always_ff @(posedge clk) begin
+  always @(posedge clk) begin
     if (reset) begin
-      rd_act <= 1'b0;
+      guarded_q <= 1'b0;
       wr_act <= 1'b0;
-      b_pend <= 1'b0;
+      read_head <= 0;
+      read_tail <= 0;
+      b_head <= 0;
+      b_tail <= 0;
       ext_wr_pulses <= 0;
       total_cycles <= 0;
     end else begin
       total_cycles <= total_cycles + 1;
-      if (ext_wr_valid) ext_wr_pulses <= ext_wr_pulses + 1;
-      // Read channel
-      if (!rd_act && arvalid) begin
-        rd_act <= 1'b1;
-        rd_cur <= araddr;
-        rd_rem <= arlen;
-      end else if (rd_act && rready) begin
-        if (rd_rem == 8'd0) begin
-          rd_act <= 1'b0;
-        end else begin
-          rd_cur <= rd_cur + 64'd8;
-          rd_rem <= rd_rem - 8'd1;
+      guarded_q <= ext_wr_valid;
+      if (ext_wr_valid && !guarded_q) ext_wr_pulses <= ext_wr_pulses + 1;
+      if ((awvalid || wvalid) && !guarded_q)
+        $fatal(1, "RX range must be published before the first address or data beat");
+      if ((awvalid || wvalid || b_count != 0) && !ext_wr_valid)
+        $fatal(1, "RX lost reservation guard before final write response");
+      if (ext_wr_valid && (ext_wr_first != expected_first || ext_wr_last != expected_last))
+        $fatal(1, "incorrect physical reservation range");
+      if (read_count > max_reads) max_reads <= read_count;
+      if (b_count > max_responses) max_responses <= b_count;
+      if (rvalid && rready) begin
+        if (rlast) read_head <= read_head + 1;
+        else begin
+          read_queue[read_slot].addr <= rd_cur + 8;
+          read_queue[read_slot].left <= rd_rem - 1'b1;
         end
       end
+      if (arvalid && arready) begin
+        automatic read_burst_t next_read;
+        next_read.addr = araddr;
+        next_read.left = arlen;
+        next_read.due = int'(total_cycles) + 20;
+        if (int'(araddr[11:0]) + 8 * (int'(arlen) + 1) > 4096)
+          $fatal(1, "TX crossed 4 KiB boundary");
+        read_queue[3'(read_tail)] <= next_read;
+        read_tail <= read_tail + 1;
+      end
+      if (bvalid && bready) b_head <= b_head + 1;
       // Write channel
-      if (!wr_act && !b_pend && awvalid) begin
+      if (awvalid && awready) begin
+        if (int'(awaddr[11:0]) + 8 * (int'(awlen) + 1) > 4096)
+          $fatal(1, "RX crossed 4 KiB boundary");
         wr_act <= 1'b1;
         wr_cur <= awaddr;
         wr_rem <= awlen;
@@ -174,14 +214,15 @@ module tb_eth_axi_dma;
           if (wstrb_axi[b]) mem[wr_cur[15:0]+16'(b)] <= wdata_axi[b*8+:8];
         end
         wr_cur <= wr_cur + 64'd8;
+        if (wlast != (wr_rem == 0)) $fatal(1, "RX WLAST disagrees with AWLEN");
         if (wlast) begin
           wr_act <= 1'b0;
-          b_pend <= 1'b1;
+          b_due[3'(b_tail)] <= int'(total_cycles) + 50;
+          b_tail <= b_tail + 1;
         end else begin
           wr_rem <= wr_rem - 8'd1;
         end
       end
-      if (b_pend && bready) b_pend <= 1'b0;
     end
   end
 
@@ -207,9 +248,11 @@ module tb_eth_axi_dma;
   endtask
 
   task automatic run_frame(input int len, input logic [63:0] tx_addr, input logic [63:0] rx_addr,
-                           input byte seed);
+                           input byte seed, input bit stop_early);
     logic [31:0] comp;
     int cyc;
+    expected_first = rx_addr;
+    expected_last = rx_addr + 64'(len - 1);
     for (int i = 0; i < len; i++) begin
       mem[tx_addr[15:0] + 16'(i)] = byte'(seed ^ byte'(i * 13 + 7));
       mem[rx_addr[15:0] + 16'(i)] = 8'hAA;
@@ -227,19 +270,27 @@ module tb_eth_axi_dma;
     mmio_write(16'h00a4, tx_addr[63:32]);
     mmio_write(16'h00a8, 32'(len));
 
-    // Wait for RX completion
-    cyc = 0;
-    comp = 32'd0;
-    while (comp == 32'd0 && cyc < 5000) begin
+    if (stop_early) begin
+      // Software may toggle enable while B responses are in flight.
+      wait (b_count >= 2);
+      mmio_write(16'h0008, 32'd0);
+      mmio_write(16'h0008, 32'd3);
+      wait (!ext_wr_valid);
+      repeat (3) @(negedge clk);
       mmio_read(16'h008c, comp);
-      cyc++;
+      if (comp != 0 || b_count != 0) $fatal(1, "disable failed to drain/reset the ring");
+    end else begin
+      cyc = 0;
+      comp = 32'd0;
+      while (comp == 32'd0 && cyc < 5000) begin
+        mmio_read(16'h008c, comp);
+        cyc++;
+      end
+      if (int'(comp) != len)
+        $fatal(1, "FAIL len=%0d: got rx_comp=%0d after %0d polls", len, comp, cyc);
+      mmio_write(16'h008c, 32'd1);
+      mmio_write(16'h00ac, 32'd1);
     end
-    if (int'(comp) != len) begin
-      $fatal(1, "FAIL len=%0d: got rx_comp=%0d after %0d polls", len, comp, cyc);
-    end
-    // Pop RX & acknowledge TX
-    mmio_write(16'h008c, 32'd1);
-    mmio_write(16'h00ac, 32'd1);
 
     // Verify payload byte-for-byte + sentinel untouched
     for (int i = 0; i < len; i++) begin
@@ -252,6 +303,11 @@ module tb_eth_axi_dma;
       $fatal(1, "SENTINEL OVERWRITE len=%0d: got 0x%02x", len, mem[rx_addr[15:0]+16'(len)]);
     end
   endtask
+
+  initial begin
+    #2000000;
+    $fatal(1, "Ethernet DMA timeout");
+  end
 
   initial begin
     logic [31:0] id, ver, rx_good, tx_good;
@@ -277,27 +333,29 @@ module tb_eth_axi_dma;
     mmio_write(16'h0010, 32'd3);
 
     // Test various frame sizes including 4 KiB boundary crossing (0x8000_0FC0)
-    run_frame(60, 64'h8000_0000, 64'h8000_4000, 8'h11);
-    run_frame(64, 64'h8000_0100, 64'h8000_4100, 8'h22);
-    run_frame(127, 64'h8000_0fc0, 64'h8000_4fc0, 8'h33);  // crosses 4 KiB page!
-    run_frame(513, 64'h8000_1000, 64'h8000_5000, 8'h44);
+    run_frame(60, 64'h8000_0000, 64'h8000_4000, 8'h11, 1'b0);
+    run_frame(64, 64'h8000_0100, 64'h8000_4100, 8'h22, 1'b0);
+    run_frame(127, 64'h8000_0fc0, 64'h8000_4fc0, 8'h33, 1'b0);  // crosses 4 KiB page!
+    run_frame(513, 64'h8000_1000, 64'h8000_5000, 8'h44, 1'b0);
     t0 = total_cycles;
-    run_frame(1514, 64'h8000_2000, 64'h8000_6000, 8'h55);
+    run_frame(1514, 64'h8000_2000, 64'h8000_6000, 8'h55, 1'b0);
     t1 = total_cycles;
     $display("INFO 1514B TX+MAC_loopback+RX DMA round-trip: %0d cycles", t1 - t0);
 
-    // Wrap around the 16-entry descriptor ring (20 frames)
-    for (int f = 0; f < 20; f++) begin
-      run_frame(64 + f * 37, 64'h8000_0200, 64'h8000_4200, byte'(8'h80 + 8'(f)));
+    // Wrap both hardware and software indices of the KU15P descriptor rings.
+    for (int f = 0; f < 65; f++) begin
+      run_frame(64 + (f % 20) * 37, 64'h8000_0200, 64'h8000_4200, byte'(8'h80 + 8'(f)), 1'b0);
     end
 
+    if (max_reads < 2 || max_responses < 2) $fatal(1, "Ethernet bursts failed to overlap");
     mmio_read(16'h0028, rx_good);
     mmio_read(16'h0034, tx_good);
-    if (rx_good !== 32'd25 || tx_good !== 32'd25 || ext_wr_pulses !== 25) begin
+    if (rx_good !== 32'd70 || tx_good !== 32'd70 || ext_wr_pulses !== 70) begin
       $fatal(1, "Bad counters: rx=%0d tx=%0d ext_wr=%0d", rx_good, tx_good, ext_wr_pulses);
     end
-    $display(
-        "PASS tb_eth_axi_dma: 25/25 frames verified (incl. odd lengths, 4KiB crossing, ring wrap)");
+    run_frame(1514, 64'h8000_2000, 64'h8000_6000, 8'h66, 1'b1);
+    run_frame(127, 64'h8000_0fc0, 64'h8000_4fc0, 8'h77, 1'b0);
+    $display("PASS tb_eth_axi_dma: 72 frames, 64-entry ring wrap, disable with outstanding writes");
     $finish;
   end
 endmodule

@@ -14,6 +14,11 @@ module tb_fpu_multiformat;
   logic [63:0] operand_a = 0, operand_b = 0, operand_c = 0, result;
   logic [2:0] rounding_mode = 0;
   logic [4:0] flags;
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [63:0] mul_result_o;
+  logic [4:0] mul_flags_o;
+  logic mul_result_valid_o;
+  /* verilator lint_on UNUSEDSIGNAL */
   logic [1:0] reference_ready, reference_valid;
   logic [63:0] reference_result[2];
   logic [4:0] reference_flags[2];

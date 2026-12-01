@@ -550,9 +550,18 @@ module rapt_iq #(
   // and cleared at the edge instead of steering the payload. select_valid
   // keeps the cancel-aware view used by the PMU/capacity observations.
   wire [IQ_SIZE-1:0] transfer_enable = {IQ_SIZE{!reset && !cmu_bcast.flush_pipe}};
-  assign claimed = claimed_data & transfer_enable;
+  // The last uniform port has no downstream contender. Select its payload
+  // while the port is stalled and qualify only its grant with the late enable.
+  localparam bit DeferLastEnable =
+      UniformSimplePorts && NumIssuePorts > 1 && !IN_ORDER_ISSUE && !RebalancePorts;
+  wire [NumIssuePorts-1:0] select_enable = issue_enable
+      | (NumIssuePorts'(DeferLastEnable) << LastIssuePort);
+  wire [IQ_SIZE-1:0] stalled_grant = selected_data[LastIssuePort]
+      & {IQ_SIZE{DeferLastEnable && !issue_enable[LastIssuePort]}};
+  assign claimed = claimed_data & transfer_enable & ~stalled_grant;
   for (genvar port_index = 0; port_index < NumIssuePorts; port_index++) begin : g_transfer_gate
-    assign selected[port_index] = selected_data[port_index] & transfer_enable;
+    assign selected[port_index] = selected_data[port_index] & transfer_enable
+        & {IQ_SIZE{issue_enable[port_index]}};
   end
   rapt_issue_select #(
       .Entries(IQ_SIZE),
@@ -566,14 +575,12 @@ module rapt_iq #(
       .ready(pr_ready),
       .older(age_mat),
       .compatible(port_mask),
-      .enabled(issue_enable),
+      .enabled(select_enable),
       .selected(selected_data),
       .claimed(claimed_data),
       .baseline_claimed(baseline_claimed_data)
   );
-  localparam bit CheckUniformPorts =
-      UniformSimplePorts && NumIssuePorts > 1 && !IN_ORDER_ISSUE && !RebalancePorts;
-  if (CheckUniformPorts) begin : g_uniform_ports
+  if (DeferLastEnable) begin : g_uniform_ports
     localparam int FirstSimplePort = LastIssuePort == 0 ? 1 : 0;
     for (genvar e = 0; e < IQ_SIZE; e++) begin : g_entry
       wire [NumIssuePorts-1:0] first_port_rep = {NumIssuePorts{port_mask[e][FirstSimplePort]}};
@@ -587,7 +594,7 @@ module rapt_iq #(
   logic [IQ_SIZE-1:0] baseline_claimed, select_valid, select_valid_nc;
   assign select_valid_nc = iq_valid & transfer_enable;
   assign select_valid = select_valid_nc & ~cancelled;
-  assign baseline_claimed = baseline_claimed_data & transfer_enable;
+  assign baseline_claimed = baseline_claimed_data & transfer_enable & ~stalled_grant;
   // Mutually exclusive observation of the FIRST allocation token only.
   // 0 available; 1 reset/flush; 2 all residents cancelled; 3 no ready survivor;
   // 4 no ready survivor on an enabled compatible port; 5 selection policy;
@@ -846,17 +853,17 @@ module rapt_iq #(
       end
       if (reset || cmu_bcast.flush_pipe) iq_valid[i] <= 1'b0;
     end
-    // An age row is independent of other rows at the clock edge.
-    always_ff @(posedge clock) begin
-      begin
-        // New entries are younger than residents and ordered by dispatch slot.
-        for (int j = 0; j < IQ_SIZE; j++) begin
-          if (alloc_hit[i] && alloc_hit[j]) age_mat[i][j] <= alloc_lane[i] < alloc_lane[j];
-          else if (alloc_hit[i]) age_mat[i][j] <= 1'b0;
-          else if (alloc_hit[j]) age_mat[i][j] <= iq_valid[i];
-        end
-
+    // Only live pairs participate in selection. Reallocating either endpoint
+    // establishes its age against the other, so one bit suffices for each pair.
+    assign age_mat[i][i] = 1'b0;
+    for (genvar j = i + 1; j < IQ_SIZE; j++) begin : g_age_pair
+      logic i_older;
+      always_ff @(posedge clock) begin
+        if (alloc_hit[i] || alloc_hit[j])
+          i_older <= alloc_hit[j] && (!alloc_hit[i] || alloc_lane[i] < alloc_lane[j]);
       end
+      assign age_mat[i][j] = i_older;
+      assign age_mat[j][i] = !i_older;
     end
   end
 

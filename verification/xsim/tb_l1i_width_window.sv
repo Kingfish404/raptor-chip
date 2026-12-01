@@ -16,6 +16,7 @@ module tb_l1i_width_window #(
       .L1I_N_WAYS(Ways),
       .L1I_LINE_LEN(LineBits)
   ) dut (
+      .pmp_flush(1'b0),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .l2tlb_req_o(),
       .l2tlb_ready_i(1'b0),
@@ -112,6 +113,7 @@ module tb_l1i_width_window #(
     check_pc(next_line);
     current_pc = 'h80000000 + line_bytes - 4;
     target_pc = next_line + line_bytes - 4;
+    check_pc(current_pc);
     @(negedge clock);
     ifu_l1i.pc = current_pc;
     ifu_l1i.prefetch_valid = 1;

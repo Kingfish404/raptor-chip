@@ -21,7 +21,8 @@ module rapt_l1i_data #(
     input logic [SetBits-1:0] write_set,
     input logic [WordBits-1:0] write_word,
     input logic [WayBits-1:0] write_way,
-    input logic [31:0] write_data,
+    input logic [63:0] write_data,
+    input logic write_pair,
     output wire [31:0] read_data[Ways][Words],
     output logic [SetBits-1:0] read_index[Ways][Words],
     output logic read_valid[Ways][Words]
@@ -76,8 +77,8 @@ module rapt_l1i_data #(
             .wen(write_bank),
             .addr(write_bank ? write_row : read_row),
             .rdata(bank_rdata[lane][bank]),
-            .wdata({2{write_data}}),
-            .bwe(write_word[0] ? 8'hf0 : 8'h0f)
+            .wdata(write_data),
+            .bwe(write_pair ? 8'hff : write_word[0] ? 8'hf0 : 8'h0f)
         );
         always_ff @(posedge clock) bank_read_valid[lane][bank] <= !reset && !write_bank;
       end
@@ -95,6 +96,7 @@ module rapt_l1i_data #(
   end else begin : g_word_banks
     // Small-line presets keep independently addressed words, including the
     // 16-byte line whose first and last words would share one quad bank.
+    wire unused_pair = ^{write_pair, write_data[63:32]};
     logic [SetBits-1:0] read_index_q[Words];
     wire [SetBits-1:0] word_read_addr[Words];
     for (genvar word_idx = 0; word_idx < Words; word_idx++) begin : g_read_index
@@ -117,7 +119,7 @@ module rapt_l1i_data #(
             .wen(write_bank),
             .addr(write_bank ? write_set : word_read_addr[word_idx]),
             .rdata(read_data[way][word_idx]),
-            .wdata(write_data),
+            .wdata(write_data[31:0]),
             .bwe('0)
         );
         always_ff @(posedge clock) read_valid[way][word_idx] <= !reset && !write_bank;

@@ -112,9 +112,9 @@ make -C app/freebsd fetch prepare-fpga fpga-boot \
 | `XLEN` | `64` | `32` or `64` |
 | `RAPT_CONFIG` | `small` | CPU preset from `rtl/configs/` |
 | `MEMORY` | `ddr` | `bram` or `ddr` main RAM |
-| `CM005_BRIDGE` | `1` | CM005 A↔B forwarding; requires `CLOCK_MHZ=50` or `75` |
+| `CM005_BRIDGE` | `1` | CM005 A↔B forwarding; requires at least 50 MHz |
 | `CM005_ETHERNET` | `0` | Add the CPU NIC; enabled by `ubuntu-bitstream` |
-| `CLOCK_MHZ` | `50` | CPU clock target: `25`, `50`, `75` or `100` MHz |
+| `CLOCK_MHZ` | `50` | CPU clock target: 25, 50, 60, 75, 80, 85, 90, 95, 96 or 100 MHz |
 | `RAM_BYTES` | `131072` | BRAM main RAM size; power of two, 16 KiB–1 MiB |
 | `USE_RESET_BUTTON` | `0` | Set to `1` to enable the active-low reset button |
 | `DDR_PART` | `MT40A512M16LY-075` | MIG memory-part selection; see board details below |
@@ -155,6 +155,11 @@ that the board input is idle high. LED polarity depends on the board wiring;
 DDR-ready is asserted continuously in BRAM mode. In DDR mode, the CPU remains
 in reset until MIG calibration completes. Calibration status is registered in
 the UI clock domain before crossing a two-stage CPU-domain synchronizer.
+
+For a 100 MHz Ubuntu ring-DMA build, pass `CLOCK_MHZ=100 ETH_DMA=1 RAPT_CONFIG=default-w4-l2`
+to both `ubuntu-bitstream` and `ubuntu-bundle`. The CM005 switch uses 32-bit words in the native
+clock domain. The adapter feeds the DMA engine one byte per cycle, giving its CPU port a raw
+ceiling of 800 Mb/s at 100 MHz before DMA and framing overhead. The A/B PHY clocks are independent.
 
 The CPU clock is derived by an MMCM. The DDR profile uses a separate 100 MHz
 reference, DDR4-2666 (750 ps memory clock), CL=19/CWL=14 and a 333.333 MHz UI
@@ -252,7 +257,7 @@ synchronizers, and only MDIO/MDC/shared-reset management pins receive explicit
 asynchronous I/O exceptions. See [AMD UG903 on datapath-only hold behavior](https://docs.amd.com/r/en-US/ug903-vivado-using-constraints/Consequences-of-Setting-Maximum-Delay-or-Minimum-Delay-Constraints-on-a-Path).
 
 The CPU remains held in reset until DDR calibration completes, while the
-forwarder uses the board's 50 MHz clock and reset. Re-entering the ROM or
+forwarder uses the selected native system clock and board reset. Re-entering the ROM or
 running CPU software leaves forwarding active. FPGA reprogramming or board
 reset briefly interrupts the KU5P link. Keep a verified previous bridge bitstream
 available when testing a new integrated image.

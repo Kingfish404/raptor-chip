@@ -111,10 +111,15 @@ module rapt_dpu #(
           end
         end
       end
-      for (int c = 0; c < NumCandidates; c++) begin
-        candidate_ready[c] = 1'b0;
-        for (int s = 0; s < NumSlots; s++)
-        candidate_ready[c] |= selected_valid[s] && selected_candidate[s] == CandidateBits'(c);
+    end
+    for (genvar c = 0; c < NumCandidates; c++) begin : g_candidate
+      // Selected identities are in ascending order. The last winner bounds
+      // the accepted prefix when the admissible set fills the dispatch group.
+      if (c < NumSlots) begin : g_always_fits
+        assign candidate_ready[c] = admissible[c];
+      end else begin : g_after_group
+        assign candidate_ready[c] = admissible[c] && (!selected_valid[NumSlots-1]
+            || CandidateBits'(c) <= selected_candidate[NumSlots-1]);
       end
     end
   end

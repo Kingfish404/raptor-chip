@@ -13,3 +13,15 @@ task automatic clear_all;
   @(negedge clock);
   flush = 0;
 endtask
+
+// Independent page-size oracle for both local and shared translation caches.
+function automatic bit expect_survive(input int unsigned vpn, input int asid, input bit global_bit,
+                                      input int level, input bit all_vpn, input bit all_asid,
+                                      input int unsigned fence_page, input int target_asid);
+  int shift;
+  int unsigned vpn_mask;
+  vpn_mask = XLEN == 64 ? 'h7ffffff : 'hfffff;
+  shift = level == 3 ? 4 : level * (XLEN == 64 ? 9 : 10);
+  return (!all_asid && (global_bit || asid != target_asid))
+      || (!all_vpn && (((vpn ^ fence_page) & vpn_mask) >> shift) != 0);
+endfunction

@@ -41,6 +41,7 @@
       .sq_wpbmt,
       .sq_context(test_context),
       .sq_acquire(1'b0),
+      .sq_atomic(1'b0),
       .rou_lsu,
       .csr_bcast,
       .pmp_state,

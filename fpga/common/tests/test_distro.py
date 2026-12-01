@@ -69,6 +69,30 @@ class DistroTests(unittest.TestCase):
             ubuntu.save(root / "manifest.json", record)
             self.assertEqual(ubuntu.kernel(args), root)
 
+    def test_cu08_dma_requires_matching_board_and_kernel(self):
+        ubuntu.configure(FPGA / "mlk-cu08-ku15p")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = SimpleNamespace(kernel_dir=root, board_build=root, preset="default-w4-l2",
+                                   clock_mhz=100, eth_dma=1)
+            config = root / "kernel.config"
+            for driver in ("LITEX_LITEETH", "RAPTOR_ETH"):
+                config.write_text(f"CONFIG_{driver}=y\n")
+                ubuntu.save(root / "manifest.json", {
+                    "schema": "raptor-ubuntu-kernel-v1",
+                    "files": {"kernel.config": ubuntu.sha(config)},
+                })
+                if driver == "RAPTOR_ETH":
+                    self.assertEqual(ubuntu.kernel(args), root)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "ring DMA driver"):
+                        ubuntu.kernel(args)
+            board = {"xlen": 64, "memory": "ddr", "vector": 1, "clock_mhz": 100,
+                     "cm005_bridge": 1, "cm005_ethernet": 1, "preset": args.preset}
+            ubuntu.save(root / "manifest.json", {"configuration": board})
+            with self.assertRaisesRegex(RuntimeError, "ring DMA is absent"):
+                ubuntu.board_directory(args)
+
     def test_overlay_rejects_parent_symlink_before_writing(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary) / "root"
@@ -243,6 +267,8 @@ class DistroTests(unittest.TestCase):
                 sqsh = Path(temp) / "alpine.sqsh"
                 ubuntu.build_squashfs(root, sqsh, "192.168.50.1", root, use_sudo=False)
                 self.assertEqual(sqsh.read_bytes()[:4], b"hsqs")
+        # These dry runs check target defaults even when invoked by a configured board make.
+        make_env = {"PATH": os.environ["PATH"]}
         for board, smp_preset in (("mlk-cu08-ku15p", "default-smp2"),
                                   ("rk-xcku5p-f", "small-smp2")):
             for target, expected in (("debian-rootfs", "--distro 'debian'"),
@@ -252,16 +278,17 @@ class DistroTests(unittest.TestCase):
                                      ("alpine-smp-info", f"--preset {smp_preset}"),
                                      ("alpine-smp-bundle", f"--preset '{smp_preset}'")):
                 dry = ubuntu.subprocess.check_output(
-                    ["make", "-n", "-C", str(FPGA / board), target], text=True)
+                    ["make", "-n", "-C", str(FPGA / board), target], text=True, env=make_env)
                 self.assertIn(expected, dry)
             smp_bundle_dry = ubuntu.subprocess.check_output(
-                ["make", "-n", "-C", str(FPGA / board), "alpine-smp-bundle"], text=True)
+                ["make", "-n", "-C", str(FPGA / board), "alpine-smp-bundle"],
+                text=True, env=make_env)
             self.assertIn("--distro 'alpine'", smp_bundle_dry)
             self.assertIn("--root-device 'squashfs'", smp_bundle_dry)
             smp_boot_dry = ubuntu.subprocess.check_output(
                 ["make", "-n", "-C", str(FPGA / board), "alpine-smp-boot",
                  "UART_PORT=/dev/ttyUSB0", "UBUNTU_MAC=02:52:41:50:15:02"],
-                text=True)
+                text=True, env=make_env)
             self.assertIn("--mac '02:52:41:50:15:02'", smp_boot_dry)
 
     def test_runtime_dtb_mac_override(self):

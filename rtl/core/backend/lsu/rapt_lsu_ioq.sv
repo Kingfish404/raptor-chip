@@ -65,6 +65,7 @@ module rapt_lsu_ioq #(
     output logic [XLEN-1:0] sq_waddr_third,
     output logic [2:0][1:0] sq_wpbmt,
     output rapt_pkg::mem_context_t sq_context,
+    output logic sq_atomic,
     output logic sq_acquire,  // valid with accepted store completion
 
     // A2: PMU: one-cycle pulse when IOQ becomes full
@@ -112,6 +113,7 @@ module rapt_lsu_ioq #(
   logic [XLEN-1:0] head_store_data;
   logic head_integer_ready;
   logic [XLEN-1:0] late_addr[IOQ_SIZE], late_addr_storage[IOQ_SIZE];
+  logic [IOQ_SIZE-1:0] late_stored_prepared;
   logic [IOQ_SIZE-1:0] late_addr_ready, late_prepared;
   logic alloc_addr_valid[NumSlots];
   logic alloc_base_ready[NumSlots];
@@ -278,12 +280,23 @@ module rapt_lsu_ioq #(
   logic                                load_req_fp64_q;
 
   logic                                ioq_valid_found;
+  logic [IOQ_SIZE-1:0] ioq_early_bcasted;
+  wire [IOQLen-1:0] ioq_head_plus1 = ioq_head + IOQLen'(1);
+  logic publish_second;
+  wire ioq_pop_two = ioq_valid_found && IOQ_SIZE > 1
+      && ioq_valid[ioq_head_plus1] && (ioq_early_bcasted[ioq_head_plus1] || publish_second);
+  wire [1:0] ioq_pop_count = ioq_pop_two ? 2'd2 : {1'b0, ioq_valid_found};
+  wire [IOQ_SIZE-1:0] ioq_retiring_mask;
+  for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_retiring
+    assign ioq_retiring_mask[e] = (ioq_valid_found && ioq_head == IOQLen'(e))
+        || (ioq_pop_two && ioq_head_plus1 == IOQLen'(e));
+  end
   logic                                reservation_match;
   wire [PhysIoqLen-1:0] phys_active_idx = PhysIoqLen'(active_idx);
   wire [PhysIoqLen-1:0] phys_ioq_head = PhysIoqLen'(ioq_head);
 
   always_ff @(posedge clock) begin
-    if (exu_lsu.rvalid && exu_lsu.rready && (active_idx != ioq_head || !ioq_valid_found)) begin
+    if (exu_lsu.rvalid && exu_lsu.rready && !ioq_retiring_mask[active_idx]) begin
       ioq_load_tval[phys_active_idx] <= exu_lsu.tval;
 `ifdef RAPT_H_EXTENSION
       ioq_load_gpaddr[phys_active_idx] <= exu_lsu.gpaddr;
@@ -360,8 +373,7 @@ module rapt_lsu_ioq #(
   end
   always_ff @(posedge clock) begin
     if (reset || cmu_bcast.flush_pipe) ioq_free_q <= (IOQLen + 1)'(IOQ_SIZE);
-    else
-      ioq_free_q <= ioq_free_q + (IOQLen + 1)'(ioq_valid_found) - (IOQLen + 1)'(allocation_count);
+    else ioq_free_q <= ioq_free_q + (IOQLen + 1)'(ioq_pop_count) - (IOQLen + 1)'(allocation_count);
   end
   always_comb begin
     allocation_count = 0;
@@ -377,7 +389,9 @@ module rapt_lsu_ioq #(
   // === IOQ effective address & older-store blocker ===
   // Virtual addresses are owned by queue entries. Unresolved older stores
   // block loads; both issue channels require a registered, ready base.
-  wire [IOQ_SIZE-1:0] late_cacheable;
+  localparam int PmaModes = PointerMasking ? 8 : 1;
+  wire [PmaModes-1:0][IOQ_SIZE-1:0] late_cacheable;
+  wire [2:0] pma_mode = PointerMasking ? {csr_bcast.data_pmm, csr_bcast.data_pmm_sext} : '0;
   logic [XLEN-1:0] ioq_eff_addr[IOQ_SIZE];
   logic [IOQ_SIZE-1:0] ioq_addr_ready;
   logic [IOQ_SIZE-1:0] ioq_cacheable;
@@ -428,7 +442,8 @@ module rapt_lsu_ioq #(
       // Preserve the address-preparation probes used by standalone contracts.
       wire unused_prepared_probe = ^{prepared, prepared_addr};
       if (LateOperands) begin : g_late
-        assign ioq_vj[e] = late_addr_storage[e];
+        // The prepared-value probe includes the AGU's first issue cycle.
+        assign ioq_vj[e] = late_addr[e];
         assign ioq_addr_prepared[e] = late_prepared[e];
         assign raw_address = late_addr[e];
         assign ioq_addr_ready[e] = late_addr_ready[e];
@@ -441,8 +456,7 @@ module rapt_lsu_ioq #(
         always_ff @(posedge clock) begin
           if (ioq_addr_ready[e] || (wake_next_fold_valid && wake_next_idx == IOQLen'(e)))
             ioq_addr_prepared[e] <= 1'b1;
-          if (alloc_slot[e] >= 0 || reset || cmu_bcast.flush_pipe
-            || (ioq_valid_found && ioq_head == IOQLen'(e)))
+          if (alloc_slot[e] >= 0 || reset || cmu_bcast.flush_pipe || ioq_retiring_mask[e])
             ioq_addr_prepared[e] <= 1'b0;
         end
       end else begin : g_combinational
@@ -451,35 +465,51 @@ module rapt_lsu_ioq #(
         assign ioq_addr_prepared[e] = 1'b0;
       end
     end
-    if (LateOperands && !PointerMasking) begin : g_late_cacheable
-      assign ioq_cacheable[e] = late_cacheable[e];
+    if (LateOperands) begin : g_late_cacheable
+      assign ioq_cacheable[e] = late_cacheable[pma_mode][e];
     end else begin : g_legacy_cacheable
       assign ioq_cacheable[e] = rapt_pkg::addr_cacheable(ioq_eff_addr[e]);
     end
   end
   for (genvar s = 0; s < NumSlots; s++) begin : g_immediate_contract
     `RAPT_SVA_IMPLY(clock, reset, IMMEDIATE_SIGN_EXTENDED, disp.accept[s],
-                    dispatch[s].uop.imm == 32'($signed(dispatch[s].uop.imm[11:0])))
+                    dispatch[s].uop.imm[31:12] == (dispatch[s].uop.imm[11] ? '1 : '0))
   end
+  // A physical alias must share both a word and a byte lane. Fold the
+  // distance modulo the word size so the second beat keeps its low lanes.
+  typedef logic [XLEN/8-1:0] lane_mask_t;
+  function automatic lane_mask_t access_lanes(input logic [WordOffBits-1:0] offset,
+                                              input logic [3:0] size_m1);
+    lane_mask_t lanes;
+    for (int b = 0; b < XLEN / 8; b++) begin
+      logic [WordOffBits-1:0] distance;
+      distance = WordOffBits'(b) - offset;
+      lanes[b] = 4'(distance) <= size_m1;
+    end
+    return lanes;
+  endfunction
+  lane_mask_t byte_lanes[IOQ_SIZE];
+  logic [IOQ_SIZE-1:0] word_overlap[IOQ_SIZE];
   logic [1:0] ioq_span_words[IOQ_SIZE];
   logic [IOQ_SIZE-1:0] ioq_overlap[IOQ_SIZE];
   // A truncated key can only add conservative store dependencies. The
   // full address remains owned by the entry for translation and traps.
-  logic [PaddrW-1:0] ioq_compare_addr[IOQ_SIZE];
-  wire [PaddrW-1:0] unused_col_addr[IOQ_SIZE];
+  localparam int CompareBits = 16;
+  logic [CompareBits-1:0] ioq_compare_addr[IOQ_SIZE];
+  wire [CompareBits-1:0] unused_col_addr[IOQ_SIZE];
   wire [1:0] unused_col_span[IOQ_SIZE];
   for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_compare_addr
+    for (genvar o = 0; o < IOQ_SIZE; o++) begin : g_byte_overlap
+      assign ioq_overlap[e][o] = word_overlap[e][o] && |(byte_lanes[e] & byte_lanes[o]);
+    end
     assign unused_col_addr[e] = '0;
     assign unused_col_span[e] = '0;
     // Projecting the comparison key cannot remove a real overlap. Full
     // virtual addresses remain available for translation and precise traps.
-    assign ioq_compare_addr[e] = PaddrW'(ioq_context[e].mmu_en ? ioq_eff_addr[e]
-        : rapt_pkg::canonical_paddr(
-        ioq_eff_addr[e]
-    ));
+    assign ioq_compare_addr[e] = ioq_eff_addr[e][CompareBits-1:0];
   end
   rapt_ioq_overlap #(
-      .Xlen(PaddrW),
+      .Xlen(CompareBits),
       .Entries(IOQ_SIZE),
       .WordOffBits(WordOffBits),
       .PageOffBits(PageOffBits)
@@ -487,7 +517,7 @@ module rapt_lsu_ioq #(
       .addr(ioq_compare_addr),
       .span(ioq_span_words),
       .page_only(ioq_context[ioq_head].mmu_en),
-      .overlap(ioq_overlap),
+      .overlap(word_overlap),
       .col_addr(unused_col_addr),
       .col_span(unused_col_span)
   );
@@ -499,37 +529,48 @@ module rapt_lsu_ioq #(
       if (ioq_atom[i]) size_m1 = (XLEN == 32 || ioq_word[i]) ? 4'd3 : 4'd7;
       if (ioq_fp_valid[i] && (ioq_fp_op[i] == (`RAPT_FP_OP_FSD) || ioq_fp_op[i] == `RAPT_FP_OP_FLD))
         size_m1 = 7;
+      byte_lanes[i] = ioq_wen[i] && ioq_alu[i][4:0] == `RAPT_CBO_ZERO_WALU ? '1
+          : access_lanes(ioq_eff_addr[i][WordOffBits-1:0], size_m1);
       ioq_span_words[i] = 2'((4'(ioq_eff_addr[i][WordOffBits-1:0]) + size_m1) >> WordOffBits);
     end
   end
 
+  // Split ring order at head. Every search shares the same physical
+  // segments, so neither the payload nor the ready vector needs rotation.
+  typedef logic [IOQ_SIZE-1:0] slot_mask_t;
+  wire slot_mask_t head_segment = {IOQ_SIZE{1'b1}} << ioq_head;
+  function automatic slot_mask_t oldest_slot(input slot_mask_t candidates, segment);
+    slot_mask_t first, winners;
+    first = candidates & segment;
+    winners = |first ? first : candidates;
+    return winners & (~winners + IOQ_SIZE'(1));
+  endfunction
+
+  function automatic logic [IOQLen-1:0] slot_index(input slot_mask_t onehot);
+    logic [IOQLen-1:0] index;
+    index = '0;
+    for (int e = 0; e < IOQ_SIZE; e++) index |= IOQLen'(e) & {IOQLen{onehot[e]}};
+    return index;
+  endfunction
+
+  slot_mask_t older_slots[IOQ_SIZE];
+  for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_older_slots
+    localparam slot_mask_t Below = (IOQ_SIZE'(1) << e) - IOQ_SIZE'(1);
+    assign older_slots[e] = head_segment[e] ? (head_segment & Below) : (head_segment | Below);
+  end
+
   // Sample disambiguation after a load has a stable prepared address.
   logic [IOQ_SIZE-1:0] ioq_older_memory_blk_comb;
-  always_comb begin
-    for (int i = 0; i < IOQ_SIZE; i++) begin
-      ioq_older_memory_blk_comb[i] = 1'b0;
-      for (int j = 0; j < IOQ_SIZE; j++) begin
-        // Physical slot order wraps once at head. Within either segment the
-        // lower slot is older, and the segment starting at head comes first.
-        automatic logic older;
-        older = (i < int'(ioq_head)) == (j < int'(ioq_head)) ? j < i : j >= int'(ioq_head);
-        // Any acquire atomic is a read-side barrier: a younger load must not
-        // retain data sampled before the atomic completes. Gate both A and B
-        // issue until the older acquire leaves the IOQ. Store-side ordering
-        // and drain rules remain independent of this issue gate.
-        if (ioq_valid[j] && ioq_atom[j] && ioq_acquire[j] && older)
-          ioq_older_memory_blk_comb[i] = 1'b1;
-        if (ioq_valid[j] && ioq_wen[j] && older) begin
-          // Compare all touched words, not just the starting words. Under
-          // translation only disjoint page-offset footprints prove non-aliasing.
-          if (!ioq_addr_ready[j] || ioq_alu[j][4:0] ==
-              `RAPT_CBO_ZERO_WALU
-              || (ioq_valid[i] && ioq_overlap[j][i])) begin
-            ioq_older_memory_blk_comb[i] = 1'b1;
-          end
-        end
-      end
-    end
+  slot_mask_t barriers, stores;
+  for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_memory_block
+    assign stores[e] = ioq_valid[e] && ioq_wen[e];
+    // An acquire or an unknown store footprint blocks every younger load.
+    // Once a store has an address, compare its word range and byte lanes.
+    wire unresolved = !ioq_addr_ready[e] || ioq_alu[e][4:0] == `RAPT_CBO_ZERO_WALU;
+    assign barriers[e] = (ioq_valid[e] && ioq_atom[e] && ioq_acquire[e])
+        || (stores[e] && unresolved);
+    assign ioq_older_memory_blk_comb[e] = (|(older_slots[e] & barriers))
+        || (ioq_valid[e] && |(older_slots[e] & stores & ioq_overlap[e]));
   end
 
   // A completed younger load waits for a sampled older-store blocker before
@@ -602,23 +643,21 @@ module rapt_lsu_ioq #(
     end
   end
 
-  always_comb begin
-    ioq_issue_idx   = ioq_head;
-    ioq_issue_found = 1'b0;
-    for (int k = 0; k < IOQ_SIZE; k++) begin
-      automatic logic [$clog2(IOQ_SIZE)-1:0] idx;
-      automatic logic request_pending;
-      idx = ioq_head + k[$clog2(IOQ_SIZE)-1:0];
-      request_pending = load_req_valid_q && idx == load_req_idx_q;
+  // Search the two physical segments of the ring in parallel. This avoids
+  // indexing a different rotated request vector at each priority level.
+  slot_mask_t pending_issue;
+  for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_issue_candidate
+    wire held_a = load_req_valid_q && load_req_idx_q == IOQLen'(e);
 `ifdef RAPT_LSU_HUM
-      request_pending |= b_req_valid_q && idx == b_req_idx_q;
+    wire held_b = b_req_valid_q && b_req_idx_q == IOQLen'(e);
+`else
+    wire held_b = 1'b0;
 `endif
-      if (!ioq_issue_found && ioq_load_issue_vec[idx] && !request_pending) begin
-        ioq_issue_idx   = idx;
-        ioq_issue_found = 1'b1;
-      end
-    end
+    assign pending_issue[e] = ioq_load_issue_vec[e] && !held_a && !held_b;
   end
+  assign ioq_issue_found = |pending_issue;
+  assign ioq_issue_idx = ioq_issue_found ? slot_index(oldest_slot(pending_issue, head_segment))
+      : ioq_head;
 
   // Atomics preempt ordinary loads at the request-stage input.  Completed
   // atomics must not be restaged during the cycle before head writeback.
@@ -718,8 +757,7 @@ module rapt_lsu_ioq #(
   // Selection and ordering
   // checks below decide which forwarded request may enter the stage.
   if (1'b1) begin : g_forward_request
-    wire [IOQLen-1:0] age[IOQ_SIZE];
-    wire [IOQ_SIZE-1:0] eligible, selected, tag_eligible;
+    wire [IOQ_SIZE-1:0] selected, tag_eligible;
     wire [NWB-1:0] source_match[IOQ_SIZE];
     wire [PLEN-1:0] wake_source[IOQ_SIZE];
     wire [NWB-1:0] selected_source, source_cacheable, excluded_source;
@@ -727,8 +765,6 @@ module rapt_lsu_ioq #(
     logic [11:0] request_imm;
     logic [IOQLen-1:0] request_idx;
     for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_candidate
-      wire [IOQ_SIZE-1:0] older_eligible;
-      assign age[e] = IOQLen'(e) - ioq_head;
       assign wake_source[e] = LateOperands ? late_base_source[e] : ioq_pr1[e];
       for (genvar p = 0; p < NWB; p++) begin : g_source
         assign source_match[e][p] = fwd_req_port(
@@ -736,24 +772,22 @@ module rapt_lsu_ioq #(
         ) && !ioq_base_ready[e] && wake_source[e] != '0 && wb_valid[p] &&
             wb_prd[p] == wake_source[e];
       end
-      assign tag_eligible[e] = ioq_valid[e] && ioq_ren[e] && !ioq_wen[e] && !ioq_atom[e] && !ioq_fp_valid[e]
-          && !ioq_complete[e] && !ioq_trap[e] && !ioq_miss_wait[e]
+      assign tag_eligible[e] = ioq_valid[e] && ioq_ren[e] && !ioq_wen[e] && !ioq_atom[e]
+          && !ioq_fp_valid[e] && !ioq_complete[e] && !ioq_trap[e] && !ioq_miss_wait[e]
           && !ioq_needs_ordered[e]
           && (|source_match[e]) && ioq_data_ready[e]
           && !(load_req_valid_q && load_req_idx_q == IOQLen'(e))
           && !(b_req_valid_q && b_req_idx_q == IOQLen'(e));
-      for (genvar o = 0; o < IOQ_SIZE; o++) begin : g_older
-        assign older_eligible[o] = age[o] < age[e] && tag_eligible[o];
-      end
-      assign eligible[e] = tag_eligible[e] && !ioq_issue_found && !head_is_atomic_ready;
-      assign forward_candidate[e] = tag_eligible[e] && !(|older_eligible);
-      assign selected[e] = forward_candidate[e] && !ioq_issue_found && !head_is_atomic_ready;
     end
+    // Form the forwarding payload while the independent resident request is
+    // arbitrated. Resident priority qualifies the transfer at its valid bit.
+    assign forward_candidate = oldest_slot(tag_eligible, head_segment);
+    assign selected = (!ioq_issue_found && !head_is_atomic_ready) ? forward_candidate : '0;
     for (genvar p = 0; p < NWB; p++) begin : g_source_select
       wire [IOQ_SIZE-1:0] chosen, excluded;
       for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_entry
-        assign chosen[e] = selected[e] && source_match[e][p];
-        assign excluded[e] = selected[e] && !fwd_req_port(p) && wb_valid[p]
+        assign chosen[e] = forward_candidate[e] && source_match[e][p];
+        assign excluded[e] = forward_candidate[e] && !fwd_req_port(p) && wb_valid[p]
             && wb_prd[p] == wake_source[e];
       end
       assign selected_source[p] = |chosen;
@@ -764,7 +798,9 @@ module rapt_lsu_ioq #(
     // The fast request intentionally snoops only timing-qualified ports.
     // With arbitrary duplicate tags, normal wake may see additional values.
     // Keep those consumers on the normal preparation path after the relay.
-    assign wake_next_fold_valid = wake_next_req_valid && !(|excluded_source);
+    // Address preparation can proceed while an older request owns A or an
+    // overlapping store blocks issue. The ordering checks still qualify A.
+    assign wake_next_fold_valid = (|forward_candidate) && !(|excluded_source);
     // Select tags and offsets before the shared AGU. Each completion value
     // enters the wide mux once, regardless of the number of dependent entries.
     always_comb begin
@@ -773,11 +809,11 @@ module rapt_lsu_ioq #(
       request_idx = '0;
       for (int p = 0; p < NWB; p++) request_base |= wb_result[p] & {XLEN{selected_source[p]}};
       for (int e = 0; e < IOQ_SIZE; e++) begin
-        request_imm |= ioq_imm[e] & {12{selected[e]}};
-        request_idx |= IOQLen'(e) & {IOQLen{selected[e]}};
+        request_imm |= ioq_imm[e] & {12{forward_candidate[e]}};
+        request_idx |= IOQLen'(e) & {IOQLen{forward_candidate[e]}};
       end
     end
-    assign wake_next_idx = (|eligible) ? request_idx : ioq_head;
+    assign wake_next_idx = (|forward_candidate) ? request_idx : ioq_head;
     assign wake_next_raw_addr = request_base + XLEN'($signed(request_imm));
     assign wake_next_addr = data_address(wake_next_raw_addr);
     wire [XLEN-1:0] forward_addr[1];
@@ -785,6 +821,9 @@ module rapt_lsu_ioq #(
     wire [IOQ_SIZE-1:0] forward_overlap[1];
     wire [IOQ_SIZE-1:0] older_blocked;
     assign forward_addr[0] = wake_next_addr;
+    wire lane_mask_t forward_lanes = access_lanes(
+        wake_next_addr[WordOffBits-1:0], (4'd1 << ioq_alu[request_idx][1:0]) - 4'd1
+    );
     assign forward_span[0] = 2'((4'(wake_next_addr[WordOffBits-1:0])
         + ((4'd1 << ioq_alu[request_idx][1:0]) - 4'd1)) >> WordOffBits);
     rapt_ioq_overlap #(
@@ -804,12 +843,10 @@ module rapt_lsu_ioq #(
         .overlap(forward_overlap)
     );
     for (genvar o = 0; o < IOQ_SIZE; o++) begin : g_blocker
-      assign older_blocked[o] = ioq_valid[o] && age[o] < (request_idx - ioq_head)
-          && (ioq_atom[o] || (ioq_wen[o]
-              && (!ioq_addr_ready[o]
-                  || ioq_alu[o][4:0] == `RAPT_CBO_ZERO_WALU || forward_overlap[0][o]
-          // Forwarding must preserve ordering against older stores.
-          )));
+      wire byte_alias = forward_overlap[0][o] && |(forward_lanes & byte_lanes[o]);
+      wire store_blocks = !ioq_addr_ready[o] || ioq_alu[o][4:0] == `RAPT_CBO_ZERO_WALU || byte_alias;
+      assign older_blocked[o] = ioq_valid[o] && older_slots[request_idx][o]
+          && (ioq_atom[o] || (ioq_wen[o] && store_blocks));
     end
     assign wake_next_req_valid = (|selected) && !(|older_blocked)
         && (ioq_context[request_idx].mmu_en || (|(selected_source & source_cacheable)));
@@ -836,7 +873,6 @@ module rapt_lsu_ioq #(
           || (resident_req_idx == ioq_head && ioq_at_rob_head))
       && !ioq_miss_wait[resident_req_idx]
       && ioq_addr_ready[resident_req_idx]
-      && (ioq_base_ready[resident_req_idx])
       && ioq_ren[resident_req_idx]
       && !ioq_complete[resident_req_idx]
       && ioq_base_ready[resident_req_idx] && ioq_data_ready[resident_req_idx]
@@ -951,13 +987,13 @@ module rapt_lsu_ioq #(
         ioq_fp_store_tag[e] <= '0;
         if (ioq_fp_op[e] != `RAPT_FP_OP_FLD) ioq_fp_data64[e] <= wake_value;
       end
-      if (exu_lsu.rvalid && exu_lsu.rready && active_idx == IOQLen'(e)
+      if (exu_lsu.rvalid && exu_lsu.rready && active_idx == IOQLen'(e) && !ioq_retiring_mask[e]
           && ioq_fp_valid[e] && ioq_fp_op[e] == `RAPT_FP_OP_FLD)
         ioq_fp_data64[e] <= exu_lsu.fp_rdata64;
 `ifdef RAPT_LSU_HUM
       if (XLEN == 64 && exu_lsu.rvalid_b && exu_lsu.rready_b
           && (!load_req_valid_q || b_req_idx_q != active_idx)
-          && !(ioq_valid_found && b_req_idx_q == ioq_head) && b_req_idx_q == IOQLen'(e)
+          && !ioq_retiring_mask[b_req_idx_q] && b_req_idx_q == IOQLen'(e)
           && ioq_fp_valid[e] && ioq_fp_op[e] == `RAPT_FP_OP_FLD)
         ioq_fp_data64[e] <= 64'(exu_lsu.rdata_b);
 `endif
@@ -988,53 +1024,34 @@ module rapt_lsu_ioq #(
   // non-atomic issue and older-store disambiguation before capture.
   logic early_bcast_select, early_bcast_issue;
   logic [IOQLen-1:0] early_bcast_idx;
+  logic [IOQ_SIZE-1:0] ioq_guest_access;
+  for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_guest_access
+    always_ff @(posedge clock) begin
+      if (alloc_slot[e] >= 0) ioq_guest_access[e] <= csr_bcast.eff_data_guest;
+    end
+  end
 `ifdef RAPT_LSU_HUM
   logic [$clog2(IOQ_SIZE)-1:0] b_issue_idx;
   logic b_issue_found;
   logic [XLEN-1:0] b_req_addr_q;
   rapt_pkg::mem_context_t b_req_context_q;
   logic [4:0] b_req_alu_q;
-  logic [IOQ_SIZE-1:0] ioq_guest_access;
-  for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_b_guest
-    always_ff @(posedge clock) begin
-      if (alloc_slot[e] >= 0) ioq_guest_access[e] <= csr_bcast.eff_data_guest;
-    end
-  end
   logic a_req_holds;
   assign a_req_holds = load_req_valid_q && !(exu_lsu.rready || exu_lsu.rretry || exu_lsu.rmiss);
-  always_comb begin
-    b_issue_idx   = ioq_head;
-    b_issue_found = 1'b0;
-    for (int k = 0; k < IOQ_SIZE; k++) begin
-      automatic logic [$clog2(IOQ_SIZE)-1:0] idx;
-      idx = ioq_head + k[$clog2(IOQ_SIZE)-1:0];
-      if (!b_issue_found && ioq_load_issue_vec[idx] && ioq_valid[idx]
-          && !ioq_guest_access[idx] && !ioq_needs_ordered[idx]
-          && (!ioq_context[idx].mmu_en || ioq_context[ioq_head].mmu_en)
-          && !(load_req_valid_q && idx == load_req_idx_q)
-          && !(b_req_valid_q && idx == b_req_idx_q)
-          // RV32 FLD needs A's two-beat 64-bit response. RV64 can carry the
-          // complete payload on either lane, like an integer LD.
-          && !(XLEN == 32 && ioq_fp_valid[idx] && ioq_fp_op[idx] == `RAPT_FP_OP_FLD)) begin
-        b_issue_idx   = idx;
-        b_issue_found = 1'b1;
-      end
-    end
+  slot_mask_t b_candidates;
+  for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_b_candidate
+    // RV32 FLD needs A's two-beat response. An RV64 FLD fits either lane.
+    assign b_candidates[e] = pending_issue[e] && ioq_valid[e]
+        && !ioq_guest_access[e] && !ioq_needs_ordered[e]
+        && (!ioq_context[e].mmu_en || ioq_context[ioq_head].mmu_en)
+        && !(XLEN == 32 && ioq_fp_valid[e] && ioq_fp_op[e] == `RAPT_FP_OP_FLD);
   end
+  assign b_issue_found = |b_candidates;
+  assign b_issue_idx = b_issue_found ? slot_index(oldest_slot(b_candidates, head_segment))
+      : ioq_head;
   always_ff @(posedge clock) begin
-    if (b_req_valid_q) begin
-      if (exu_lsu.rready_b || exu_lsu.rretry_b) begin
-        b_req_valid_q <= 1'b0;
-        if (a_req_holds && b_issue_found) begin
-          b_req_valid_q <= 1'b1;
-          b_req_idx_q <= b_issue_idx;
-          b_req_addr_q <= ioq_eff_addr[b_issue_idx];
-          b_req_context_q <= ioq_context[b_issue_idx];
-          b_req_alu_q <= ioq_alu[b_issue_idx][4:0];
-        end
-      end
-    end else if (a_req_holds && b_issue_found) begin
-      b_req_valid_q <= 1'b1;
+    if (!b_req_valid_q || exu_lsu.rready_b || exu_lsu.rretry_b) begin
+      b_req_valid_q <= a_req_holds && b_issue_found;
       b_req_idx_q <= b_issue_idx;
       b_req_addr_q <= ioq_eff_addr[b_issue_idx];
       b_req_context_q <= ioq_context[b_issue_idx];
@@ -1098,7 +1115,8 @@ module rapt_lsu_ioq #(
   // at the head rather than recomputing and registering it a second time.
   // Permission/translation checking and its result register remain intact.
   assign head_store_addr_valid_q = !reset && !cmu_bcast.flush_pipe
-      && ioq_valid[ioq_head] && ioq_addr_ready[ioq_head]
+      && ioq_valid[ioq_head]
+      && ioq_addr_ready[ioq_head]
       && (ioq_wen[ioq_head] || ioq_atom[ioq_head])
       && ioq_base_ready[ioq_head];
   assign head_store_vaddr = ioq_eff_addr[ioq_head];
@@ -1153,8 +1171,14 @@ module rapt_lsu_ioq #(
           ioq_context[ioq_head].mmu_en ? head_paddr : head_store_vaddr
       );
 
+  typedef logic [PaddrW-1:PageOffBits] store_ppn_t;
+  logic [IOQ_SIZE-1:0] store_prechecked, store_prefault;
+  store_ppn_t store_pre_ppn[IOQ_SIZE];
+  wire head_utlb_checked = ioq_context[ioq_head].mmu_en && store_prechecked[ioq_head];
+  wire store_ppn_t head_ppn = head_utlb_checked ? store_pre_ppn[ioq_head] : head_paddr_page_q;
+  logic store_utlb_pending_head;
   // === MMU for Store at head ===
-  assign head_paddr = XLEN'({head_paddr_page_q, head_store_vaddr[PageOffBits-1:0]});
+  assign head_paddr = XLEN'({head_ppn, head_store_vaddr[PageOffBits-1:0]});
   assign head_paddr_hi = XLEN'({
     head_paddr_hi_page_q,
     {PageOffBits{1'b0}}  // The second fragment starts at the page boundary.
@@ -1177,7 +1201,7 @@ module rapt_lsu_ioq #(
       end
     end
   end
-  assign exu_l1d.mmu_en = (ioq_wen[ioq_head]
+  assign exu_l1d.mmu_en = (ioq_wen[ioq_head] && !store_utlb_pending_head
       && head_store_addr_valid_q
       && ioq_mmu_en[ioq_head]
       && ioq_base_ready[ioq_head]);
@@ -1196,23 +1220,86 @@ module rapt_lsu_ioq #(
   assign exu_l1d.walu = head_store_walu;
   assign exu_l1d.misaligned = |(head_store_vaddr & XLEN'(head_store_size - 1'b1));
   assign exu_l1d.cmo_mgmt = head_is_cbo_mgmt;
-  assign exu_l1d.valid = head_store_addr_valid_q && ioq_wen[ioq_head];
+  assign exu_l1d.valid = head_store_addr_valid_q && ioq_wen[ioq_head]
+      && !head_utlb_checked && !store_utlb_pending_head;
 `ifdef RAPT_H_EXTENSION
   assign exu_l1d.guest = csr_bcast.eff_data_guest;
 `endif
 
   // Store arbitration ends at a descriptor register before PMP/PMA. The
-  // head retains priority for atomic, CBO and translated-store sequencing.
+  // bare head retains priority for operations that need a local permission check.
   logic [IOQLen-1:0] store_check_idx;
   logic [XLEN-1:0] store_check_vaddr;
   logic [3:0] store_check_size;
   logic store_check_addr_valid, store_check_cmo_mgmt, store_check_mmu;
   rapt_pkg::mem_context_t store_check_context;
-  logic [IOQ_SIZE-1:0] store_prechecked, store_prefault;
   logic [3:0] store_preoffset[IOQ_SIZE];
   logic store_check_selected;
+  logic pending_mmu_utlb_q, store_utlb_pmp_ok, utlb_invalidate;
+  store_ppn_t pending_ppn_q;
+  logic [IOQ_SIZE-1:0] utlb_hit;
+  store_ppn_t utlb_ppn[IOQ_SIZE];
+  wire [XLEN-1:0] utlb_vaddr[IOQ_SIZE];
+  logic [IOQ_SIZE-1:0] utlb_accept;
+  if (1'b1) begin : g_store_utlb
+    logic [3:0] utlb_valid_q, refill_match;
+    logic [XLEN-1:PageOffBits] utlb_vpn_q[4];
+    store_ppn_t utlb_ppn_q[4];
+    rapt_pkg::mem_context_t utlb_ctx_q[4];
+    logic [1:0] utlb_rr_q;
+    logic [`RAPT_CSR_SATP_PPN_W-1:0] utlb_satp_ppn_q;
+`ifdef RAPT_H_EXTENSION
+    wire guest_flush = csr_bcast.hgatp_flush;
+`else
+    wire guest_flush = 1'b0;
+`endif
+    assign utlb_invalidate = reset || mem_context_invalidate || cmu_bcast.sfence_valid
+        || csr_bcast.satp_ppn != utlb_satp_ppn_q || guest_flush;
+    wire store_ppn_t refill_ppn = exu_l1d.paddr[PaddrW-1:PageOffBits];
+    wire [XLEN-1:0] page_base = XLEN'({refill_ppn, 12'b0});
+    wire refill = exu_l1d.ready && exu_l1d.mmu_en && ioq_valid[ioq_head]
+        && ioq_wen[ioq_head] && ioq_context[ioq_head].mmu_en && !ioq_mmu_second[ioq_head]
+        && !exu_l1d.trap && exu_l1d.pbmt == 2'b00 && !head_is_cbo_mgmt
+        && !csr_bcast.eff_data_guest && !ioq_guest_access[ioq_head]
+        && rapt_pkg::addr_cacheable(page_base) && !rapt_pkg::addr_device(page_base)
+        && rapt_pkg::addr_zero_capable(page_base);
+
+    for (genvar t = 0; t < 4; t++) begin : g_way
+      assign refill_match[t] = utlb_valid_q[t] && utlb_ctx_q[t] == ioq_context[ioq_head]
+          && utlb_vpn_q[t] == head_store_vaddr[XLEN-1:PageOffBits];
+      wire replace_way = (|refill_match) ? refill_match[t] : utlb_rr_q == 2'(t);
+      always_ff @(posedge clock) begin
+        if (utlb_invalidate) utlb_valid_q[t] <= 1'b0;
+        else if (refill && replace_way) begin
+          utlb_valid_q[t] <= 1'b1;
+          utlb_vpn_q[t] <= head_store_vaddr[XLEN-1:PageOffBits];
+          utlb_ctx_q[t] <= ioq_context[ioq_head];
+          utlb_ppn_q[t] <= refill_ppn;
+        end
+      end
+    end
+    always_ff @(posedge clock) begin
+      utlb_satp_ppn_q <= csr_bcast.satp_ppn;
+      if (utlb_invalidate) utlb_rr_q <= '0;
+      else if (refill && !(|refill_match)) utlb_rr_q <= utlb_rr_q + 1'b1;
+    end
+    for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_lookup
+      assign utlb_vaddr[e] = LateOperands ? data_address(late_addr_storage[e]) : ioq_eff_addr[e];
+      logic [3:0] hit;
+      for (genvar t = 0; t < 4; t++) begin : g_match
+        assign hit[t] = utlb_valid_q[t] && utlb_ctx_q[t] == ioq_context[e]
+            && utlb_vpn_q[t] == utlb_vaddr[e][XLEN-1:PageOffBits];
+      end
+      assign utlb_hit[e] = |hit;
+      always_comb begin
+        utlb_ppn[e] = '0;
+        for (int t = 0; t < 4; t++) utlb_ppn[e] |= utlb_ppn_q[t] & {$bits(store_ppn_t) {hit[t]}};
+      end
+      `RAPT_SVA_IMPLY(clock, reset, L0_STORE_UTLB_ONEHOT0, ioq_valid[e], $onehot0(hit))
+    end
+  end
   if (1'b1) begin : g_precheck_select
-    logic [IOQ_SIZE-1:0] eligible, age_eligible, first_age;
+    slot_mask_t eligible;
     logic [IOQLen-1:0] next_idx, request_idx, pending_idx_q;
 `ifdef RAPT_SVA_ACTIVE
     logic [ROBLen-1:0] pending_dest_q;
@@ -1222,26 +1309,28 @@ module rapt_lsu_ioq #(
     logic [3:0] pending_size_q, next_size;
     rapt_pkg::mem_context_t pending_context_q;
     wire head_owns = head_store_addr_valid_q && ioq_wen[ioq_head]
-        && !head_store_check_valid_q && !ioq_mmu_en[ioq_head];
+        && !head_store_check_valid_q && !ioq_mmu_en[ioq_head] && !ioq_context[ioq_head].mmu_en
+        && !(pending_valid_q && pending_idx_q == ioq_head);
     assign request_idx = head_owns ? ioq_head : next_idx;
     for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_eligible
-      assign eligible[e] = ioq_valid[e] && ioq_wen[e] && !ioq_atom[e]
-          && !ioq_context[e].mmu_en && !ioq_mmu_en[e] && ioq_addr_ready[e]
-          && !store_prechecked[e] && ioq_alu[e][4:0] !=
-          `RAPT_CBO_ZERO_WALU
-          && ioq_alu[e][4:0] != `RAPT_CBO_MGMT_WALU && ioq_cacheable[e] &&
-              !(pending_valid_q && pending_idx_q == IOQLen'(e));
+      wire fp_double = XLEN == 32 && ioq_fp_valid[e] && ioq_fp_op[e] == `RAPT_FP_OP_FSD;
+      wire [3:0] entry_store_size = fp_double ? 4'd8
+          : rapt_pkg::store_bytes(ioq_alu[e][4:0], 4'd4);
+      wire aligned_store = (utlb_vaddr[e][2:0] & 3'(entry_store_size - 1'b1)) == '0;
+      wire translated = ioq_context[e].mmu_en && ioq_mmu_en[e] && utlb_hit[e]
+          && !utlb_invalidate && !ioq_guest_access[e] && aligned_store && ioq_head != IOQLen'(e)
+          && (!LateOperands || late_stored_prepared[e]);
+      wire bare = !ioq_context[e].mmu_en && !ioq_mmu_en[e] && ioq_cacheable[e];
+      assign eligible[e] = ioq_valid[e] && ioq_wen[e] && !ioq_atom[e] && !ioq_trap[e]
+          && ioq_addr_ready[e] && !store_prechecked[e] && (translated || bare)
+          && ioq_alu[e][4:0] != `RAPT_CBO_ZERO_WALU && ioq_alu[e][4:0] !=
+          `RAPT_CBO_MGMT_WALU
+          && !(pending_valid_q && pending_idx_q == IOQLen'(e));
     end
-    always_comb begin
-      for (int age = 0; age < IOQ_SIZE; age++) age_eligible[age] = eligible[ioq_head+IOQLen'(age)];
-      first_age = age_eligible & (~age_eligible + IOQ_SIZE'(1));
-      next_idx = '0;
-      for (int age = 0; age < IOQ_SIZE; age++)
-      next_idx |= (ioq_head + IOQLen'(age)) & {IOQLen{first_age[age]}};
-      next_size = rapt_pkg::store_bytes(ioq_alu[next_idx][4:0], 4'd4);
-      if ((XLEN == 32) && ioq_fp_valid[next_idx] && ioq_fp_op[next_idx] == `RAPT_FP_OP_FSD)
-        next_size = 4'd8;
-    end
+    assign next_idx = slot_index(oldest_slot(eligible, head_segment));
+    assign next_size = (XLEN == 32 && ioq_fp_valid[next_idx]
+        && ioq_fp_op[next_idx] == `RAPT_FP_OP_FSD) ? 4'd8
+        : rapt_pkg::store_bytes(ioq_alu[next_idx][4:0], 4'd4);
     // Every descriptor lives for one cycle. Excluding allocation/retirement
     // on its capture edge prevents a reused slot inheriting the old check.
     // Payload capture is independent of the later result-valid decision.
@@ -1250,12 +1339,14 @@ module rapt_lsu_ioq #(
 `ifdef RAPT_SVA_ACTIVE
       pending_dest_q <= ioq_dest[request_idx];
 `endif
+      pending_mmu_utlb_q <= ioq_context[request_idx].mmu_en;
+      pending_ppn_q <= utlb_ppn[request_idx];
       pending_addr_q <= ioq_eff_addr[request_idx];
       pending_size_q <= head_owns ? head_store_size : next_size;
       pending_cmo_q <= head_owns && head_is_cbo_mgmt;
       pending_context_q <= ioq_context[request_idx];
-      pending_valid_q <= (head_owns || |age_eligible) && alloc_slot[request_idx] < 0
-          && !(ioq_valid_found && ioq_head == request_idx);
+      pending_valid_q <= (head_owns || |eligible) && alloc_slot[request_idx] < 0
+          && !ioq_retiring_mask[request_idx];
       if (reset || cmu_bcast.flush_pipe) pending_valid_q <= 1'b0;
     end
     assign store_check_idx = pending_idx_q;
@@ -1287,16 +1378,25 @@ module rapt_lsu_ioq #(
       end
     end
     `RAPT_SVA_IMPLY(clock, completion_kill, IOQ_PRECHECK_PRIORITY_EQUIVALENT, reference_selected,
-                    |age_eligible && next_idx == reference_idx)
+                    |eligible && next_idx == reference_idx)
 `endif
   end
+  // A selected younger store can reach the head while its permission check is
+  // in flight. Hold translation for this one cycle to avoid an unowned response.
+  assign store_utlb_pending_head = store_check_selected && pending_mmu_utlb_q
+      && store_check_idx == ioq_head;
+  wire [XLEN-1:0] translated_addr = XLEN'({pending_ppn_q, store_check_vaddr[11:0]});
+  wire [XLEN-1:0] store_paddr_check = pending_mmu_utlb_q ? translated_addr
+      : rapt_pkg::canonical_paddr(store_check_vaddr);
   assign store_check_addr_valid = store_check_selected;
-  rapt_ioq_store_check #(
+  rapt_ioq_store_permissions #(
       .XLEN(XLEN)
   ) u_store_check (
       .store_context(store_check_context),
       .pmp_state(pmp_state),
-      .store_addr(store_check_vaddr),
+      .store_paddr_check,
+      .store_pma_addr(pending_mmu_utlb_q ? translated_addr : store_check_vaddr),
+      .store_utlb_pmp_ok,
       .store_size_m1(store_check_size - 4'd1),
       .store_valid(store_check_addr_valid),
       .store_mmu(store_check_mmu),
@@ -1362,12 +1462,12 @@ module rapt_lsu_ioq #(
   // Store/AMO handoff to the SQ uses an independent,
   // store-only path below, so this response cannot feed back through the SQ
   // forwarding CAM into LSU rready. Atomics retain captured completion.
-  assign head_load_live = !`RAPT_IOQ_LOAD_RESPONSE_STAGE && load_req_valid_q && active_idx == ioq_head
-      && ioq_ren[ioq_head] && !ioq_wen[ioq_head] && !ioq_atom[ioq_head]
+  assign head_load_live = !`RAPT_IOQ_LOAD_RESPONSE_STAGE && load_req_valid_q
+      && active_idx == ioq_head && ioq_ren[ioq_head] && !ioq_wen[ioq_head] && !ioq_atom[ioq_head]
       && exu_lsu.rvalid && exu_lsu.rready;
 `ifdef RAPT_LSU_HUM
-  assign head_load_live_b = !`RAPT_IOQ_LOAD_RESPONSE_STAGE && b_req_valid_q && b_req_idx_q == ioq_head
-      && ioq_ren[ioq_head] && !ioq_wen[ioq_head] && !ioq_atom[ioq_head]
+  assign head_load_live_b = !`RAPT_IOQ_LOAD_RESPONSE_STAGE && b_req_valid_q
+      && b_req_idx_q == ioq_head && ioq_ren[ioq_head] && !ioq_wen[ioq_head] && !ioq_atom[ioq_head]
       && exu_lsu.rvalid_b && exu_lsu.rready_b;
 `else
   assign head_load_live_b = 1'b0;
@@ -1434,7 +1534,6 @@ module rapt_lsu_ioq #(
   end
 
   // === Writeback (IOQ -> ROB) ===
-  logic [IOQ_SIZE-1:0] ioq_early_bcasted;
   logic early_bcast_found;
   logic head_bcast_valid;
   logic head_nonatomic_ready;
@@ -1443,66 +1542,28 @@ module rapt_lsu_ioq #(
   // A new entry cannot complete on its allocation edge; after an older entry
   // retires, a stale blocked bit only delays the younger broadcast one cycle.
   logic [IOQ_SIZE-1:0] early_order_block_comb, early_order_block_q;
-  if (1'b1) begin : g_early_order_stage
-    always_comb begin
-      logic older_ordered;
-      older_ordered = 1'b0;
-      early_order_block_comb = '0;
-      for (int age = 0; age < IOQ_SIZE; age++) begin
-        logic [IOQLen-1:0] idx;
-        idx = IOQLen'((int'(ioq_head) + age) % IOQ_SIZE);
-        early_order_block_comb[idx] = older_ordered;
-        if (ioq_valid[idx] && (ioq_atom[idx] || ioq_trap[idx] || ioq_load_trap[idx]
-            || ioq_load_skip[idx]))
-          older_ordered = 1'b1;
-      end
-    end
-    always_ff @(posedge clock) begin
-      if (reset || cmu_bcast.flush_pipe) early_order_block_q <= '1;
-      else early_order_block_q <= early_order_block_comb;
-    end
+  slot_mask_t transient_effects, ordered_effects, early_static;
+  assign transient_effects = ioq_valid & (ioq_trap | ioq_load_trap | ioq_load_skip);
+  assign ordered_effects = transient_effects | (ioq_valid & ioq_atom);
+  for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_early_order
+    assign early_order_block_comb[e] = |(older_slots[e] & ordered_effects);
+    // A fault or skip may arrive after the registered barrier was sampled.
+    wire older_fault = |(older_slots[e] & transient_effects);
+    // A published head is a completed plain load, so its immediate
+    // successor has no remaining older memory or exception barrier.
+    wire follows_published_head = ioq_early_bcasted[ioq_head] && ioq_head_plus1 == IOQLen'(e);
+    assign early_static[e] = ioq_head != IOQLen'(e) && (follows_published_head
+        || (!early_order_block_q[e] && !older_fault && !early_bcast_memory_blk[e]))
+        && ioq_valid[e] && !ioq_early_bcasted[e] && ioq_ren[e]
+        && !ioq_wen[e] && !ioq_atom[e] && !ioq_trap[e] && !ioq_load_trap[e] && !ioq_load_skip[e];
   end
-  // A completed younger scalar load may update its ROB owner while it still
-  // waits for ordered IOQ removal. The memory CDB remains one packet/cycle;
-  // a ready head always wins, and a previously broadcast head just pops.
-  // Per-entry early-completion eligibility excluding the live response.
-  // Every input is registered, so the age scan below finishes before the
-  // L1D/SQ response (rready, trap) arrives. The live A/B responses are then
-  // separate candidates whose ages are also known early; the final oldest
-  // choice is a small late mux instead of a response-dependent age scan.
-  logic [IOQ_SIZE-1:0] early_static;
-  always_comb begin
-    logic older_transient_effect;
-    older_transient_effect = 1'b0;
-    early_static = '0;
-    for (int age = 0; age < IOQ_SIZE; age++) begin
-      logic [IOQLen-1:0] idx;
-      idx = IOQLen'((int'(ioq_head) + age) % IOQ_SIZE);
-      early_static[idx] = age != 0
-          && !(early_order_block_q[idx] || older_transient_effect)
-          && ioq_valid[idx] && !early_bcast_memory_blk[idx]
-          && !ioq_early_bcasted[idx] && ioq_ren[idx] && !ioq_wen[idx] && !ioq_atom[idx]
-          && !ioq_load_trap[idx] && !ioq_load_skip[idx];
-      // Faults and skip outcomes can arrive after the registered prefix was
-      // sampled. Keep their ordering guard live for that one-cycle window.
-      if (ioq_valid[idx] && (ioq_trap[idx] || ioq_load_trap[idx] || ioq_load_skip[idx]))
-        older_transient_effect = 1'b1;
-    end
+  always_ff @(posedge clock) begin
+    if (reset || cmu_bcast.flush_pipe) early_order_block_q <= '1;
+    else early_order_block_q <= early_order_block_comb;
   end
-  // Oldest registered-complete candidate.
-  logic early_found_r;
-  always_comb begin
-    early_found_r = 1'b0;
-    early_idx_r = ioq_head;
-    for (int age = 0; age < IOQ_SIZE; age++) begin
-      logic [IOQLen-1:0] idx;
-      idx = IOQLen'((int'(ioq_head) + age) % IOQ_SIZE);
-      if (!early_found_r && early_static[idx] && ioq_complete[idx]) begin
-        early_found_r = 1'b1;
-        early_idx_r = idx;
-      end
-    end
-  end
+  wire slot_mask_t completed = early_static & ioq_complete;
+  wire early_found_r = |completed;
+  assign early_idx_r = early_found_r ? slot_index(oldest_slot(completed, head_segment)) : ioq_head;
   localparam bit LiveEarly = !`RAPT_IOQ_LOAD_RESPONSE_STAGE;
   logic early_a_static, early_b_static, early_a_live, early_b_live;
   logic [IOQLen-1:0] early_age_r, early_age_a, early_age_b;
@@ -1545,19 +1606,21 @@ module rapt_lsu_ioq #(
   // Cancellation suppresses the transfer, while the unqualified choice keeps
   // retirement/flush control out of the completion payload mux and ALU wake.
   assign early_bcast_issue = early_bcast_select && !completion_kill;
+  assign publish_second = ioq_early_bcasted[ioq_head] && ioq_complete[ioq_head_plus1]
+      && early_bcast_issue && wb_accept && early_bcast_idx == ioq_head_plus1;
   assign bcast_idx = early_bcast_select ? early_bcast_idx : ioq_head;
   // Resolve ownership once in narrow control. Each payload bit then uses
   // one entry mux rather than four candidate reads followed by a late mux.
   typedef struct packed {
     logic [PcW-1:0] pc;
-    logic compressed;
+    logic [PcW-1:0] npc;
     logic [5:0] alu;
     logic [ROBLen-1:0] destination;
     logic fp_valid;
     logic [5:0] fp_operation;
     logic load;
   } completion_control_t;
-  localparam int CompletionControlBits = $bits(completion_control_t);
+  localparam int ControlBits = $bits(completion_control_t);
   wire [IOQ_SIZE-1:0] completion_pick;
   completion_control_t completion_control_entry[IOQ_SIZE], completion_control;
   logic [XLEN-1:0] completion_address;
@@ -1566,7 +1629,8 @@ module rapt_lsu_ioq #(
         : early_pick_a ? active_idx == IOQLen'(e)
         : early_pick_b ? early_b_idx == IOQLen'(e) : early_idx_r == IOQLen'(e);
     assign completion_control_entry[e] = '{
-      pc: ioq_pc[e], compressed: ioq_c[e], alu: ioq_alu[e], destination: ioq_dest[e],
+      pc: ioq_pc[e], npc: ioq_pc[e] + PcW'(ioq_c[e] ? 2 : 4),
+      alu: ioq_alu[e], destination: ioq_dest[e],
       fp_valid: ioq_fp_valid[e], fp_operation: ioq_fp_op[e], load: ioq_ren[e]
     };
   end
@@ -1574,7 +1638,7 @@ module rapt_lsu_ioq #(
     completion_control = '0;
     completion_address = '0;
     for (int e = 0; e < IOQ_SIZE; e++) begin
-      completion_control |= completion_control_entry[e] & {CompletionControlBits{completion_pick[e]}};
+      completion_control |= completion_control_entry[e] & {ControlBits{completion_pick[e]}};
       completion_address |= ioq_eff_addr[e] & {XLEN{completion_pick[e]}};
     end
   end
@@ -1588,12 +1652,12 @@ module rapt_lsu_ioq #(
     if (reset || cmu_bcast.flush_pipe) ioq_early_bcasted <= '0;
     else begin
       if (early_bcast_issue && wb_accept) ioq_early_bcasted[early_bcast_idx] <= 1'b1;
-      if (ioq_valid_found) ioq_early_bcasted[ioq_head] <= 1'b0;
       for (int i = 0; i < IOQ_SIZE; i++) begin
-        if (alloc_slot[i] >= 0) ioq_early_bcasted[i] <= 1'b0;
+        if (alloc_slot[i] >= 0 || ioq_retiring_mask[i]) ioq_early_bcasted[i] <= 1'b0;
       end
     end
   end
+  assign sq_atomic = ioq_atom[ioq_head];
   assign sq_acquire = ioq_acquire[ioq_head];
   assign sq_context = ioq_context[ioq_head];
   assign ioq_completion_bcast = !early_bcast_select
@@ -1618,7 +1682,7 @@ module rapt_lsu_ioq #(
   assign ioq_completion_result.pc = completion_control.pc;
   assign ioq_completion_result.npc = ioq_completion_result.trap
       ? `RAPT_PC_LEGALIZE(XLEN, PcW, csr_bcast.tvec)
-      : completion_control.pc + PcW'(completion_control.compressed ? 2 : 4);
+      : completion_control.npc;
   assign ioq_completion_result.result = early_bcast_select
       ? (early_bcast_live_a ? exu_lsu.rdata
         : early_bcast_live_b ? exu_lsu.rdata_b : ioq_rdata[early_idx_r])
@@ -1649,26 +1713,26 @@ module rapt_lsu_ioq #(
   logic [PaddrW-1:0] store_beat_paddr[3];
   for (genvar beat = 0; beat < 3; beat++) begin : gen_store_beat_translation
     localparam int unsigned BeatOffset = beat * (XLEN / 8);
-    assign store_beat_vaddr[beat] = {head_store_vaddr[XLEN-1:$clog2(
-        XLEN/8
-    )], {$clog2(
-        XLEN / 8
-    ) {1'b0}}} + XLEN'(BeatOffset);
-    logic second_page;
-    assign second_page = store_beat_vaddr[beat][XLEN-1:12] != head_store_vaddr[XLEN-1:12];
+    localparam int PageWords = 1 << (PageOffBits - WordOffBits);
+    wire [PageOffBits-WordOffBits-1:0] page_word = head_store_vaddr[PageOffBits-1:WordOffBits];
+    wire second_page;
+    if (beat == 0) assign second_page = 1'b0;
+    else assign second_page = page_word >= (PageOffBits - WordOffBits)'(PageWords - beat);
+    assign store_beat_vaddr[beat] = {head_store_vaddr[XLEN-1:WordOffBits], {WordOffBits{1'b0}}}
+        + XLEN'(BeatOffset);
     assign store_beat_paddr[beat] = PaddrW'(ioq_context[ioq_head].mmu_en
         ? {second_page ? head_paddr_hi[XLEN-1:12] : head_paddr[XLEN-1:12],
            store_beat_vaddr[beat][11:0]} : rapt_pkg::canonical_paddr(store_beat_vaddr[beat]));
-    assign sq_wpbmt[beat] = ioq_context[ioq_head].mmu_en
+    assign sq_wpbmt[beat] = ioq_context[ioq_head].mmu_en && !head_utlb_checked
         ? (second_page ? head_pbmt_hi_q : head_pbmt_q) : 2'b00;
   end
   assign sq_waddr_hi = XLEN'(store_beat_paddr[1]);
   assign sq_waddr_third = XLEN'(store_beat_paddr[2]);
   assign ioq_completion_result.sq_wdata = early_bcast_select ? XLEN'(0)
       : ioq_atom[ioq_head] ? head_amo_wdata
-      : (ioq_fp_valid[ioq_head] && (ioq_fp_op[ioq_head] == `RAPT_FP_OP_FSW
+      : ioq_fp_valid[ioq_head] && (ioq_fp_op[ioq_head] == `RAPT_FP_OP_FSW
           || ioq_fp_op[ioq_head] == `RAPT_FP_OP_FSD
-          || (ioq_fp_op[ioq_head] == `RAPT_FP_OP_ZFHMIN && ioq_wen[ioq_head])))
+          || (ioq_fp_op[ioq_head] == `RAPT_FP_OP_ZFHMIN && ioq_wen[ioq_head]))
           ? ioq_fp_store_data[ioq_head][XLEN-1:0] : head_store_data;
   assign ioq_completion_result.sq_wdata64 = early_bcast_select ? '0 : ioq_fp_store_data[ioq_head];
   assign ioq_completion_result.sq_fp64 = !early_bcast_select && ioq_fp_valid[ioq_head]
@@ -1686,9 +1750,9 @@ module rapt_lsu_ioq #(
     sq_store_payload.tval = head_store_vaddr;
     sq_store_payload.sq_waddr = XLEN'(head_store_paddr);
     sq_store_payload.sq_wdata = ioq_atom[ioq_head] ? head_amo_wdata
-        : (ioq_fp_valid[ioq_head] && (ioq_fp_op[ioq_head] == `RAPT_FP_OP_FSW
+        : ioq_fp_valid[ioq_head] && (ioq_fp_op[ioq_head] == `RAPT_FP_OP_FSW
             || ioq_fp_op[ioq_head] == `RAPT_FP_OP_FSD
-            || (ioq_fp_op[ioq_head] == `RAPT_FP_OP_ZFHMIN && ioq_wen[ioq_head])))
+            || (ioq_fp_op[ioq_head] == `RAPT_FP_OP_ZFHMIN && ioq_wen[ioq_head]))
             ? ioq_fp_store_data[ioq_head][XLEN-1:0] : head_store_data;
     sq_store_payload.sq_wdata64 = ioq_fp_store_data[ioq_head];
     sq_store_payload.sq_fp64 = ioq_fp_valid[ioq_head]
@@ -1698,8 +1762,9 @@ module rapt_lsu_ioq #(
   wire store_payload_matches =
       {sq_store_payload.alu[4:0], sq_store_payload.tval, sq_store_payload.sq_waddr,
        sq_store_payload.sq_wdata, sq_store_payload.sq_wdata64, sq_store_payload.sq_fp64}
-      == {ioq_completion_result.alu[4:0], ioq_completion_result.tval, ioq_completion_result.sq_waddr,
-          ioq_completion_result.sq_wdata, ioq_completion_result.sq_wdata64, ioq_completion_result.sq_fp64};
+      == {ioq_completion_result.alu[4:0], ioq_completion_result.tval,
+          ioq_completion_result.sq_waddr, ioq_completion_result.sq_wdata,
+          ioq_completion_result.sq_wdata64, ioq_completion_result.sq_fp64};
 `endif
   `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, IOQ_STORE_PAYLOAD_EQUIVALENT,
                   ioq_completion_result.valid && ioq_completion_result.wen, store_payload_matches)
@@ -1732,8 +1797,10 @@ module rapt_lsu_ioq #(
   assign head_is_amo_rw = ioq_atom[ioq_head]
                           && (ioq_alu[ioq_head] != `RAPT_ATO_LR__)
                           && (ioq_alu[ioq_head] != `RAPT_ATO_SC__);
+  wire head_bare_fault = !ioq_context[ioq_head].mmu_en && store_check_idx == ioq_head
+      && store_bare_pmp_trap;
   assign head_store_fault_d = ioq_wen[ioq_head]
-      && (ioq_trap[ioq_head] || store_bare_pmp_trap
+      && (ioq_trap[ioq_head] || head_bare_fault
           || head_atomic_pma_fault || head_zero_pma_fault || head_data_pma_fault);
   assign head_store_fault = head_store_check_valid_q && head_store_check_fault_q;
   // Do not feed PMP/PMA decoding into atomic issue, completion arbitration,
@@ -1760,8 +1827,8 @@ module rapt_lsu_ioq #(
     wire [XLEN-1:0] legacy_tval_live = ioq_mmu_fault[ioq_head] ? head_store_mmu_tval_q
         : head_data_pma_fault_hi ? head_store_hi_vaddr + XLEN'(head_data_pma_hi_offset)
         : head_data_pma_fault ? head_store_vaddr + XLEN'(head_data_pma_lo_offset)
-        : store_bare_pmp_trap ? head_store_vaddr + XLEN'(store_bare_fault_offset)
-        : ioq_eff_addr[ioq_head];
+        : head_bare_fault ? head_store_vaddr + XLEN'(store_bare_fault_offset)
+        : head_store_vaddr;
     `RAPT_SVA_NEXT(clock, reset, IOQ_STORE_TVAL_EQUIVALENT, !legacy_check_valid,
                    legacy_check_tval == $past(legacy_tval_live))
 `endif
@@ -1771,12 +1838,19 @@ module rapt_lsu_ioq #(
     assign head_store_check_cause_q = store_prechecked[ioq_head]
       ? 6'(`RAPT_CAUSE_STORE_ACC_FAULT) : legacy_check_cause;
     assign head_store_check_tval_q = store_prechecked[ioq_head]
-      ? ioq_eff_addr[ioq_head] + XLEN'(store_preoffset[ioq_head]) : legacy_check_tval;
+      ? head_store_vaddr + XLEN'(store_preoffset[ioq_head]) : legacy_check_tval;
     for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_store_precheck
+      assign utlb_accept[e] = store_check_selected && store_check_idx == IOQLen'(e)
+          && pending_mmu_utlb_q && store_utlb_pmp_ok && !utlb_invalidate && !completion_kill
+          && alloc_slot[e] < 0 && !ioq_retiring_mask[e];
       always_ff @(posedge clock) begin
-        if (reset || cmu_bcast.flush_pipe || alloc_slot[e] >= 0
-          || (ioq_valid_found && ioq_head == IOQLen'(e))) begin
+        if (reset || cmu_bcast.flush_pipe || alloc_slot[e] >= 0 || ioq_retiring_mask[e]) begin
           store_prechecked[e] <= 1'b0;
+        end else if (utlb_accept[e]) begin
+          store_prechecked[e] <= 1'b1;
+          store_prefault[e] <= 1'b0;
+          store_preoffset[e] <= '0;
+          store_pre_ppn[e] <= pending_ppn_q;
         end else if (store_check_selected && store_check_idx == IOQLen'(e)
           && !ioq_atom[e] && !ioq_context[e].mmu_en && !ioq_mmu_en[e]
           && !ioq_trap[e] && ioq_alu[e][4:0] !=
@@ -1792,7 +1866,7 @@ module rapt_lsu_ioq #(
     end
     always_ff @(posedge clock) begin
       if (!legacy_check_valid && head_store_addr_valid_q
-        && store_check_selected && store_check_idx == ioq_head
+        && (ioq_context[ioq_head].mmu_en || (store_check_selected && store_check_idx == ioq_head))
         && ioq_valid[ioq_head] && ioq_wen[ioq_head] && !ioq_mmu_en[ioq_head]) begin
         legacy_check_valid <= 1'b1;
       end
@@ -1813,7 +1887,7 @@ module rapt_lsu_ioq #(
         legacy_hi_fault_q <= head_data_pma_fault_hi;
         legacy_offset_q <= head_data_pma_fault_hi ? head_data_pma_hi_offset
             : head_data_pma_fault ? head_data_pma_lo_offset
-            : store_bare_pmp_trap ? store_bare_fault_offset : 4'd0;
+            : head_bare_fault ? store_bare_fault_offset : 4'd0;
       end
       if (ioq_valid_found || reset || cmu_bcast.flush_pipe) legacy_check_valid <= 1'b0;
     end
@@ -1857,9 +1931,9 @@ module rapt_lsu_ioq #(
   // reference execution for their precise exception and destination checks.
   // Physical addresses are unsigned; retain the implicit zero extension explicitly.
   wire head_store_mmio = rapt_pkg::addr_mmio(XLEN'(head_store_paddr));
-  assign ioq_completion_result.difftest_skip = !early_bcast_select && !ioq_completion_result.trap && (
-      (ioq_ren[ioq_head] && head_skip_lsu)
-      || (ioq_wen[ioq_head] && !head_is_cbo_mgmt && head_store_mmio));
+  assign ioq_completion_result.difftest_skip = !early_bcast_select && !ioq_completion_result.trap
+      && ((ioq_ren[ioq_head] && head_skip_lsu)
+          || (ioq_wen[ioq_head] && !head_is_cbo_mgmt && head_store_mmio));
 
   // Keep ordinary and atomic head admission separate. The shared completion
   // outlet still arbitrates one packet, while only the atomic branch sees
@@ -2020,9 +2094,10 @@ module rapt_lsu_ioq #(
         : (alloc_pr1[s] == '0
            && (int_source_regs[s][0] == '0 || dispatch[s].stable_op1_valid
                || wb_hit(dispatch[s].pr1)));
-    // Disable allocation-edge PRF port stealing to break the 22ns
-    // rob_head -> disp.accept -> PRF -> 64b adder -> address_bank path.
-    assign alloc_base_ready[s] = 1'b0;
+    // An idle PRF port may pre-read an incoming base. Acceptance qualifies
+    // its capture only, and the registered operand feeds next-cycle AGU work.
+    assign alloc_base_ready[s] = LateOperands && dispatch[s].pr1 == '0 && !alloc_addr_valid[s]
+        && (dispatch[s].uop.execute.memory.load || dispatch[s].uop.execute.memory.store);
     assign alloc_immediate[s] = offset;
     assign alloc_addr_value[s] = int_source_regs[s][0] == '0
         ? XLEN'($signed(offset)) : (offset == '0 ? alloc_vj[s] : address_sum);
@@ -2111,7 +2186,8 @@ module rapt_lsu_ioq #(
         .Slots(NumSlots),
         .ReadPorts(IntegerReadPorts),
         .Xlen(XLEN),
-        .PhysBits(PLEN)
+        .PhysBits(PLEN),
+        .PointerMasking(PointerMasking)
     ) operands (
         .clock,
         .reset,
@@ -2120,6 +2196,7 @@ module rapt_lsu_ioq #(
         .is_store(ioq_wen),
         .head(ioq_head),
         .retire(ioq_valid_found),
+        .retire_second(ioq_pop_two),
         .alloc_valid(disp.accept),
         .alloc_is_store,
         .alloc_index(payload_write_idx),
@@ -2143,6 +2220,7 @@ module rapt_lsu_ioq #(
         .read_value(late_read_data),
         .read_valid(operand_read_valid),
         .addr_storage(late_addr_storage),
+        .stored_prepared_o(late_stored_prepared),
         .addr(late_addr),
         .addr_ready(late_addr_ready),
         .addr_cacheable(late_cacheable),
@@ -2287,6 +2365,7 @@ module rapt_lsu_ioq #(
         ioq_load_skip[i] <= 1'b0;
       end
 
+      if (utlb_accept[i]) ioq_mmu_en[i] <= 1'b0;
       // Preserve the original NBA priority for translation completion.
       if (exu_l1d.ready && ioq_mmu_en[ioq_head] && i == int'(ioq_head)) begin
         if (ioq_mmu_second[i]) begin
@@ -2303,7 +2382,7 @@ module rapt_lsu_ioq #(
         ioq_mmu_fault[i] <= exu_l1d.trap;
       end
 
-      if (ioq_valid_found && i == int'(ioq_head)) begin
+      if (ioq_retiring_mask[i]) begin
         ioq_wen[i]    <= 1'b0;
         ioq_mmu_en[i] <= 1'b0;
         ioq_mmu_second[i] <= 1'b0;
@@ -2312,24 +2391,22 @@ module rapt_lsu_ioq #(
         ioq_valid[i]  <= 1'b0;
       end
 
-      if (exu_lsu.rvalid && exu_lsu.rretry && i == int'(active_idx)) begin
+      if (exu_lsu.rvalid && exu_lsu.rretry && i == int'(active_idx) && !ioq_retiring_mask[i]) begin
         ioq_needs_ordered[i] <= 1'b1;
       end
 
-      if (exu_lsu.rvalid && exu_lsu.rready && i == int'(active_idx)) begin
+      if (exu_lsu.rvalid && exu_lsu.rready && i == int'(active_idx) && !ioq_retiring_mask[i]) begin
         ioq_rdata[i] <= exu_lsu.rdata;
-        if (active_idx != ioq_head || !ioq_valid_found) begin
-          ioq_complete[i]   <= 1'b1;
-          ioq_load_trap[i]  <= exu_lsu.trap;
-          ioq_load_cause[i] <= exu_lsu.cause[5:0];
-          ioq_load_skip[i]  <= exu_lsu.difftest_skip;
-        end
+        ioq_complete[i]   <= 1'b1;
+        ioq_load_trap[i]  <= exu_lsu.trap;
+        ioq_load_cause[i] <= exu_lsu.cause[5:0];
+        ioq_load_skip[i]  <= exu_lsu.difftest_skip;
       end
 `ifdef RAPT_LSU_HUM
       if (exu_lsu.rvalid_b && exu_lsu.rready_b
           // An idle A stage still samples an index; it owns no response.
           && (!load_req_valid_q || b_req_idx_q != active_idx)
-          && !(ioq_valid_found && b_req_idx_q == ioq_head)
+          && !ioq_retiring_mask[b_req_idx_q]
           && i == int'(b_req_idx_q)) begin
         ioq_rdata[i] <= exu_lsu.rdata_b;
         ioq_complete[i]   <= 1'b1;
@@ -2338,7 +2415,7 @@ module rapt_lsu_ioq #(
         ioq_load_skip[i]  <= 1'b0;
       end
 `endif
-      if (ioq_valid_found && i == int'(ioq_head)) begin
+      if (ioq_retiring_mask[i]) begin
         ioq_complete[i]  <= 1'b0;
         ioq_load_trap[i] <= 1'b0;
         ioq_load_skip[i] <= 1'b0;
@@ -2349,7 +2426,7 @@ module rapt_lsu_ioq #(
 
     // ---- Head retire ----
     if (ioq_valid_found) begin
-      ioq_head <= ioq_head + 1'b1;
+      ioq_head <= ioq_head + IOQLen'(ioq_pop_count);
     end
     if (reset || cmu_bcast.flush_pipe) begin
       ioq_ren                <= '0;
@@ -2393,8 +2470,19 @@ module rapt_lsu_ioq #(
                   !early_bcast_found)
   `RAPT_SVA_IMPLY(clock, reset, IOQ_FLUSH_KILLS_COMPLETION, cmu_bcast.flush_pipe,
                   !ioq_completion_result.valid && !sq_handoff_valid)
-  `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, IOQ_CREDIT_MATCHES_OWNERS, 1'b1,
-                  int'(ioq_free_q) + $countones(ioq_valid) == IOQ_SIZE)
+`ifdef RAPT_SVA_ACTIVE
+  wire second_plain_load = ioq_ren[ioq_head_plus1] && !ioq_wen[ioq_head_plus1]
+      && !ioq_atom[ioq_head_plus1] && !ioq_trap[ioq_head_plus1]
+      && !ioq_load_trap[ioq_head_plus1] && !ioq_load_skip[ioq_head_plus1];
+  wire second_pub_owner_ok = !sq_handoff_valid && ioq_completion_result.valid
+      && !ioq_completion_result.wen && bcast_idx == ioq_head_plus1
+      && ioq_early_bcasted[ioq_head] && wb_accept;
+  `RAPT_SVA_IMPLY(clock, completion_kill, IOQ_SECOND_PUBLICATION_OWNER,
+                  ioq_pop_two && !ioq_early_bcasted[ioq_head_plus1], second_pub_owner_ok)
+  `RAPT_SVA_IMPLY(clock, completion_kill, IOQ_POP_TWO_SAFE, ioq_pop_two, second_plain_load)
+`endif
+  `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, IOQ_FREE_COUNT_EXACT, 1'b1,
+                  int'(ioq_free_q) == IOQ_SIZE - $countones(ioq_valid))
   `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, IOQ_CREDIT_COVERS_DISPATCH, 1'b1,
                   allocation_count <= int'(ioq_free_q))
   `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, IOQ_SECOND_PAGE_SNAPSHOT,

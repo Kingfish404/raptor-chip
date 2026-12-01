@@ -4,13 +4,14 @@ task automatic expect_debug_halt_orders_clean;
   reset_dut();
   debug.enable = 1;
   u = make_alu_uop('h8000_4000, 'h0ff0_000f, 5'd0);
-  u.execute.sys.fence = 1;
+  u.execute.sys.valid = 1;
+  u.execute.sys.kind = rapt_pkg::SYS_FENCE;
   dispatch_one(u, '0, '0, RobW'(0));
   writeback_alu_one(RobW'(0), 'h8000_4004);
   check(tb_writeback_drain && !tb_writeback_clean, "ordinary fence requested a clean");
   dm_haltreq = 1;
   tick(1);
-  check(cmu_bcast.flush_redirect && !tb_writeback_drain && !halted,
+  check(!cmu_bcast.flush_redirect && !tb_writeback_drain && !halted,
         "debug clean reused the retiring fence's held DONE");
   tb_writeback_idle = 0;
   tick(1);
@@ -60,8 +61,10 @@ task automatic expect_precise_debug;
   check(recovery.redirect_valid && recovery.target == 'h8000_2000,
         "DPC resume did not publish a recovery redirect");
   tick(1);
-  check(debug.resume_ack && cmu_bcast.flush_redirect && cmu_bcast.redirect_pc == 'h8000_2000
-        && halt_pc == 'h8000_2000, "resume acknowledged before redirect applied");
+  check(
+      debug.resume_ack && cmu_bcast.flush_redirect && cmu_bcast.redirect_pc == 'h8000_2000
+        && halt_pc == 'h8000_2000,
+      "resume acknowledged before redirect applied");
   debug.resume_valid = 0;
   debug.stepie = 1;
   tick(1);

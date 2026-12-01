@@ -94,7 +94,25 @@ body:
   bne a5,t3,fail
   addi s6,s6,1
 #if __riscv_xlen == 64
-  illegal 0x0802c7b3
+  /* RV32 native ZEXT.H shares its encoding with RV64 Zbkb PACK rd, rs1, x0.
+   * Without Zbkb it traps here; with Zbkb it zero-extends the low 32 bits and
+   * the RV32-only Zbkb ZIP encoding exercises the illegal-instruction trap. */
+  li t0, -32767
+  li s8, 0x0802c7b3
+  la s7, 990f
+  li a5, 0x55a
+990:
+  .word 0x0802c7b3
+  beqz s7, 992f
+  li t2, 0xffff8001
+  bne a5, t2, fail
+  li s7, 0
+  illegal 0x08f29793
+  j 993f
+992:
+  li t0, 0x55a
+  bne a5, t0, fail
+993:
 #else
   illegal 0x0802c7bb
 #endif

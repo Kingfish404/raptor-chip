@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Elaborate every direction predictor and reject a missing selection."""
 import argparse
+import itertools
 import json
 from pathlib import Path
 import re
@@ -17,20 +18,21 @@ def main():
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    preset = (ROOT / "rtl/configs/default/rapt_config.svh").read_text()
     selection = r"^`define RAPT_BPU_DIRP_(?:TAGE|GSHARE|BIMODAL|STATIC)\b[^\n]*"
-    if len(re.findall(selection, preset, re.M)) != 1:
-        raise ValueError("default preset must select exactly one predictor")
     sources = [ROOT / "rtl/rapt_pkg.sv",
                *sorted((ROOT / "rtl/core/frontend/branch_predictor").glob("*.sv")),
                *sorted((ROOT / "rtl/common").glob("*.sv"))]
     results = {"complete": False, "cases": []}
     summary = output / "results.json"
     summary.write_text(json.dumps(results, indent=2) + "\n")
-    for xlen in (32, 64):
+    for config, xlen in itertools.product(("default", "default-w4-l2"), (32, 64)):
+        preset = (ROOT / "rtl/configs" / config / "rapt_config.svh").read_text()
+        if len(re.findall(selection, preset, re.M)) != 1:
+            raise ValueError(f"{config} preset must select exactly one predictor")
         for predictor in ("TAGE", "GSHARE", "BIMODAL", "STATIC", "missing"):
-            case = output / f"rv{xlen}-{predictor.lower()}"
-            case.mkdir(exist_ok=True)
+            parent = output if config == "default" else output / config
+            case = parent / f"rv{xlen}-{predictor.lower()}"
+            case.mkdir(parents=True, exist_ok=True)
             define = "" if predictor == "missing" else f"`define RAPT_BPU_DIRP_{predictor}"
             (case / "rapt_config.svh").write_text(re.sub(selection, define, preset, flags=re.M))
             flags = ["-DSYNTHESIS"] + (["-DRAPT_RV64"] if xlen == 64 else [])
@@ -51,16 +53,18 @@ def main():
                 log = case / f"{tool}.log"
                 log.write_text(run.stdout)
                 if predictor == "missing":
-                    rejected = (rf"error: unknown module '{MISSING}'" if tool == "slang"
+                    rejected = (rf"(?i:error): unknown module '{MISSING}'" if tool == "slang"
                                 else rf"%Error[^\n]*{MISSING}")
                     passed = run.returncode > 0 and re.search(rejected, run.stdout) is not None
                 else:
                     passed = run.returncode == 0
-                results["cases"].append({"xlen": xlen, "predictor": predictor, "tool": tool,
+                results["cases"].append({"config": config, "xlen": xlen,
+                                         "predictor": predictor, "tool": tool,
                                          "passed": passed, "returncode": run.returncode,
                                          "command": command, "log": str(log)})
                 summary.write_text(json.dumps(results, indent=2) + "\n")
-                print(f"{'PASS' if passed else 'FAIL'}: rv{xlen} {predictor} {tool}", flush=True)
+                print(f"{'PASS' if passed else 'FAIL'}: {config} rv{xlen} {predictor} {tool}",
+                      flush=True)
     results["complete"] = all(case["passed"] for case in results["cases"])
     summary.write_text(json.dumps(results, indent=2) + "\n")
     return int(not results["complete"])

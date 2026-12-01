@@ -42,7 +42,12 @@ module tb_cached_ptw;
     ) dut (
         .clock(clock),
         .reset(reset),
-        .flush_pwc(flush || sfence_valid),
+        .sfence_valid(sfence_valid),
+        .sfence_vpn('0),
+        .sfence_asid('0),
+        .sfence_all_vpn(1'b1),
+        .sfence_all_asid(1'b1),
+        .flush_pwc(flush),
         .req_valid(request[p]),
         .kill(kill[p] || flush || sfence_valid),
         .vaddr(va[p]),
@@ -124,7 +129,7 @@ module tb_cached_ptw;
     @(negedge clock);
     request[p] = 0;
   endtask
-  task automatic finish(input int p, input logic expect_fault, input logic expect_access = 0);
+  task automatic finish(input int p, input logic expect_fault, input logic expect_access);
     int cycles;
     cycles = 0;
     while (!done[p] && !fault[p] && !access_fault[p] && cycles < 100) begin
@@ -148,7 +153,7 @@ module tb_cached_ptw;
   endtask
   task automatic translate(input int p, input logic [XLEN-1:0] addr, input logic store_access,
                            input logic expect_fault, input int expected_reads,
-                           input logic expect_access = 0);
+                           input logic expect_access);
     int before_reads;
     before_reads = reads[p];
     start(p, addr, store_access);
@@ -166,14 +171,14 @@ module tb_cached_ptw;
     tick();
     reset = 0;
     while (ready == 0) tick();
-    translate(0, 'h12345000, 0, 0, 1);
-    translate(1, 'h12345000, 1, 0, 0);  // I-side walk warms data-side translation.
-    translate(1, 'h12445000, 0, 0, 1);  // Same low VPN index evicts first page.
-    translate(0, 'h12345000, 0, 0, 1);
+    translate(0, 'h12345000, 0, 0, 1, 0);
+    translate(1, 'h12345000, 1, 0, 0, 0);  // I-side walk warms data-side translation.
+    translate(1, 'h12445000, 0, 0, 1, 0);  // Colliding fragments occupy separate CAM slots.
+    translate(0, 'h12345000, 0, 0, 0, 0);
     asid[1] = 4;
-    translate(1, 'h12345000, 0, 0, 1);
+    translate(1, 'h12345000, 0, 0, 1, 0);
     root[1] = 2;
-    translate(1, 'h12345000, 0, 0, 1);
+    translate(1, 'h12345000, 0, 0, 1, 0);
     // An unsupported root faults before any bus read. A valid non-leaf
     // pointing outside PA width faults before the second PTE read.
     root[0] = `RAPT_CSR_SATP_PPN_W'(1) << (`RAPT_PADDR_BITS - 12);
@@ -184,28 +189,28 @@ module tb_cached_ptw;
     leaf = XLEN'((64'h40000 << 10) | 64'hcf);
     // A read may cache D=0, but a later store must fault without a walk.
     leaf = XLEN'((64'h40000 << 10) | 64'h4f);
-    translate(0, 'h12346000, 0, 0, 1);
-    translate(0, 'h12346000, 1, 1, 0);
+    translate(0, 'h12346000, 0, 0, 1, 0);
+    translate(0, 'h12346000, 1, 1, 0, 0);
     // Invalid and A=0 leaves must never populate the shared table.
     leaf = 0;
-    translate(0, 'h12347000, 0, 1, 1);
-    translate(0, 'h12347000, 0, 1, 1);
+    translate(0, 'h12347000, 0, 1, 1, 0);
+    translate(0, 'h12347000, 0, 1, 1, 0);
     leaf = XLEN'((64'h40000 << 10) | 64'h0f);
-    translate(0, 'h12347000, 0, 1, 1);
+    translate(0, 'h12347000, 0, 1, 1, 0);
     leaf = XLEN'((64'h40000 << 10) | 64'hef);  // Global leaf.
-    translate(0, 'h12348000, 0, 0, 1);
+    translate(0, 'h12348000, 0, 0, 1, 0);
     root[1] = 1;
-    translate(1, 'h12348000, 0, 0, 0);
+    translate(1, 'h12348000, 0, 0, 0, 0);
 `ifdef RAPT_RV64
-    translate(0, 64'h0000010012348000, 0, 1, 0);
+    translate(0, 64'h0000010012348000, 0, 1, 0, 0);
     leaf = XLEN'((64'h40000 << 10) | 64'hcf | (64'h2 << 61));
     pbmte[0] = 1;
-    translate(0, 'h12349000, 0, 0, 1);
+    translate(0, 'h12349000, 0, 0, 1, 0);
     check(pbmt[0] == 2, "PBMT lost after walk");
-    translate(0, 'h12349000, 0, 0, 0);
+    translate(0, 'h12349000, 0, 0, 0, 0);
     check(pbmt[0] == 2, "PBMT lost on L2 hit");
     pbmte[0] = 0;
-    translate(0, 'h12349000, 0, 1, 1);
+    translate(0, 'h12349000, 0, 1, 1, 0);
 `endif
     leaf = XLEN'((64'h40000 << 10) | 64'hcf);
     // Kill an accepted bus read, then release its response. It must drain,
@@ -225,7 +230,7 @@ module tb_cached_ptw;
       check(!done[0] && !fault[0], "cancelled walk completed");
     end
     check(!busy[0], "cancelled walk did not drain");
-    translate(0, 'h1234a000, 0, 0, 1);
+    translate(0, 'h1234a000, 0, 0, 1, 0);
     // An SFENCE also cancels a walk accepted before the fence. Its delayed
     // response must drain without filling either level or completing the L1.
     hold_response = 1;
@@ -244,14 +249,14 @@ module tb_cached_ptw;
       check(!done[0] && !fault[0], "pre-SFENCE walk completed");
     end
     check(!busy[0], "pre-SFENCE walk did not drain");
-    translate(0, 'h12350000, 0, 0, 1);
+    translate(0, 'h12350000, 0, 0, 1, 0);
     // Cancel a lookup; its registered response must not complete a new owner.
     start(0, 'h1234a000, 0);
     kill[0] = 1;
     tick();
     @(negedge clock);
     kill[0] = 0;
-    translate(0, 'h1234b000, 0, 0, 1);
+    translate(0, 'h1234b000, 0, 0, 1, 0);
     // A flush between PTW completion and fill acceptance must discard both
     // the pending L2 fill and the completion destined for the L1 TLB.
     start(0, 'h1234e000, 0);
@@ -263,7 +268,7 @@ module tb_cached_ptw;
     @(negedge clock);
     flush = 0;
     while (ready == 0) tick();
-    translate(0, 'h1234e000, 0, 0, 1);
+    translate(0, 'h1234e000, 0, 0, 1, 0);
     // A SATP write serializes the pipeline and cancels an old-root walk.
     // Delayed data must not refill the new address space after that barrier.
     hold_response = 1;
@@ -281,7 +286,7 @@ module tb_cached_ptw;
       tick();
       check(!done[0] && !fault[0], "pre-SATP walk completed");
     end
-    translate(0, 'h12351000, 0, 0, 1);
+    translate(0, 'h12351000, 0, 0, 1, 0);
     root[0] = 1;
     // Live CSR inputs may change after acceptance; fill ownership must stay
     // with the captured ASID/root, even when the return is delayed.
@@ -292,10 +297,10 @@ module tb_cached_ptw;
     asid[0] = 7;
     root[0] = 9;
     hold_response = 0;
-    finish(0, 0);
+    finish(0, 0, 0);
     asid[0] = 3;
     root[0] = 1;
-    translate(0, 'h1234f000, 0, 0, 0);
+    translate(0, 'h1234f000, 0, 0, 0, 0);
     // Simultaneous misses exercise independent walkers and shared fill arbitration.
     @(negedge clock);
     va[0] = 'h1234c000;
@@ -305,17 +310,17 @@ module tb_cached_ptw;
     @(negedge clock);
     request = 0;
     fork
-      finish(0, 0);
-      finish(1, 0);
+      finish(0, 0, 0);
+      finish(1, 0, 0);
     join
-    translate(0, 'h1234d000, 0, 0, 1);  // Other ASID must miss.
+    translate(0, 'h1234d000, 0, 0, 1, 0);  // Other ASID must miss.
     @(negedge clock);
     flush = 1;
     tick();
     @(negedge clock);
     flush = 0;
     while (ready == 0) tick();
-    translate(0, 'h1234d000, 0, 0, 1);
+    translate(0, 'h1234d000, 0, 0, 1, 0);
     $display(
         "PASS: cached PTWs cross-fill, permissions, collisions, faults, cancellation and concurrent requests");
     $finish;

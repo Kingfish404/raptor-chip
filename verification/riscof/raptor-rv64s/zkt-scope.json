@@ -85,7 +85,7 @@
     "HINT forms are exempt, including c.nop despite its appearance in the source table.",
     "Division/remainder, load/store, branches, FP and CSR are outside the specified timing subset.",
     "Do not impose Zkt timing on all Zba/Zbb/Zbs instructions merely because they are mandatory in RVA22.",
-    "K-specific instructions and general xperm/pack/brev8 are not implemented in the inspected decoder; recheck when extending decode."
+    "Zkn scalar cryptography (Zbkb, Zbkc, Zbkx, Zkne, Zknd, Zknh) executes single-cycle in rapt_ieu_crypto and is covered by zkt_alu_ports.sby."
   ],
   "paths": {
     "I_C_B": [
@@ -94,7 +94,8 @@
       "rtl/core/frontend/rapt_decode_slot.sv",
       "rtl/core/backend/ieu/rapt_ieu_pipe_alu.sv",
       "rtl/core/backend/ieu/rapt_ieu_pipe_alu_csr.sv",
-      "rtl/core/backend/ieu/rapt_ieu_alu.sv"
+      "rtl/core/backend/ieu/rapt_ieu_alu.sv",
+      "rtl/core/backend/ieu/rapt_ieu_crypto.sv"
     ],
     "M": [
       "rtl/core/backend/ieu/rapt_ieu_mul.sv",

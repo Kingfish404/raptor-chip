@@ -59,7 +59,7 @@ module rapt_lsu #(
   logic [XLEN-1:0] sq_waddr_third;
   logic [2:0][1:0] sq_wpbmt;
   rapt_pkg::mem_context_t sq_context;
-  logic sq_acquire;
+  logic sq_acquire, sq_atomic;
   logic sq_handoff_valid_unused;
   logic sq_forward_pending;
   logic [4:0] sq_handoff_alu;
@@ -113,6 +113,7 @@ module rapt_lsu #(
       .sq_wpbmt(sq_wpbmt),
       .sq_context(sq_context),
       .sq_acquire(sq_acquire),
+      .sq_atomic,
       .pmu_ioq_full (pmu_ioq_full_unused)
   );
 
@@ -134,6 +135,7 @@ module rapt_lsu #(
       .sq_wpbmt(sq_wpbmt),
       .sq_context(sq_context),
       .sq_acquire(sq_acquire),
+      .sq_atomic,
       .rou_lsu      (rou_lsu),
       .csr_bcast    (csr_bcast),
       .pmp_state    (pmp_state),

@@ -1930,8 +1930,6 @@ module tb_csr_write_intent;
       .XLEN(X)
   ) pipe0 (
       .*,
-      // Unused without UseDispatchCsrAddress; Verilator's .* ignores defaults.
-      .csr_read_addr(12'h000),
       .wb_alu_csr(result)
   );
   logic [X-1:0] operand, value, expected;
@@ -2015,7 +2013,6 @@ module tb_csr_difftest_policy;
   exu_csr_if exu_csr ();
   rapt_ieu_pipe_alu_csr dut (
       .*,
-      .csr_read_addr(12'h000),
       .wb_alu_csr(result)
   );
   initial begin

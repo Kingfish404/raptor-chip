@@ -10,6 +10,8 @@ module tb_ioq_operand_reads #(
   logic clock = 0;
   always #5 clock = ~clock;
   logic reset, flush, retire;
+  logic retire_second = 0;
+  logic [Entries-1:0] stored_prepared_o;
   logic [Entries-1:0] entry_valid;
   logic [IndexBits-1:0] head;
   logic alloc_valid[Slots], alloc_addr_valid[Slots];
@@ -35,10 +37,8 @@ module tb_ioq_operand_reads #(
   logic [Xlen-1:0] head_data;
   logic alloc_base_ready[Slots];
   logic [11:0] alloc_immediate[Slots];
-  for (genvar s = 0; s < Slots; s++) begin : g_no_alloc_steal
+  for (genvar s = 0; s < Slots; s++) begin : g_store_kind
     assign alloc_is_store[s] = needs_data[alloc_index[s]];
-    assign alloc_base_ready[s] = 1'b0;
-    assign alloc_immediate[s] = '0;
   end
 
   rapt_ioq_operands #(
@@ -66,6 +66,7 @@ module tb_ioq_operand_reads #(
     if (reset || flush) entry_valid = '0;
     else begin
       if (retire) entry_valid[head] = 0;
+      if (retire_second) entry_valid[head+IndexBits'(1)] = 0;
       for (int s = 0; s < Slots; s++) if (alloc_valid[s]) entry_valid[alloc_index[s]] = 1;
     end
     #1;
@@ -80,6 +81,8 @@ module tb_ioq_operand_reads #(
   task automatic clear_alloc;
     for (int s = 0; s < Slots; s++) begin
       alloc_valid[s] = 0;
+      alloc_base_ready[s] = 0;
+      alloc_immediate[s] = '0;
       alloc_index[s] = '0;
       alloc_sources[s] = '0;
       alloc_addr_valid[s] = 0;
@@ -166,6 +169,14 @@ module tb_ioq_operand_reads #(
     repeat (3) tick();
     check(head_data_ready && head_data == value(30), "wrapped head could not replace younger data");
 
+    retire = 1;
+    retire_second = 1;
+    tick();
+    retire = 0;
+    retire_second = 0;
+    check(!dut.cached[7] && !dut.cached[0], "two retired owners retained store values");
+    check(!stored_prepared_o[7] && !stored_prepared_o[0], "wrapped retirement retained addresses");
+
     // A relay owns the sum even when its ordinary read is deliberately skipped.
     flush = 1;
     tick();
@@ -202,6 +213,22 @@ module tb_ioq_operand_reads #(
     flush = 1;
     tick();
     check(prepared == '0 && dut.cache_valid == '0, "flush retained operand ownership");
+    flush = 0;
+    clear_alloc();
+    alloc_index[1] = 3;
+    alloc_sources[1][0] = 13;
+    alloc_base_ready[1] = 1;
+    alloc_immediate[1] = 12'(-8);
+    tick();
+    check(dut.operand_valid_q == 0, "unaccepted pre-read acquired an owner");
+    alloc_valid[1] = 1;
+    base_ready[3] = 1;
+    tick();
+    clear_alloc();
+    check(prepared[3] && addr[3] == value(13) - Xlen'(8), "accepted pre-read lost its base");
+    tick();
+    check(stored_prepared_o[3] && addr_storage[3] == value(13) - Xlen'(8),
+          "allocation pre-read did not reach address storage");
     $display("PASS: operand reads, denied grants, eviction, wrap, relay RV%0d ports=%0d", Xlen,
              ReadPorts);
     $finish;

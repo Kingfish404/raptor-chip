@@ -11,7 +11,7 @@ module formal_ieu_mul #(
 
     input [XLEN-1:0] in_a,
     input [XLEN-1:0] in_b,
-    input [4:0] in_op,
+    input [5:0] in_op,
     input in_valid,
     input in_word,
     output reg [XLEN-1:0] out_r,
@@ -32,6 +32,7 @@ module formal_ieu_mul #(
       .in_valid,
       .in_ready(),
       .out_r,
+      .div_ready(),
       .out_tag(),
       .out_valid
   );
@@ -39,7 +40,7 @@ module formal_ieu_mul #(
 `ifdef FORMAL
   logic ref_valid_q, ref_valid_qq;
   logic [XLEN-1:0] ref_result_q, ref_result_qq;
-  logic [4:0] ref_op_q, ref_op_qq;
+  logic [5:0] ref_op_q, ref_op_qq;
   logic ref_word_q, ref_word_qq;
   logic [2*XLEN-1:0] mul_ss, mul_su, mul_uu;
   logic past_valid = 1'b0;
@@ -128,11 +129,11 @@ module formal_mul_datapath #(
     reset,
     valid,
     word,
-    input logic [4:0] opcode,
+    input logic [5:0] opcode,
     input logic [XLEN-1:0] a,
     b,
     output logic mismatch,
-    output logic [4:0] selected_op
+    output logic [5:0] selected_op
 );
   assign selected_op = Operation == 0 ? `RAPT_ALU_MUL___ :
       Operation == 1 ? `RAPT_ALU_MULH__ :
@@ -153,6 +154,7 @@ module formal_mul_datapath #(
       .in_valid(valid),
       .in_ready(),
       .out_r(),
+      .div_ready(),
       .out_tag(),
       .out_valid()
   );
@@ -194,7 +196,7 @@ module formal_mul_transport #(
     output logic correct,
     output logic [8:0] witnessed
 );
-  logic [4:0] opcode;
+  logic [5:0] opcode;
   always_comb begin
     case (operation)
       0: opcode = `RAPT_ALU_MUL___;
@@ -227,13 +229,14 @@ module formal_mul_transport #(
       .in_valid(valid),
       .in_ready(ready),
       .out_r,
+      .div_ready(),
       .out_tag,
       .out_valid
   );
   logic seen_reset = 0;
   logic ref_v1, ref_v2, word1, word2;
   logic [XLEN-1:0] a1, b1, result2;
-  logic [4:0] op1;
+  logic [5:0] op1;
   logic [1:0] operation1, operation2;
   logic [TagBits-1:0] tag1, tag2;
   wire accept = valid && !cancel[tag];

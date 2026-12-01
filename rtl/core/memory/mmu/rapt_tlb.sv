@@ -10,7 +10,9 @@ module rapt_tlb #(
     // True LRU over all entries instead of round-robin (2-32 entries).
     parameter bit TlbLru = `RAPT_TLB_LRU != 0,
     // Tree PLRU reduces CAM replacement state; takes priority over true LRU.
-    parameter bit TlbPlru = `RAPT_TLB_PLRU != 0
+    parameter bit TlbPlru = `RAPT_TLB_PLRU != 0,
+    parameter bit ExclusiveGlobal = 0,
+    localparam int EntryIdxW = ENTRIES <= 1 ? 1 : $clog2(ENTRIES)
 ) (
     input clock,
     input reset,
@@ -36,6 +38,10 @@ module rapt_tlb #(
     output logic [XLEN-1:10] ptag,
     output logic [      6:0] pte_flags,  // {D,A,G,U,X,W,R}
     output logic [      1:0] pbmt,
+
+    output logic [EntryIdxW-1:0] lookup_hit_idx,
+    output logic [EntryIdxW-1:0] fill_idx,
+    output logic [1:0] lookup_level,
 
     // Fill (sequential, latched on posedge clock)
     input logic             fill_valid,
@@ -69,7 +75,7 @@ module rapt_tlb #(
   logic [           1:0] fill_gpa_hi;
 `endif
 
-  localparam int unsigned EntryIdxW = (ENTRIES <= 1) ? 1 : $clog2(ENTRIES);
+  logic [ENTRIES-1:0] fill_conflict;
 
   // Round-robin replacement pointer. Invalid entries are populated before it
   // is used as a victim, so a partially-filled TLB never evicts useful state.
@@ -81,7 +87,6 @@ module rapt_tlb #(
   logic fill_hit;
   logic [EntryIdxW-1:0] fill_match_idx;
   logic [EntryIdxW-1:0] first_invalid_idx;
-  logic [EntryIdxW-1:0] fill_idx;
   logic has_invalid;
   logic lookup_canonical, fill_canonical, fill_encodable;
 
@@ -120,6 +125,11 @@ module rapt_tlb #(
       wire mode_match = 1'b1;
       wire fill_mode_match = 1'b1;
 `endif
+      // With an inclusive micro-TLB, a global and a local mapping for
+      // the same page must agree on a unique backing slot for every ASID.
+      assign fill_conflict[i] = ExclusiveGlobal && fill_mode_match
+          && vtags[i] == fill_vtag[VAddrBits-1:12]
+          && ptes[i].global_mapping != fill_pte.global_mapping;
       assign sfence_matches[i] = rapt_pkg::tlb_sfence_match(
           27'(vtags[i]),
           levels[i],
@@ -147,6 +157,8 @@ module rapt_tlb #(
   endgenerate
 
   always_comb begin
+    lookup_hit_idx = '0;
+    lookup_level = '0;
     hit       = |match_vec;
     ptag      = '0;
     pte_flags = '0;
@@ -155,6 +167,8 @@ module rapt_tlb #(
       // Local and global entries may overlap. Select one complete payload;
       // the highest matching index also owns the replacement-policy touch.
       if (match_vec[i]) begin
+        lookup_hit_idx = EntryIdxW'(i);
+        lookup_level = levels[i];
         ptag = (XLEN-10)'(ptags[i]);
         pte_flags = ptes[i];
         pbmt = pbmts[i];
@@ -206,6 +220,7 @@ module rapt_tlb #(
     end else if (fill_valid && fill_encodable) begin
       // A match refreshes its payload; otherwise fill the first invalid
       // entry before selecting a round-robin victim.
+      valid <= valid & ~fill_conflict;
       valid[fill_idx]  <= 1'b1;
       vtags[fill_idx]  <= fill_vtag[VAddrBits-1:12];
       ptags[fill_idx]  <= PtePpnBits'(fill_ptag);
@@ -250,7 +265,6 @@ module rapt_data_tlb #(
     input reset,
     input flush,
     input logic sfence_valid,
-    // Over-invalidation avoids a broadcast read of RAM tags for SFENCE.
     /* verilator lint_off UNUSEDSIGNAL */
     input logic [26:0] sfence_vpn,
     input logic [8:0] sfence_asid,
@@ -302,7 +316,7 @@ module rapt_data_tlb #(
   localparam int EntryIdxW  = ENTRIES <= 1 ? 1 : $clog2(ENTRIES);
   logic [ENTRIES-1:0] valid;
   logic [ENTRIES-1:0] global_mask;
-  logic [ENTRIES-1:0] superpage_mask;
+  logic [1:0] levels[ENTRIES];
   logic [ENTRIES-1:0] sfence_clear_mask;
   logic [VAddrBits-1:12] vtags[ENTRIES];
   logic [PtePpnBits-1:0] ptags[ENTRIES];
@@ -456,9 +470,6 @@ module rapt_data_tlb #(
     end else begin : g_round_robin
       assign victim_idx = rr_ptr;
     end
-    for (genvar i = 0; i < ENTRIES; i++) begin : g_sfence_mask
-      assign sfence_clear_mask[i] = sfence_all_asid || !global_mask[i];
-    end
     assign fill_idx = fill_hit ? fill_match_idx : has_invalid ? first_invalid_idx : victim_idx;
     always_comb begin
       fill_match_idx = '0;
@@ -552,14 +563,8 @@ module rapt_data_tlb #(
     assign fill_hit = |fill_matches;
     assign has_invalid = 0;
     logic touch_q, touch_way_q;
-    logic [SetBits-1:0] touch_set_q, sfence_set;
+    logic [SetBits-1:0] touch_set_q;
     wire touch_port = !touch_valid[0];
-    assign sfence_set = Sets == 1 ? '0 : sfence_vpn[SetBits-1:0];
-    for (genvar i = 0; i < ENTRIES; i++) begin : g_sfence_mask
-      localparam logic [SetBits-1:0] EntrySet = SetBits'(i % Sets);
-      assign sfence_clear_mask[i] = (sfence_all_asid || !global_mask[i])
-          && (sfence_all_vpn || superpage_mask[i] || (EntrySet == sfence_set));
-    end
     always_ff @(posedge clock) begin
       touch_q <= WAYS == 2 && (|touch_valid) && port_hit[touch_port]
           && !reset && !flush && !sfence_valid;
@@ -576,24 +581,39 @@ module rapt_data_tlb #(
     end
   end
 
-`ifdef RAPT_H_EXTENSION
-  wire fill_is_guest = fill_mode != 2'b00;
-`else
-  wire fill_is_guest = 1'b0;
+`ifdef RAPT_SVA_ACTIVE
+  logic [ENTRIES-1:0] keep_asid, keep_leaf;
 `endif
+  for (genvar i = 0; i < ENTRIES; i++) begin : g_sfence_mask
+    assign sfence_clear_mask[i] = rapt_pkg::tlb_sfence_match(
+        27'(vtags[i]),
+        levels[i],
+        asids[i],
+        global_mask[i],
+        sfence_vpn,
+        sfence_asid,
+        sfence_all_vpn,
+        sfence_all_asid,
+        XLEN == 64
+    );
+`ifdef RAPT_SVA_ACTIVE
+    assign keep_asid[i] = valid[i] && !sfence_all_asid && asids[i] != sfence_asid;
+    assign keep_leaf[i] = valid[i] && !rapt_pkg::tlb_sfence_match(
+        27'(vtags[i]), levels[i], '0, 1'b0, sfence_vpn, '0, sfence_all_vpn, 1'b1, XLEN == 64
+    );
+`endif
+  end
 
   always_ff @(posedge clock) begin
     if (reset || flush) begin
       valid <= '0;
       global_mask <= '0;
-      superpage_mask <= '0;
       rr_ptr <= '0;
     end else if (sfence_valid) begin
       valid <= valid & ~sfence_clear_mask;
     end else if (fill_valid && fill_encodable) begin
       valid[fill_idx] <= 1'b1;
-      global_mask[fill_idx] <= !fill_is_guest && fill_pte.global_mapping;
-      superpage_mask[fill_idx] <= fill_is_guest || (fill_level != 2'd0);
+      global_mask[fill_idx] <= fill_pte.global_mapping;
       if (!fill_hit && !has_invalid)
         rr_ptr <= rr_ptr == EntryIdxW'(ENTRIES - 1) ? '0 : rr_ptr + 1'b1;
     end
@@ -607,6 +627,7 @@ module rapt_data_tlb #(
       asids[fill_idx] <= fill_asid;
       ptes[fill_idx] <= fill_pte;
       pbmts[fill_idx] <= fill_pbmt;
+      levels[fill_idx] <= fill_level;
       verdicts[fill_idx] <= fill_verdict;
 `ifdef RAPT_H_EXTENSION
       modes[fill_idx] <= fill_mode;
@@ -630,6 +651,10 @@ module rapt_data_tlb #(
 `endif
   `RAPT_SVA_NEXT(clock, reset, TLB_FLUSH_CLEARS_ENTRIES, flush, valid == '0)
   `RAPT_SVA_NEXT(clock, reset, TLB_SFENCE_CLEARS_ENTRIES, dtlb_sfence_all, valid == '0)
+  `RAPT_SVA_NEXT(clock, reset, DTLB_OTHER_ASID_KEPT, dtlb_sfence_only, (valid & $past(keep_asid)
+                 ) == $past(keep_asid))
+  `RAPT_SVA_NEXT(clock, reset, DTLB_OTHER_LEAF_KEPT, dtlb_sfence_only, (valid & $past(keep_leaf)
+                 ) == $past(keep_leaf))
   `RAPT_SVA_NEXT(clock, reset, TLB_SFENCE_SELECTIVE_MASK, dtlb_sfence_only, dtlb_sfence_mask_ok)
   `RAPT_SVA_NEXT(clock, reset, TLB_SFENCE_PRESERVES_GLOBAL, dtlb_sfence_keep_global,
                  dtlb_sfence_global_ok)

@@ -15,7 +15,9 @@ module tb_l1i_data_integrity #(
   logic [WayBits-1:0] read_way = 0;
   logic [WordBits-1:0] write_word;
   logic [WayBits-1:0] write_way;
-  logic [31:0] write_data, read_data[Ways][Words];
+  logic [31:0] read_data[Ways][Words];
+  logic [63:0] write_data;
+  logic write_pair = 0;
   logic [SetBits-1:0] read_index[Ways][Words];
   logic read_valid[Ways][Words];
   logic [31:0] expected[Ways][Words][Sets];
@@ -82,8 +84,13 @@ module tb_l1i_data_integrity #(
       end
     // SRAM storage is not reset; writes during reset still update its bytes.
     if (write_valid) begin
-      expected[write_way][write_word][write_set]=write_data;
-      known[write_way][write_word][write_set]=1;
+      expected[write_way][write_word][write_set] =
+          WordBits >= 3 && write_word[0] ? write_data[63:32] : write_data[31:0];
+      if (write_pair) begin
+        expected[write_way][write_word + 1][write_set] = write_data[63:32];
+        known[write_way][write_word + 1][write_set] = 1;
+      end
+      known[write_way][write_word][write_set] = 1;
       writes++;
       if (write_set == read_set || write_set == read_next_set) collisions++;
     end
@@ -109,7 +116,7 @@ module tb_l1i_data_integrity #(
       write_way=WayBits'(way);
       write_word=WordBits'(word_idx);
       write_set=SetBits'(set_idx);
-      write_data=random_word()|32'h3;
+      write_data = {random_word(), random_word()};
       read_set = SetBits'(set_idx);
       read_next_set = SetBits'(set_idx);
       step();
@@ -135,8 +142,10 @@ module tb_l1i_data_integrity #(
       write_valid=(random_word()&3)!=0;
       write_way=WayBits'(random_word()%Ways);
       write_word=WordBits'(random_word());
+      write_pair = WordBits >= 4 && 1'(random_word());
+      if (write_pair) write_word[0] = 1'b0;
       write_set=cycle[0] ? read_set : SetBits'(random_word());
-      write_data=random_word()|32'h3;
+      write_data = {random_word(), random_word()};
       step();
     end
     $display(

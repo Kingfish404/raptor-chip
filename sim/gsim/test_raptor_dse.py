@@ -46,16 +46,31 @@ def minimal_cfg(**widths: int) -> dict:
 
 
 class WidthMappingTest(unittest.TestCase):
-    def test_default_rob_is_64_for_both_xlens(self) -> None:
+    def test_default_dse_config_matches_rtl_for_both_xlens(self) -> None:
         dse = json.loads((ROOT / "sim/gsim/dse-config.json").read_text())
-        self.assertEqual(dse["ooo_cpu"][0]["rob_size"], 64)
+        cpu = dse["ooo_cpu"][0]
         for rv64 in (False, True):
             with self.subTest(rv64=rv64):
                 cfg = parse_rapt_config(
                     ROOT / "rtl/configs/default/rapt_config.svh", rv64
                 )
-                self.assertEqual(cfg["RAPT_ROB_SIZE"], 64)
-                self.assertEqual(cfg["RAPT_PHY_SIZE"], 96)
+                self.assertEqual(cfg["RAPT_ROB_SIZE"], 32)
+                self.assertEqual(cfg["RAPT_PHY_SIZE"], 64)
+                self.assertEqual(cpu["rob_size"], cfg["RAPT_ROB_SIZE"])
+                self.assertEqual(cpu["register_file_size"], cfg["RAPT_PHY_SIZE"])
+                self.assertEqual(cpu["scheduler_size"], cfg["RAPT_RS_SIZE"])
+                self.assertEqual(cpu["lq_size"], cfg["RAPT_IOQ_SIZE"])
+                self.assertEqual(cpu["sq_size"], cfg["RAPT_SQ_SIZE"])
+                self.assertEqual(dse["BTB"]["entries"], cfg["RAPT_BTB_SIZE"])
+                self.assertEqual(dse["BTB"]["ways"], cfg["RAPT_BTB_WAYS"])
+                self.assertEqual(
+                    dse["branch_predictor"]["btb"]["entries"],
+                    cfg["RAPT_BTB_SIZE"],
+                )
+                self.assertEqual(
+                    dse["branch_predictor"]["btb"]["ways"],
+                    cfg["RAPT_BTB_WAYS"],
+                )
 
     def test_cache_capacity_is_invariant_across_xlen(self) -> None:
         # Byte capacities from the shipped presets, independent of the
@@ -65,21 +80,35 @@ class WidthMappingTest(unittest.TestCase):
             "chip32-small": (512, 256, 16),
             "chip32-dff": (4096, 2048, 32),
             "chip32-middle-16k": (16384, 16384, 32),
+            "chip64-rva23": (16384, 16384, 64),
             "small": (512, 256, 16),
             "small-cache": (131072, 131072, 64),
+            "small-smp2": (512, 256, 16),
             "default": (16384, 16384, 64),
             "default-cache": (131072, 131072, 64),
             "default-l2": (16384, 16384, 64),
+            "default-l2-smp2": (16384, 16384, 64),
             "default-pa38": (16384, 16384, 64),
+            "default-smp2": (16384, 16384, 64),
             "default-w3": (16384, 16384, 64),
+            "default-w3-smp2": (16384, 16384, 64),
             "default-w4": (16384, 16384, 64),
             "default-w4-cache": (131072, 131072, 64),
+            "default-w4-l2": (16384, 16384, 64),
+            "default-w4-l2-smp2": (16384, 16384, 64),
             "default-w8": (16384, 16384, 64),
             "middle": (1024, 256, 16),
             "middle-cache": (131072, 131072, 64),
+            "middle-smp2": (1024, 256, 16),
+            "middle-smp4": (1024, 256, 16),
             "large": (32768, 8192, 64),
             "formal": (32, 32, 16),
         }
+        self.assertEqual(
+            set(expected),
+            {path.parent.name for path in
+             (ROOT / "rtl/configs").glob("*/rapt_config.svh")},
+        )
         for preset, (icache, dcache, line) in expected.items():
             xlens = (False,) if preset in rv32_only else (False, True)
             for rv64 in xlens:
@@ -103,19 +132,28 @@ class WidthMappingTest(unittest.TestCase):
             "chip32-small": (1, 1, 1, 1, 1),
             "chip32-dff": (1, 1, 1, 1, 1),
             "chip32-middle-16k": (2, 2, 2, 2, 2),
+            "chip64-rva23": (2, 2, 2, 2, 2),
             "small": (1, 1, 1, 1, 1),
             "small-cache": (1, 1, 1, 1, 1),
+            "small-smp2": (1, 1, 1, 1, 1),
             "default": (2, 2, 2, 2, 2),
             "default-cache": (2, 2, 2, 2, 2),
             "default-l2": (2, 2, 2, 2, 2),
+            "default-l2-smp2": (2, 2, 2, 2, 2),
             "default-pa38": (2, 2, 2, 2, 2),
+            "default-smp2": (2, 2, 2, 2, 2),
             "middle": (2, 2, 2, 2, 2),
             "middle-cache": (2, 2, 2, 2, 2),
+            "middle-smp2": (2, 2, 2, 2, 2),
+            "middle-smp4": (2, 2, 2, 2, 2),
             "large": (2, 2, 2, 2, 2),
             "formal": (2, 2, 2, 2, 2),
             "default-w3": (3, 3, 3, 3, 2),
-            "default-w4": (4, 4, 4, 4, 2),
+            "default-w3-smp2": (3, 3, 3, 3, 2),
+            "default-w4": (4, 4, 4, 4, 3),
             "default-w4-cache": (4, 4, 4, 4, 2),
+            "default-w4-l2": (4, 4, 4, 4, 3),
+            "default-w4-l2-smp2": (4, 4, 4, 4, 3),
             "default-w8": (8, 8, 8, 8, 8),
         }
         self.assertEqual(
@@ -334,7 +372,7 @@ class WidthMappingTest(unittest.TestCase):
         norm = normalize_dse_config(dse)
         self.assertEqual(norm["uarch"]["l1i_mshrs"], 1)
         self.assertEqual(norm["uarch"]["l1d_mshrs"], 4)
-        self.assertEqual(norm["uarch"]["phys_int"], 96)
+        self.assertEqual(norm["uarch"]["phys_int"], 64)
         self.assertEqual(norm["uarch"]["rsb_size"], 16)
 
     def test_l2_enable_and_geometry_follow_preset(self) -> None:

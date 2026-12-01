@@ -11,7 +11,8 @@ module tb_ioq_acquire_publish;
   // ordinary coherent memory. The delayed atomic operand forces it to read the
   // new flag; any previously sampled data must not survive an acquire.
   always @(negedge clock) begin
-    exu_lsu.rready=!pending_path || (amo_path ? exu_lsu.raddr!=XLEN'('h80002000) : !exu_lsu.atomic_lock) || published;
+    exu_lsu.rready = !pending_path || published
+        || (amo_path ? exu_lsu.raddr != XLEN'('h80002000) : !exu_lsu.atomic_lock);
     exu_lsu.rdata = XLEN'(published);
     exu_lsu.rdata_b = XLEN'(published);
   end
@@ -374,14 +375,16 @@ module tb_ioq_atomic_release;
       dispatch[0] = '0;
       dispatch[0].uop.pc = XLEN'('h80000000);
 
-      dispatch[0].uop.inst=(kind==0 ? 32'h100022af : kind==1 ? 32'h000022af : 32'h00002283) | (32'(flags)<<25);
+      dispatch[0].uop.inst = (kind == 0 ? 32'h100022af : kind == 1 ? 32'h000022af : 32'h00002283)
+          | (32'(flags) << 25);
       dispatch[0].uop.execute.memory.aq = dispatch[0].uop.inst[26];
       dispatch[0].uop.execute.memory.rl = dispatch[0].uop.inst[25];
       dispatch[0].uop.execute.memory.load = 1;
       dispatch[0].uop.execute.memory.store = kind == 1;
       dispatch[0].uop.execute.memory.atomic = kind != 2;
       dispatch[0].uop.execute.int_op.word = 1;
-      dispatch[0].uop.execute.int_op.alu=kind==0 ? `RAPT_ATO_LR__ : kind==1 ? `RAPT_ATO_ADD_ : `RAPT_ALU_LW__;
+      dispatch[0].uop.execute.int_op.alu = kind == 0 ? `RAPT_ATO_LR__
+          : kind == 1 ? `RAPT_ATO_ADD_ : `RAPT_ALU_LW__;
       dispatch[0].op1 = XLEN'('h80002000);
       dispatch[0].op2 = 1;
       dispatch[0].dest = 3;
@@ -919,7 +922,7 @@ module tb_ioq_pending_lock;
     reset = 1'b0;
     tick(2);
 
-    drive_sc(32'h0000_0000, 32'h1234_5678, 1'b0, 32'd1);
+    drive_sc(32'h8000_0080, 32'h1234_5678, 1'b0, 32'd1);
     drive_sc(32'h8000_0080, 32'h89ab_cdef, 1'b1, 32'd0);
     $display("PASS: IOQ LR/SC reservation checks passed");
 
@@ -998,6 +1001,15 @@ module tb_ioq_pending_lock;
     check(!exu_lsu.rvalid_b, "HUM B request bypassed its request register");
     tick(1);
     check(dut.ioq_addr_ready[1], "second Bare load address was not prepared");
+    if (dut.LateOperands) begin
+      // B captures the stored address on the edge after the AGU writes it.
+      if (!dut.late_stored_prepared[1]) begin
+        check(!exu_lsu.rvalid_b, "HUM B captured an unregistered AGU address");
+        tick(1);
+      end
+      check(dut.late_stored_prepared[1], "B owner did not store its address");
+      if (!exu_lsu.rvalid_b) tick(1);
+    end
     check(exu_lsu.rvalid_b, "registered HUM B request missing after capture");
 `endif
     for (int i = 0; i < 8; i++) begin
@@ -1036,10 +1048,8 @@ module tb_ioq_pending_lock;
     expect_pending_addr(32'h8000_2000);
 `endif
 
-    // A translating load must not lose its next request slot to a B probe
-    // that cannot translate. Hold the first response while the second load
-    // becomes ready, then require immediate A-stage replacement and exactly
-    // the two corresponding completions.
+    // A translated B probe can retry on a DTLB miss. Release its owner
+    // before A completes and require the second load to replace A exactly once.
     reset = 1'b1;
     init_ioq_inputs(1'b1);
     sampled_load_bcast = 1'b0;
@@ -1053,9 +1063,17 @@ module tb_ioq_pending_lock;
     drive_load(32'hc000_2000, 5'd1, 6'd2, 32'd4);
     repeat (8) begin
       expect_pending_addr(32'hc000_1000);
-      check(!exu_lsu.rvalid_b, "translated load reserved the untranslated B channel");
+      if (exu_lsu.rvalid_b)
+        check(exu_lsu.rcontext_b.mmu_en && exu_lsu.raddr_b == 32'hc000_2000,
+              "translated B probe lost its context or address");
       tick(1);
     end
+`ifdef RAPT_LSU_HUM
+    check(exu_lsu.rvalid_b, "translated B probe missing");
+    exu_lsu.rretry_b = 1;
+    tick(1);
+    exu_lsu.rretry_b = 0;
+`endif
     complete_lsu_load(32'h1122_3344);
     expect_load_broadcast(32'h1122_3344, "first translated load");
     #1;
@@ -1584,9 +1602,7 @@ module tb_ioq_store_pbmt #(
       run_store(4095, 8, 1, 2, 0, 1, 0);
     end
     if (UnacceptedTraffic)
-      $display(
-          "PASS: IOQ unaccepted PA/PBMT/fault traffic with SQ credit; publication, pages and cancellation"
-      );
+      $display("PASS: unaccepted IOQ PA/PBMT/fault traffic, SQ credit, pages and cancellation");
     else $display("PASS: IOQ per-beat PA/PBMT, noncontiguous pages, delay, fault and cancellation");
     $finish;
   end
@@ -1611,7 +1627,128 @@ module tb_ioq_store_stage;
       $dumpvars(0, tb_ioq_store_stage);
     end
   `include "tb_ioq_store_tasks.svh"
+  task automatic translated_store_stream;
+    localparam logic [XLEN-1:0] Va = XLEN'('h40001000);
+    localparam logic [XLEN-1:0] Pa = XLEN'('h80003000);
+    boot();
+    csr_bcast.dmmu_en = 1;
+    enqueue(Va, 0, 0, 0);
+    check(exu_l1d.mmu_en, "cold store skipped translation");
+    exu_l1d.paddr = Pa;
+    exu_l1d.ready = 1;
+    tick(1);
+    exu_l1d.ready = 0;
+    tick(1);
+    check(dut.head_store_check_valid_q, "translated head waited for the bare PMP checker");
+    for (int i = 1; i < 4; i++) enqueue(Va + XLEN'(4 * i), i, i, 0);
+    tick(2);
+    for (int i = 1; i < 4; i++) begin
+      check(dut.store_prechecked[i] && !dut.ioq_mmu_en[i], "warm writable store missed precheck");
+    end
+    exu_lsu.stq_ready = 1;
+    for (int i = 0; i < 4; i++) begin
+      #1;
+      if (i > 0) check(!exu_l1d.valid, "prechecked store still owns L1D");
+      check(
+          sq_handoff_valid && exu_ioq_bcast.sq_waddr == Pa + XLEN'(4 * i)
+            && sq_wpbmt[0] == 0 && !exu_l1d.mmu_en,
+          "warm stream lost a handoff cycle");
+      tick(1);
+    end
+    // An older cold store holds the head. Deny a second store in the warm
+    // page after its descriptor is selected, before its permission edge.
+    enqueue(Va + XLEN'(4096), 4, 0, 0);
+    enqueue(Va + XLEN'(32), 5, 0, 0);
+    tick(1);
+    check(dut.store_check_selected && dut.pending_mmu_utlb_q, "missing warm PMP descriptor");
+    pmp_state.pmp_cfg_l[0] = 1;
+    pmp_state.pmp_cfg_r[0] = 1;
+    pmp_state.pmp_mode_napot[0] = 1;
+    pmp_state.pmp_raw_addr[0] = (`RAPT_PADDR_BITS - 2)'((Pa + XLEN'(32)) >> 2);
+    pmp_state.pmp_napot_mask[0] = '0;
+    #1;
+    check(!dut.store_utlb_pmp_ok, "physical PMP deny ignored");
+    tick(1);
+    check(!dut.store_prechecked[dut.ioq_head_plus1] && dut.ioq_mmu_en[dut.ioq_head_plus1],
+          "denied descriptor suppressed precise translation");
+    cmu_bcast.sfence_valid = 1;
+    tick(1);
+    cmu_bcast.sfence_valid = 0;
+    check(dut.g_store_utlb.utlb_valid_q == 0, "sfence retained store translations");
+    exu_l1d.paddr = Pa + XLEN'(4096);
+    exu_l1d.ready = 1;
+    tick(1);
+    exu_l1d.ready = 0;
+    expect_store(Pa + XLEN'(4096), 4, 0);
+    check(exu_l1d.valid && exu_l1d.mmu_en && exu_l1d.vaddr == Va + XLEN'(32),
+          "denied store did not retry its own virtual address at the head");
+    exu_l1d.trap = 1;
+    exu_l1d.cause = `RAPT_CAUSE_STORE_ACC_FAULT;
+    exu_l1d.ready = 1;
+    tick(1);
+    exu_l1d.ready = 0;
+    exu_l1d.trap = 0;
+    tick(1);
+    check(
+        exu_ioq_bcast.valid && exu_ioq_bcast.trap && !sq_handoff_valid
+          && exu_ioq_bcast.tval == Va + XLEN'(32)
+          && exu_ioq_bcast.cause == `RAPT_CAUSE_STORE_ACC_FAULT,
+        "fallback lost the precise access fault");
+  endtask
+
+  task automatic refill_page(input logic [XLEN-1:0] va, pa, input logic [1:0] pbmt);
+    // An empty queue makes the store a cold-path head, including duplicate refills.
+    enqueue(va, 0, 0, 0);
+    check(exu_l1d.valid && exu_l1d.mmu_en, "expected a head translation");
+    exu_l1d.ready = 1;
+    exu_l1d.paddr = pa;
+    exu_l1d.pbmt = pbmt;
+    tick(1);
+    exu_l1d.ready = 0;
+    expect_store(pa, 0, 0);
+  endtask
+
+  task automatic translation_cache_ownership;
+    localparam logic [XLEN-1:0] Va = XLEN'('h40000000);
+    localparam logic [XLEN-1:0] Pa = XLEN'('h80006000);
+    boot();
+    csr_bcast.dmmu_en = 1;
+    exu_lsu.stq_ready = 1;
+    for (int i = 0; i < 4; i++) refill_page(Va + XLEN'(4096 * i), Pa + XLEN'(4096 * i), 0);
+    check(&dut.g_store_utlb.utlb_valid_q, "four translations did not occupy four ways");
+    refill_page(Va, Pa + 4096, 0);
+    check(dut.g_store_utlb.utlb_rr_q == 0, "duplicate consumed a replacement way");
+    refill_page(Va + 16384, Pa, 0);
+    check(dut.g_store_utlb.utlb_rr_q == 1, "replacement did not advance");
+    csr_bcast.satp_ppn += 1'b1;
+    tick(1);
+    check(dut.g_store_utlb.utlb_valid_q == 0, "new root retained old PPNs");
+    refill_page(Va, Pa, 0);
+    csr_bcast.satp_asid += 1'b1;
+    refill_page(Va, Pa + 4096, 0);
+    check($countones(dut.g_store_utlb.utlb_valid_q) == 2, "distinct ASIDs shared a way");
+    cmu_bcast.fence_time = 1;
+    tick(1);
+    cmu_bcast.fence_time = 0;
+    check(dut.g_store_utlb.utlb_valid_q == 0, "fence retained store translations");
+    refill_page(Va, Pa, 1);
+    check(dut.g_store_utlb.utlb_valid_q == 0, "non-default PBMT populated a way");
+`ifdef RAPT_H_EXTENSION
+    csr_bcast.eff_data_guest = 1;
+    refill_page(Va, Pa, 0);
+    check(dut.g_store_utlb.utlb_valid_q == 0, "guest translation populated a host way");
+    csr_bcast.eff_data_guest = 0;
+    refill_page(Va, Pa, 0);
+    csr_bcast.hgatp_flush = 1;
+    tick(1);
+    check(dut.g_store_utlb.utlb_valid_q == 0, "HGATP flush retained store translations");
+    csr_bcast.hgatp_flush = 0;
+`endif
+  endtask
+
   initial begin
+    translation_cache_ownership();
+    translated_store_stream();
     boot();
     enqueue(XLEN'('h20000000), 3, 2, 7);
     check(!dut.head_store_check_valid_q, "unready dispatch entered store precheck");
@@ -1850,7 +1987,8 @@ module tb_ioq_zero_pma;
       dispatch[0].uop.execute.memory.atomic = 0;
       dispatch[0].uop.execute.int_op.alu = {1'b0, `RAPT_CBO_ZERO_WALU};
       dispatch[0].uop.execute.int_op.word = 1;
-      dispatch[0].op1=translated ? XLEN'('h40000000) : (ram ? XLEN'('h8fffffc0) : XLEN'('h02000000));
+      dispatch[0].op1 = translated ? XLEN'('h40000000)
+          : (ram ? XLEN'('h8fffffc0) : XLEN'('h02000000));
       dispatch[0].op1 += XLEN'(offset * 63);
       dispatch[0].op2 = 1;
       dispatch[0].dest = 3;

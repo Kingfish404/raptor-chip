@@ -5,18 +5,39 @@ function automatic rapt_pkg::uop_t make_fence_uop(input int kind);
   u = '0;
   u.pc = XLEN'('h80004000);
 
-  u.inst = kind == 0 ? 32'h0000100f : kind == 1 ? 32'h0000000f
+  u.inst = kind == 0 ? 32'h0000100f : kind == 1 ? 32'h0330000f
       : kind == 2 ? 32'h12000073 : 32'h16000073;
   u.execute.sys.kind = kind == 0 ? rapt_pkg::SYS_FENCE_I
       : kind == 1 ? rapt_pkg::SYS_FENCE : rapt_pkg::SYS_TRANSLATION;
   u.imm = kind >= 2 ? 32'd3 : '0;
   u.execute.sys.valid = 1'b1;
   u.execute.sys.fence_i = kind != 1;
-  u.execute.sys.fence = kind != 0;
+  u.execute.sys.fence = kind >= 2;
   return u;
 endfunction
 
 task automatic run_fence_commit_tests;
+`ifdef RAPT_V_EXTENSION
+  // OP-V configuration is serialized for vector state, but has no SQ effect.
+  for (int kind = 0; kind < 3; kind++) begin
+    rapt_pkg::uop_t u;
+    reset_dut();
+    u = '0;
+    u.pc = XLEN'('h80004000);
+    u.imm = kind == 0 ? 32'h00007057 : kind == 1 ? 32'hc0007057 : 32'h80007057;
+    u.inst = u.imm;
+    u.execute.vector = 1'b1;
+    u.execute.sys.valid = 1'b1;
+    u.execute.sys.kind = rapt_pkg::SYS_NORMAL;
+    tb_sq_empty = 1'b0;
+    tb_writeback_idle = 1'b0;
+    dispatch_one(u, '0, '0, RobW'(0));
+    writeback_alu_one(RobW'(0), u.pc + XLEN'(4));
+    check(rou_cmu.slot[0].valid && !tb_writeback_drain, "OP-V config waited for stores");
+    tb_writeback_idle = 1'b1;
+    tick(1);
+  end
+`endif
   for (int kind = 0; kind < 4; kind++) begin
     reset_dut();
     rnu_rou.slot[0].uop = make_fence_uop(kind);
@@ -44,7 +65,8 @@ task automatic run_fence_commit_tests;
     check(
         rou_cmu.slot[0].valid && !rou_cmu.slot[0].trap
           && cmu_bcast.fence_i == (kind == 0 || (kind >= 2 && `RAPT_SFENCE_KEEP_STATE < 2))
-          && cmu_bcast.fence_time == (kind != 0),
+          && cmu_bcast.fence_time == (kind >= 2)
+          && cmu_bcast.flush_pipe == (kind != 1),
         "successful fence retirement lost its maintenance signal");
     tick(1);
     check(!cmu_bcast.fence_i && !cmu_bcast.fence_time && !cmu_bcast.sfence_valid,
@@ -68,6 +90,29 @@ task automatic run_fence_commit_tests;
     check(!cmu_bcast.fence_i && !cmu_bcast.fence_time && !cmu_bcast.sfence_valid,
           "faulting fence issued cache maintenance");
     tick(2);
+  end
+  // Raise an IRQ on the retirement edge, while the serial owner releases
+  // the frontend. Both the trap PC and data-context pulse belong to the IRQ.
+  for (int kind = 0; kind < 2; kind++) begin
+    rapt_pkg::uop_t u;
+    reset_dut();
+    u = make_fence_uop(1);
+    if (kind == 1) begin
+      u.execute.sys.kind = rapt_pkg::SYS_NORMAL;
+      u.execute.sys.csr_csw = 3'b010;
+      u.imm = 32'h100;  // read sstatus
+    end
+    dispatch_one(u, '0, '0, RobW'(0));
+    writeback_alu_one(RobW'(0), u.pc + 4);
+    check(commit_fire && !cmu_bcast.flush_pipe && !cmu_bcast.mem_context_invalidate,
+          "non-flushing owner did not release at retirement");
+    clint_timer_trap = kind == 0;
+    clint_ext_trap = kind == 1;
+    tick(1);
+    check(cmu_bcast.time_trap && cmu_bcast.mem_context_invalidate && rou_csr.pc == u.pc + 4,
+          "interrupt lost the retired serial owner's successor");
+    clint_timer_trap = 0;
+    clint_ext_trap = 0;
   end
   if (`RAPT_SFENCE_SELECTIVE != 0) begin
     for (int kind = 2; kind < 4; kind++) begin

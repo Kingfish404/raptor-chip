@@ -1,0 +1,86 @@
+// Run with the default-w4-l2 preset. A resident INCR refill should deliver
+// every word in order and sustain one beat per cycle across the bank boundary.
+`include "rapt.svh"
+`include "rapt_soc_if.svh"
+module tb_l2_hit_stream;
+  localparam int XLEN = `RAPT_XLEN;
+  localparam int IdW = 4;
+  localparam int Words = 64 / (XLEN / 8);
+  localparam logic [XLEN-1:0] Base = XLEN'('h80000100);
+  logic clock = 1'b0, reset = 1'b1;
+  always #5 clock = ~clock;
+  axi4_if #(.XLEN(XLEN)) axi_s ();
+  axi4_if #(.XLEN(XLEN)) axi_m ();
+
+  rapt_l2 dut (
+      .clock,
+      .reset,
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
+      .axi_s,
+      .axi_m,
+      .cbo_inval_i(1'b0),
+      .cbo_block_i('0),
+      .probe_valid_o(),
+      .probe_addr_o(),
+      .probe_ready_i(1'b0),
+      .probe_release_valid_i(1'b0),
+      .probe_release_addr_i('0),
+      .probe_release_data_i('0),
+      .probe_release_ready_o(),
+      .release_valid_i(1'b0),
+      .release_addr_i('0),
+      .release_data_i('0),
+      .release_has_data_i(1'b0),
+      .release_mask_i(1'b0),
+      .release_last_i(1'b0),
+      .release_ready_o(),
+      .release_ack_o(),
+      .l1d_writeback_pending_i(1'b0),
+      .probe_window_o()
+  );
+  `include "tb_common.svh"
+  `include "tb_l2_axi_tasks.svh"
+
+  function automatic logic [XLEN-1:0] word_data(input int word_index);
+    return XLEN'(64'hac_dc_f0_0d_17_00_00_00) ^ XLEN'(word_index);
+  endfunction
+
+  task automatic check_beat(input int word_index);
+    check(axi_s.rvalid && axi_s.rid == 4'h8 && axi_s.rresp == 0, "missing resident beat");
+    check(axi_s.rdata == word_data(word_index), "resident read selected the wrong bank word");
+    check(axi_s.rlast == (word_index == Words - 1), "incorrect resident burst length");
+    check(!axi_m.arvalid, "resident line triggered an outer refill");
+  endtask
+
+  initial begin
+    logic [IdW-1:0] id;
+    logic [XLEN-1:0] addr;
+    logic [7:0] len;
+    init_l2_axi(1'b1);
+    tick(4);
+    reset = 1'b0;
+    for (int c = 0; c < 1200 && !axi_s.awready; c++) tick(1);
+    send_l2_ar(Base, 4'h8);
+    accept_l2_downstream_ar(id, addr, len);
+    check(addr == Base && len == 8'(Words - 1), "incorrect cold refill");
+    for (int w = 0; w < Words; w++) return_l2_downstream_r(id, word_data(w), w == Words - 1);
+    tick(64);
+    send_l2_ar_len(Base, 4'h8, 8'(Words - 1), 2'b01, 4'hf, 3'($clog2(XLEN / 8)));
+    for (int c = 0; c < 64 && !axi_s.rvalid; c++) tick(1);
+    for (int w = 0; w < Words; w++) begin
+      check_beat(w);
+      if (w == Words / 2 - 1) begin
+        axi_s.rready = 1'b0;
+        repeat (3) begin
+          tick(1);
+          check_beat(w);
+        end
+        axi_s.rready = 1'b1;
+      end
+      tick(1);
+    end
+    check(!axi_s.rvalid, "duplicate final beat");
+    $display("PASS: RV%0d resident line, %0d successive beats, three stalled cycles", XLEN, Words);
+    $finish;
+  end
+endmodule

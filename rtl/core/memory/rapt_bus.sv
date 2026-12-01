@@ -25,7 +25,8 @@ module rapt_bus #(
     // Edges a lone posted store stays at the SQ head after AXI acceptance.
     // Younger same-address loads keep forwarding from the SQ during this
     // window, as with a fast B response; a queued follower acks at once.
-    parameter int PostedAckDelay = `RAPT_POSTED_ACK_DELAY
+    parameter int PostedAckDelay = `RAPT_POSTED_ACK_DELAY,
+    parameter bit RegisterReads = 1'b0
 ) (
     input clock,
     input logic coherent_ready,
@@ -92,7 +93,7 @@ module rapt_bus #(
   logic [XLEN-1:0] l1d_slot_addr;
   logic [     2:0] l1d_slot_size;
   logic [7:0] l1d_slot_len;
-  logic l1d_slot_noallocate, rd_skid_noallocate, source_noallocate;
+  logic l1d_slot_noallocate, source_noallocate;
   logic            l1d_slot_mmio;
   logic            l1d_slot_ptw;
   logic [1:0]      l1d_slot_pbmt;
@@ -110,6 +111,7 @@ module rapt_bus #(
   logic [7:0] miss_noallocate;
   logic miss_push, miss_available, source_miss, take_miss, miss_response;
   logic [2:0] miss_select;
+  logic direct_miss, direct_fetch;
   always_comb begin
     miss_available = 0;
     miss_select = 0;
@@ -133,7 +135,7 @@ module rapt_bus #(
     end else begin
       if (miss_push) begin
         miss_busy[l1d_bus.ar_mshr_id] <= 1;
-        miss_held[l1d_bus.ar_mshr_id] <= 0;
+        miss_held[l1d_bus.ar_mshr_id] <= direct_miss;
         miss_issued[l1d_bus.ar_mshr_id] <= 0;
         miss_addr[l1d_bus.ar_mshr_id] <= l1d_bus.araddr;
         miss_len[l1d_bus.ar_mshr_id] <= l1d_bus.arlen;
@@ -202,21 +204,18 @@ module rapt_bus #(
   assign l1i_bus.rready = l1i_push;
   assign l1d_bus.rready = l1d_push || miss_push;
 
-  // Downstream AR fall-through skid buffer (L1D priority).
-  //
-  // The normal ready path remains combinational, matching the latency and
-  // throughput of the known-good implementation.  On backpressure, the skid
-  // entry takes ownership of the complete AR payload and holds it stable until
-  // handshake.  When a buffered request handshakes, the entry can be replaced
-  // in the same cycle, so recovery from a stall also has no valid bubble.
+  typedef struct packed {
+    logic [3:0] id;
+    logic [XLEN-1:0] addr;
+    logic [2:0] size;
+    logic [7:0] len;
+    logic [1:0] burst;
+    logic [1:0] pbmt;
+    logic cacheable;
+    logic noallocate;
+  } read_request_t;
+  read_request_t source_request, rd_skid, rd_output;
   logic rd_skid_valid;
-  logic [3:0] rd_skid_id;
-  logic [XLEN-1:0] rd_skid_addr;
-  logic [2:0] rd_skid_size;
-  logic [7:0] rd_skid_len;
-  logic [1:0] rd_skid_burst;
-  logic [1:0] rd_skid_pbmt;
-  logic rd_skid_cacheable;
   localparam int PostedSlots = PostedWrites > 0 ? PostedWrites : 1;
   localparam int PostedIndexW = PostedSlots > 1 ? $clog2(PostedSlots) : 1;
   localparam int PostedCountW = $clog2(PostedSlots + 1);
@@ -243,7 +242,6 @@ module rapt_bus #(
   logic rd_skid_available, rd_capture_source;
   logic take_l1d, take_l1i, l1i_pop;
 
-  assign rd_skid_available = !rd_skid_valid || mem.rd_req_ready;
   assign source_l1d = l1d_slot_busy && !l1d_slot_held;
   assign source_miss = !source_l1d && miss_available;
   assign source_l1i = !source_l1d && !source_miss && !l1i_q_empty
@@ -257,7 +255,7 @@ module rapt_bus #(
   assign take_miss = rd_skid_available && source_miss && !source_read_blocked;
   assign take_l1d = rd_skid_available && source_l1d && !source_read_blocked;
   assign take_l1i = rd_skid_available && source_l1i && !source_read_blocked;
-  assign l1i_pop = take_l1i;
+  assign l1i_pop = take_l1i || direct_fetch;
 
   logic [XLEN-1:0] l1i_q_head_addr;
   logic            l1i_q_head_burst;
@@ -314,22 +312,75 @@ module rapt_bus #(
       : source_miss ? miss_len[miss_select]
       : (source_l1i && l1i_head_burst) ? (l1i_wide_burst ? 8'h07 : 8'h01) : 8'h00;
 
-  // Bypass when the skid entry is empty; use only registered payload while
-  // stalled.  This is the only driver of the downstream AR channel.
-  assign mem.rd_req_valid = rd_skid_valid || source_valid;
-  assign mem.rd_req_id = rd_skid_valid ? rd_skid_id : source_id;
-  assign mem.rd_req_addr = rd_skid_valid ? rd_skid_addr : source_addr;
-  assign mem.rd_req_size = rd_skid_valid ? rd_skid_size : source_size;
-  assign mem.rd_req_burst = rd_skid_valid ? rd_skid_burst : source_burst;
-  assign mem.rd_req_pbmt = rd_skid_valid ? rd_skid_pbmt : source_pbmt;
-  assign rd_req_cacheable = rd_skid_valid ? rd_skid_cacheable : source_cacheable;
   assign source_noallocate = source_l1d ? l1d_slot_noallocate
       : source_miss ? miss_noallocate[miss_select] : l1i_q_noallocate[l1i_q_rdptr];
-  assign mem.rd_req_noallocate = rd_skid_valid ? rd_skid_noallocate : source_noallocate;
-  assign mem.rd_req_len = rd_skid_valid ? rd_skid_len : source_len;
+  assign source_request = {source_id, source_addr, source_size, source_len, source_burst,
+                           source_pbmt, source_cacheable, source_noallocate};
+  assign {mem.rd_req_id, mem.rd_req_addr, mem.rd_req_size, mem.rd_req_len, mem.rd_req_burst,
+          mem.rd_req_pbmt, rd_req_cacheable, mem.rd_req_noallocate} = rd_output;
   assign rd_output_fire = mem.rd_req_valid && mem.rd_req_ready;
-  assign rd_capture_source = rd_skid_available && source_valid
-                           && (rd_skid_valid || !mem.rd_req_ready);
+  if (RegisterReads) begin : g_read_slice
+    read_request_t stage;
+    logic stage_valid;
+    wire stage_available = !stage_valid || mem.rd_req_ready;
+    // In an empty arbiter a newly admitted line read can enter the slice
+    // on its capture edge. A denied direct transfer stays in its input slot.
+    // PTWs retain their coherence recheck at the head of the regular queue.
+    wire direct_room = !rd_skid_valid && !source_l1d && !miss_available && l1i_q_empty
+        && !l1d_push && posted_idle && !l1d_bus.awvalid;
+    assign direct_miss = direct_room && miss_push;
+    assign direct_fetch = direct_room && !miss_push && l1i_push && !l1i_bus.ar_ptw;
+    wire direct_valid = direct_miss || direct_fetch;
+    wire accept_valid = source_valid || direct_valid;
+    wire fetch_burst = l1i_bus.arburst;
+    wire fetch_wide = (XLEN == 64) && fetch_burst && l1i_bus.arburst64;
+    read_request_t direct_request, accepted_request;
+    always_comb begin
+      direct_request.id = direct_miss ? MshrBase | {1'b0, l1d_bus.ar_mshr_id} : L1I;
+      direct_request.addr = direct_miss ? l1d_bus.araddr : l1i_bus.araddr;
+      direct_request.size = direct_miss ? l1d_arsize_enc : fetch_wide ? PtwReadSize : 3'b010;
+      direct_request.len = direct_miss ? l1d_bus.arlen : fetch_wide ? 8'd7 : 8'(fetch_burst);
+      direct_request.burst = 2'(direct_miss || fetch_burst);
+      direct_request.pbmt = direct_miss ? 2'b00 : l1i_bus.rpbmt;
+      direct_request.noallocate = direct_miss ? l1d_bus.noallocate : l1i_bus.noallocate;
+      direct_request.cacheable = rapt_pkg::addr_cacheable(direct_request.addr);
+    end
+    assign accepted_request = direct_valid ? direct_request : source_request;
+    assign rd_skid_available = !rd_skid_valid;
+    assign rd_capture_source = accept_valid && rd_skid_available && !stage_available;
+    assign mem.rd_req_valid = stage_valid;
+    assign rd_output = stage;
+    always_ff @(posedge clock) begin
+      if (reset) begin
+        stage_valid <= 1'b0;
+        rd_skid_valid <= 1'b0;
+      end else begin
+        if (stage_available) begin
+          stage_valid <= rd_skid_valid || accept_valid;
+          stage <= rd_skid_valid ? rd_skid : accepted_request;
+          rd_skid_valid <= 1'b0;
+        end else if (rd_capture_source) begin
+          rd_skid_valid <= 1'b1;
+          rd_skid <= accepted_request;
+        end
+      end
+    end
+  end else begin : g_read_fallthrough
+    assign direct_miss = 1'b0;
+    assign direct_fetch = 1'b0;
+    assign rd_skid_available = !rd_skid_valid || mem.rd_req_ready;
+    assign rd_capture_source = rd_skid_available && source_valid
+        && (rd_skid_valid || !mem.rd_req_ready);
+    assign mem.rd_req_valid = rd_skid_valid || source_valid;
+    assign rd_output = rd_skid_valid ? rd_skid : source_request;
+    always_ff @(posedge clock) begin
+      if (reset) rd_skid_valid <= 1'b0;
+      else if (rd_skid_available) begin
+        rd_skid_valid <= rd_capture_source;
+        if (rd_capture_source) rd_skid <= source_request;
+      end
+    end
+  end
   assign mem.rd_rsp_ready = 1'b1;
   assign source_read_blocked = PostedWrites > 0 && !posted_idle
       && (source_pbmt != 2'b00 || !source_cacheable
@@ -341,26 +392,6 @@ module rapt_bus #(
       ({3{l1d_bus.rstrb == 8'h03}} & 3'b001) |
       ({3{l1d_bus.rstrb == 8'h0f}} & 3'b010) |
       ({3{l1d_bus.rstrb == 8'hff}} & 3'b011);
-
-  always_ff @(posedge clock) begin
-    if (reset) begin
-      rd_skid_valid <= 1'b0;
-      // Invalid skid payload is never selected. Capture rewrites every
-      // field together with valid, including PBMT/noallocate attributes.
-    end else if (rd_skid_available) begin
-      rd_skid_valid <= rd_capture_source;
-      if (rd_capture_source) begin
-        rd_skid_id    <= source_id;
-        rd_skid_addr  <= source_addr;
-        rd_skid_size  <= source_size;
-        rd_skid_len   <= source_len;
-        rd_skid_burst <= source_burst;
-        rd_skid_pbmt <= source_pbmt;
-        rd_skid_cacheable <= source_cacheable;
-        rd_skid_noallocate <= source_noallocate;
-      end
-    end
-  end
 
   function automatic logic ptw_line_allocatable(input logic [XLEN-1:0] addr);
     logic [XLEN-1:0] first_addr, last_addr;
@@ -471,8 +502,12 @@ module rapt_bus #(
   // A presented same-line read prevents early WT acknowledgement. Buffered
   // writebacks wait for its AR handshake before capturing another write.
   assign posted_idle = posted_count == '0;
-  assign presented_read_conflict = mem.rd_req_valid
-      && mem.rd_req_addr[XLEN-1:LineLsb] == l1d_bus.awaddr[XLEN-1:LineLsb];
+  assign presented_read_conflict = (mem.rd_req_valid
+      && mem.rd_req_addr[XLEN-1:LineLsb] == l1d_bus.awaddr[XLEN-1:LineLsb])
+      || (RegisterReads && rd_skid_valid && rd_skid.addr[XLEN-1:LineLsb]
+          == l1d_bus.awaddr[XLEN-1:LineLsb])
+      || (RegisterReads && source_valid && rd_skid_available
+          && source_addr[XLEN-1:LineLsb] == l1d_bus.awaddr[XLEN-1:LineLsb]);
   assign posted_eligible = PostedWrites > 0
       && !l1d_bus.wzero && l1d_bus.wpost && l1d_bus.wpbmt == 2'b00
       && rapt_pkg::addr_cacheable(l1d_bus.awaddr)

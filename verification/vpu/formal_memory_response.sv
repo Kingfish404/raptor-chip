@@ -277,10 +277,8 @@ module formal_vpu_memory_response #(
         correct &= {dut.field_q, dut.fields_q, dut.group_q}
             == {other.field_q, other.fields_q, other.group_q};
         correct &= {dut.data_size_q, dut.index_size_q} == {other.data_size_q, other.index_size_q};
-        correct &= {dut.probe_q, dut.data_q, dut.coalesce_allow_q, dut.element_mask_q,
-                    dut.wide_checked_q}
-            == {other.probe_q, other.data_q, other.coalesce_allow_q, other.element_mask_q,
-                other.wide_checked_q};
+        correct &= {dut.probe_q, dut.data_q, dut.coalesce_allow_q, dut.wide_checked_q}
+            == {other.probe_q, other.data_q, other.coalesce_allow_q, other.wide_checked_q};
         correct &= {done_trap,done_update,done_fof,done_cause,done_tval,done_vl,done_vstart}
           == {other_done_trap,other_done_update,other_done_fof,other_done_cause,other_done_tval,other_done_vl,other_done_vstart};
         correct &= ledger_correct;

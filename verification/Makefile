@@ -37,6 +37,7 @@ SCRIPT_UNITTESTS := test_config_macro_check test_paddr_config test_fp_test_makef
 .PHONY: script-unittests
 script-unittests: config-macro-check ## Run helper-script unit tests that need no EDA tools
 	cd scripts && PYTHONDONTWRITEBYTECODE=1 python3 -m unittest $(SCRIPT_UNITTESTS)
+	$(MAKE) -C "$(RAPTOR_HOME)/sim/gsim" test
 
 .PHONY: config-macro-check
 config-macro-check: ## Check preset macro uses, declarations and direction-predictor selection

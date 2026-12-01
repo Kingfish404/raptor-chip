@@ -81,6 +81,7 @@ rapt_lsu_ioq #(
     .sq_waddr_third,
     .sq_wpbmt,
     .sq_acquire,
+    .sq_atomic(),
     .sq_context,
     .pmu_ioq_full(pmu_ioq_full),
     .local_fp_wake('{default: '0})
@@ -88,7 +89,7 @@ rapt_lsu_ioq #(
 
 `ifdef RAPT_IOQ_LATE_TEST
 wire test_allocate[rapt_pkg::DispatchWidth];
-wire test_retire = dut.ioq_valid_found;
+wire [1:0] test_pop_count = dut.ioq_pop_count;
 assign test_allocate = disp.accept;
 `include "tb_ioq_integer_reads.svh"
 `endif

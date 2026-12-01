@@ -44,7 +44,12 @@ module rapt_cmu #(
     end
   end
   assign cmu_bcast.rpc = rou_cmu.slot[branch_valid?branch_index : youngest].pc;
-  assign cmu_bcast.cpc = rou_cmu.next_pc;
+  wire train_branch = branch_valid && !rou_cmu.slot[branch_index].trap && !rou_cmu.time_trap;
+  assign cmu_bcast.cpc = train_branch ? rou_cmu.branch_target_pc : rou_cmu.next_pc;
+  `RAPT_SVA_IMPLY(clock, reset, CMU_TRAIN_BRANCH_TARGET, train_branch,
+                  cmu_bcast.cpc == rou_cmu.slot[branch_index].npc)
+  assign cmu_bcast.mem_context_invalidate = rou_cmu.fence_time || rou_cmu.time_trap
+      || rou_cmu.data_context_change;
   assign cmu_bcast.ben = branch_valid && !rou_cmu.slot[branch_index].trap
       && rou_cmu.slot[branch_index].ben;
   assign cmu_bcast.jen = branch_valid && !rou_cmu.slot[branch_index].trap

@@ -11,11 +11,13 @@ module rapt_bpu_gshare #(
     parameter int PHR_LEN = 8,
     parameter int DEPTH   = `RAPT_PHT_SIZE,
     parameter int IDX_LEN = $clog2(DEPTH),
-    parameter int GH_USED = IDX_LEN
+    parameter int GH_USED = IDX_LEN,
+    parameter bit PcIsolation = (`RAPT_BPU_PC_ISOLATION != 0)
 ) (
     `RAPT_BPU_DIRP_PORTS
 );
   localparam int PcW = `RAPT_PC_BITS_OF(XLEN);
+  localparam int HashIdxBits = (PcIsolation && IDX_LEN > 1) ? (IDX_LEN - 1) : IDX_LEN;
   /* verilator lint_off UNUSEDSIGNAL */
   /* verilator lint_off UNUSEDPARAM */
   logic _u;
@@ -28,12 +30,15 @@ module rapt_bpu_gshare #(
 
   function automatic logic [IDX_LEN-1:0] mix_idx(input logic [PcW-1:0] pc,
                                                  input logic [GHR_LEN-1:0] g);
-    logic [IDX_LEN-1:0] pc_part;
-    logic [IDX_LEN-1:0] gh_part;
-    pc_part = pc[IDX_LEN-1+1:1];
+    logic [HashIdxBits-1:0] pc_part;
+    logic [HashIdxBits-1:0] gh_part;
+    pc_part = pc[HashIdxBits:1];
     gh_part = '0;
-    for (int i = 0; i < GH_USED; i++) gh_part[i%IDX_LEN] = gh_part[i%IDX_LEN] ^ g[i];
-    return pc_part ^ gh_part;
+    for (int i = 0; i < GH_USED; i++) begin
+      gh_part[i%HashIdxBits] = gh_part[i%HashIdxBits] ^ g[i];
+    end
+    if (PcIsolation && IDX_LEN > 1) return IDX_LEN'({pc[PcW-1], pc_part ^ gh_part});
+    return IDX_LEN'(pc_part ^ gh_part);
   endfunction
 
   logic [IDX_LEN-1:0] rd_idx_w;

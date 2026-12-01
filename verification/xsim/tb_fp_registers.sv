@@ -13,9 +13,14 @@ module tb_fp_registers;
   logic [2:0][Bits:0] allocate_tag[2], read_tag[2];
   // Values resolve on dispatch lanes: from allocation tags (fall-through) or
   // from stored tags (resident owner selected by read_index).
-  uop_t resolve_uop[2];
+  uop_t resolve_uop[3];
+  logic [4:0] scalar_addr;
+  always_comb begin
+    resolve_uop[2] = '0;
+    resolve_uop[2].execute.fp.rs1 = scalar_addr;
+  end
   logic [2:0][Bits:0] resolve_tag[2], resolve_ready_tag[2];
-  logic [2:0][63:0] resolve_value[2];
+  logic [2:0][63:0] resolve_value[3];
   logic resolve_read = 0;
   for (genvar p = 0; p < 2; p++) begin : g_resolve
     assign resolve_uop[p] = allocate_uop[p];
@@ -30,6 +35,7 @@ module tb_fp_registers;
       .Entries(Entries),
       .AllocateWidth(2),
       .ReadPorts(2),
+      .ScalarRs1Port(1'b1),
       .CommitWidth(2),
       .CompletionPorts(2)
   ) dut (
@@ -178,10 +184,15 @@ module tb_fp_registers;
     clear_inputs();
     repeat (3) tick();
     reset = 0;
+    scalar_addr = 0;
+    #1;
+    if (resolve_value[2][0] !== 0) $fatal(1, "scalar read before first commit");
     seed(0, 64'h0123456789abcdef);
     seed(1, 64'hfedcba9876543210);
     seed(2, 64'hffffffff3f800000);
+    scalar_addr = 1;
     read_arch(0, 64'h0123456789abcdef);
+    if (resolve_value[2][0] !== 64'hfedcba9876543210) $fatal(1, "independent scalar address");
 
     clear_inputs();
     writer(0, 0, 0);
@@ -202,7 +213,9 @@ module tb_fp_registers;
     finish_owner(0, 2, 64'hbbbbbbbbbbbbbbbb);
     tick();
     clear_inputs();
+    scalar_addr = 0;
     read_arch(0, 64'hbbbbbbbbbbbbbbbb);
+    if (resolve_value[2][0] !== 64'h0123456789abcdef) $fatal(1, "speculative scalar write");
     read_index[0] = 1;
     resolve_read = 1;
     #1;
@@ -249,7 +262,9 @@ module tb_fp_registers;
     retire(1, 4);
     tick();
     clear_inputs();
+    scalar_addr = 3;
     read_arch(3, 64'h2222222222222222);
+    if (resolve_value[2][0] !== 64'h2222222222222222) $fatal(1, "scalar WAW lane priority");
 
     writer(0, 3, 4, 2);
     writer(1, 4, 4, 2);

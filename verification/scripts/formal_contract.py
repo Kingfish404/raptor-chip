@@ -201,12 +201,12 @@ def native_contract(name, *, dividers=None):
         'ordering': 'Independent accepted-beat shift history, including the hidden second beat',
         'ownership': 'All output ID/data/response/last bits belong to their accepted input beat',
         'reset': 'Buffered count resets on the sampled edge; bypass remains transparent',
-        'channel-passthrough': 'requests_match on all AR/AW/W/B fields and reverse flow control',
-        'elastic-order': 'first/second history and resident_order without state cuts',
-        'capacity': 'Registered count <= 2 and input ready iff space exists outside reset',
+        'channel-passthrough': 'requests_match on all AR/AW/W fields and reverse flow control',
+        'elastic-order': 'first/second history and resident_order without state cuts on R and B',
+        'capacity': 'Registered R/B count <= 2 and input ready iff space exists outside reset',
         'registered-latency': 'Output valid iff the registered accepted-beat count is nonzero',
         'stall-preservation': 'held_stable, or transparent preservation of a stable source',
-        'bypass': 'Unconditional R payload, valid and reverse-ready equality when disabled',
+        'bypass': 'Unconditional R/B payload, valid and reverse-ready equality when disabled',
         'conditional-drain': 'Each ready sink pop removes exactly one queued beat without reset',
     }
     if name != 'axi-r-buffer':
@@ -221,14 +221,17 @@ def native_contract(name, *, dividers=None):
                   'bypass preserves the source protocol. Only the first sampled edge resets. '
                   'AR/R transaction allocation, cache data correctness and memory atomicity '
                   'belong to their owning modules and remain separate obligations.',
-        scope='Complete AXI R buffer transfer relation and request/B passthrough; '
+        scope='Complete AXI R/B response buffer transfer relation and request passthrough; '
               'registered occupancy, ordered full payloads, capacity, latency, '
               'stall preservation, reset discard and transparent bypass. '
               'No memory correctness, source AXI compliance or cache atomicity claim.',
         mutations=[
             ('response-data', 'data: downstream.rdata,', "data: downstream.rdata ^ XLEN'(1),",
              dict(Enable=1), {}, 10),
-            ('capacity', "count != 2'd2", "1'b1", dict(Enable=1), {}, 5),
+            ('b-response', 'bresp: downstream.bresp', 'bresp: ~downstream.bresp',
+             dict(Enable=1), {}, 6),
+            ('b-capacity', "&& b_count != 2'd2", "&& 1'b1", dict(Enable=1), {}, 5),
+            ('capacity', "&& count != 2'd2", "&& 1'b1", dict(Enable=1), {}, 5),
             ('write-mask', 'downstream.wstrb = upstream.wstrb;',
              'downstream.wstrb = ~upstream.wstrb;', dict(Enable=1), {}, 2),
             ('bypass-data', 'upstream.rdata = downstream.rdata;',

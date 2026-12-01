@@ -189,7 +189,9 @@ def kernel(args):
                 "unknown kernel manifest")
         config = (directory / "kernel.config").read_text()
         driver = PROFILE["ubuntu"]["network_driver"]
-        if driver == "liteeth":
+        if getattr(args, "eth_dma", 0):
+            require("CONFIG_RAPTOR_ETH=y\n" in config, "prebuilt kernel lacks the ring DMA driver")
+        elif driver == "liteeth":
             require("CONFIG_LITEX_LITEETH=y\n" in config, "prebuilt kernel lacks LITEX_LITEETH")
         else:
             require("CONFIG_RAPTOR_ETH=y\n" in config or "CONFIG_RAPTOR_NATIVE_ETH=y\n" in config,
@@ -199,7 +201,7 @@ def kernel(args):
                              "MTD", "MTD_BLOCK", "MTD_PHRAM"):
                 require(f"CONFIG_{sqsh_req}=y\n" in config,
                         "prebuilt kernel lacks " + sqsh_req)
-        if driver == "liteeth":
+        if driver == "liteeth" and not getattr(args, "eth_dma", 0):
             patch = "liteeth-native-pio.patch"
             require(record["inputs"]["driver"].get(patch) == sha(COMMON / "linux" / patch),
                     "prebuilt LiteEth kernel lacks the 32-bit packet PIO patch")
@@ -311,6 +313,9 @@ def board_directory(args):
                 f"board build nharts={config.get('nharts', 1)} differs from requested {req_nharts}")
     require((config["preset"], config["clock_mhz"]) == (args.preset, args.clock_mhz),
             f"board build preset/clock differs from the {distro} request")
+    if getattr(args, "eth_dma", 0):
+        require(config.get("eth_dma") == 1,
+                "requested Ethernet ring DMA is absent from board build")
     if PROFILE["ubuntu"]["network_driver"] == "liteeth":
         require(config.get("cm005_bridge") == 1 and config.get("cm005_ethernet") == 1,
                 "Ubuntu requires the CM005 CPU NIC and A/B forwarding")
@@ -1892,7 +1897,8 @@ def main():
                         help="number of coherent harts in the cluster (auto or 1-16)")
     parser.add_argument("--vector", default="auto", choices=("auto", "0", "1"),
                         help="V extension override (auto follows preset, 0 disables, 1 enables)")
-    parser.add_argument("--clock-mhz", type=int, choices=(25, 50, 75, 100), default=50)
+    clock_choices = [int(mhz) for mhz in PROFILE.get("mmcm_mult_div_out", (25, 50, 75, 100))]
+    parser.add_argument("--clock-mhz", type=int, choices=clock_choices, default=50)
     parser.add_argument("--root-device", default="nfs",
                         choices=("nfs", "ramroot", "squashfs", *ALLOWED_BLOCK_ROOTS),
                         help="root filesystem source (nfs, DDR4 ramroot/squashfs, or block device)")

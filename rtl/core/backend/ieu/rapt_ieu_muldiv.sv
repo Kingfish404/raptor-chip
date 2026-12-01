@@ -217,13 +217,20 @@ module rapt_ieu_muldiv #(
   // === Issue selection: oldest ready, not yet issued ===
   logic read_ticket_valid, read_ticket_fire, md_selected;
   logic [MDQLen-1:0] read_ticket_index;
-  logic fu_in_ready;
+  logic fu_in_ready, div_ready;
+  function automatic logic is_div(input logic [5:0] op);
+    return op inside {`RAPT_ALU_DIV___, `RAPT_ALU_DIVU__, `RAPT_ALU_REM___, `RAPT_ALU_REMU__};
+  endfunction
+  // Reserve the divider for a ticket firing now as well as for a resident
+  // operation. A second divide must never mask a younger ready multiply.
+  wire select_div = div_ready && !(read_ticket_fire && is_div(mdq_alu[read_ticket_index]));
   logic [MDQ_SIZE-1:0] mdq_elig_vec;
   always_comb begin
     for (int i = 0; i < MDQ_SIZE; i++) begin
-      mdq_elig_vec[i] = mdq_valid[i] && !cancel_tags[i] && !mdq_issued[i]
-          && !(read_ticket_fire && read_ticket_index == MDQLen'(i))
-          && (!mdq_pr1_busy[i] || mdq_fwd1_hit[i] || early_operand_hit(mdq_pr1[i])) &&
+      mdq_elig_vec[i] = mdq_valid[i] && !cancel_tags[i] && !mdq_issued[i] &&
+          (select_div || !is_div(mdq_alu[i])) &&
+          !(read_ticket_fire && read_ticket_index == MDQLen'(i)) &&
+          (!mdq_pr1_busy[i] || mdq_fwd1_hit[i] || early_operand_hit(mdq_pr1[i])) &&
           (!mdq_pr2_busy[i] || mdq_fwd2_hit[i] || early_operand_hit(mdq_pr2[i]));
     end
   end
@@ -240,7 +247,9 @@ module rapt_ieu_muldiv #(
   always_comb begin
     dispatch_bypass_choice = -1;
     for (int s = 0; s < NumSlots; s++) begin
-      if (dispatch_bypass_choice < 0 && disp.accept[s] && !cancelled(
+      if (dispatch_bypass_choice < 0 && disp.accept[s] && (select_div || !is_div(
+              dispatch[s].uop.execute.int_op.alu
+          )) && !cancelled(
               dispatch[s].dest
           ) && (dispatch[s].pr1 == '0 || wb_hit(
               dispatch[s].pr1
@@ -313,6 +322,7 @@ module rapt_ieu_muldiv #(
       .in_tag(read_ticket_index),
       .in_valid(read_ticket_fire),
       .in_ready(fu_in_ready),
+      .div_ready,
       .out_r(fu_out_r),
       .out_tag(fu_out_tag),
       .out_valid(fu_out_valid)
@@ -322,6 +332,7 @@ module rapt_ieu_muldiv #(
   assign fu_out_tag   = '0;
   assign fu_out_valid = 1'b0;
   assign fu_in_ready  = 1'b0;
+  assign div_ready    = 1'b0;
 `endif
 
   // === Writeback (CDB) ===
@@ -445,8 +456,24 @@ module rapt_ieu_muldiv #(
   //  Assertions (enable with +define+RAPT_ASSERT_EN)
   // ==========================================================================
 
+`ifdef RAPT_SVA_ACTIVE
+  for (genvar e = 0; e < MDQ_SIZE; e++) begin : g_writeback_owner
+    wire issued = read_ticket_fire && read_ticket_index == MDQLen'(e);
+    wire completes = fu_out_valid && fu_out_tag == MDQLen'(e);
+    wire [$bits({mdq_dest[e], mdq_generation[e], mdq_prd[e], mdq_rd[e]})-1:0] identity =
+        {mdq_dest[e], mdq_generation[e], mdq_prd[e], mdq_rd[e]};
+    logic [$bits(identity)-1:0] issue_identity;
+    always_ff @(posedge clock) begin
+      if (issued) issue_identity <= identity;
+    end
+    wire wb_matches = {exu_wb_mul.dest, exu_wb_mul.generation,
+                       exu_wb_mul.prd, exu_wb_mul.rd} == issue_identity;
+    `RAPT_SVA_IMPLY(clock, reset, MDQ_OWNER_RETURN, completes, wb_matches)
+  end
   // ONE_HOT: issue select must be one-hot (age matrix strict partial order).
   `RAPT_SVA_IMPLY(clock, reset, MDQ_SEL_ONEHOT, sel_found, $onehot(sel_onehot))
+
+`endif
 
   // HANDSHAKE: a completing tag must reference a valid, issued entry.
   `RAPT_SVA_IMPLY(clock, reset, MDQ_WB_VALID_ENTRY, fu_out_valid,

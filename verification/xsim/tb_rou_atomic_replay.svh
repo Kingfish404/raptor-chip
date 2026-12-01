@@ -29,6 +29,7 @@ rapt_lsu_sq #(
     .sq_forward_pending(completion[3].valid && completion[3].wen),
     .sq_handoff_alu(completion[3].alu[4:0]),
     .sq_acquire(replay_acquire),
+    .sq_atomic(1'b1),
     .sq_waddr_hi('0),
     .sq_waddr_third('0),
     .sq_wpbmt('0),
@@ -140,7 +141,8 @@ task automatic run_atomic_replay;
     replay_case(0);replay_case(1);
 `endif
 `ifdef RAPT_TEST_FENCE_REPLAY
-    $display("PASS: fence admission, drain and refetch XLEN=%0d",XLEN);
+    local_csr_forward();
+    $display("PASS: fence admission, drain, resume and CSR forwarding XLEN=%0d",XLEN);
 `else
     $display("PASS: atomic commit replay and SQ visibility XLEN=%0d",XLEN);
 `endif

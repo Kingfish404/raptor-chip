@@ -519,7 +519,10 @@ def mixed_main():
         print(f"PASS: RV{xlen} mixed MUL/DIV refinement, arbitration and covers", flush=True)
     text = DUT.read_text()
     for name, old, new in (
-        ("ready-while-busy", "assign in_ready = !div_active;", "assign in_ready = 1'b1;"),
+        ("divider-double-book", "assign div_ready = !div_active && !div_out_valid;",
+         "assign div_ready = 1'b1;"),
+        ("lose-colliding-divide", "else if (!emit_mul || cancel_tags[div_out_tag]) begin",
+         "else begin"),
         ("multiply-starts-divider", "in_ready && in_is_div && !cancel_tags[in_tag]",
          "in_ready && !cancel_tags[in_tag]"),
         ("drop-older-multiply", "if (m1_v && !cancel_tags[m1_tag]) begin",

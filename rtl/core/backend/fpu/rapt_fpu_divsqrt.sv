@@ -277,44 +277,73 @@ module rapt_fpu_divsqrt #(
   end
 
   // ------------------------------------------------------------------------
-  // One restoring divide step (1 quotient bit per cycle)
+  // Radix-4 (2 quotient/root bits per cycle) restoring steps
   // ------------------------------------------------------------------------
-  logic [191:0] div_rem_n;
-  logic [55:0]  div_quo_n;
+  logic two_steps;
+  logic [191:0] div_rem_s1, div_rem_n;
+  logic [55:0] div_quo_s1, div_quo_n;
+
+  assign two_steps = (cnt_q >= CntW'(3));
 
   always_comb begin
-    logic [63:0] rem2;
-    rem2 = {rem_q[62:0], 1'b0};  // 2 * R
-    if (rem2 >= d_q[63:0]) begin
-      div_rem_n = 192'({64'b0, rem2 - d_q[63:0]});
-      div_quo_n = {quo_q[54:0], 1'b1};
+    logic [63:0] rem2_0, rem2_1;
+    rem2_0 = {rem_q[62:0], 1'b0};
+    if (rem2_0 >= d_q[63:0]) begin
+      div_rem_s1 = 192'({64'b0, rem2_0 - d_q[63:0]});
+      div_quo_s1 = {quo_q[54:0], 1'b1};
     end else begin
-      div_rem_n = 192'({64'b0, rem2});
-      div_quo_n = {quo_q[54:0], 1'b0};
+      div_rem_s1 = 192'({64'b0, rem2_0});
+      div_quo_s1 = {quo_q[54:0], 1'b0};
+    end
+
+    rem2_1 = {div_rem_s1[62:0], 1'b0};
+    if (!two_steps) begin
+      div_rem_n = div_rem_s1;
+      div_quo_n = div_quo_s1;
+    end else if (rem2_1 >= d_q[63:0]) begin
+      div_rem_n = 192'({64'b0, rem2_1 - d_q[63:0]});
+      div_quo_n = {div_quo_s1[54:0], 1'b1};
+    end else begin
+      div_rem_n = 192'({64'b0, rem2_1});
+      div_quo_n = {div_quo_s1[54:0], 1'b0};
     end
   end
 
   // rem_q holds the bounded residual in its low bits; d_q holds the
-  // not-yet-consumed radicand, shifted left by two each cycle so its top two
+  // not-yet-consumed radicand, shifted left by two per root bit so its top
   // bits feed the residual. root accumulates MSB-first in sroot_q.
-  logic [191:0] sqrt_rem_n;
-  logic [191:0] sqrt_rad_n;
-  logic [55:0]  sqrt_root_n;
+  logic [191:0] sqrt_rem_s1, sqrt_rem_n;
+  logic [191:0] sqrt_rad_s1, sqrt_rad_n;
+  logic [55:0] sqrt_root_s1, sqrt_root_n;
 
   always_comb begin
-    logic [59:0] rem2;
-    logic [59:0] trial;
-    // pull the next two radicand bits (top of d_q) into the residual:
-    rem2  = {rem_q[57:0], d_q[191:190]};     // (rem << 2) | next-2-bits
-    trial = {2'b0, sroot_q, 2'b01};          // (root << 2) | 1, widened to 60b
-    if (rem2 >= trial) begin
-      sqrt_rem_n  = {132'b0, rem2 - trial};
-      sqrt_root_n = {sroot_q[54:0], 1'b1};
+    logic [59:0] rem2_0, trial_0, rem2_1, trial_1;
+    rem2_0  = {rem_q[57:0], d_q[191:190]};
+    trial_0 = {2'b0, sroot_q, 2'b01};
+    if (rem2_0 >= trial_0) begin
+      sqrt_rem_s1  = {132'b0, rem2_0 - trial_0};
+      sqrt_root_s1 = {sroot_q[54:0], 1'b1};
     end else begin
-      sqrt_rem_n  = {132'b0, rem2};
-      sqrt_root_n = {sroot_q[54:0], 1'b0};
+      sqrt_rem_s1  = {132'b0, rem2_0};
+      sqrt_root_s1 = {sroot_q[54:0], 1'b0};
     end
-    sqrt_rad_n = {d_q[189:0], 2'b00};  // consume two radicand bits
+    sqrt_rad_s1 = {d_q[189:0], 2'b00};
+
+    rem2_1  = {sqrt_rem_s1[57:0], sqrt_rad_s1[191:190]};
+    trial_1 = {2'b0, sqrt_root_s1, 2'b01};
+    if (!two_steps) begin
+      sqrt_rem_n  = sqrt_rem_s1;
+      sqrt_root_n = sqrt_root_s1;
+      sqrt_rad_n  = sqrt_rad_s1;
+    end else if (rem2_1 >= trial_1) begin
+      sqrt_rem_n  = {132'b0, rem2_1 - trial_1};
+      sqrt_root_n = {sqrt_root_s1[54:0], 1'b1};
+      sqrt_rad_n  = {sqrt_rad_s1[189:0], 2'b00};
+    end else begin
+      sqrt_rem_n  = {132'b0, rem2_1};
+      sqrt_root_n = {sqrt_root_s1[54:0], 1'b0};
+      sqrt_rad_n  = {sqrt_rad_s1[189:0], 2'b00};
+    end
   end
 
   // ------------------------------------------------------------------------
@@ -544,7 +573,7 @@ module rapt_fpu_divsqrt #(
           flags_q  <= final_flags;
           done_q   <= 1'b1;
         end else begin
-          cnt_q <= cnt_q - CntW'(1);
+          cnt_q <= cnt_q - (two_steps ? CntW'(2) : CntW'(1));
         end
       end
       default: state_q <= ST_IDLE;

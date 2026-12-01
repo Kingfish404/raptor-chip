@@ -37,7 +37,8 @@ if (CheckOperandIndependence) begin : g_operand_pair
   end
   for (genvar p = 0; p < CompletionPorts; p++) always_comb begin
     shadow_completion[p] = completion[p];
-    shadow_completion[p].result = ~completion[p].result;
+    // A fault reuses the result bus for guest-physical trap metadata.
+    if (!completion[p].trap) shadow_completion[p].result = ~completion[p].result;
   end
   rapt_debug_if pair_debug ();
   assign pair_debug.enable = debug.enable;
@@ -49,7 +50,7 @@ if (CheckOperandIndependence) begin : g_operand_pair
   rapt_rou #(
       .ValidateCompletionInputs(1'b1)
   ) shadow (
-      .writeback_done(tb_writeback_idle),
+      .writeback_done(tb_writeback_done),
       .writeback_drain(shadow_writeback_drain),
       .writeback_clean(),
       .writeback_cbo(),
@@ -89,7 +90,7 @@ if (CheckOperandIndependence) begin : g_operand_pair
       .ifetch_gpf_ptw_i(1'b0),
 `endif
       .reset(reset),
-      .operand_wake('{default: '0})
+      .operand_wake(shadow_completion)
   );
 
   always @(posedge clock) if (!reset) begin
@@ -173,6 +174,9 @@ if (CheckOperandIndependence) begin : g_operand_pair
       shadow_rou_csr.explicit_guest_trap, shadow_rou_csr.cause, shadow_rou_csr.valid,
       shadow_rou_csr.retire_count, shadow_rou_csr.fence_retired})
       else $fatal(1, "operand-dependent ROU rou_csr");
+    assert ({rou_cmu.branch_target_pc, rou_cmu.data_context_change}
+        == {shadow_rou_cmu.branch_target_pc, shadow_rou_cmu.data_context_change})
+      else $fatal(1, "operand-dependent branch target or data context change");
     assert ({rou_lsu.store, rou_lsu.dest, rou_lsu.sq_vaddr, rou_lsu.pc, rou_lsu.valid} == {shadow_rou_lsu.store, shadow_rou_lsu.dest, shadow_rou_lsu.sq_vaddr, shadow_rou_lsu.pc, shadow_rou_lsu.valid})
       else $fatal(1, "operand-dependent ROU rou_lsu");
       assert ({rou_cmu.next_pc, rou_cmu.redirect_pc, rou_cmu.btaken, rou_cmu.ben,

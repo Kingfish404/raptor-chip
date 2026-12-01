@@ -17,6 +17,39 @@ module rapt_ioq_store_check #(
     output logic [3:0] store_bare_fault_offset,
     output logic store_bare_pmp_trap
 );
+  // The vector backend supplies a bare address and consumes the trap verdict.
+  rapt_ioq_store_permissions #(
+      .XLEN(XLEN)
+  ) permissions (
+      .store_context,
+      .pmp_state,
+      .store_paddr_check(rapt_pkg::canonical_paddr(store_addr)),
+      .store_pma_addr(store_addr),
+      .store_size_m1,
+      .store_valid,
+      .store_mmu,
+      .cmo_mgmt,
+      .store_bare_fault_offset,
+      .store_utlb_pmp_ok(),
+      .store_bare_pmp_trap
+  );
+endmodule
+
+module rapt_ioq_store_permissions #(
+    parameter int XLEN = `RAPT_XLEN
+) (
+    input rapt_pkg::mem_context_t store_context,
+    pmp_state_if.in pmp_state,
+    input logic [XLEN-1:0] store_paddr_check,
+    input logic [XLEN-1:0] store_pma_addr,
+    input logic [3:0] store_size_m1,
+    input logic store_valid,
+    input logic store_mmu,
+    input logic cmo_mgmt,
+    output logic [3:0] store_bare_fault_offset,
+    output logic store_utlb_pmp_ok,
+    output logic store_bare_pmp_trap
+);
   // Bare-mode accesses still obey MPRV. MMU-mode stores are checked in L1D.
   logic [1:0] ioq_store_eff_priv;
   logic       pmp_store_bare_fault;
@@ -34,7 +67,7 @@ module rapt_ioq_store_check #(
   rapt_pmp_permissions #(
       .XLEN(XLEN)
   ) u_pmp_store_cbo (
-      .addr          (rapt_pkg::canonical_paddr(store_addr)),
+      .addr          (store_paddr_check),
       .size_m1       (store_size_m1),
       .priv          (ioq_store_eff_priv),
       .op_r          (1'b0),
@@ -57,14 +90,16 @@ module rapt_ioq_store_check #(
   );
   logic [3:0] pma_fault_offset;
   logic device_alignment_fault;
-  assign device_alignment_fault = !cmo_mgmt && rapt_pkg::addr_device(store_addr)
-      && ((store_addr & XLEN'(store_size_m1)) != 0);
-  assign pma_fault_offset = !rapt_pkg::addr_device_width_capable(store_addr, store_size_m1)
-      ? 4'd0 : rapt_pkg::addr_data_span_fault_offset(store_addr, store_size_m1, 1'b1);
+  assign device_alignment_fault = !cmo_mgmt && rapt_pkg::addr_device(store_pma_addr)
+      && ((store_pma_addr & XLEN'(store_size_m1)) != 0);
+  assign pma_fault_offset = !rapt_pkg::addr_device_width_capable(store_pma_addr, store_size_m1)
+      ? 4'd0 : rapt_pkg::addr_data_span_fault_offset(store_pma_addr, store_size_m1, 1'b1);
   // PMA rejects the denied byte before any data access; a PMP-only or CMO
   // fault retains its existing address policy. Match the reference ordering.
   assign store_bare_fault_offset = !cmo_mgmt
       && pma_fault_offset != 8 ? pma_fault_offset : 4'd0;
+  assign store_utlb_pmp_ok = !pmp_store_bare_fault && pma_fault_offset == 8
+      && !device_alignment_fault && rapt_pkg::addr_cacheable(store_paddr_check);
   assign store_bare_pmp_trap = store_valid
                                && !store_mmu
                                && !store_context.mmu_en
@@ -72,7 +107,7 @@ module rapt_ioq_store_check #(
                                       ? (pmp_store_bare_fault && pmp_load_bare_fault)
                                       : pmp_store_bare_fault)
                                    || device_alignment_fault
-                                   || (cmo_mgmt ? !rapt_pkg::addr_mapped(store_addr)
+                                   || (cmo_mgmt ? !rapt_pkg::addr_mapped(store_pma_addr)
                                                 : (pma_fault_offset != 8)));
 
 endmodule

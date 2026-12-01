@@ -10,7 +10,9 @@ module rapt_recovery_pending #(
     parameter int Xlen = 32,
     parameter int GenerationBits = 4,
     parameter int IndexBits = Entries > 1 ? $clog2(Entries) : 1,
-    parameter logic [Ports-1:0] PortMask = '1
+    parameter logic [Ports-1:0] PortMask = '1,
+    // The ROB supplies qualified completions. Standalone candidates are untrusted.
+    parameter bit CandidatesValidated = 1'b0
 ) (
     input logic clock,
     reset,
@@ -76,9 +78,13 @@ module rapt_recovery_pending #(
       assign tree_order[TreeLeaves + leaf] = order_key(owner_q);
     end else if (leaf < Sources) begin : g_candidate
       localparam int Port = active_port(leaf - 1);
-      assign tree_valid[TreeLeaves + leaf] = candidate_valid[Port]
-          && int'(candidate_index[Port]) < Entries && live[candidate_index[Port]]
-          && owner_generation[candidate_index[Port]] == candidate_generation[Port];
+      if (CandidatesValidated) begin : g_accepted
+        assign tree_valid[TreeLeaves+leaf] = candidate_valid[Port];
+      end else begin : g_validate
+        wire [IndexBits-1:0] index = candidate_index[Port];
+        assign tree_valid[TreeLeaves + leaf] = candidate_valid[Port] && int'(index) < Entries
+            && live[index] && owner_generation[index] == candidate_generation[Port];
+      end
       assign tree_generation[TreeLeaves + leaf] = candidate_generation[Port];
       assign tree_owner[TreeLeaves + leaf] = candidate_index[Port];
       assign tree_target[TreeLeaves + leaf] = candidate_target[Port];

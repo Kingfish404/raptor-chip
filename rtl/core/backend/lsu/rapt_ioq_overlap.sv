@@ -49,6 +49,15 @@ module rapt_ioq_overlap #(
       assign column_span[e] = span[e];
     end
   end
+  // An access touches at most two consecutive chunks. Compute its last word
+  // once and share the carry (crossing) and low endpoint across all pairs.
+  wire [2:0] last[Entries], column_last[ColEntries];
+  for (genvar e = 0; e < Entries; e++) begin : g_last
+    assign last[e] = {1'b0, low[e]} + {1'b0, span[e]};
+  end
+  for (genvar e = 0; e < ColEntries; e++) begin : g_column_last
+    assign column_last[e] = {1'b0, column_low[e]} + {1'b0, column_span[e]};
+  end
   function automatic logic same_upper(input logic [UpperBits-1:0] a, input logic [UpperBits-1:0] b);
     return a[PageUpperBits-1:0] == b[PageUpperBits-1:0]
         && (PageOnly || page_only || a[UpperBits-1:PageUpperBits] == b[UpperBits-1:PageUpperBits]);
@@ -60,14 +69,15 @@ module rapt_ioq_overlap #(
       end else if (!Rectangular && a > b) begin : g_mirror
         assign overlap[a][b] = overlap[b][a];
       end else begin : g_pair
-        wire [1:0] ab = low[a] - column_low[b];
-        wire [1:0] ba = column_low[b] - low[a];
-        wire equal_upper = same_upper(upper[a], column_upper[b]);
-        assign overlap[a][b] = (ab <= column_span[b] && (low[a] >= column_low[b] ? equal_upper : same_upper(
-            upper[a], column_next[b]
-        ))) || (ba <= span[a] && (column_low[b] >= low[a] ? equal_upper : same_upper(
-            column_upper[b], next_upper[a]
-        )));
+        wire covers_b = last[a][1:0] >= column_low[b];
+        wire covers_a = column_last[b][1:0] >= low[a];
+        wire same_chunk = same_upper(upper[a], column_upper[b]);
+        wire crosses_a = same_upper(next_upper[a], column_upper[b]);
+        wire crosses_b = same_upper(upper[a], column_next[b]);
+        assign overlap[a][b] = (same_chunk && (last[a][2] || covers_b)
+                && (column_last[b][2] || covers_a))
+            || (crosses_a && last[a][2] && covers_b)
+            || (crosses_b && column_last[b][2] && covers_a);
       end
     end
   end

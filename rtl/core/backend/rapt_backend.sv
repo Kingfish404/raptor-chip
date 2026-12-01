@@ -142,6 +142,7 @@ module rapt_backend #(
   localparam int FpuPort = rapt_pkg::completion_fpu_port(rapt_pkg::CoreConfig);
   localparam int IntegerSystemPort = rapt_pkg::CoreConfig.integer_system_port;
   rapt_pkg::completion_t wb_integer_raw[IntegerIssuePorts];
+  logic completion_guard_accepted[rapt_pkg::CompletionPorts];
 `ifdef RAPT_BACKEND_VM_BRIDGE
   localparam int BridgeRobBits = rapt_pkg::ROBIndexBits;
   localparam int BridgeGenerationBits = rapt_pkg::CoreConfig.rob_generation_bits;
@@ -208,14 +209,26 @@ module rapt_backend #(
   logic [XLEN-1:0] vector_mem_cause, vector_mem_tval;
   logic vector_memory_q, vector_drain_request;
 
+  // Even the combinational RR preset admits a serialized vector command to
+  // the ALQ before issue. Keep its architectural scalar address across that edge.
+  logic [4:0] vector_rs1_addr_q;
+  always_ff @(posedge clock) begin
+    for (int s = 0; s < rapt_pkg::DispatchWidth; s++) begin
+      if (disp_alq.accept[s] && dispatch[s].uop.execute.vector)
+        vector_rs1_addr_q <= dispatch[s].uop.imm[19:15];
+    end
+  end
+  `RAPT_SVA_IMPLY(clock, reset, VECTOR_ISSUE_RS1_ADDRESS, vector_issue.valid,
+                  vector_rs1_addr_q == vector_issue.uop.imm[19:15])
+
   // Vector memory reaches the irrevocable owner only after the complete
   // memory drain, including older posted responses and outstanding fills.
   assign vector_head_valid = bridge_head_valid;
   assign vector_drain_request = vector_busy && vector_memory_q && vector_head_valid
       && vector_owner_tag == {completion_owner.generation[rou_cmu.rob_head], rou_cmu.rob_head}
       && !vector_authorized && !cmu_bcast.flush_pipe;
-  assign vector_head_safe = rou_lsu.sq_empty && !cmu_bcast.flush_pipe
-      && (!vector_memory_q || (vector_drain_request && writeback_done));
+  assign vector_head_safe = !cmu_bcast.flush_pipe
+      && (!vector_memory_q || (rou_lsu.sq_empty && vector_drain_request && writeback_done));
   assign vector_command_metadata = {vector_issue.uop.pc, vector_issue.prd, vector_issue.uop.rd};
   always_ff @(posedge clock) begin
     if (reset) begin
@@ -292,7 +305,7 @@ module rapt_backend #(
       .kill_blocked(vector_kill_blocked),
       .busy(vector_busy),
       .rsp_valid(vector_response_valid),
-      .rsp_ready(g_completion_guard[IntegerSystemPort].accepted),
+      .rsp_ready(completion_guard_accepted[IntegerSystemPort]),
       .rsp_tag(vector_response_tag),
       .rsp_trap(vector_trap),
       .rsp_cause(vector_cause),
@@ -466,7 +479,7 @@ module rapt_backend #(
               : (hmem_write ? '0 : hmem_load_ext);
           hmem_state <= HMEM_DONE;
         end
-        HMEM_DONE: if (g_completion_guard[IntegerSystemPort].accepted) hmem_state <= HMEM_IDLE;
+        HMEM_DONE: if (completion_guard_accepted[IntegerSystemPort]) hmem_state <= HMEM_IDLE;
         default: hmem_state <= HMEM_IDLE;
       endcase
     end
@@ -617,7 +630,15 @@ module rapt_backend #(
     assign vm_idle_addr = vm_idle_raw_addr;
   end
   assign vm_wdata = vm_hmem_q ? 64'(hmem_op2_q) : vector_mem_wdata;
+  // Complete successful aligned vector beats on L1D acknowledgement. The
+  // ordinary response registers still absorb backpressure and every fault.
+  logic vm_page_hit, vm_read_physical_q;
+  wire vm_cached_probe = vm_state == VM_IDLE && vector_mem_valid && vector_mem_probe && vm_page_hit;
   assign vm_active = vm_state != VM_IDLE && vm_state != VM_RESPONSE;
+  wire vm_load_return = vm_state == VM_LOAD && lsu_l1d.rready && !lsu_l1d.trap;
+  wire vm_store_return = vm_state == VM_STORE && lsu_l1d.wready && !lsu_l1d.werr;
+  wire vm_direct_return = !vm_hmem_q && !vm_unaligned && !vm_wide_split
+      && (vm_load_return || vm_store_return);
 `ifdef RAPT_V_EXTENSION
   logic [VectorTagBits-1:0] vm_tag;
   logic [VectorIndexBits-1:0] vm_index;
@@ -626,14 +647,16 @@ module rapt_backend #(
   assign vm_index = vector_mem_index;
   assign vm_field = vector_mem_field;
   assign vector_mem_ready = vm_state == VM_IDLE && !hmem_req_valid;
-  assign vector_mem_rsp_valid = vm_state == VM_RESPONSE && !vm_hmem_q;
+  assign vector_mem_rsp_valid = (vm_state == VM_RESPONSE && !vm_hmem_q)
+      || vm_direct_return || vm_cached_probe;
   assign vector_mem_rsp_tag = vm_tag;
   assign vector_mem_rsp_index = vm_index;
   assign vector_mem_rsp_field = vm_field;
-  assign vector_mem_rsp_probe = vm_probe;
-  assign vector_mem_rdata = vm_rdata;
-  assign vector_mem_fault = vm_fault;
-  assign vector_mem_nonidempotent = vm_nonidempotent;
+  assign vector_mem_rsp_probe = vm_cached_probe || vm_probe;
+  assign vector_mem_rdata = vm_direct_return && vm_load_return ? vm_load_data : vm_rdata;
+  assign vector_mem_fault = !vm_cached_probe && vm_fault;
+  assign vector_mem_nonidempotent = !vm_cached_probe
+      && (vm_direct_return && vm_load_return ? lsu_l1d.rnonidempotent : vm_nonidempotent);
   assign vector_mem_cause = vm_cause;
   assign vector_mem_tval = vm_tval;
 `endif
@@ -649,7 +672,7 @@ module rapt_backend #(
 `endif
   assign vm_hmem_nc_misaligned_store = vm_hmem_q && vm_unaligned && vm_checked_pbmt == 2'b01;
   assign vm_store_checked = (vm_state == VM_CHECK && vm_write && !vm_context.mmu_en)
-      || (vm_state == VM_TRANSLATE && exu_l1d.ready);
+      || (vm_state == VM_TRANSLATE && vm_write && exu_l1d.ready);
   assign vm_checked_pa = vm_context.mmu_en ? exu_l1d.paddr
       : rapt_pkg::canonical_paddr(vm_access_addr);
   assign vm_checked_pbmt = vm_context.mmu_en ? exu_l1d.pbmt : '0;
@@ -701,6 +724,60 @@ module rapt_backend #(
     end
   end
 
+  // Only host mappings to ordinary PMEM qualify. An aligned 4 KiB PMP grain
+  // has uniform permissions throughout a page. Finer-grain configurations
+  // always perform the original beat check, including overlapping NA4 entries.
+  typedef struct packed {
+    rapt_pkg::mem_context_t context_key;
+    logic [`RAPT_CSR_SATP_PPN_W-1:0] root;
+    logic [1:0] priv;
+    logic [1:0] pmm;
+    logic pmm_sext;
+  } vm_page_context_t;
+  vm_page_context_t vm_page_context, vm_page_context_q;
+  assign vm_page_context = {
+    vm_next_context, csr_bcast.satp_ppn, csr_bcast.priv, csr_bcast.data_pmm, csr_bcast.data_pmm_sext
+  };
+  localparam bit VmPageCache = XLEN == 64 && `RAPT_PMP_GRANULARITY_LOG2 >= 12;
+  logic vm_page_valid_q, vm_page_write_q, vm_fill_allowed_q;
+  logic [XLEN-1:12] vm_vpn_q, vm_ppn_q;
+  wire vm_page_clear = cmu_bcast.flush_pipe || cmu_bcast.mem_context_invalidate
+      || cmu_bcast.sfence_valid || pmp_update.addr_we || (|pmp_update.cfg_we)
+      || csr_bcast.eff_data_guest || hmem_req_valid;
+  // A translated load probe can obtain a candidate PPN on the translation
+  // port using its non-writing CMO lookup. Valid host PTEs with W also have R.
+  // L1D must still check *read* PMP/PMA on that PA before it can enter the cache.
+  // On denial or a special mapping the original virtual load owns the verdict.
+  wire vm_translate_read = VmPageCache && !vm_page_clear && vm_next_context.mmu_en
+      && vector_mem_probe && vm_idle_size == 3 && vm_idle_addr[2:0] == 0;
+  wire vm_page_load = vm_load_return && (!vm_context.mmu_en || vm_read_physical_q)
+      && !lsu_l1d.rnonidempotent;
+  wire vm_page_store = vm_store_checked && !vm_store_failed && !vm_store_device
+      && vm_checked_pbmt == 0;
+  wire [XLEN-1:0] vm_fill_pa = vm_write ? vm_checked_pa
+      : vm_read_physical_q ? vm_paddr : rapt_pkg::canonical_paddr(vm_addr);
+  wire vm_page_fill = vm_fill_allowed_q && VmPageCache
+      && !vm_hmem_q && vm_size == 3 && vm_addr[2:0] == 0
+      && vm_page_context_q == vm_page_context && (vm_page_load || vm_page_store)
+      && rapt_pkg::addr_in_pmem({vm_fill_pa[XLEN-1:12], 12'h000})
+      && rapt_pkg::addr_in_pmem({vm_fill_pa[XLEN-1:12], 12'hfff});
+  assign vm_page_hit = vm_page_valid_q && !vm_page_clear && vm_page_context_q == vm_page_context
+      && vm_page_write_q == vector_mem_write && vm_vpn_q == vm_idle_addr[XLEN-1:12]
+      && vm_idle_size == 3 && vm_idle_addr[2:0] == 0;
+  always_ff @(posedge clock) begin
+    if (vm_state == VM_IDLE && vm_req_valid) vm_page_context_q <= vm_page_context;
+    if (reset || vm_page_clear || (vm_state != VM_IDLE && vm_page_context_q != vm_page_context))
+      vm_fill_allowed_q <= 0;
+    else if (vm_state == VM_IDLE && vm_req_valid) vm_fill_allowed_q <= 1;
+    if (reset || vm_page_clear) vm_page_valid_q <= 0;
+    else if (vm_page_fill) begin
+      vm_page_valid_q <= 1;
+      vm_page_write_q <= vm_write;
+      vm_vpn_q <= vm_addr[XLEN-1:12];
+      vm_ppn_q <= vm_fill_pa[XLEN-1:12];
+    end else if (vm_page_context_q != vm_page_context) vm_page_valid_q <= 0;
+  end
+
   always_ff @(posedge clock) begin
     if (reset) vm_context_version <= '0;
     else if (cmu_bcast.mem_context_invalidate) vm_context_version <= vm_context_version + 1'b1;
@@ -726,6 +803,7 @@ module rapt_backend #(
       vm_high_word <= 1'b0;
       vm_byte <= '0;
       vm_preflight <= 1'b0;
+      vm_read_physical_q <= 0;
 `ifdef RAPT_H_EXTENSION
       vm_guest_q <= 1'b0;
       vm_exec_q <= 1'b0;
@@ -738,7 +816,8 @@ module rapt_backend #(
     end else begin
       case (vm_state)
         VM_IDLE:
-        if (vm_req_valid) begin
+        if (vm_req_valid && !(vm_cached_probe && vector_mem_rsp_ready)) begin
+          vm_read_physical_q <= vm_page_hit && !vector_mem_write;
           vm_context <= vm_next_context;
           vm_hmem_q <= hmem_req_valid;
           vm_write <= hmem_req_valid ? hmem_write : vector_mem_write;
@@ -762,13 +841,28 @@ module rapt_backend #(
           vm_tval <= vm_idle_addr;
           vm_nonidempotent <= 1'b0;
           vm_rdata <= '0;
-          vm_state <= VM_CHECK;
+          if (vm_page_hit) begin
+            vm_paddr <= {vm_ppn_q, vm_idle_addr[11:0]};
+            vm_pbmt <= '0;
+            vm_state <= vector_mem_probe ? VM_RESPONSE : vector_mem_write ? VM_STORE : VM_LOAD;
+          end else if (!hmem_req_valid && !vm_idle_unaligned) begin
+            if (!vector_mem_write && vm_translate_read) vm_state <= VM_TRANSLATE;
+            else if (!vector_mem_write)
+              vm_state <= XLEN == 32 && vm_idle_size == 3 ? VM_LOAD_CHECK : VM_LOAD;
+            else vm_state <= vm_next_context.mmu_en ? VM_TRANSLATE : VM_CHECK;
+          end else vm_state <= VM_CHECK;
         end
         VM_CHECK: begin
           if (!vm_write) vm_state <= vm_wide_split || vm_unaligned ? VM_LOAD_CHECK : VM_LOAD;
           else if (vm_context.mmu_en) vm_state <= VM_TRANSLATE;
         end
-        VM_TRANSLATE: ;  // The bare and translated store checks share the completion path below.
+        VM_TRANSLATE:
+        if (!vm_write && exu_l1d.ready) begin
+          vm_read_physical_q <= !exu_l1d.trap && exu_l1d.pbmt == 0
+              && rapt_pkg::addr_in_pmem(exu_l1d.paddr);
+          vm_paddr <= exu_l1d.paddr;
+          vm_state <= VM_LOAD;
+        end
         VM_LOAD_CHECK:
         if (lsu_l1d.rready) begin
           vm_nonidempotent <= lsu_l1d.rnonidempotent;
@@ -827,8 +921,7 @@ module rapt_backend #(
           else if (!lsu_l1d.werr && vm_unaligned && !vm_last_byte) begin
             vm_byte <= vm_byte + 1'b1;
             vm_state <= VM_CHECK;
-          end
-          else begin
+          end else begin
             if (lsu_l1d.werr) vm_tval <= vm_hmem_q ? vm_piece_tval : vm_beat_addr;
             vm_state <= VM_RESPONSE;
           end
@@ -836,6 +929,7 @@ module rapt_backend #(
         VM_RESPONSE: if (vm_hmem_q ? hmem_wait_ack : vector_mem_rsp_ready) vm_state <= VM_IDLE;
         default: vm_state <= VM_IDLE;
       endcase
+      if (vm_direct_return && vector_mem_rsp_ready) vm_state <= VM_IDLE;
       if (vm_store_checked) begin
         vm_paddr <= vm_checked_pa;
         vm_pbmt <= vm_checked_pbmt;
@@ -863,10 +957,16 @@ module rapt_backend #(
     end
   end
 
-  assign lsu_l1d.raddr = vm_active ? vm_beat_addr : scalar_l1d.raddr;
-  assign lsu_l1d.rcontext = vm_active ? vm_context : scalar_l1d.rcontext;
-  assign lsu_l1d.ralu = vm_active ? (vm_wide_split ? `RAPT_ALU_LW__ : vm_load_alu) : scalar_l1d.ralu;
-  assign lsu_l1d.rvalid = vm_active ? (vm_state == VM_LOAD_CHECK || vm_state == VM_LOAD) : scalar_l1d.rvalid;
+  assign lsu_l1d.raddr = vm_active ? (vm_read_physical_q ? vm_paddr : vm_beat_addr)
+      : scalar_l1d.raddr;
+  always_comb begin
+    lsu_l1d.rcontext = vm_active ? vm_context : scalar_l1d.rcontext;
+    if (vm_active && vm_read_physical_q) lsu_l1d.rcontext.mmu_en = 0;
+  end
+  assign lsu_l1d.ralu = vm_active ? (vm_wide_split ? `RAPT_ALU_LW__ : vm_load_alu)
+      : scalar_l1d.ralu;
+  assign lsu_l1d.rvalid = vm_active ? (vm_state == VM_LOAD_CHECK || vm_state == VM_LOAD)
+      : scalar_l1d.rvalid;
   assign lsu_l1d.rprobe = vm_active ? (vm_probe || vm_state == VM_LOAD_CHECK) : scalar_l1d.rprobe;
   assign lsu_l1d.rmisaligned = vm_active ? vm_unaligned : scalar_l1d.rmisaligned;
   assign lsu_l1d.rcheck_valid = vm_active ? vm_wide_split : scalar_l1d.rcheck_valid;
@@ -919,7 +1019,7 @@ module rapt_backend #(
   assign exu_l1d.mem_context = vm_active ? vm_context : scalar_mmu.mem_context;
   assign exu_l1d.vaddr = vm_active ? vm_access_addr : scalar_mmu.vaddr;
   assign exu_l1d.walu = vm_active ? vm_store_alu : scalar_mmu.walu;
-  assign exu_l1d.cmo_mgmt = vm_active ? 1'b0 : scalar_mmu.cmo_mgmt;
+  assign exu_l1d.cmo_mgmt = vm_active ? !vm_write : scalar_mmu.cmo_mgmt;
   assign exu_l1d.valid = vm_active ? vm_state == VM_TRANSLATE : scalar_mmu.valid;
   assign exu_l1d.misaligned = vm_active ? vm_unaligned : scalar_mmu.misaligned;
   assign exu_l1d.reservation_clear = !vm_active && scalar_mmu.reservation_clear;
@@ -997,20 +1097,20 @@ module rapt_backend #(
       genvar integer_port = 0; integer_port < IntegerIssuePorts; integer_port++
   ) begin : g_integer_accept
     assign completion_accepted[integer_port] = accepted_completion(
-        wb_integer_raw[integer_port], g_completion_guard[integer_port].accepted
+        wb_integer_raw[integer_port], completion_guard_accepted[integer_port]
     );
   end
   assign completion_accepted[BranchPort] = accepted_completion(
-      wb_branch, g_completion_guard[BranchPort].accepted
+      wb_branch, completion_guard_accepted[BranchPort]
   );
   assign completion_accepted[MemoryPort] = accepted_completion(
-      exu_ioq_bcast, g_completion_guard[MemoryPort].accepted
+      exu_ioq_bcast, completion_guard_accepted[MemoryPort]
   );
   assign completion_accepted[MulPort] = accepted_completion(
-      exu_wb_mul, g_completion_guard[MulPort].accepted
+      exu_wb_mul, completion_guard_accepted[MulPort]
   );
   assign completion_accepted[FpuPort] = accepted_completion(
-      wb_fpu, g_completion_guard[FpuPort].accepted
+      wb_fpu, completion_guard_accepted[FpuPort]
   );
 
   // Dedicated external wake view: no branch producer is on this input.
@@ -1023,7 +1123,7 @@ module rapt_backend #(
   end else begin : g_live_memory_wake
     always_comb begin
       memory_wake = exu_ioq_bcast;
-      memory_wake.valid = exu_ioq_bcast.valid && g_completion_guard[MemoryPort].accepted;
+      memory_wake.valid = exu_ioq_bcast.valid && completion_guard_accepted[MemoryPort];
     end
   end
   for (genvar p = 0; p < IntegerIssuePorts; p++) begin : g_branch_wake
@@ -1032,7 +1132,7 @@ module rapt_backend #(
     end else begin : g_live
       always_comb begin
         branch_wake[p] = wb_integer_raw[p];
-        branch_wake[p].valid = wb_integer_raw[p].valid && g_completion_guard[p].accepted;
+        branch_wake[p].valid = wb_integer_raw[p].valid && completion_guard_accepted[p];
       end
     end
   end
@@ -1167,6 +1267,7 @@ module rapt_backend #(
     end else begin : g_guarded
       assign accepted = guard_accept;
     end
+    assign completion_guard_accepted[p] = accepted;
     rapt_completion_guard #(
         .Entries(rapt_pkg::CoreConfig.rob_entries),
         .IndexBits(rapt_pkg::ROBIndexBits),
@@ -1328,24 +1429,6 @@ module rapt_backend #(
   rapt_pkg::uop_t fp_queue_read_uop;
   logic [2:0][OperandOwnerBits:0] fp_queue_read_tag, fp_queue_read_ready_tag;
   logic [2:0][63:0] fp_queue_read_value;
-`ifdef RAPT_V_EXTENSION
-  logic vector_issue_valid;
-  logic [19:0] vector_issue_imm;
-  logic vector_fp_read;
-  rapt_pkg::uop_t vector_fp_read_uop, rou_fp_queue_read_uop;
-  logic [2:0][OperandOwnerBits:0] rou_fp_queue_read_tag;
-  assign vector_fp_read = vector_issue_valid && vector_issue_imm[6:0] == 7'h57
-      && vector_issue_imm[14:12] == 3'b101;
-  always_comb begin
-    vector_fp_read_uop = '0;
-    vector_fp_read_uop.execute.fp.valid = 1'b1;
-    vector_fp_read_uop.execute.fp.op = `RAPT_FP_OP_FADD_S;
-    vector_fp_read_uop.execute.fp.rs1 = vector_issue_imm[19:15];
-  end
-  assign rou_fp_queue_read_uop = vector_fp_read ? vector_fp_read_uop : fp_queue_read_uop;
-  assign rou_fp_queue_read_tag = vector_fp_read ? '0 : fp_queue_read_tag;
-  assign vector_fp_scalar = fp_queue_read_value[0];
-`endif
   logic [2:0][OperandGenerationBits-1:0] fp_queue_read_generation;
   logic [2:0][OperandOwnerBits:0] fp_dispatch_tag[rapt_pkg::DispatchWidth];
   logic [2:0][OperandGenerationBits-1:0] fp_dispatch_generation[rapt_pkg::DispatchWidth];
@@ -1375,12 +1458,11 @@ module rapt_backend #(
       .SteerCandidates(SteerCandidates)
   ) rou (
 `ifdef RAPT_V_EXTENSION
-      .fp_queue_read_uop(rou_fp_queue_read_uop),
-      .fp_queue_read_tag(rou_fp_queue_read_tag),
-`else
+      .fp_scalar_rs1_addr(vector_rs1_addr_q),
+      .fp_scalar_rs1_data(vector_fp_scalar),
+`endif
       .fp_queue_read_uop(fp_queue_read_uop),
       .fp_queue_read_tag(fp_queue_read_tag),
-`endif
       .operand_read_value(fp_queue_read_value),
       .fp_queue_ready_tag(fp_queue_read_ready_tag),
       .fp_queue_read_generation(fp_queue_read_generation),
@@ -1600,8 +1682,6 @@ module rapt_backend #(
 `ifdef RAPT_V_EXTENSION
       .vector_issue_ready(vector_command_ready),
       .vector_issue(vector_issue),
-      .vector_issue_valid(vector_issue_valid),
-      .vector_issue_imm(vector_issue_imm),
 `endif
 `ifdef RAPT_H_EXTENSION
       .hmem_issue_ready(hmem_issue_ready),
@@ -1655,7 +1735,7 @@ module rapt_backend #(
         .disp_fpq(disp_fpq),
 
         .wb_fpu(wb_fpu),
-        .wb_accept(g_completion_guard[FpuPort].accepted),
+        .wb_accept(completion_guard_accepted[FpuPort]),
         .completion_ready(1'b1),
         .issue_enable(fp_issue_enable_unused)
     );
@@ -1709,9 +1789,9 @@ module rapt_backend #(
       .store_error_strb_i(lsu_l1d.walu),
 `ifdef RAPT_V_EXTENSION
       .vector_dirty_i(vector_response_valid && vector_dirty
-                      && g_completion_guard[IntegerSystemPort].accepted),
+                      && completion_guard_accepted[IntegerSystemPort]),
       .vector_fp_dirty_i(vector_response_valid && vector_fp_dirty && !vector_trap
-                         && g_completion_guard[IntegerSystemPort].accepted),
+                         && completion_guard_accepted[IntegerSystemPort]),
 `endif
 
       .reset(reset)
@@ -1742,7 +1822,7 @@ module rapt_backend #(
       .disp_ioq(disp_ioq),
 
       .exu_ioq_bcast(exu_ioq_bcast),
-      .wb_accept(g_completion_guard[MemoryPort].accepted),
+      .wb_accept(completion_guard_accepted[MemoryPort]),
       .rou_lsu(rou_lsu),
       .csr_bcast(csr_bcast),
       .pmp_update(pmp_update),

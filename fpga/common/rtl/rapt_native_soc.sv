@@ -61,6 +61,19 @@ module rapt_native_soc #(
   assign core_reset = reset;
   assign core_irq = {29'b0, WithPeripheral && peripheral_irq, uart_irq};
 `endif
+`ifdef NATIVE_WITH_ETH_DMA
+  // SC admission stays closed throughout RX. Invalidate once after the last
+  // response, using the range sampled while the DMA owned it.
+  logic rx_write_q;
+  logic [XLEN-1:0] rx_first_q, rx_last_q;
+  always_ff @(posedge clk) begin
+    rx_write_q <= !reset && ext_wr_valid_i;
+    if (ext_wr_valid_i) begin
+      rx_first_q <= ext_wr_first_i;
+      rx_last_q <= ext_wr_last_i;
+    end
+  end
+`endif
   rapt #(
       .XLEN(XLEN)
   ) core (
@@ -73,10 +86,10 @@ module rapt_native_soc #(
       .core_reset_o(),
       .writeback_error_o(writeback_error),
 `ifdef NATIVE_WITH_ETH_DMA
-      .external_write_valid_i(ext_wr_valid_i),
-      .external_write_pending_i(1'b0),
-      .external_write_first_i(ext_wr_first_i),
-      .external_write_last_i(ext_wr_last_i),
+      .external_write_valid_i(rx_write_q && !ext_wr_valid_i),
+      .external_write_pending_i(ext_wr_valid_i),
+      .external_write_first_i(rx_first_q),
+      .external_write_last_i(rx_last_q),
 `else
       .external_write_valid_i(1'b0),
       .external_write_pending_i(1'b0),

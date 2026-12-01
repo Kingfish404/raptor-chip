@@ -6,18 +6,16 @@
 module rapt_ieu_pipe_alu_csr #(
     parameter type CompletionT = rapt_pkg::completion_t,
     parameter type IssueT = rapt_pkg::issue_packet_t,
-    parameter bit UseDispatchCsrAddress = 1'b0,
     parameter unsigned XLEN     = `RAPT_XLEN
 ) (
     cmu_bcast_if.in cmu_bcast,
     input IssueT iss,
-    input logic [11:0] csr_read_addr,
     csr_bcast_if.in csr_bcast,
     exu_csr_if.master exu_csr,
     output CompletionT wb_alu_csr
 );
 
-  logic [XLEN-1:0] alu_result;
+  logic [XLEN-1:0] alu_result, crypto_result, exec_result;
   localparam int SfenceVpnBits = XLEN == 64 ? 27 : 20;
   logic sfence_operands, sfence_noncanonical;
   logic [XLEN-1:0] sfence_result;
@@ -41,6 +39,20 @@ module rapt_ieu_pipe_alu_csr #(
       .word(iss.uop.execute.int_op.word),
       .out_r(alu_result)
   );
+  if (rapt_pkg::ZknEnable) begin : g_crypto
+    rapt_ieu_crypto #(
+        .XLEN(XLEN)
+    ) u_crypto (
+        .s1(iss.op1),
+        .s2(iss.op2),
+        .inst(iss.uop.imm),
+        .out_r(crypto_result)
+    );
+  end else begin : g_no_crypto
+    assign crypto_result = '0;
+  end
+  assign exec_result = (rapt_pkg::ZknEnable && iss.uop.execute.int_op.alu == `RAPT_ALU_ZKN)
+      ? crypto_result : alu_result;
 
   localparam int PcW = `RAPT_PC_BITS_OF(XLEN);
   wire [XLEN-1:0] pc_value = `RAPT_PC_SEXT(XLEN, iss.uop.pc);
@@ -49,7 +61,7 @@ module rapt_ieu_pipe_alu_csr #(
   logic csr_write_enable;
   assign jump_target = ((iss.uop.execute.branch.indirect ? iss.op1 : pc_value)
       + XLEN'($signed(iss.uop.imm))) & ~'b1;
-  assign exu_csr.raddr = UseDispatchCsrAddress ? csr_read_addr : iss.uop.imm[11:0];
+  assign exu_csr.raddr = iss.uop.imm[11:0];
   // Write suppression depends on the encoded rs1/uimm field, not its value.
   // A non-x0 register containing zero still writes CSRRS/CSRRC (for example,
   // an explicit minstret write must override that instruction's increment).
@@ -64,13 +76,13 @@ module rapt_ieu_pipe_alu_csr #(
     wb_alu_csr = '0;
     wb_alu_csr.dest = iss.dest;
     wb_alu_csr.generation = iss.generation;
-    // CSR instructions are serializing, so by the time one executes all older
+    // Reads of minstret serialize, so by the time one executes all older
     // instructions have already updated minstret. The CSR instruction itself
     // must not be included in the value it reads; the former ROB-distance + 1
     // correction therefore made every rdinstret result at least one too large.
     wb_alu_csr.result = sfence_operands ? sfence_result
-    : iss.uop.execute.sys.valid ? exu_csr.rdata
-    : iss.uop.execute.branch.jump ? pc_value + XLEN'(iss.uop.c ? 2 : 4) : alu_result;
+    : (iss.uop.execute.sys.valid || (|iss.uop.execute.sys.csr_csw)) ? exu_csr.rdata
+    : iss.uop.execute.branch.jump ? pc_value + XLEN'(iss.uop.c ? 2 : 4) : exec_result;
     next_pc_value = (iss.uop.execute.sys.ecall || iss.uop.execute.sys.ebreak)
       ? csr_bcast.mtvec
     : iss.uop.trap ? csr_bcast.tvec

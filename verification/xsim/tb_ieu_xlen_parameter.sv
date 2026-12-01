@@ -42,7 +42,6 @@ module tb_ieu_xlen_parameter #(
   ) alu (
       .cmu_bcast,
       .iss,
-      .csr_read_addr(12'b0),
       .csr_bcast,
       .exu_csr,
       .wb_alu_csr(alu_result)

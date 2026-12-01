@@ -21,6 +21,12 @@ module tb_ptw_global;
   rapt_ptw #(
       .XLEN(XLEN)
   ) dut (
+      .asid('0),
+      .sfence_valid(1'b0),
+      .sfence_vpn('0),
+      .sfence_asid('0),
+      .sfence_all_vpn(1'b1),
+      .sfence_all_asid(1'b1),
       .access_fault(),
 `ifdef RAPT_H_EXTENSION
       .guest_en(1'b0),
@@ -39,7 +45,30 @@ module tb_ptw_global;
       .fault_ptw(),
       .result_g_perm(),
 `endif
-      .*
+      .clock,
+      .reset,
+      .flush_pwc,
+      .req_valid,
+      .kill,
+      .vaddr,
+      .satp_ppn,
+      .mmu_en,
+      .pbmte,
+      .sbe,
+      .req_store,
+      .bus_arvalid,
+      .bus_araddr,
+      .bus_arready,
+      .bus_rvalid,
+      .bus_rdata,
+      .done,
+      .fault,
+      .result_ptag,
+      .result_vtag,
+      .result_pte,
+      .result_pbmt,
+      .result_level,
+      .busy
   );
   always #5 clock = ~clock;
   `include "tb_common.svh"
@@ -193,6 +222,12 @@ module tb_ptw_kill_drain;
   rapt_ptw #(
       .XLEN(XLEN)
   ) dut (
+      .asid('0),
+      .sfence_valid(1'b0),
+      .sfence_vpn('0),
+      .sfence_asid('0),
+      .sfence_all_vpn(1'b1),
+      .sfence_all_asid(1'b1),
       .access_fault(),
 `ifdef RAPT_H_EXTENSION
       .guest_en(1'b0),
@@ -211,7 +246,30 @@ module tb_ptw_kill_drain;
       .fault_ptw(),
       .result_g_perm(),
 `endif
-      .*
+      .clock,
+      .reset,
+      .flush_pwc,
+      .req_valid,
+      .kill,
+      .vaddr,
+      .satp_ppn,
+      .mmu_en,
+      .pbmte,
+      .sbe,
+      .req_store,
+      .bus_arvalid,
+      .bus_araddr,
+      .bus_arready,
+      .bus_rvalid,
+      .bus_rdata,
+      .done,
+      .fault,
+      .result_ptag,
+      .result_vtag,
+      .result_pte,
+      .result_pbmt,
+      .result_level,
+      .busy
   );
 
   always #5 clock = ~clock;
@@ -406,6 +464,12 @@ module tb_ptw_pbmt;
   rapt_ptw #(
       .XLEN(XLEN)
   ) dut (
+      .asid('0),
+      .sfence_valid(1'b0),
+      .sfence_vpn('0),
+      .sfence_asid('0),
+      .sfence_all_vpn(1'b1),
+      .sfence_all_asid(1'b1),
       .access_fault(),
 `ifdef RAPT_H_EXTENSION
       .guest_en(1'b0),
@@ -424,7 +488,30 @@ module tb_ptw_pbmt;
       .fault_ptw(),
       .result_g_perm(),
 `endif
-      .*
+      .clock,
+      .reset,
+      .flush_pwc,
+      .req_valid,
+      .kill,
+      .vaddr,
+      .satp_ppn,
+      .mmu_en,
+      .pbmte,
+      .sbe,
+      .req_store,
+      .bus_arvalid,
+      .bus_araddr,
+      .bus_arready,
+      .bus_rvalid,
+      .bus_rdata,
+      .done,
+      .fault,
+      .result_ptag,
+      .result_vtag,
+      .result_pte,
+      .result_pbmt,
+      .result_level,
+      .busy
   );
   always #5 clock = ~clock;
   `include "tb_common.svh"
@@ -744,6 +831,12 @@ module tb_ptw_profile_negative;
   rapt_ptw #(
       .XLEN(XLEN)
   ) dut (
+      .asid('0),
+      .sfence_valid(1'b0),
+      .sfence_vpn('0),
+      .sfence_asid('0),
+      .sfence_all_vpn(1'b1),
+      .sfence_all_asid(1'b1),
       .access_fault(),
 `ifdef RAPT_H_EXTENSION
       .guest_en(1'b0),
@@ -762,7 +855,30 @@ module tb_ptw_profile_negative;
       .fault_ptw(),
       .result_g_perm(),
 `endif
-      .*
+      .clock,
+      .reset,
+      .flush_pwc,
+      .req_valid,
+      .kill,
+      .vaddr,
+      .satp_ppn,
+      .mmu_en,
+      .pbmte,
+      .sbe,
+      .req_store,
+      .bus_arvalid,
+      .bus_araddr,
+      .bus_arready,
+      .bus_rvalid,
+      .bus_rdata,
+      .done,
+      .fault,
+      .result_ptag,
+      .result_vtag,
+      .result_pte,
+      .result_pbmt,
+      .result_level,
+      .busy
   );
 
   always #5 clock = ~clock;

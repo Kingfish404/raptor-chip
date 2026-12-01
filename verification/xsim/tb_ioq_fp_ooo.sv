@@ -103,9 +103,18 @@ module tb_ioq_fp_ooo;
         for (int timeout = 0; timeout < 30 && !exu_lsu.rvalid; timeout++) tick(1);
       end
       exu_lsu.rready = 1;
+      #1;
+      if (!dut.ioq_valid_found) begin
+        tick(1);
+        exu_lsu.rready = 0;
+        #1;
+      end
+      check(dut.ioq_pop_two && exu_ioq_bcast.dest == 3, "second pop lost completion ownership");
       tick(1);
       exu_lsu.rready = 0;
-      tick(8);
+      check(dut.ioq_valid == 0 && int'(dut.ioq_free_q) == $bits(dut.ioq_valid),
+            "second pop retained an entry or lost a credit");
+      tick(2);
       check(completions == 1 && dut.ioq_valid == 0, "FP load duplicated on ordered removal");
     end
   endtask
@@ -119,9 +128,8 @@ module tb_ioq_fp_ooo;
         scenario(kind, 1, 0, 1);
       end
     end
-    $display(
-        "PASS: FP load out-of-order A/B publication, boxing, cancellation and ordered removal XLEN=%0d",
-        XLEN);
+    $display("PASS: FP load A/B publication, boxing, cancellation and ordered removal XLEN=%0d",
+             XLEN);
     $finish;
   end
 endmodule

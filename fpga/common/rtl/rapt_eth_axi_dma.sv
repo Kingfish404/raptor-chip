@@ -122,7 +122,8 @@ module rapt_eth_axi_dma #(
   wire tx_comp_avail = (tx_sw_cons != tx_hw_done);
 
   wire reg_write = wr && (wstrb == 4'hf);
-  wire eng_reset = reset || !enabled || !dma_enable;
+  logic eng_reset, stopping;
+  wire stop_requested = !enabled || !dma_enable || stopping;
 
   // 4 KiB store-and-forward RX & TX packet FIFOs (inferred as 1x RAMB36 each)
   logic [63:0] rx_fifo_mem[FifoWords];
@@ -133,7 +134,7 @@ module rapt_eth_axi_dma #(
     RxIdle,
     RxRecv,
     RxDrop,
-    RxAw,
+    RxPrepare,
     RxW,
     RxB
   } rx_state_t;
@@ -145,21 +146,29 @@ module rapt_eth_axi_dma #(
   logic [63:0] rx_fifo_rd_data;
   logic [AddrW-1:0] rx_cur_addr;
   logic [11:0] rx_rem_bytes;
+  logic [AddrW-1:0] rx_awaddr_q;
+  logic rx_aw_pending;
   logic [7:0] rx_burst_len;
   logic [7:0] rx_beat_idx;
+  logic [3:0] rx_outstanding;
+  wire rx_aw_fire = m_axi_awvalid && m_axi_awready;
+  wire rx_b_fire = m_axi_bvalid && m_axi_bready;
+  wire rx_writing = rx_state == RxPrepare || rx_state == RxW || rx_state == RxB;
   logic [AddrW-1:0] rx_frame_start_addr;
 
-  // Compute safe AXI write burst beats (max 16 beats, never crossing 4 KiB page)
-  wire [8:0] rx_beats_left = 9'((rx_rem_bytes + 12'd7) >> 3);
-  wire [9:0] rx_page_beats = 10'd512 - {1'b0, rx_cur_addr[11:3]};
-  logic [7:0] rx_next_awlen;
-  always_comb begin
-    automatic logic [9:0] lim;
-    lim = ({1'b0, rx_beats_left} < rx_page_beats) ? {1'b0, rx_beats_left} : rx_page_beats;
-    if (lim > 10'(MaxBurstBeats)) lim = 10'(MaxBurstBeats);
-    rx_next_awlen = (lim > 10'd0) ? 8'(lim - 10'd1) : 8'd0;
-  end
+  // The byte FIFOs hold 512 beats. Use an extra count bit for the rounded
+  // length of a frame ending in the final FIFO word.
+  function automatic logic [8:0] burst_beats(input logic [9:0] remaining,
+                                             input logic [8:0] page_offset);
+    logic [9:0] limit;
+    limit = 10'd512 - {1'b0, page_offset};
+    if (limit > remaining) limit = remaining;
+    if (limit > 10'(MaxBurstBeats)) limit = 10'(MaxBurstBeats);
+    return 9'(limit);
+  endfunction
 
+  wire [9:0] rx_beats_left = 10'(({1'b0, rx_rem_bytes} + 13'd7) >> 3);
+  wire [8:0] rx_burst_beats = burst_beats(rx_beats_left, rx_cur_addr[11:3]);
   // Last-beat byte strobe for non-8B-aligned frame lengths
   logic [7:0] rx_last_wstrb;
   always_comb begin
@@ -170,35 +179,34 @@ module rapt_eth_axi_dma #(
     end
   end
 
-  assign mac_rx_ready = !eng_reset && (rx_state == RxIdle || rx_state == RxRecv
+  assign mac_rx_ready = !reset && !stop_requested && (rx_state == RxIdle || rx_state == RxRecv
                                        || rx_state == RxDrop);
 
   // AXI4 Write Channel
   assign m_axi_awid    = 4'd0;
-  assign m_axi_awaddr  = rx_cur_addr - DdrBase;
-  assign m_axi_awlen   = rx_next_awlen;
+  assign m_axi_awaddr  = rx_awaddr_q;
+  assign m_axi_awlen   = rx_burst_len;
   assign m_axi_awsize  = 3'b011;  // 8 bytes/beat
   assign m_axi_awburst = 2'b01;   // INCR
   assign m_axi_awcache = 4'b0011; // Normal Non-cacheable Bufferable
-  assign m_axi_awvalid = !eng_reset && (rx_state == RxAw);
+  assign m_axi_awvalid = !eng_reset && rx_aw_pending;
 
   assign m_axi_wdata   = rx_fifo_rd_data;
   assign m_axi_wstrb   = (rx_beat_idx == rx_burst_len && rx_rem_bytes <= 12'd8)
                          ? rx_last_wstrb : 8'hff;
   assign m_axi_wlast   = (rx_beat_idx == rx_burst_len);
   assign m_axi_wvalid  = !eng_reset && (rx_state == RxW);
-  assign m_axi_bready  = !eng_reset && (rx_state == RxB);
+  assign m_axi_bready  = !reset && rx_outstanding != 0;
 
-  // LR/SC invalidation notification on completed RX frame write
-  assign ext_wr_valid_o = !eng_reset && (rx_state == RxB) && m_axi_bvalid
-      && (rx_rem_bytes == 12'd0);
+  // Publish the physical range before the first AW/W and hold it through
+  // the final B handshake, including inter-burst gaps and software disable.
+  assign ext_wr_valid_o = !reset && rx_writing;
   assign ext_wr_first_o = rx_frame_start_addr;
   assign ext_wr_last_o  = rx_frame_start_addr + AddrW'(rx_byte_cnt - 12'd1);
 
   // ---- TX Engine (AXI4 Master Read Bursts -> 4 KiB FIFO -> MAC TX stream) ----
   typedef enum logic [2:0] {
     TxIdle,
-    TxAr,
     TxR,
     TxPreload,
     TxSend
@@ -207,33 +215,36 @@ module rapt_eth_axi_dma #(
 
   logic [AddrW-1:0] tx_cur_addr;
   logic [11:0] tx_frame_len;
-  logic [11:0] tx_rem_bytes;
+  logic [9:0] tx_request_beats;
+  logic [3:0] tx_outstanding;
+  wire tx_ar_fire = m_axi_arvalid && m_axi_arready;
+  wire tx_r_fire = m_axi_rvalid && m_axi_rready;
+  wire tx_retire = tx_r_fire && m_axi_rlast;
+
+  // Finish active AXI frames before honoring a software reset of the rings.
+  assign eng_reset = reset || (stop_requested && !rx_writing && tx_state != TxR);
+  always_ff @(posedge clk) begin
+    if (eng_reset) stopping <= 1'b0;
+    else if (!enabled || !dma_enable) stopping <= 1'b1;
+  end
   logic [FifoBits-1:0] tx_fifo_wr_idx;
   logic [11:0] tx_send_idx;
   logic [63:0] tx_fifo_rd_data;
 
-  wire [8:0] tx_beats_left = 9'((tx_rem_bytes + 12'd7) >> 3);
-  wire [9:0] tx_page_beats = 10'd512 - {1'b0, tx_cur_addr[11:3]};
-  logic [7:0] tx_next_arlen;
-  always_comb begin
-    automatic logic [9:0] lim;
-    lim = ({1'b0, tx_beats_left} < tx_page_beats) ? {1'b0, tx_beats_left} : tx_page_beats;
-    if (lim > 10'(MaxBurstBeats)) lim = 10'(MaxBurstBeats);
-    tx_next_arlen = (lim > 10'd0) ? 8'(lim - 10'd1) : 8'd0;
-  end
+  wire [8:0] tx_burst_beats = burst_beats(tx_request_beats, tx_cur_addr[11:3]);
 
   // AXI4 Read Channel
   assign m_axi_arid    = 4'd0;
-  assign m_axi_araddr  = tx_cur_addr - DdrBase;
-  assign m_axi_arlen   = tx_next_arlen;
+  assign m_axi_araddr  = tx_cur_addr;
+  assign m_axi_arlen   = 8'(tx_burst_beats - 9'd1);
   assign m_axi_arsize  = 3'b011;  // 8 bytes/beat
   assign m_axi_arburst = 2'b01;   // INCR
   assign m_axi_arcache = 4'b0011;
-  assign m_axi_arvalid = !eng_reset && (tx_state == TxAr);
-  assign m_axi_rready  = !eng_reset && (tx_state == TxR);
+  assign m_axi_arvalid = !reset && tx_state == TxR && tx_request_beats != 0 && tx_outstanding < 8;
+  assign m_axi_rready  = !reset && tx_outstanding != 0;
 
   // MAC TX byte stream
-  assign mac_tx_valid = !eng_reset && (tx_state == TxSend);
+  assign mac_tx_valid = !reset && !stop_requested && (tx_state == TxSend);
   assign mac_tx_data  = tx_fifo_rd_data[tx_send_idx[2:0]*8+:8];
   assign mac_tx_last  = (tx_state == TxSend) && (tx_send_idx + 12'd1 == tx_frame_len);
 
@@ -328,13 +339,16 @@ module rapt_eth_axi_dma #(
       rx_fifo_rd_idx <= '0;
       rx_cur_addr   <= '0;
       rx_rem_bytes  <= 12'd0;
+      rx_aw_pending <= 1'b0;
       rx_burst_len  <= 8'd0;
       rx_beat_idx   <= 8'd0;
       rx_frame_start_addr <= '0;
       tx_state      <= TxIdle;
       tx_cur_addr   <= '0;
       tx_frame_len  <= 12'd0;
-      tx_rem_bytes  <= 12'd0;
+      tx_request_beats <= '0;
+      tx_outstanding <= '0;
+      rx_outstanding <= '0;
       tx_fifo_wr_idx <= '0;
       tx_send_idx   <= 12'd0;
     end else begin
@@ -368,10 +382,23 @@ module rapt_eth_axi_dma #(
         endcase
       end
 
+      if (rx_aw_fire) rx_aw_pending <= 1'b0;
+      if (rx_aw_fire != rx_b_fire)
+        rx_outstanding <= rx_aw_fire ? rx_outstanding + 1'b1 : rx_outstanding - 1'b1;
+      if (tx_ar_fire != tx_retire)
+        tx_outstanding <= tx_ar_fire ? tx_outstanding + 1'b1 : tx_outstanding - 1'b1;
+      if (tx_ar_fire) begin
+        tx_request_beats <= tx_request_beats - {1'b0, tx_burst_beats};
+        tx_cur_addr <= tx_cur_addr + (AddrW'(tx_burst_beats) << 3);
+      end
+      if ((rx_b_fire && m_axi_bresp != 0) || (tx_r_fire && m_axi_rresp != 0))
+        dma_err_count <= dma_err_count + 32'(rx_b_fire && m_axi_bresp != 0)
+            + 32'(tx_r_fire && m_axi_rresp != 0);
+
       // ---- RX DMA FSM ----
       case (rx_state)
         RxIdle: begin
-          if (mac_rx_valid) begin
+          if (mac_rx_valid && mac_rx_ready) begin
             if (!rx_desc_avail || mac_rx_error) begin
               rx_drop_count <= rx_drop_count + 32'd1;
               rx_state <= mac_rx_last ? RxIdle : RxDrop;
@@ -394,7 +421,7 @@ module rapt_eth_axi_dma #(
           if (mac_rx_valid && mac_rx_last) rx_state <= RxIdle;
         end
         RxRecv: begin
-          if (mac_rx_valid) begin
+          if (mac_rx_valid && mac_rx_ready) begin
             automatic logic [63:0] next_w;
             automatic logic [11:0] next_cnt;
             next_w = rx_pack_word;
@@ -420,7 +447,7 @@ module rapt_eth_axi_dma #(
                   rx_frame_start_addr <= rx_ring_addr[rx_hw_done[RingBits-1:0]];
                   rx_rem_bytes        <= next_cnt - 12'(RxFcsBytes);
                   rx_fifo_rd_idx      <= '0;
-                  rx_state            <= RxAw;
+                  rx_state            <= RxPrepare;
                 end
               end else begin
                 rx_byte_cnt <= next_cnt;
@@ -428,12 +455,14 @@ module rapt_eth_axi_dma #(
             end
           end
         end
-        RxAw: begin
-          if (m_axi_awready) begin
-            rx_burst_len <= rx_next_awlen;
-            rx_beat_idx  <= 8'd0;
-            rx_state     <= RxW;
-          end
+        RxPrepare:
+        if (!rx_aw_pending && rx_outstanding < 8) begin
+          // Prefetch beat zero and hold the address independently of W progress.
+          rx_awaddr_q <= rx_cur_addr - DdrBase;
+          rx_aw_pending <= 1'b1;
+          rx_burst_len <= 8'(rx_burst_beats - 9'd1);
+          rx_beat_idx <= '0;
+          rx_state <= RxW;
         end
         RxW: begin
           if (m_axi_wready) begin
@@ -441,23 +470,18 @@ module rapt_eth_axi_dma #(
             rx_cur_addr    <= rx_cur_addr + AddrW'(8);
             rx_rem_bytes   <= (rx_rem_bytes > 12'd8) ? (rx_rem_bytes - 12'd8) : 12'd0;
             if (m_axi_wlast) begin
-              rx_state <= RxB;
+              rx_state <= (rx_rem_bytes <= 12'd8) ? RxB : RxPrepare;
             end else begin
               rx_beat_idx <= rx_beat_idx + 8'd1;
             end
           end
         end
         RxB: begin
-          if (m_axi_bvalid) begin
-            if (m_axi_bresp != 2'b00) dma_err_count <= dma_err_count + 32'd1;
-            if (rx_rem_bytes == 12'd0) begin
-              rx_ring_len[rx_hw_done[RingBits-1:0]] <= {4'b0, rx_byte_cnt};
-              rx_hw_done    <= rx_hw_done + PtrW'(1);
-              rx_good_count <= rx_good_count + 32'd1;
-              rx_state      <= RxIdle;
-            end else begin
-              rx_state <= RxAw;
-            end
+          if (rx_b_fire && rx_outstanding == 1 && !rx_aw_pending) begin
+            rx_ring_len[rx_hw_done[RingBits-1:0]] <= {4'b0, rx_byte_cnt};
+            rx_hw_done    <= rx_hw_done + PtrW'(1);
+            rx_good_count <= rx_good_count + 32'd1;
+            rx_state      <= RxIdle;
           end
         end
         default: rx_state <= RxIdle;
@@ -466,35 +490,20 @@ module rapt_eth_axi_dma #(
       // ---- TX DMA FSM ----
       case (tx_state)
         TxIdle: begin
-          if (tx_desc_avail) begin
-            tx_cur_addr    <= tx_ring_addr[tx_hw_done[RingBits-1:0]];
+          if (tx_desc_avail && !stop_requested) begin
+            tx_cur_addr    <= tx_ring_addr[tx_hw_done[RingBits-1:0]] - DdrBase;
             tx_frame_len   <= tx_ring_len[tx_hw_done[RingBits-1:0]][11:0];
-            tx_rem_bytes   <= tx_ring_len[tx_hw_done[RingBits-1:0]][11:0];
+            tx_request_beats <= 10'((tx_ring_len[tx_hw_done[RingBits-1:0]] + 16'd7) >> 3);
             tx_fifo_wr_idx <= '0;
             tx_send_idx    <= 12'd0;
-            tx_state       <= TxAr;
-          end
-        end
-        TxAr: begin
-          if (m_axi_arready) begin
-            tx_state <= TxR;
+            tx_state       <= TxR;
           end
         end
         TxR: begin
-          if (m_axi_rvalid) begin
-            if (m_axi_rresp != 2'b00) dma_err_count <= dma_err_count + 32'd1;
+          if (tx_r_fire) begin
             tx_fifo_mem[tx_fifo_wr_idx] <= m_axi_rdata;
             tx_fifo_wr_idx <= tx_fifo_wr_idx + FifoBits'(1);
-            tx_cur_addr    <= tx_cur_addr + AddrW'(8);
-            tx_rem_bytes   <= (tx_rem_bytes > 12'd8) ? (tx_rem_bytes - 12'd8) : 12'd0;
-            if (m_axi_rlast) begin
-              if (tx_rem_bytes <= 12'd8) begin
-                tx_send_idx <= 12'd0;
-                tx_state    <= TxPreload;
-              end else begin
-                tx_state <= TxAr;
-              end
-            end
+            if (m_axi_rlast && tx_request_beats == 0 && tx_outstanding == 1) tx_state <= TxPreload;
           end
         end
         TxPreload: begin
@@ -502,7 +511,7 @@ module rapt_eth_axi_dma #(
           tx_state <= TxSend;
         end
         TxSend: begin
-          if (mac_tx_ready) begin
+          if (mac_tx_valid && mac_tx_ready) begin
             if (tx_send_idx + 12'd1 == tx_frame_len) begin
               tx_hw_done    <= tx_hw_done + PtrW'(1);
               tx_good_count <= tx_good_count + 32'd1;

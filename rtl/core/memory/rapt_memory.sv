@@ -104,6 +104,7 @@ module rapt_memory #(
 `else
   wire hgatp_tlb_flush = 1'b0;
 `endif
+  wire pmp_flush = pmp_update.addr_we || (|pmp_update.cfg_we);
   if (`RAPT_L2TLB_ENTRIES > 0) begin : g_l2tlb
     rapt_l2tlb #(
         .Entries(`RAPT_L2TLB_ENTRIES),
@@ -113,7 +114,8 @@ module rapt_memory #(
         .sram_ctrl_i(sram_ctrl_i),
         .clock(clock),
         .reset(reset),
-        .flush((`RAPT_SFENCE_SELECTIVE == 0 && cmu_bcast.fence_time) || hgatp_tlb_flush),
+        .flush((`RAPT_SFENCE_SELECTIVE == 0 && cmu_bcast.fence_time)
+            || hgatp_tlb_flush || pmp_flush),
         .cancel(cmu_bcast.fence_time),
         .sfence_valid(cmu_bcast.sfence_valid),
         .sfence_vpn(cmu_bcast.sfence_vpn),
@@ -139,6 +141,7 @@ module rapt_memory #(
       .l2tlb_req_o(l2tlb_req[0]),
       .l2tlb_ready_i(l2tlb_ready[0]),
       .l2tlb_rsp_i(l2tlb_rsp[0]),
+      .pmp_flush(pmp_flush),
       .clock(clock),
       .reset(reset),
       .io_authorized(ifetch_io_authorized_i),
@@ -208,6 +211,7 @@ module rapt_memory #(
   );
 
   rapt_bus #(
+      .RegisterReads(L2Link.cache),
       .XLEN(XLEN),
       .TargetedCoherence(TargetedCoherence && L1dWriteBack),
       .PostedWrites(PostedWrites)

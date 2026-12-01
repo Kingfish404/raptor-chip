@@ -14,8 +14,8 @@ smtbmc boolector
 
 [script]
 plugin -i slang
-rv32: read_slang --single-unit -DFORMAL -Iinclude -Iconfig rapt_pkg.sv formal_zkt_alu_ports.sv rapt_ieu_alu.sv rapt_ieu_pipe_alu.sv rapt_ieu_pipe_alu_csr.sv
-rv64: read_slang --single-unit -DFORMAL -DRAPT_RV64 -Iinclude -Iconfig rapt_pkg.sv formal_zkt_alu_ports.sv rapt_ieu_alu.sv rapt_ieu_pipe_alu.sv rapt_ieu_pipe_alu_csr.sv
+rv32: read_slang --single-unit -DFORMAL -DRAPT_ZKN -Iinclude -Iconfig rapt_pkg.sv formal_zkt_alu_ports.sv rapt_ieu_alu.sv rapt_ieu_crypto.sv rapt_ieu_pipe_alu.sv rapt_ieu_pipe_alu_csr.sv
+rv64: read_slang --single-unit -DFORMAL -DRAPT_RV64 -DRAPT_ZKN -Iinclude -Iconfig rapt_pkg.sv formal_zkt_alu_ports.sv rapt_ieu_alu.sv rapt_ieu_crypto.sv rapt_ieu_pipe_alu.sv rapt_ieu_pipe_alu_csr.sv
 prep -top formal_zkt_alu_ports
 
 [files]
@@ -24,5 +24,6 @@ include ../../rtl/include
 config ../../rtl/configs/default
 rapt_pkg.sv ../../rtl/rapt_pkg.sv
 rapt_ieu_alu.sv ../../rtl/core/backend/ieu/rapt_ieu_alu.sv
+rapt_ieu_crypto.sv ../../rtl/core/backend/ieu/rapt_ieu_crypto.sv
 rapt_ieu_pipe_alu.sv ../../rtl/core/backend/ieu/rapt_ieu_pipe_alu.sv
 rapt_ieu_pipe_alu_csr.sv ../../rtl/core/backend/ieu/rapt_ieu_pipe_alu_csr.sv

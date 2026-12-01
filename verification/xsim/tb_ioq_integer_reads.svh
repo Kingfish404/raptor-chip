@@ -60,9 +60,10 @@ always_ff @(posedge clock) begin
     end
   end
   test_tail <= test_tail + TestIndexBits'(preceding);
-  if (test_retire) begin
+  if (test_pop_count != 0) begin
     test_live[test_head] <= 1'b0;
-    test_head <= test_head + 1'b1;
+    if (test_pop_count == 2) test_live[test_head+TestIndexBits'(1)] <= 1'b0;
+    test_head <= test_head + TestIndexBits'(test_pop_count);
   end
   if (reset || cmu_bcast.flush_pipe) begin
     test_live <= '0;
@@ -112,6 +113,14 @@ for (genvar r = 0; r < 1; r++) begin : g_test_read
           && completion[p].prd == test_operand_address[r]) begin
         hit = 1'b1;
         value |= completion[p].result;
+      end
+    end
+    // Synthetic ready tags name their dispatch value on this edge too.
+    for (int s = 0; s < rapt_pkg::DispatchWidth; s++) begin
+      if (test_allocate[s] && dispatch[s].pr1 == '0 && test_operand_address[r] != '0
+          && test_operand_address[r] == test_int_sources[s][0]) begin
+        value = dispatch[s].op1;
+        hit = 1'b1;
       end
     end
     test_operand_value[r] = test_operand_address[r] == '0 ? '0

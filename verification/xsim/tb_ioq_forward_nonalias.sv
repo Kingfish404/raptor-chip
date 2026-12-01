@@ -4,8 +4,9 @@ module tb_ioq_forward_nonalias;
   localparam int XLEN = `RAPT_XLEN;
   `include "tb_ioq_harness.svh"
   task automatic scenario(input logic [XLEN-1:0] store_addr, input logic [XLEN-1:0] load_addr,
-                          input bit unknown_store, input bit atomic_store,
-                          input bit expect_request);
+                          input bit unknown_store, input bit atomic_store, input bit expect_request,
+                          input logic [4:0] store_alu = `RAPT_SW_WSTRB,
+                          input logic [4:0] load_alu = `RAPT_ALU_LW__);
     reset = 1;
     init_ioq_inputs(0);
     tick(3);
@@ -14,7 +15,7 @@ module tb_ioq_forward_nonalias;
     dispatch[0] = '0;
     dispatch[0].uop.execute.memory.store = 1;
     dispatch[0].uop.execute.memory.atomic = atomic_store;
-    dispatch[0].uop.execute.int_op.alu = atomic_store ? `RAPT_ATO_ADD_ : `RAPT_SW_WSTRB;
+    dispatch[0].uop.execute.int_op.alu = atomic_store ? `RAPT_ATO_ADD_ : 6'(store_alu);
     dispatch[0].uop.execute.int_op.word = 1;
     dispatch[0].op1 = store_addr;
     dispatch[0].pr1 = unknown_store ? 8 : 0;
@@ -24,7 +25,7 @@ module tb_ioq_forward_nonalias;
     tick(1);
     dispatch[0] = '0;
     dispatch[0].uop.execute.memory.load = 1;
-    dispatch[0].uop.execute.int_op.alu = `RAPT_ALU_LW__;
+    dispatch[0].uop.execute.int_op.alu = 6'(load_alu);
     dispatch[0].uop.rd = 5;
     dispatch[0].pr1 = 9;
     dispatch[0].prd = 11;
@@ -43,6 +44,8 @@ module tb_ioq_forward_nonalias;
     exu_rou.valid = 0;
     #1;
     check(exu_lsu.rvalid == expect_request, "forwarded request capture mismatch");
+    check(dut.ioq_overlap[1][0] == !expect_request || unknown_store || atomic_store,
+          "resident lane/word overlap disagrees with the byte footprint");
     if (expect_request) begin
       check(exu_lsu.raddr == load_addr, "request captured a stale load address");
       tick(2);
@@ -103,13 +106,32 @@ module tb_ioq_forward_nonalias;
     tick(1);
     check(!exu_lsu.rvalid, "flush retained forwarded request");
   endtask
+  task automatic check_byte_lanes;
+    localparam int Bytes = XLEN / 8;
+    for (int offset = 0; offset < Bytes; offset++) begin
+      for (int size = 1; size <= 8; size *= 2) begin
+        automatic logic [Bytes-1:0] expected = '0;
+        for (int byte_index = 0; byte_index < size; byte_index++)
+        expected[(offset+byte_index)%Bytes] = 1'b1;
+        check(dut.access_lanes($clog2(Bytes)'(offset), 4'(size - 1)) == expected,
+              "misaligned access lost a byte lane");
+      end
+    end
+  endtask
   initial begin
+    check_byte_lanes();
     scenario(XLEN'('h80001000), XLEN'('h80001040), 0, 0, 1);
     scenario(XLEN'('h80001000), XLEN'('h80001000), 0, 0, 0);
     scenario(XLEN'('h80001007), XLEN'('h80001008), 0, 0, 0);
     scenario(XLEN'('h80001008), XLEN'('h80001007), 0, 0, 0);
     scenario(XLEN'('h80001000), XLEN'('h80001040), 1, 0, 0);
     scenario(XLEN'('h80001000), XLEN'('h80001040), 0, 1, 0);
+    scenario(XLEN'('h80001000), XLEN'('h80001003), 0, 0, 0, `RAPT_SW_WSTRB, `RAPT_ALU_LB__);
+    if (XLEN == 64)
+      scenario(XLEN'('h80001000), XLEN'('h80001007), 0, 0, 0, `RAPT_SD_WSTRB, `RAPT_ALU_LB__);
+    scenario(XLEN'('h80001000), XLEN'('h80001001), 0, 0, 1, `RAPT_SB_WSTRB, `RAPT_ALU_LB__);
+    scenario(XLEN'('h80001007), XLEN'('h80001008), 0, 0, 0, `RAPT_SH_WSTRB, `RAPT_ALU_LB__);
+    scenario(XLEN'('h80001007), XLEN'('h80001009), 0, 0, 1, `RAPT_SH_WSTRB, `RAPT_ALU_LB__);
     uncacheable_candidate();
     $display("PASS: forwarded load fresh-address disambiguation XLEN=%0d", XLEN);
     $finish;

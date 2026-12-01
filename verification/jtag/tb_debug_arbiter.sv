@@ -3,6 +3,7 @@
 
 module tb_debug_arbiter;
   localparam int Xlen = `RAPT_XLEN;
+  localparam logic [3:0] SbaId = 4'd7;
   logic clock = 0;
   always #5 clock = ~clock;
   logic reset = 1, block_core = 0, idle;
@@ -21,21 +22,21 @@ module tb_debug_arbiter;
       .merged_axi(bus)
   );
 
-  task automatic read_response(input logic [3:0] id, input bit last = 1);
+  task automatic read_response(input logic [3:0] id, input bit last);
     @(negedge clock);
     bus.rvalid = 1;
     bus.rid = id;
     bus.rlast = last;
     bus.rdata = Xlen'(32'hac00_0000) | Xlen'(id);
-    if (id == 15) sb.rready = 0;
+    if (id == SbaId) sb.rready = 0;
     else core.rready = 0;
     #1;
     if (bus.rready) $fatal(1, "R backpressure routed to wrong owner");
     repeat (2) @(negedge clock);
-    if (id == 15) sb.rready = 1;
+    if (id == SbaId) sb.rready = 1;
     else core.rready = 1;
     #1;
-    if (id == 15) begin
+    if (id == SbaId) begin
       if (!sb.rvalid || core.rvalid || sb.rdata != bus.rdata) $fatal(1, "SBA R routing");
     end else begin
       if (!core.rvalid || sb.rvalid || core.rid != id) $fatal(1, "core R routing");
@@ -48,15 +49,15 @@ module tb_debug_arbiter;
     @(negedge clock);
     bus.bvalid = 1;
     bus.bid = id;
-    if (id == 15) sb.bready = 0;
+    if (id == SbaId) sb.bready = 0;
     else core.bready = 0;
     #1;
     if (bus.bready) $fatal(1, "B backpressure routed to wrong owner");
     repeat (2) @(negedge clock);
-    if (id == 15) sb.bready = 1;
+    if (id == SbaId) sb.bready = 1;
     else core.bready = 1;
     #1;
-    if (id == 15 ? (!sb.bvalid || core.bvalid) : (!core.bvalid || sb.bvalid))
+    if (id == SbaId ? (!sb.bvalid || core.bvalid) : (!core.bvalid || sb.bvalid))
       $fatal(1, "B routing");
     @(negedge clock);
     bus.bvalid = 0;
@@ -122,11 +123,11 @@ module tb_debug_arbiter;
     core.arvalid = 1;
     sb.arvalid = 1;
     repeat (3) @(negedge clock);
-    if (bus.arid != 15) $fatal(1, "initial fair read grant");
+    if (bus.arid != SbaId) $fatal(1, "initial fair read grant");
     bus.arready = 1;
     for (int i = 0; i < 6; i++) begin
       #1;
-      if (bus.arid != (i[0] ? 8 : 15)) $fatal(1, "read starvation at %0d", i);
+      if (bus.arid != (i[0] ? 8 : SbaId)) $fatal(1, "read starvation at %0d", i);
       @(negedge clock);
     end
     core.arid  = 4;
@@ -134,11 +135,11 @@ module tb_debug_arbiter;
     @(negedge clock);
     core.arvalid = 0;
     bus.arready  = 0;
-    read_response(4);
+    read_response(4, 1);
     for (int i = 0; i < 3; i++) begin
-      read_response(15);
+      read_response(SbaId, 1);
       read_response(8, 0);
-      read_response(8);
+      read_response(8, 1);
     end
     if (!idle) $fatal(1, "read count did not drain");
 
@@ -158,9 +159,9 @@ module tb_debug_arbiter;
     sb.arvalid  = 0;
     bus.arready = 0;
     if (idle) $fatal(1, "reset allowed before core R");
-    read_response(1);
+    read_response(1, 1);
     if (!idle) $fatal(1, "SBA must not hold core reset drain");
-    read_response(15);
+    read_response(SbaId, 1);
     block_core = 0;
 
     // W-before-AW on SBA, then AW-before-W on a core burst. A waiting master's
@@ -173,7 +174,7 @@ module tb_debug_arbiter;
     @(negedge clock);
     sb.wvalid = 0;
     #1;
-    if (!bus.awvalid || bus.awid != 15 || core.wready) $fatal(1, "W-before-AW owner");
+    if (!bus.awvalid || bus.awid != SbaId || core.wready) $fatal(1, "W-before-AW owner");
     repeat (2) @(negedge clock);
     bus.awready = 1;
     @(negedge clock);
@@ -184,7 +185,7 @@ module tb_debug_arbiter;
     bus.awready  = 0;
     block_core   = 1;
     if (idle) $fatal(1, "reset allowed with AW pending W/B");
-    write_response(15);
+    write_response(SbaId);
     bus.wready = 1;
     for (int beat = 0; beat < 3; beat++) begin
       core.wdata = Xlen'(beat + 1);
@@ -212,7 +213,7 @@ module tb_debug_arbiter;
     bus.wready = 1;
     for (int i = 0; i < 6; i++) begin
       #1;
-      if (bus.awid != (i[0] ? 2 : 15)) $fatal(1, "write starvation at %0d", i);
+      if (bus.awid != (i[0] ? 2 : SbaId)) $fatal(1, "write starvation at %0d", i);
       @(negedge clock);
     end
     core.awvalid = 0;
@@ -223,7 +224,7 @@ module tb_debug_arbiter;
     bus.wready = 0;
     for (int i = 0; i < 3; i++) begin
       write_response(2);
-      write_response(15);
+      write_response(SbaId);
     end
     if (!idle) $fatal(1, "final drain");
     $display("PASS: AXI debug arbitration RV%0d", Xlen);

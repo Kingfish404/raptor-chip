@@ -133,6 +133,12 @@ module rapt_ifetch_translate #(
   ) u_ptw (
       .clock(clock),
       .reset(reset),
+      .asid('0),
+      .sfence_valid(1'b0),
+      .sfence_vpn('0),
+      .sfence_asid('0),
+      .sfence_all_vpn(1'b1),
+      .sfence_all_asid(1'b1),
       .flush_pwc(1'b1),
       .req_valid(state == START && !kill),
       .kill(ptw_kill),

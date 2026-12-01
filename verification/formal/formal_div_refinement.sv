@@ -28,7 +28,7 @@ module formal_div_refinement #(
 
   localparam int CountBits = $clog2(XLEN + 1);
   typedef logic [CountBits-1:0] count_t;
-  logic [4:0] opcode;
+  logic [5:0] opcode;
   wire is_multiply;
   if (AllowMultiply) assign is_multiply = operation[2];
   else assign is_multiply = 1'b0;
@@ -105,8 +105,8 @@ module formal_div_refinement #(
   logic [XLEN-1:0] original_a, original_b, result_value;
   logic held_word, sign_a, sign_b;
   logic [1:0] held_operation;
-  logic [4:0] held_opcode;
-  logic [4:0] expected_opcode;
+  logic [5:0] held_opcode;
+  logic [5:0] expected_opcode;
   always_comb begin
     case (held_operation)
       0: expected_opcode = `RAPT_ALU_DIV___;
@@ -119,19 +119,20 @@ module formal_div_refinement #(
   count_t age;
   wire [CountBits-1:0] remaining_cycles = (remaining + 1) >> 1;
   wire [CountBits-1:0] total_cycles = (significant_bits(dividend) + 1) >> 1;
-  wire accepted = valid && !busy && !cancel[tag] && !is_multiply;
-  wire accepted_multiply = valid && !busy && !cancel[tag] && is_multiply;
-
   // Arithmetic at this single combinational interface is proved separately
   // for every operand/opcode/W selector. In mixed mode the runner replaces
   // it with one free value, used by both the DUT and this transport monitor.
   logic mul_v1, mul_v2;
   logic [TagBits-1:0] mul_tag1, mul_tag2;
   logic [XLEN-1:0] mul_a1, mul_b1, mul_result2;
-  logic [4:0] mul_opcode1;
+  logic [5:0] mul_opcode1;
   logic mul_word1;
-  wire visible_divide = emission && !cancel[result_tag];
   wire visible_multiply = mul_v2 && !cancel[mul_tag2];
+  wire visible_divide = emission && !cancel[result_tag] && !visible_multiply;
+  wire can_divide = !busy && !emission;
+  wire can_multiply = !(emission && mul_v1 && mul_v2);
+  wire accepted = valid && can_divide && !cancel[tag] && !is_multiply;
+  wire accepted_multiply = valid && can_multiply && !cancel[tag] && is_multiply;
   always_ff @(posedge clock) begin
     mul_result2 <= dut.mul_r_comb;
     mul_v1 <= accepted_multiply;
@@ -195,7 +196,7 @@ module formal_div_refinement #(
       seen_reset <= 1;
       div_witnessed[9:0] <= '0;
     end else if (seen_reset) begin
-      if (out_valid) begin
+      if (visible_divide) begin
         div_witnessed[held_operation] <= 1;
         if (held_word) div_witnessed[4] <= 1;
         if (original_b == 0) div_witnessed[5] <= 1;
@@ -205,7 +206,7 @@ module formal_div_refinement #(
       if (busy && cancel[owner]) div_witnessed[7] <= 1;
       if (busy && flush) div_witnessed[8] <= 1;
     end
-    emission <= 0;
+    emission <= emission && !cancel[result_tag] && visible_multiply;
     if (busy) age <= age + 1;
     if (accepted) begin
       busy <= 1;
@@ -268,7 +269,7 @@ module formal_div_refinement #(
       if (seen_reset) begin
         if (visible_multiply && busy) mixed_witnessed[0] <= 1;
         if (visible_divide && accepted_multiply) mixed_witnessed[1] <= 1;
-        if (busy && valid && is_multiply && !cancel[tag]) mixed_witnessed[2] <= 1;
+        if (emission && visible_multiply && !cancel[result_tag]) mixed_witnessed[2] <= 1;
         if (sequence_phase == 3 && visible_divide) mixed_witnessed[3] <= 1;
         if (saw_divide_result && visible_multiply) mixed_witnessed[4] <= 1;
         if (visible_multiply && reuse2) mixed_witnessed[5] <= 1;
@@ -299,19 +300,13 @@ module formal_div_refinement #(
     correct = 1;
     if (seen_reset) begin
       correct &= !(busy && emission);
-      correct &= dut.div_active == busy && ready == !busy;
+      correct &= dut.div_active == busy && ready == (is_multiply ? can_multiply : can_divide);
       correct &= dut.m1_v == mul_v1 && dut.m2_v == mul_v2;
       if (mul_v1) begin
         correct &= {dut.m1_s1, dut.m1_s2, dut.m1_op, dut.m1_word, dut.m1_tag}
             == {mul_a1, mul_b1, mul_opcode1, mul_word1, mul_tag1};
       end
       if (mul_v2) correct &= dut.m2_tag == mul_tag2;
-      // The normalization edge drains an older multiply before division can
-      // emit, including zero-dividend shortcuts and cancellation recovery.
-      correct &= !(busy && mul_v1);
-      if (busy && !normalizing) correct &= !mul_v2;
-      if (emission) correct &= !mul_v1 && !mul_v2;
-      correct &= !(visible_divide && visible_multiply);
       correct &= dut.div_out_valid == emission;
       if (emission) correct &= dut.div_out_r == result_value && dut.div_out_tag == result_tag;
       correct &= out_valid == (visible_divide || visible_multiply);

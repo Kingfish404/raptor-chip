@@ -1,8 +1,6 @@
 `include "rapt.svh"
 
-// Control-flow checkpoint lifetime, ancestry, and predictor history. Rename
-// stays fenced after a redirect and the precise retirement flush rebuilds
-// MAP/free from the committed RAT; no speculative rename snapshot is needed.
+// Post-branch speculative map and predictor history share a checkpoint ID.
 //
 // One age bit per unordered pair represents the order of live checkpoints.
 // Reallocation overwrites every pair involving that ID, so an old incarnation
@@ -13,17 +11,22 @@ module rapt_rename_checkpoint #(
     parameter int unsigned ResolvePorts = rapt_pkg::CompletionPorts,
     parameter int unsigned CheckpointBits = rapt_pkg::index_bits(Entries),
     parameter int unsigned GhrBits = 64,
-    parameter int unsigned PhrBits = 8
+    parameter int unsigned PhrBits = 8,
+    parameter int unsigned MapBits = (rapt_pkg::RNUMPkg - 1) * rapt_pkg::PLENPkg
 ) (
     input logic clock,
     input logic reset,
     input logic flush,
+    input logic redirect,
+    input logic preserve_ahead,
+    input logic [Entries-1:0] ahead_mask,
 
     output logic [Entries-1:0] available,
     input logic allocate_valid[RenameWidth],
     input logic [CheckpointBits-1:0] allocate_id[RenameWidth],
     input logic [GhrBits-1:0] allocate_ghr[RenameWidth],
     input logic [PhrBits-1:0] allocate_phr[RenameWidth],
+    input logic [MapBits-1:0] allocate_map[RenameWidth],
     input logic allocate_conditional[RenameWidth],
 
     input logic release_valid[ResolvePorts],
@@ -33,14 +36,20 @@ module rapt_rename_checkpoint #(
     output logic restore_hit,
     output logic [GhrBits-1:0] restore_ghr,
     output logic [PhrBits-1:0] restore_phr,
+    output logic [MapBits-1:0] restore_map,
     output logic restore_conditional,
     output logic [Entries-1:0] live
 );
   logic [Entries-1:0] valid_q;
   logic [Entries-1:0] older_q[Entries];
-  logic [GhrBits-1:0] ghr_q[Entries];
-  logic [PhrBits-1:0] phr_q[Entries];
-  logic conditional_q[Entries];
+  typedef struct packed {
+    logic [MapBits-1:0] map;
+    logic [GhrBits-1:0] ghr;
+    logic [PhrBits-1:0] phr;
+    logic conditional;
+  } snapshot_t;
+  snapshot_t allocate_snapshot[RenameWidth], selected_snapshot;
+  snapshot_t snapshot_q[Entries];
   logic [Entries-1:0] release_mask;
 
   if (!(Entries > 0 && RenameWidth > 0 && ResolvePorts > 0)) begin : g_invalid_config_0
@@ -64,6 +73,9 @@ module rapt_rename_checkpoint #(
     if (restore_valid && int'(restore_id) < Entries) restore_target[restore_id] = 1'b1;
   end
   for (genvar s = 0; s < RenameWidth; s++) begin : g_allocate_decode
+    assign allocate_snapshot[s] = {
+      allocate_map[s], allocate_ghr[s], allocate_phr[s], allocate_conditional[s]
+    };
     always_comb begin
       allocate_target[s] = '0;
       if (allocate_valid[s] && int'(allocate_id[s]) < Entries)
@@ -71,10 +83,47 @@ module rapt_rename_checkpoint #(
     end
   end
 
-  // History has one read address. A miss suppresses the entire selected word.
-  assign restore_ghr = ghr_q[restore_id] & {GhrBits{restore_hit}};
-  assign restore_phr = phr_q[restore_id] & {PhrBits{restore_hit}};
-  assign restore_conditional = restore_hit && conditional_q[restore_id];
+  // The map is consumed only on a restore hit.
+  assign restore_map = selected_snapshot.map;
+  assign {restore_ghr, restore_phr, restore_conditional} = restore_hit ?
+      {selected_snapshot.ghr, selected_snapshot.phr, selected_snapshot.conditional} : '0;
+
+  if (`RAPT_FPGA_LUTRAM && Entries > 1) begin : g_snapshot_ram
+    // One write address per RAM. The owner table selects the last lane that
+    // allocated the requested ID, including reuse after release or flush.
+    localparam int LaneBits = rapt_pkg::index_bits(RenameWidth);
+    logic [LaneBits-1:0] owner[Entries];
+    snapshot_t read_data[RenameWidth];
+    for (genvar s = 0; s < RenameWidth; s++) begin : g_lane
+      logic [$bits(snapshot_t)-1:0] words[Entries];
+      always_ff @(posedge clock) begin
+        if (allocate_valid[s] && int'(allocate_id[s]) < Entries)
+          words[allocate_id[s]] <= allocate_snapshot[s];
+      end
+      assign read_data[s] = words[restore_id];
+    end
+    assign selected_snapshot = read_data[owner[restore_id]];
+    for (genvar e = 0; e < Entries; e++) begin : g_owner
+      always_ff @(posedge clock) begin
+        for (int s = 0; s < RenameWidth; s++) if (allocate_target[s][e]) owner[e] <= LaneBits'(s);
+      end
+`ifdef FORMAL
+      snapshot_t stored[RenameWidth];
+      for (genvar s = 0; s < RenameWidth; s++) begin : g_view
+        assign stored[s] = g_lane[s].words[e];
+      end
+      assign snapshot_q[e] = stored[owner[e]];
+`endif
+    end
+  end else begin : g_snapshot_flops
+    for (genvar e = 0; e < Entries; e++) begin : g_word
+      always_ff @(posedge clock) begin
+        for (int s = 0; s < RenameWidth; s++)
+        if (allocate_target[s][e]) snapshot_q[e] <= allocate_snapshot[s];
+      end
+    end
+    assign selected_snapshot = snapshot_q[restore_id];
+  end
 
   // Decode releases once. Invalidation also hides the released age pairs.
   always_comb begin
@@ -101,27 +150,24 @@ module rapt_rename_checkpoint #(
     end
   end
 
-  // Each checkpoint owns its validity, ancestry and snapshot storage.
+  // Each checkpoint owns its validity bit.
   // Restore removes its owner and descendants; release invalidates its pairs.
   // Allocation retains last-slot priority, though legal IDs are unique.
   for (genvar e = 0; e < Entries; e++) begin : g_entry
-    always_ff @(posedge clock) begin
-      if (reset || flush) begin
-        valid_q[e] <= 1'b0;
-      end else begin
-        if ((restore_hit && (restore_target[e] || |(older_q[e] & restore_target)))
-            || release_mask[e])
-          valid_q[e] <= 1'b0;
-        for (int s = 0; s < RenameWidth; s++) begin
-          if (allocate_target[s][e]) begin
-            valid_q[e] <= 1'b1;
-            ghr_q[e] <= allocate_ghr[s];
-            phr_q[e] <= allocate_phr[s];
-            conditional_q[e] <= allocate_conditional[s];
-          end
-        end
-      end
+    logic [RenameWidth-1:0] writers;
+    for (genvar s = 0; s < RenameWidth; s++) begin : g_writer
+      assign writers[s] = allocate_target[s][e];
     end
+    // A stale ROB completion can release an ID already reused by a buffered
+    // correct-path branch. Only redirects may discard these buffered owners.
+    wire discard = (ahead_mask[e] ? redirect : release_mask[e]) || (restore_hit
+        && (restore_target[e] || |(older_q[e] & restore_target)));
+    always_ff @(posedge clock) begin
+      if (reset) valid_q[e] <= 1'b0;
+      else if (flush) valid_q[e] <= preserve_ahead && ahead_mask[e] && valid_q[e];
+      else valid_q[e] <= (|writers) || (valid_q[e] && !discard);
+    end
+
   end
 
   for (genvar s = 0; s < RenameWidth; s++) begin : g_allocate_contract

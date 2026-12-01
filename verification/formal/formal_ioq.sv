@@ -13,6 +13,7 @@
 module formal_ioq_owner (
     input logic clock,
     input logic reset,
+    input logic wb_accept,
     input logic [`RAPT_FORMAL_IOQ_READ_PORTS-1:0] operand_read_grant,
     input rapt_pkg::dispatch_slot_t dispatch[rapt_pkg::DispatchWidth],
     input rapt_pkg::completion_t completion[rapt_pkg::CompletionPorts],
@@ -104,7 +105,7 @@ module formal_ioq_owner (
       .exu_lsu,
       .exu_l1d,
       .exu_ioq_bcast(result),
-      .wb_accept(result.valid),
+      .wb_accept(result.valid && wb_accept),
       .sq_store_payload(),
       .sq_handoff_valid(),
       .sq_forward_pending(),
@@ -113,6 +114,7 @@ module formal_ioq_owner (
       .sq_waddr_third(),
       .sq_wpbmt(),
       .sq_context(),
+      .sq_atomic(),
       .sq_acquire(),
       .pmu_ioq_full()
   );
@@ -224,13 +226,31 @@ module formal_ioq_owner (
         ? read_source_tag[index][0] : read_source_tag[index][1];
     wire [X-1:0] previous_value = address_source
         ? read_source_value[index][0] : read_source_value[index][1];
-    assign source_read_value[r] = source_value(source_tag, previous_value);
+    wire allocating = dut.g_late_operands.operands.request_alloc[r];
+    logic alloc_owned;
+    logic [X-1:0] alloc_value;
+    always_comb begin
+      alloc_owned = 0;
+      alloc_value = '0;
+      for (int s = 0; s < N; s++) begin
+        if (disp.accept[s] && allocate_index[s] == index) begin
+          alloc_owned = source_read_address[r] == allocated_source_registers[s][0];
+          alloc_value = source_value(dispatch[s].pr1, dispatch[s].op1);
+        end
+      end
+    end
+    assign source_read_value[r] = allocating ? alloc_value
+        : source_value(source_tag, previous_value);
     assign source_read_valid[r] = operand_read_grant[r];
     always_ff @(posedge clock) begin
       if (past_valid && request_valid && !reset && !cmu_bcast.flush_pipe) begin
-        read_owner_live : assert (live[index]);
-        read_source_identity :
-        assert (source_read_address[r] == source_registers[index][address_source?0 : 1]);
+        if (allocating) begin
+          read_alloc_identity : assert (address_source && alloc_owned);
+        end else begin
+          read_owner_live : assert (live[index]);
+          read_source_identity :
+          assert (source_read_address[r] == source_registers[index][address_source?0 : 1]);
+        end
       end
       address_source_read :
       cover (past_valid && request_valid && address_source
@@ -299,6 +319,23 @@ module formal_ioq_owner (
     end
   end
 `endif
+  wire [I-1:0] second = head + I'(1);
+  wire pop_second = dut.ioq_valid_found && live[second] && (completed[second]
+      || (completed[head] && response_known[second] && result.valid && wb_accept && dut.bcast_idx == second));
+  // A saved successor must win even when another load returns on A or B.
+  // Check arbitration independently of the history-based ownership monitor.
+  wire [I-1:0] successor = dut.ioq_head + I'(1);
+  wire successor_ready = dut.ioq_valid[successor] && dut.ioq_complete[successor]
+      && !dut.ioq_early_bcasted[successor] && dut.ioq_ren[successor] && !dut.ioq_wen[successor]
+      && !dut.ioq_atom[successor] && !dut.ioq_trap[successor] && !dut.ioq_load_trap[successor]
+      && !dut.ioq_load_skip[successor];
+  always_ff @(posedge clock) begin
+    if (!reset && !cmu_bcast.flush_pipe && dut.ioq_valid_found && !dut.ioq_wen[dut.ioq_head]
+        && dut.ioq_early_bcasted[dut.ioq_head] && successor_ready)
+      successor_wins_port :
+      assert (result.valid && dut.bcast_idx == successor
+          && !dut.sq_handoff_valid && dut.ioq_pop_two == wb_accept);
+  end
   always_ff @(posedge clock) begin
     if (!past_valid) assume (reset);
     past_valid <= 1;
@@ -318,7 +355,7 @@ module formal_ioq_owner (
       held_a_ordered <= exu_lsu.ordered;
       a_held <= exu_lsu.rvalid && !(exu_lsu.rready || exu_lsu.rretry || exu_lsu.rmiss);
       b_held <= exu_lsu.rvalid_b && !(exu_lsu.rready_b || exu_lsu.rretry_b);
-      count <= C'(int'(count) + accepted - int'(dut.ioq_valid_found));
+      count <= C'(int'(count) + accepted - int'(dut.ioq_valid_found) - int'(pop_second));
       tail <= I'((int'(tail) + accepted) % E);
       if (a_response) begin
         response_known[a_owner] <= 1;
@@ -330,12 +367,17 @@ module formal_ioq_owner (
         response_data[b_owner] <= exu_lsu.rdata_b;
         response_fp[b_owner] <= 64'(exu_lsu.rdata_b);
       end
-      if (result.valid) completed[dut.bcast_idx] <= 1;
+      if (result.valid && wb_accept) completed[dut.bcast_idx] <= 1;
       if (dut.ioq_valid_found) begin
         live[head] <= 0;
         completed[head] <= 0;
         response_known[head] <= 0;
-        head <= head + 1'b1;
+        head <= head + I'(1) + I'(pop_second);
+        if (pop_second) begin
+          live[second] <= 0;
+          completed[second] <= 0;
+          response_known[second] <= 0;
+        end
       end
       for (int s = 0; s < N; s++) begin
         if (disp.accept[s]) begin
@@ -385,6 +427,13 @@ module formal_ioq_owner (
       if (dut.g_precheck_state.legacy_check_valid)
         checked_head_owner : assert (live[head] && dut.ioq_wen[head]);
       if (!reset && !cmu_bcast.flush_pipe) begin
+        second_completion_owned : assert (dut.ioq_pop_two == pop_second);
+        if (pop_second && !completed[second]) begin
+          second_publication :
+          assert (completed[head] && result.valid && wb_accept && result.dest == owner[second]
+              && dut.bcast_idx == second && !result.wen && !result.trap && !result.difftest_skip
+              && !dut.sq_handoff_valid && response_known[second]);
+        end
         admission_credit : assert (accepted <= E - int'(count));
         if (exu_lsu.rvalid)
           request_a_live :
@@ -474,6 +523,13 @@ module formal_ioq_owner (
     recovery_then_completion : cover (past_valid && seen_flush && result.valid && !reset);
     simultaneous_allocate_remove :
     cover (past_valid && accepted != 0 && dut.ioq_valid_found && !reset && !cmu_bcast.flush_pipe);
+    if (E >= 4) begin
+      rejected_second_keeps_owner :
+      cover (past_valid && completed[head] && response_known[second] && result.valid
+          && dut.bcast_idx == second && !wb_accept && dut.ioq_valid_found && !pop_second);
+      published_head_and_new_second :
+      cover (past_valid && pop_second && !completed[second] && !reset && !cmu_bcast.flush_pipe);
+    end
     head_completion : cover (past_valid && result.valid && !dut.early_bcast_select && !reset);
     early_completion : cover (past_valid && result.valid && dut.early_bcast_select && !reset);
     if (!`RAPT_IOQ_LOAD_RESPONSE_STAGE)
@@ -556,6 +612,7 @@ endmodule
 module formal_ioq_store (
     input logic clock,
     input logic reset,
+    input logic wb_accept,
     input logic [`RAPT_FORMAL_IOQ_READ_PORTS-1:0] operand_read_grant,
     input rapt_pkg::dispatch_slot_t dispatch[rapt_pkg::DispatchWidth],
     input rapt_pkg::completion_t completion[rapt_pkg::CompletionPorts],

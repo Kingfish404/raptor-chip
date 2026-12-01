@@ -43,7 +43,7 @@ module rapt_decode_slot #(
   logic unused_fp_to_int;
   logic fp_writes_fpr;
   logic fp_i2f, fp_rv64_only, fp_zfa;
-  logic fp_load, fp_store;
+  logic fp_load, fp_store, fp_memory;
   logic fp_load_d, fp_store_d, fp_load_h, fp_store_h;
   logic fp_width_d;
   logic [2:0] fp_rm;
@@ -121,7 +121,7 @@ module rapt_decode_slot #(
       .out_rs2(rs2)
   );
 
-  assign decoded.uop.execute.sys.valid = sys_valid_dec || vector_valid;
+
 `ifdef RAPT_V_EXTENSION
   assign decoded.uop.execute.vector = vector_valid;
 `endif
@@ -132,6 +132,7 @@ module rapt_decode_slot #(
   assign fp_store_d = fp_store && fp_width_d;
   assign fp_load_h = fp_load && fp_op == `RAPT_FP_OP_ZFHMIN;
   assign fp_store_h = fp_store && fp_op == `RAPT_FP_OP_ZFHMIN;
+  assign fp_memory = fp_load || fp_store;
   assign fp_i2f = (fp_op == `RAPT_FP_OP_FCVT_S_W)
     || (fp_op == `RAPT_FP_OP_FCVT_S_WU)
     || (fp_op == `RAPT_FP_OP_FCVT_S_L)
@@ -153,17 +154,23 @@ module rapt_decode_slot #(
     || (fp_op == `RAPT_FP_OP_FCVT_D_LU);
 
   // All scalar immediates fit signed 32 bits. Non-immediate operations reuse
-  // the payload for raw illegal/FP encodings or compact CSR/fence metadata.
+  // the payload for raw illegal/FP/crypto encodings or compact CSR/fence metadata.
+  wire is_native_zexth = inst_idu[31:20] == 12'h080 && inst_idu[14:12] == 3'b100
+      && ((XLEN == 32 && inst_idu[6:0] == 7'h33) || (XLEN == 64 && inst_idu[6:0] == 7'h3b));
+  wire is_zkn_op = !ren_dec && !wen_dec && (alu == `RAPT_ALU_ZKN) && !is_native_zexth;
   assign decode_trap = is_illegal || is_virt_inst;
+  // Bit zero retains the HPM PAUSE/TSO exclusion. Bit one skips the store drain.
+  wire fence_skip_drain = inst_idu[31:20] == 12'h010
+      || (inst_idu[31:26] == 0 && !inst_idu[24] && inst_idu[23:22] == 0);
   assign decoded.uop.imm = decode_trap && !ifu_trap ? illegal_tval[31:0]
-      : (vector_valid || is_wrs || is_hmem) ? inst_idu
-      : fp_valid && !(fp_load || fp_store || fp_load_d || fp_store_d) ? inst_idu
+      : (vector_valid || is_wrs || is_hmem || is_zkn_op) ? inst_idu
+      : fp_valid && !fp_memory ? inst_idu
       : |csr_csw ? {15'b0, inst_idu[19:15], dec_imm[11:0]}
       : is_hfence ? 32'd3
       : (is_sfence_vma || is_sinval_vma)
           ? {30'b0, (inst_idu[24:20] == 0), (inst_idu[19:15] == 0)}
       : (inst_idu[6:0] == `RAPT_OP_FENCE_ && inst_idu[14:12] == 3'b000)
-          ? {31'b0, (inst_idu == 32'h0100_000f || inst_idu == 32'h8330_000f)}
+          ? {30'b0, fence_skip_drain, (inst_idu == 32'h0100_000f || inst_idu == 32'h8330_000f)}
       : dec_imm[31:0];
   // Transport the generated selectors directly. Comparing resolved XLEN values
   // here would rebuild wide muxes and comparators on every decode lane.
@@ -201,6 +208,11 @@ module rapt_decode_slot #(
   // instruction field carries either rs1 or uimm and determines write intent.
   assign csr_write = (csr_csw[1:0] == 2'b01) || (inst_idu[19:15] != 5'b0);
   assign csr_op = !vector_valid && (csr_csw != `RAPT_CSR_CSW_NONE);
+  // csr_csw still selects the system issue port and the live CSR read result.
+  wire fast_read = csr_op && !csr_write && !ifu_trap && !decode_trap && rapt_pkg::fast_read_csr(
+      csr
+  );
+  assign decoded.uop.execute.sys.valid = (sys_valid_dec && !fast_read) || vector_valid;
   assign csr_priv = csr[9:8];
   assign csr_exists = csr_addr_valid(csr);
   assign csr_ro_violation = csr[11:10] == 2'b11 && csr_write;
@@ -368,16 +380,32 @@ module rapt_decode_slot #(
   // Six-bit immediate shifts are RV64-only. This also excludes the RV64
   // REV8 encoding in RV32; other accepted unary bit operations have bit25=0.
   logic shift_imm_xlen_illegal, rev8_xlen_illegal, zexth_xlen_illegal;
+  logic zkn_rv64_only, zkn_rv32_only, zkn_ks1_illegal, zkn_illegal;
   assign shift_imm_xlen_illegal = XLEN == 32 && inst_idu[6:0] == 7'h13
       && (inst_idu[14:12] == 3'b001 || inst_idu[14:12] == 3'b101)
       && inst_idu[25];
   assign rev8_xlen_illegal = XLEN == 64 && (inst_idu & 32'hfff0707f) == 32'h69805013;
-  // C.ZEXT.H already expands to the XLEN-specific opcode. Reject only
-  // the unimplemented RV32 native encoding when executing RV64.
-  assign zexth_xlen_illegal = XLEN == 64 && (inst_idu & 32'hfff0707f) == 32'h08004033;
+  // C.ZEXT.H already expands to the XLEN-specific opcode. Reject the RV32
+  // native ZEXT.H encoding on RV64 only when Zbkb PACK is disabled.
+  assign zexth_xlen_illegal = !rapt_pkg::ZknEnable && XLEN == 64
+      && (inst_idu & 32'hfff0707f) == 32'h08004033;
+  wire zkn_sha512_imm = inst_idu[31:25] == 7'b0001000 && inst_idu[22];
+  assign zkn_rv64_only = (inst_idu[6:0] == 7'h13
+          && (inst_idu[31:25] == 7'b0011000 || zkn_sha512_imm))
+      || (inst_idu[6:0] == 7'h33 && inst_idu[14:12] == 3'b000
+          && (inst_idu[31:28] == 4'b0011 || inst_idu[31:25] == 7'b0111111));
+  assign zkn_rv32_only = (inst_idu[6:0] == 7'h13 && inst_idu[31:25] == 7'b0000100)
+      || (inst_idu[6:0] == 7'h33 && inst_idu[14:12] == 3'b000
+          && (inst_idu[29:28] == 2'b10 || inst_idu[31:28] == 4'b0101));
+  assign zkn_ks1_illegal = inst_idu[6:0] == 7'h13 && inst_idu[31:24] == 8'b00110001
+      && inst_idu[23:20] > 4'ha;
+  assign zkn_illegal = is_zkn_op && (!rapt_pkg::ZknEnable
+      || (XLEN != 64 && zkn_rv64_only)
+      || (XLEN != 32 && zkn_rv32_only)
+      || zkn_ks1_illegal);
 
   assign is_illegal = (illegal_inst && !fp_valid) || illegal_csr
-      || shift_imm_xlen_illegal || rev8_xlen_illegal || zexth_xlen_illegal
+      || shift_imm_xlen_illegal || rev8_xlen_illegal || zexth_xlen_illegal || zkn_illegal
       || (XLEN == 32 && integer_rv64_only)
       || wfi_illegal || wrs_illegal || mret_illegal || sret_illegal || sfence_vma_illegal
       || satp_illegal || counter_illegal || stimecmp_illegal || stateen_illegal || fp_disabled
@@ -500,11 +528,12 @@ module rapt_decode_slot #(
   assign decoded.uop.execute.int_op.word = word_flag
       || (decoded.uop.execute.memory.atomic && inst_idu[14:12] == `RAPT_F3_AMO_W_);
   assign decoded.uop.execute.int_op.alu = fp_load_h ? (`RAPT_ALU_LH__)
-      : (fp_store_h ? (`RAPT_SH_WSTRB)
-      : (fp_load_d ? (`RAPT_ALU_LD__)
-      : (fp_store_d ? (`RAPT_SD_WSTRB)
-      : (fp_load ? (`RAPT_ALU_LW__)
-      : (fp_store ? `RAPT_SW_WSTRB : alu)))));
+      : fp_store_h ? (`RAPT_SH_WSTRB)
+      : fp_load_d ? (`RAPT_ALU_LD__)
+      : fp_store_d ? (`RAPT_SD_WSTRB)
+      : fp_load ? (`RAPT_ALU_LW__)
+      : fp_store ? (`RAPT_SW_WSTRB)
+      : is_native_zexth ? (`RAPT_ALU_ZEXTH) : alu;
   assign decoded.uop.execute.fp.valid = fp_valid;
   assign decoded.uop.execute.fp.op = fp_op;
   assign decoded.uop.execute.fp.rm = fp_rm;
@@ -512,12 +541,12 @@ module rapt_decode_slot #(
   assign decoded.uop.execute.fp.rs2 = fp_rs2;
   assign decoded.uop.execute.fp.rs3 = fp_rs3;
   assign decoded.uop.execute.fp.rd = vector_valid ? inst_idu[11:7] : fp_rd;
-  assign decoded.uop.execute.memory.load = !vector_valid && (ren_dec || fp_load || fp_load_d);
-  assign decoded.uop.execute.memory.store = !vector_valid && (wen_dec || fp_store || fp_store_d);
+  assign decoded.uop.execute.memory.load = !vector_valid && (ren_dec || fp_load);
+  assign decoded.uop.execute.memory.store = !vector_valid && (wen_dec || fp_store);
   assign decoded.uop.rd[RLEN-1:0] = vector_valid && !decode_trap
       ? (vector_rd ? inst_idu[11:7] : '0)
       : (decode_trap || fp_writes_fpr
-      || fp_store || fp_store_d) ? '0
+      || fp_store) ? '0
       : (fp_valid ? fp_rd[RLEN-1:0] : rd[RLEN-1:0]);
   assign decoded.uop.execute.sys.csr_csw = (vector_valid || decode_trap) ? '0 : csr_csw;
   assign decoded.uop.execute.branch.ras = rapt_pkg::ras_action(inst_idu);
@@ -558,7 +587,7 @@ module rapt_decode_slot #(
       : (`RAPT_SFENCE_SELECTIVE != 0
       && (is_sfence_vma || is_sinval_vma)) ? inst_idu[19:15] : (fp_valid &&
         (fp_op == `RAPT_FP_OP_FMV_W_X || fp_op == (`RAPT_FP_OP_FMV_D_X)
-         || fp_i2f || fp_load || fp_store || fp_load_d || fp_store_d))
+         || fp_i2f || fp_memory))
         ? fp_rs1[RLEN-1:0] : rs1[RLEN-1:0];
   assign decoded.rs2[RLEN-1:0] = vector_valid
       ? (vector_rs2 ? inst_idu[24:20] : '0)

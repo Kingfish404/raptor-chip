@@ -6,11 +6,19 @@
 // leaf with A=0, or a store leaf with D=0, raises a page fault without writing
 // page tables.
 module rapt_ptw #(
-    parameter int XLEN = `RAPT_XLEN
+    parameter int XLEN = `RAPT_XLEN,
+    // A cache may inspect the requested line during cancellation. It gates bus acceptance.
+    parameter bit InspectDuringKill = 0
 ) (
     input clock,
     input reset,
     input logic flush_pwc,
+    input logic sfence_valid,
+    input logic [26:0] sfence_vpn,
+    input logic [8:0] sfence_asid,
+    input logic sfence_all_vpn,
+    input logic sfence_all_asid,
+    input logic [8:0] asid,
 
     input logic req_valid,
     input logic kill,
@@ -128,7 +136,8 @@ module rapt_ptw #(
   logic [PwcEntries-1:0] pwc_valid;
   logic [PwcTagW-1:0] pwc_tag[PwcEntries];
   logic [43:0] pwc_ppn[PwcEntries];
-  logic [PwcEntries-1:0] pwc_global;
+  logic [PwcEntries-1:0] pwc_global, pwc_clear;
+  logic [8:0] pwc_asid[PwcEntries], asid_q;
   logic [PwcIdxW-1:0] pwc_rr_ptr;
   logic [PwcEntries-1:0] pwc_match_vec, pwc_fill_match_vec;
   logic pwc_hit, pwc_fill_hit, pwc_has_invalid;
@@ -250,7 +259,7 @@ module rapt_ptw #(
 `endif
 
   assign busy = (state != IDLE);
-  assign bus_arvalid = !kill && pte_address_valid
+  assign bus_arvalid = (InspectDuringKill || !kill) && pte_address_valid
       && (state == LVL2_REQ || state == LVL1_REQ || state == LVL0_REQ || in_g_req);
   assign bus_araddr = XLEN'({pte_word_addr, 3'b000});
   assign pte_address_valid = pte_word_addr == 53'((`RAPT_PADDR_BITS - 3)'(pte_word_addr));
@@ -282,13 +291,17 @@ module rapt_ptw #(
     pwc_first_invalid_idx = '0;
     pwc_has_invalid = 1'b0;
     for (int i = 0; i < PwcEntries; i++) begin
-      pwc_match_vec[i] = pwc_valid[i] && pwc_lookup_allow && pwc_tag[i] == lookup_key;
+      pwc_match_vec[i] = pwc_valid[i] && pwc_lookup_allow && pwc_tag[i] == lookup_key
+          && !sfence_valid && (pwc_global[i] || pwc_asid[i] == asid);
       if (pwc_match_vec[i]) begin
         pwc_hit = 1'b1;
         pwc_hit_ppn = pwc_ppn[i];
         pwc_hit_global = pwc_global[i];
       end
-      pwc_fill_match_vec[i] = pwc_valid[i] && pwc_tag[i] == fill_key;
+      pwc_fill_match_vec[i] = pwc_valid[i] && pwc_tag[i] == fill_key
+          && (pwc_global[i] || pwc_asid[i] == asid_q);
+      pwc_clear[i] = (sfence_all_vpn || pwc_tag[i][17:0] == sfence_vpn[26:9])
+          && (sfence_all_asid || (!pwc_global[i] && pwc_asid[i] == sfence_asid));
       if (pwc_fill_match_vec[i]) begin
         pwc_fill_hit = 1'b1;
         pwc_fill_match_idx = PwcIdxW'(i);
@@ -309,7 +322,10 @@ module rapt_ptw #(
     if (reset || flush_pwc) begin
       pwc_valid  <= '0;
       pwc_rr_ptr <= '0;
+    end else if (sfence_valid) begin
+      pwc_valid <= pwc_valid & ~pwc_clear;
     end else if (pwc_fill_en) begin
+      pwc_asid[pwc_fill_idx] <= asid_q;
       pwc_valid[pwc_fill_idx]  <= 1'b1;
       pwc_tag[pwc_fill_idx]    <= fill_key;
       pwc_ppn[pwc_fill_idx]    <= pte_data[53:10];
@@ -355,6 +371,7 @@ module rapt_ptw #(
           if (req_valid && mmu_en && !kill) begin
             req_store_q <= req_store;
             pbmte_q <= pbmte;
+            asid_q <= asid;
             satp_ppn_q <= satp_ppn;
 `ifdef RAPT_H_EXTENSION
             guest_en_q <= guest_en;
@@ -881,7 +898,8 @@ module rapt_ptw #(
 `endif
   /* verilator lint_off UNUSEDSIGNAL */
   logic _unused_pbmte;
-  assign _unused_pbmte = pbmte | flush_pwc;
+  assign _unused_pbmte = ^{pbmte, flush_pwc, asid, sfence_valid, sfence_vpn, sfence_asid,
+      sfence_all_vpn, sfence_all_asid};
   /* verilator lint_on UNUSEDSIGNAL */
   typedef enum logic [2:0] {
     IDLE      = 3'b000,
@@ -914,7 +932,8 @@ module rapt_ptw #(
   assign pte_data = pte_raw;
 
   assign busy = (state != IDLE);
-  assign bus_arvalid = !kill && pte_address_valid && (state == LVL1_REQ || state == LVL0_REQ);
+  wire pte_request = state == LVL1_REQ || state == LVL0_REQ;
+  assign bus_arvalid = (InspectDuringKill || !kill) && pte_address_valid && pte_request;
   assign bus_araddr = XLEN'({pte_word_addr, 2'b00});
   assign pte_address_valid = pte_word_addr == 32'(30'(pte_word_addr));
 

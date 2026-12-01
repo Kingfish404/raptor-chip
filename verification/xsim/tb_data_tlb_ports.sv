@@ -34,13 +34,39 @@ module data_tlb_ports_case #(
       .fill_g_perm(3'b111),
 `endif
       .fill_level(2'd0),
-      .*
+      .clock,
+      .reset,
+      .flush,
+      .sfence_valid,
+      .lookup_valid,
+      .lookup_vtag,
+      .lookup_asid,
+      .hit,
+      .ptag,
+      .pte_flags,
+      .pbmt,
+      .verdict,
+      .lookup_b_valid,
+      .lookup_b_vtag,
+      .lookup_b_asid,
+      .hit_b,
+      .ptag_b,
+      .pte_flags_b,
+      .pbmt_b,
+      .verdict_b,
+      .fill_valid,
+      .fill_ptag,
+      .fill_vtag,
+      .fill_asid,
+      .fill_pte,
+      .fill_verdict,
+      .fill_pbmt
   );
   `include "tb_tick.svh"
   task automatic check(input bit ok, input string why);
     if (!ok) $fatal(1, "XLEN=%0d ways=%0d: %s", XLEN, Ways, why);
   endtask
-  task automatic put(input int vpn, input int asid, input bit global_bit = 0);
+  task automatic put(input int vpn, input int asid, input bit global_bit);
     @(negedge clock);
     fill_valid = 1;
     fill_vtag = (XLEN-12)'(vpn);
@@ -85,8 +111,8 @@ module data_tlb_ports_case #(
     reset = 0;
     lookup_asid = 7;
     lookup_b_asid = 8;
-    put(1, 7);
-    put(2, 8);
+    put(1, 7, 0);
+    put(2, 8, 0);
     probe_both(1, 2, 1, 1);
     lookup_asid = 8;
     lookup_b_asid = 7;
@@ -96,7 +122,7 @@ module data_tlb_ports_case #(
     // row currently read by the other port, without duplicating that row.
     put(3, 8, 1);
     probe_both(2, 3, 1, 1);
-    put(2, 8);
+    put(2, 8, 0);
     probe_both(3, 2, 1, 0);
     lookup_b_asid = 8;
     probe_both(2, 2, 1, 1);
@@ -109,7 +135,7 @@ module data_tlb_ports_case #(
       @(negedge clock);
       sfence_valid = 0;
       probe_both(2, 3, 0, 0);
-      put(2, 8);
+      put(2, 8, 0);
       put(3, 8, 1);
       probe_both(2, 3, 1, 1);
     end
@@ -148,7 +174,7 @@ module data_tlb_ports_case #(
     end
     // SATP/PMP invalidation wins a simultaneous fill on both ports.
     flush = 1;
-    put(2, 8);
+    put(2, 8, 0);
     flush = 0;
     probe_both(2, 3, 0, 0);
     $display("PASS: shared data TLB dual lookup/fill/invalidation XLEN=%0d ways=%0d", XLEN, Ways);

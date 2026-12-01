@@ -180,7 +180,7 @@ module rapt_csr #(
   logic [XLEN-1:0] vsstatus_q, vstvec_q, vsscratch_q, vscause_q, vstval_q, vsatp_q;
   logic [63:0] vstimecmp_q;
   logic mstatus_mie;
-  csr_t waddr_reg, raddr_reg;
+  csr_t waddr_reg;
   logic [R_W-1:0] raddr, eff_raddr, eff_waddr;
 
   logic bus_error_pending, bus_error_overflow;
@@ -428,7 +428,7 @@ module rapt_csr #(
   endfunction
   always_comb begin
     exu_csr.rmw_data = exu_csr.rdata;
-    if (raddr_reg == MIP____)
+    if (eff_raddr == `RAPT_CSR_MIP____)
       exu_csr.rmw_data[`RAPT_CSR_MIE_SEIE] = csr[MIP____][`RAPT_CSR_MIE_SEIE];
   end
 
@@ -481,99 +481,48 @@ module rapt_csr #(
   end
   always_comb begin
     case (eff_raddr)
-      `RAPT_CSR_FFLAGS:    raddr_reg = FFLAGS;
-      `RAPT_CSR_FRM:       raddr_reg = FRM;
-      `RAPT_CSR_FCSR:      raddr_reg = FCSR;
-      `RAPT_CSR_SSTATUS:   raddr_reg = SSTATUS;
-      `RAPT_CSR_SIE____:   raddr_reg = SIE____;
-      `RAPT_CSR_STVEC__:   raddr_reg = STVEC__;
-      `RAPT_CSR_SCOUNTE:   raddr_reg = SCOUNTE;
-      `RAPT_CSR_SENVCFG:   raddr_reg = SENVCFG;
-      `RAPT_CSR_SSCRATC:   raddr_reg = SSCRATC;
-      `RAPT_CSR_SEPC___:   raddr_reg = SEPC___;
-      `RAPT_CSR_SCAUSE_:   raddr_reg = SCAUSE_;
-      `RAPT_CSR_STVAL__:   raddr_reg = STVAL__;
-      `RAPT_CSR_SIP____:   raddr_reg = SIP____;
-      `RAPT_CSR_STIMECMP:  raddr_reg = STIMECMP;
-      `RAPT_CSR_STIMECMPH: raddr_reg = STIMECMPH;
-      `RAPT_CSR_SATP___:   raddr_reg = SATP___;
-      `RAPT_CSR_MSTATUS:   raddr_reg = MSTATUS;
-      `RAPT_CSR_MISA___:   raddr_reg = MISA___;
-      `RAPT_CSR_MEDELEG:   raddr_reg = MEDELEG;
-      `RAPT_CSR_MIDELEG:   raddr_reg = MIDELEG;
-      `RAPT_CSR_MIE____:   raddr_reg = MIE____;
-      `RAPT_CSR_MCOUNTE:   raddr_reg = MCOUNTE;
-      `RAPT_CSR_MENVCFG:   raddr_reg = MENVCFG;
-      `RAPT_CSR_MENVCFGH: raddr_reg = (XLEN == 32) ? MENVCFGH : MNONE__;
-      `RAPT_CSR_MTVEC__:   raddr_reg = MTVEC__;
-      `RAPT_CSR_MSTATUSH:  raddr_reg = MSTATUSH;
-      `RAPT_CSR_MSCRATCH:  raddr_reg = MSCRATCH;
-      `RAPT_CSR_MEPC___:   raddr_reg = MEPC___;
-      `RAPT_CSR_MCAUSE_:   raddr_reg = MCAUSE_;
-      `RAPT_CSR_MTVAL__:   raddr_reg = MTVAL__;
-      `RAPT_CSR_MIP____:   raddr_reg = MIP____;
-      `RAPT_CSR_MCYCLE_:   raddr_reg = MCYCLE_;
-      `RAPT_CSR_MCYCLEH:   raddr_reg = (XLEN == 32) ? MCYCLEH : MNONE__;
-      `RAPT_CSR_CYCLE__:   raddr_reg = MCYCLE_;
-      `RAPT_CSR_CYCLEH_:   raddr_reg = (XLEN == 32) ? MCYCLEH : MNONE__;
-      `RAPT_CSR_TIME___:   raddr_reg = TIME___;
-      `RAPT_CSR_TIMEH__:   raddr_reg = (XLEN == 32) ? TIMEH__ : MNONE__;
-      `RAPT_CSR_MINSTRET:  raddr_reg = MINSTRET;
-      `RAPT_CSR_MINSTRETH: raddr_reg = (XLEN == 32) ? MINSTRETH : MNONE__;
-      `RAPT_CSR_INSTRET_:  raddr_reg = MINSTRET;
-      `RAPT_CSR_INSTRETH:  raddr_reg = (XLEN == 32) ? MINSTRETH : MNONE__;
-      `RAPT_CSR_MVENDORID: raddr_reg = MVENDORID;
-      `RAPT_CSR_MARCHID__: raddr_reg = MARCHID;
-      `RAPT_CSR_IMPID____: raddr_reg = IMPID__;
-      `RAPT_CSR_MHARTID__: raddr_reg = MHARTID;
-      default:             raddr_reg = MNONE__;
-    endcase
-  end
-
-  always_comb begin
-    case (raddr_reg)
-      FFLAGS:    exu_csr.rdata = XLEN'(csr[FCSR][4:0]);
-      FRM:       exu_csr.rdata = XLEN'(csr[FCSR][7:5]);
-      FCSR:      exu_csr.rdata = XLEN'(csr[FCSR][7:0]);
-      SSTATUS:   exu_csr.rdata = csr[SSTATUS];
-      SIE____:   exu_csr.rdata = csr[MIE____] & csr[MIDELEG] & SieRmask;
-      STVEC__:   exu_csr.rdata = csr[STVEC__];
-      SCOUNTE:   exu_csr.rdata = csr[SCOUNTE];
-      SENVCFG:   exu_csr.rdata = csr[SENVCFG];
-      MCOUNTE:   exu_csr.rdata = csr[MCOUNTE];
-      SSCRATC:   exu_csr.rdata = csr[SSCRATC];
-      SEPC___:   exu_csr.rdata = sepc_value;
-      SCAUSE_:   exu_csr.rdata = csr[SCAUSE_];
-      STVAL__:   exu_csr.rdata = csr[STVAL__];
-      SIP____:   exu_csr.rdata = mip_eff & csr[MIDELEG] & SipRmask;
-      STIMECMP:  exu_csr.rdata = XLEN'(stimecmp[XLEN-1:0]);
-      STIMECMPH: exu_csr.rdata = (XLEN == 32) ? XLEN'(stimecmp[63:32]) : '0;
-      SATP___:   exu_csr.rdata = csr[SATP___];
-      MSTATUS:   exu_csr.rdata = csr[MSTATUS];
-      MISA___:   exu_csr.rdata = XLEN'(rapt_pkg::Misa);
-      MEDELEG:   exu_csr.rdata = csr[MEDELEG];
-      MIDELEG:   exu_csr.rdata = csr[MIDELEG];
-      MIE____:   exu_csr.rdata = csr[MIE____];
-      MTVEC__:   exu_csr.rdata = csr[MTVEC__];
-      MENVCFG:   exu_csr.rdata = csr[MENVCFG];
-      MENVCFGH:  exu_csr.rdata = csr[MENVCFGH];
-      MSTATUSH:  exu_csr.rdata = csr[MSTATUSH];
-      MSCRATCH:  exu_csr.rdata = csr[MSCRATCH];
-      MEPC___:   exu_csr.rdata = mepc_value;
-      MCAUSE_:   exu_csr.rdata = csr[MCAUSE_];
-      MTVAL__:   exu_csr.rdata = csr[MTVAL__];
-      MIP____:   exu_csr.rdata = mip_eff;
-      MCYCLE_:   exu_csr.rdata = csr[MCYCLE_];
-      MCYCLEH:   exu_csr.rdata = csr[MCYCLEH];
-      TIME___:   exu_csr.rdata = (HypEn64 && virt_q)
+      `RAPT_CSR_FFLAGS: exu_csr.rdata = XLEN'(csr[FCSR][4:0]);
+      `RAPT_CSR_FRM: exu_csr.rdata = XLEN'(csr[FCSR][7:5]);
+      `RAPT_CSR_FCSR: exu_csr.rdata = XLEN'(csr[FCSR][7:0]);
+      `RAPT_CSR_SSTATUS: exu_csr.rdata = csr[SSTATUS];
+      `RAPT_CSR_SIE____: exu_csr.rdata = csr[MIE____] & csr[MIDELEG] & SieRmask;
+      `RAPT_CSR_STVEC__: exu_csr.rdata = csr[STVEC__];
+      `RAPT_CSR_SCOUNTE: exu_csr.rdata = csr[SCOUNTE];
+      `RAPT_CSR_SENVCFG: exu_csr.rdata = csr[SENVCFG];
+      `RAPT_CSR_MCOUNTE: exu_csr.rdata = csr[MCOUNTE];
+      `RAPT_CSR_SSCRATC: exu_csr.rdata = csr[SSCRATC];
+      `RAPT_CSR_SEPC___: exu_csr.rdata = sepc_value;
+      `RAPT_CSR_SCAUSE_: exu_csr.rdata = csr[SCAUSE_];
+      `RAPT_CSR_STVAL__: exu_csr.rdata = csr[STVAL__];
+      `RAPT_CSR_SIP____: exu_csr.rdata = mip_eff & csr[MIDELEG] & SipRmask;
+      `RAPT_CSR_STIMECMP: exu_csr.rdata = XLEN'(stimecmp[XLEN-1:0]);
+      `RAPT_CSR_STIMECMPH: exu_csr.rdata = (XLEN == 32) ? XLEN'(stimecmp[63:32]) : '0;
+      `RAPT_CSR_SATP___: exu_csr.rdata = csr[SATP___];
+      `RAPT_CSR_MSTATUS: exu_csr.rdata = csr[MSTATUS];
+      `RAPT_CSR_MISA___: exu_csr.rdata = XLEN'(rapt_pkg::Misa);
+      `RAPT_CSR_MEDELEG: exu_csr.rdata = csr[MEDELEG];
+      `RAPT_CSR_MIDELEG: exu_csr.rdata = csr[MIDELEG];
+      `RAPT_CSR_MIE____: exu_csr.rdata = csr[MIE____];
+      `RAPT_CSR_MTVEC__: exu_csr.rdata = csr[MTVEC__];
+      `RAPT_CSR_MENVCFG: exu_csr.rdata = csr[MENVCFG];
+      `RAPT_CSR_MENVCFGH: exu_csr.rdata = XLEN == 32 ? csr[MENVCFGH] : '0;
+      `RAPT_CSR_MSTATUSH: exu_csr.rdata = csr[MSTATUSH];
+      `RAPT_CSR_MSCRATCH: exu_csr.rdata = csr[MSCRATCH];
+      `RAPT_CSR_MEPC___: exu_csr.rdata = mepc_value;
+      `RAPT_CSR_MCAUSE_: exu_csr.rdata = csr[MCAUSE_];
+      `RAPT_CSR_MTVAL__: exu_csr.rdata = csr[MTVAL__];
+      `RAPT_CSR_MIP____: exu_csr.rdata = mip_eff;
+      `RAPT_CSR_MCYCLE_, `RAPT_CSR_CYCLE__: exu_csr.rdata = csr[MCYCLE_];
+      `RAPT_CSR_MCYCLEH, `RAPT_CSR_CYCLEH_: exu_csr.rdata = XLEN == 32 ? csr[MCYCLEH] : '0;
+      `RAPT_CSR_TIME___: exu_csr.rdata = (HypEn64 && virt_q)
           ? XLEN'(mtime_i + 64'(htimedelta_q)) : XLEN'(mtime_i);
-      TIMEH__:   exu_csr.rdata = XLEN'(mtime_i[63:32]);
-      MINSTRET:  exu_csr.rdata = csr[MINSTRET];
-      MINSTRETH: exu_csr.rdata = csr[MINSTRETH];
-      MVENDORID: exu_csr.rdata = XLEN'('d0);
-      MARCHID:   exu_csr.rdata = 'd50;
-      IMPID__:   exu_csr.rdata = '0;
-      MHARTID:   exu_csr.rdata = hart_id_i;
+      `RAPT_CSR_TIMEH__: exu_csr.rdata = XLEN == 32 ? XLEN'(mtime_i[63:32]) : '0;
+      `RAPT_CSR_MINSTRET, `RAPT_CSR_INSTRET_: exu_csr.rdata = csr[MINSTRET];
+      `RAPT_CSR_MINSTRETH, `RAPT_CSR_INSTRETH: exu_csr.rdata = XLEN == 32 ? csr[MINSTRETH] : '0;
+      `RAPT_CSR_MVENDORID: exu_csr.rdata = XLEN'('d0);
+      `RAPT_CSR_MARCHID__: exu_csr.rdata = 'd50;
+      `RAPT_CSR_IMPID____: exu_csr.rdata = '0;
+      `RAPT_CSR_MHARTID__: exu_csr.rdata = hart_id_i;
       default: begin
         // PMP CSR reads. RV32: pmpcfg0..3 each packs 4 cfg bytes (entries 4*i..4*i+3).
         // RV64: pmpcfg0 packs entries 0..7 (8 bytes), pmpcfg2 packs entries 8..15;
@@ -763,9 +712,52 @@ module rapt_csr #(
   assign csr_bcast.priv = priv_mode;
   assign csr_bcast.satp_ppn = csr[SATP___][`RAPT_CSR_SATP_PPN_W-1:0];
   assign csr_bcast.satp_asid = csr[SATP___][`RAPT_CSR_SATP_ASID_LSB +: 9];
-  assign csr_bcast.immu_en = (HypEn64 && virt_q)
-      ? (vsatp_en || hgatp_en)
-      : ((csr[SATP___][`RAPT_CSR_SATP_MODE_] != 0) && (priv_mode != `RAPT_PRIV_M));
+  // Retire the fetch enables on the same edge as translation CSR and privilege changes.
+  wire legal_satp_mode = wdata64[63:60] == 4'd0 || wdata64[63:60] == 4'd8;
+  wire write_csr = rou_csr.valid && rou_csr.csr_wen;
+  wire write_vsatp = write_csr && HypEn64 && eff_waddr == `RAPT_CSR_VSATP____ && legal_satp_mode;
+  wire write_hgatp = write_csr && HypEn64 && eff_waddr == `RAPT_CSR_HGATP;
+  wire vsatp_en_next = write_vsatp ? wdata64[63:60] == 4'd8 : vsatp_en;
+  wire hgatp_en_next = write_hgatp ? wdata64[63:60] == 4'd8 : hgatp_en;
+  wire write_satp = write_csr && waddr_reg == SATP___ && (XLEN == 32 || legal_satp_mode);
+  wire satp_en_next = write_satp ? |rou_csr.csr_wdata[`RAPT_CSR_SATP_MODE_]
+      : |csr[SATP___][`RAPT_CSR_SATP_MODE_];
+  logic [1:0] priv_next;
+  logic virt_next;
+  always_comb begin
+    priv_next = priv_mode;
+    virt_next = virt_q;
+    if (rou_csr.valid) begin
+      if (trap_enter) begin
+        priv_next = (trap_to_vs || trap_to_s) ? `RAPT_PRIV_S : `RAPT_PRIV_M;
+        virt_next = trap_to_vs;
+      end else if (rou_csr.mret) begin
+        priv_next = csr[MSTATUS][`RAPT_CSR_MSTATUS_MPP_];
+        virt_next = HypEn64 && priv_next != `RAPT_PRIV_M && mstatus64[39];
+      end else if (rou_csr.sret) begin
+        priv_next = ((HypEn64 && virt_q) ? vsstatus_q[8] : csr[MSTATUS][`RAPT_CSR_MSTATUS_SPP_])
+            ? `RAPT_PRIV_S : `RAPT_PRIV_U;
+        virt_next = HypEn64 && (virt_q || hstatus_q[7]);
+      end
+    end
+  end
+  logic immu_en_q, vsatp_en_q, hgatp_en_q;
+  always_ff @(posedge clock) begin
+    priv_mode <= reset ? `RAPT_PRIV_M : priv_next;
+    virt_q <= !reset && virt_next;
+    vsatp_en_q <= !reset && vsatp_en_next;
+    hgatp_en_q <= !reset && hgatp_en_next;
+    immu_en_q <= !reset && ((HypEn64 && virt_next) ? (vsatp_en_next || hgatp_en_next)
+        : (satp_en_next && priv_next != `RAPT_PRIV_M));
+  end
+  assign csr_bcast.immu_en = immu_en_q;
+`ifdef RAPT_SVA_ACTIVE
+  wire current_immu_en = (HypEn64 && virt_q) ? (vsatp_en || hgatp_en)
+      : ((|csr[SATP___][`RAPT_CSR_SATP_MODE_]) && priv_mode != `RAPT_PRIV_M);
+  `RAPT_SVA(clock, reset, CSR_IMMU_ENABLE, immu_en_q == current_immu_en)
+  `RAPT_SVA(clock, reset, CSR_VSATP_ENABLE, vsatp_en_q == vsatp_en)
+  `RAPT_SVA(clock, reset, CSR_HGATP_ENABLE, hgatp_en_q == hgatp_en)
+`endif
   assign csr_bcast.dmmu_en = eff_data_guest
       ? (vsatp_en || hgatp_en)
       : ((csr[SATP___][`RAPT_CSR_SATP_MODE_] == 0) ? 1'b0
@@ -967,9 +959,9 @@ module rapt_csr #(
       ? (hstateen0_envcfg_q & mstateen0_envcfg_q) : 1'b1;
   assign csr_bcast.vsatp_ppn = HypEn64 ? vsatp64[`RAPT_CSR_SATP_PPN_W-1:0] : '0;
   assign csr_bcast.vsatp_asid = HypEn64 ? vsatp64[`RAPT_CSR_SATP_ASID_LSB +: 9] : '0;
-  assign csr_bcast.vsatp_en = vsatp_en;
+  assign csr_bcast.vsatp_en = vsatp_en_q;
   assign csr_bcast.hgatp_ppn = HypEn64 ? hgatp64[`RAPT_CSR_SATP_PPN_W-1:0] : '0;
-  assign csr_bcast.hgatp_en = hgatp_en;
+  assign csr_bcast.hgatp_en = hgatp_en_q;
   assign csr_bcast.eff_data_guest = eff_data_guest;
   assign csr_bcast.hgatp_flush = HypEn64 && !reset && rou_csr.valid && rou_csr.csr_wen
       && (eff_waddr == `RAPT_CSR_HGATP || eff_waddr == `RAPT_CSR_MENVCFG
@@ -1081,8 +1073,6 @@ module rapt_csr #(
 
   always_ff @(posedge clock) begin
     if (reset) begin
-      priv_mode <= `RAPT_PRIV_M;
-      virt_q <= 1'b0;
       csr_state[MCAUSE_] <= RESET_VAL;
       mepc_half_q <= RESET_VAL[XLEN-1:1];
       csr_state[MTVEC__] <= RESET_VAL;
@@ -1292,7 +1282,7 @@ module rapt_csr #(
                     | ((rou_csr.csr_wdata << 1) & hideleg_q & XLEN'(12'h004));
               `RAPT_CSR_VSTIMECMP: vstimecmp_q <= wdata64;
               `RAPT_CSR_VSATP____: begin
-                if (wdata64[63:60] == 4'd0 || wdata64[63:60] == 4'd8)
+                if (legal_satp_mode)
                   vsatp_q <= XLEN'({wdata64[63:60], 7'b0, wdata64[52:0]});
               end
               `RAPT_CSR_MTINST:     mtinst_q <= rou_csr.csr_wdata;
@@ -1391,7 +1381,7 @@ module rapt_csr #(
 `ifdef RAPT_RV64
             // RV64 accepts Bare(0) or Sv39(8). ASID[15:9] are WARL-zero, so the
             // write/read probe reports ASIDLEN=9, matching the TLB interface.
-            if (wdata64[63:60] == 4'd0 || wdata64[63:60] == 4'd8) begin
+            if (legal_satp_mode) begin
               csr_state[SATP___] <= XLEN'({wdata64[63:60], 7'b0, wdata64[52:0]});
             end
 `else
@@ -1423,8 +1413,6 @@ module rapt_csr #(
             vsstatus_q[5] <= vsstatus_q[1];
             vsstatus_q[1] <= 1'b0;
             vsstatus_q[8] <= (priv_mode == `RAPT_PRIV_S);
-            priv_mode <= `RAPT_PRIV_S;
-            virt_q <= 1'b1;
           end else if (trap_to_s) begin
             sepc_half_q <= trap_epc[XLEN-1:1];
             csr_state[SCAUSE_] <= trap_cause;
@@ -1439,8 +1427,6 @@ module rapt_csr #(
               hstatus_q[7] <= virt_q;
               if (virt_q) hstatus_q[8] <= (priv_mode == `RAPT_PRIV_S);
             end
-            priv_mode <= `RAPT_PRIV_S;
-            virt_q <= 1'b0;
           end else begin
             mepc_half_q <= trap_epc[XLEN-1:1];
             csr_state[MCAUSE_] <= trap_cause;
@@ -1456,23 +1442,14 @@ module rapt_csr #(
               mtval2_q <= is_guest_pf ? rou_csr.tval2 : '0;
               mtinst_q <= is_guest_pf ? rou_csr.htinst : '0;
             end
-            priv_mode <= `RAPT_PRIV_M;
-            virt_q <= 1'b0;
           end
         end else if (rou_csr.mret) begin
-          priv_mode <= csr[MSTATUS][`RAPT_CSR_MSTATUS_MPP_];
-          virt_q <= HypEn64 && (csr[MSTATUS][`RAPT_CSR_MSTATUS_MPP_] != `RAPT_PRIV_M)
-              && mstatus64[39];
           csr_state[MSTATUS] <= mret_mstatus_next;
         end else if (rou_csr.sret) begin
           if (HypEn64 && virt_q) begin
-            priv_mode <= vsstatus_q[8] ? `RAPT_PRIV_S : `RAPT_PRIV_U;
-            virt_q <= 1'b1;
             vsstatus_q <= (vsstatus_q & ~XLEN'(12'h122))
                 | (XLEN'(vsstatus_q[5]) << 1) | (XLEN'(1) << 5);
           end else begin
-            priv_mode <= csr[MSTATUS][`RAPT_CSR_MSTATUS_SPP_] == 1'b1 ? `RAPT_PRIV_S : `RAPT_PRIV_U;
-            virt_q <= HypEn64 && hstatus_q[7];
             if (HypEn64) hstatus_q[7] <= 1'b0;
             csr_state[MSTATUS] <= sret_mstatus_next;
           end

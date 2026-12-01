@@ -35,6 +35,7 @@ module rapt_l1i #(
     pmp_state_if.in pmp_state,
 
     input reset,
+    input logic pmp_flush,
     input logic io_authorized,
     output logic io_start,
     output logic [`RAPT_PC_BITS_OF(XLEN)-1:0] io_owner_pc,
@@ -150,9 +151,6 @@ module rapt_l1i #(
   // PIPT-style configurations retain the physical-address-only behavior.
   localparam bit L1iViptSafe = (L1I_LEN + L1I_LINE_LEN + 2) <= 12;
   logic target_read_ahead;
-  /* verilator lint_off UNUSEDSIGNAL */
-  logic [XLEN-1:0] sram_base_addr;
-  /* verilator lint_on UNUSEDSIGNAL */
   logic [L1I_LEN-1:0] sram_read_idx;
   logic [L1I_LEN-1:0] sram_read_idx_next;
   logic [L1I_LEN-1:0] sram_read_idx_next4;
@@ -204,7 +202,8 @@ module rapt_l1i #(
   logic [L1I_LINE_LEN-1:0] install_valid_off_q;
   logic [XLEN-1:0] cache_refill_addr;
   logic [L1iWayW-1:0] install_way_q;
-  logic [31:0] install_data_q;
+  logic [63:0] install_data_q;
+  logic install_pair_q;
 
   assign mmu_en = csr_bcast.immu_en;
   assign pc_ifu = mmu_en ? XLEN'({itlb_ptag, tlb_offset}) : rapt_pkg::canonical_paddr(fetch_pc);
@@ -268,32 +267,54 @@ module rapt_l1i #(
       && (fdip_count < (FdipBits + 1)'(FdipDepth));
   wire fdip_head_valid = (fdip_count != '0);
   wire [PcW-1:SectorOffBits] fdip_head_sec = fdip_q_line[fdip_head] & fdip_unit_mask;
-  wire [XLEN-1:0] fdip_head_va =
-      `RAPT_PC_SEXT(XLEN, {fdip_head_sec, {SectorOffBits{1'b0}}});
+  wire [PcW-1:0] fdip_head_pc = {fdip_head_sec, {SectorOffBits{1'b0}}};
+  wire [XLEN-1:0] fdip_head_va = `RAPT_PC_SEXT(XLEN, fdip_head_pc);
   wire fdip_same_page = (fdip_head_va[XLEN-1:12] == fetch_pc[XLEN-1:12]);
   wire [XLEN-1:0] fdip_head_pa = mmu_en
       ? {pc_ifu[XLEN-1:12], fdip_head_va[11:0]}
       : fdip_head_va;
   wire fdip_probe_active = L1iPrefetchEnable && !quad_end && fdip_head_valid
       && (!mmu_en || (tlb_hit && fdip_same_page));
-  wire [XLEN-1:0] pf_probe_pa = fdip_probe_active ? fdip_head_pa : pc_ifu_next4;
-
-  wire next_crosses_line = pc_ifu[1] && (&addr_offset);
-  assign pc_ifu_next4 = (L1I_LINE_LEN >= 3 && quad_end)
-      ? {pc_ifu[XLEN-1:L1I_LINE_LEN+2] + (XLEN - L1I_LINE_LEN - 2)'(1), {(L1I_LINE_LEN+2){1'b0}}}
-      : (pc_ifu + 4);
+  localparam int TagLsb = L1I_LEN + LineOffBits;
+  wire next_crosses_line = fetch_pc[1] && (&addr_offset);
+  function automatic logic [XLEN-1:0] next4_address(input logic [XLEN-1:0] addr,
+                                                    input logic last_quad);
+    if (L1I_LINE_LEN >= 3 && last_quad)
+      return {addr[XLEN-1:LineOffBits] + 1'b1, {LineOffBits{1'b0}}};
+    return addr + XLEN'(4);
+  endfunction
+  wire [XLEN-1:0] pf_probe_pa = fdip_probe_active ? fdip_head_pa : next4_address(pc_ifu, quad_end);
+  logic l1i_pf_same_page;
+  if (L1iViptSafe && L1I_LINE_LEN >= 3) begin : g_vipt_next4
+    wire [12:0] fetch_next4_va_low = quad_end
+        ? {({1'b0, fetch_pc[11:LineOffBits]} + 1'b1), {LineOffBits{1'b0}}}
+        : {1'b0, fetch_pc[11:0]} + 13'd4;
+    // The idle port may probe any queued index. FDIP consumes it only after
+    // translation succeeds on the same page. Wrapping demand words own it in the last quad.
+    wire fdip_idx_steer = L1iPrefetchEnable && !quad_end && fdip_head_valid;
+    wire [11:0] probe_offset = fdip_idx_steer ? fdip_head_va[11:0] : fetch_next4_va_low[11:0];
+    wire [PADDR_BITS-1:0] mmu_probe_pa = {pc_ifu[PADDR_BITS-1:12], probe_offset};
+    wire [XLEN-1:0] bare_next4_pa = next4_address(rapt_pkg::canonical_paddr(fetch_pc), quad_end);
+    wire [XLEN-1:0] bare_probe_pa = fdip_idx_steer ? fdip_head_va : bare_next4_pa;
+    assign addr_idx_next4 = probe_offset[TagLsb-1:LineOffBits];
+    assign addr_tag_next4 = mmu_en ? mmu_probe_pa[PADDR_BITS-1:TagLsb]
+                                   : bare_probe_pa[PADDR_BITS-1:TagLsb];
+    assign pc_ifu_next4 = mmu_en ? {pc_ifu[XLEN-1:12], fetch_next4_va_low[11:0]} : bare_next4_pa;
+    assign l1i_pf_same_page = !fetch_next4_va_low[12];
+  end else begin : g_physical_next4
+    assign addr_idx_next4 = pf_probe_pa[TagLsb-1:LineOffBits];
+    assign addr_tag_next4 = pf_probe_pa[PADDR_BITS-1:TagLsb];
+    assign pc_ifu_next4 = next4_address(pc_ifu, quad_end);
+    assign l1i_pf_same_page = pc_ifu_next4[XLEN-1:12] == pc_ifu[XLEN-1:12];
+  end
   assign pc_ifu_next6 = pc_ifu + 6;
-  assign addr_idx_next4 = pf_probe_pa[L1I_LEN+L1I_LINE_LEN+2-1:L1I_LINE_LEN+2];
-
   assign tlb_offset = fetch_pc[11:0];
 
-  assign addr_tag = pc_ifu[PADDR_BITS-1:L1I_LEN+L1I_LINE_LEN+2];
-  assign addr_idx = pc_ifu[L1I_LEN+L1I_LINE_LEN+2-1:L1I_LINE_LEN+2];
-  assign addr_offset = pc_ifu[L1I_LINE_LEN+2-1:2];
-
-  assign addr_idx_next = pc_ifu_next[L1I_LEN+L1I_LINE_LEN+2-1:L1I_LINE_LEN+2];
-  assign addr_offset_next = pc_ifu_next[L1I_LINE_LEN+2-1:2];
-  assign addr_tag_next4 = pf_probe_pa[PADDR_BITS-1:L1I_LEN+L1I_LINE_LEN+2];
+  assign addr_tag = pc_ifu[PADDR_BITS-1:TagLsb];
+  assign addr_idx = L1iViptSafe ? fetch_pc[TagLsb-1:LineOffBits] : pc_ifu[TagLsb-1:LineOffBits];
+  assign addr_offset = L1iViptSafe ? fetch_pc[LineOffBits-1:2] : pc_ifu[LineOffBits-1:2];
+  assign addr_offset_next = addr_offset + L1I_LINE_LEN'(fetch_pc[1]);
+  assign addr_idx_next = addr_idx + L1I_LEN'(next_crosses_line);
 
   assign fetch_addr = {ifq_base_addr, ifq_word_offset[ifq_tail], 2'b00};
   assign tag_fetch = install_addr_q[PADDR_BITS-1:L1I_LEN+L1I_LINE_LEN+2];
@@ -305,32 +326,38 @@ module rapt_l1i #(
   // A speculative SRAM read cannot publish a packet. Redirects steer SRAM
   // immediately; predicted-successor read-ahead steers only after the current
   // PC's SRAM banks are already warmed in IDLE (registered state only).
-  wire [L1I_LEN-1:0] sram_base_idx = sram_base_addr[L1I_LEN+L1I_LINE_LEN+2-1:L1I_LINE_LEN+2];
-  wire [L1I_LINE_LEN-1:0] sram_base_offset = sram_base_addr[L1I_LINE_LEN+1:2];
-  wire [L1I_LINE_LEN-1:0] sram_base_offset_next =
-      sram_base_offset + L1I_LINE_LEN'(sram_base_addr[1]);
-  wire [L1I_LEN-1:0] sram_base_idx_next = sram_base_idx
-      + L1I_LEN'(sram_base_addr[1] && (&sram_base_offset));
   logic addr_valid_r;
   logic [L1I_LEN-1:0] window_read_index[L1I_LINE_SIZE];
   logic window_read_valid[L1I_LINE_SIZE];
+`ifdef RAPT_FETCH_LOOKAHEAD
+`ifdef RAPT_FETCH_WIDE
+  localparam int WindowPorts = 6;
+`else
+  localparam int WindowPorts = 4;
+`endif
+`else
+  localparam int WindowPorts = 2;
+`endif
+  logic [L1I_LINE_LEN-1:0] port_offset[WindowPorts];
+  logic [L1I_N_WAYS-1:0] port_hit[WindowPorts];
+  logic [31:0] port_word[WindowPorts];
+  logic [L1I_LEN-1:0] port_index[WindowPorts];
+  logic port_valid[WindowPorts];
   logic l1i_prefetch_active;
   logic l1i_pf_page_pmp_uniform;
   logic [L1iWayW-1:0] fill_way_pf_calc;
+  wire current_bank_ready = port_valid[0] && port_index[0] == addr_idx;
+  wire next_bank_ready = port_valid[1] && port_index[1] == addr_idx_next;
   wire sram_base_warmed = addr_valid_r && (l1i_state == IDLE || l1i_prefetch_active)
-      && window_read_valid[sram_base_offset]
-      && (window_read_index[sram_base_offset] == sram_base_idx)
-      && (!sram_base_addr[1] || (window_read_valid[sram_base_offset_next]
-          && window_read_index[sram_base_offset_next] == sram_base_idx_next));
+      && current_bank_ready && (!fetch_pc[1] || next_bank_ready);
   assign target_read_ahead = ifu_l1i.prefetch_valid && (!mmu_en || L1iViptSafe)
       && (ifu_l1i.cancel || sram_base_warmed);
-  assign sram_base_addr = (mmu_en && L1iViptSafe) ? fetch_pc : pc_ifu;
   assign sram_read_idx = target_read_ahead
                        ? ifu_l1i.prefetch_pc[L1I_LEN+L1I_LINE_LEN+2-1:L1I_LINE_LEN+2]
-                       : sram_base_addr[L1I_LEN+L1I_LINE_LEN+2-1:L1I_LINE_LEN+2];
+                       : addr_idx;
   assign sram_read_offset = target_read_ahead
                           ? ifu_l1i.prefetch_pc[L1I_LINE_LEN+1:2]
-                          : sram_base_addr[L1I_LINE_LEN+1:2];
+                          : addr_offset;
   assign sram_read_half = target_read_ahead ? ifu_l1i.prefetch_pc[1] : pc_ifu[1];
   // +2 crosses into the next word only from an upper-halfword PC; quad-aligned
   // 64B diagonal banks wrap words 0..3 into the next line for words 12..15.
@@ -360,7 +387,8 @@ module rapt_l1i #(
     wire fill_write = l1i_fill_en && install_way_q == L1iWayW'(w);
     for (genvar word_idx = 0; word_idx < L1I_LINE_SIZE; word_idx++) begin : g_word
       logic words[L1iSize];
-      wire selected_word = install_valid_off_q == L1I_LINE_LEN'(word_idx);
+      wire selected_word = install_valid_off_q == L1I_LINE_LEN'(word_idx)
+          || (install_pair_q && install_valid_off_q == L1I_LINE_LEN'(word_idx & ~1));
       always_ff @(posedge clock) begin
         if (fill_write && (!fill_tag_match[w] || selected_word))
           words[install_valid_idx_q] <= selected_word;
@@ -450,6 +478,7 @@ module rapt_l1i #(
   wire hgatp_itlb_flush = csr_bcast.hgatp_flush;
 `else
   wire vs_bare_fetch = 1'b0;
+  wire [1:0] itlb_mode = 2'b00;
   wire [8:0] itlb_asid = csr_bcast.satp_asid;
   wire hgatp_itlb_flush = 1'b0;
 `endif
@@ -470,7 +499,6 @@ module rapt_l1i #(
   logic burst_finishing;
   logic burst_install_en;
   logic [PADDR_BITS-1:2] burst_install_paddr;
-  logic [31:0] burst_install_data;
   logic burst_first_q;
   logic [L1iWayW-1:0] burst_way_q;
   logic burst_resp_owned;
@@ -674,39 +702,15 @@ module rapt_l1i #(
     logic [XLEN-1:6] b64_base_q;
     logic [L1iWayW-1:0] b64_way_q;
     logic [3:0] b64_rx_cnt_q;
-    logic [15:0] b64_word_rdy_q;
-    logic [31:0] b64_buf_q[16];
-
-    logic b64_buf_has_word;
-    logic [3:0] b64_buf_sel;
-    always_comb begin
-      b64_buf_has_word = 1'b0;
-      b64_buf_sel = 4'd0;
-      for (int k = 15; k >= 0; k--) begin
-        if (b64_word_rdy_q[k]) begin
-          b64_buf_has_word = 1'b1;
-          b64_buf_sel = 4'(k);
-        end
-      end
-    end
-
     wire b64_start = cache_ar_accept && l1i_bus.arburst;
     wire b64_beat_fire = cache_return && b64_inflight_q && (b64_rx_cnt_q < 4'd8);
     wire [2:0] b64_beat_idx = b64_rx_cnt_q[2:0];
-    wire [3:0] b64_even_idx = {b64_beat_idx, 1'b0};
-    wire [3:0] b64_odd_idx  = {b64_beat_idx, 1'b1};
-    wire b64_kill_install = invalid_l1i || install_stale_q;
-    wire b64_beat_ok = b64_beat_fire && !l1i_bus.rerr && !b64_kill_install;
-    wire b64_use_buf = b64_inflight_q && !b64_kill_install && b64_buf_has_word;
-    wire b64_use_bypass = b64_inflight_q && !b64_kill_install && !b64_buf_has_word && b64_beat_ok;
-    wire [3:0] b64_inst_word = b64_use_buf ? b64_buf_sel : b64_even_idx;
-
+    // Each 64-bit response fits one diagonal SRAM row. Publish both word
+    // valid bits on the same edge as that row's byte-enabled write.
     assign burst_inflight_q = b64_inflight_q;
-    assign burst_finishing = !b64_inflight_q
-        || ((b64_rx_cnt_q == 4'd8) && ((b64_word_rdy_q == 16'd0) || b64_kill_install));
-    assign burst_install_en = b64_use_buf || b64_use_bypass;
-    assign burst_install_paddr = {b64_base_q[PADDR_BITS-1:6], b64_inst_word};
-    assign burst_install_data = b64_use_buf ? b64_buf_q[b64_buf_sel] : l1i_bus.rdata[31:0];
+    assign burst_finishing = !b64_inflight_q || b64_rx_cnt_q == 4'd8;
+    assign burst_install_en = b64_beat_fire && !l1i_bus.rerr && !invalid_l1i && !install_stale_q;
+    assign burst_install_paddr = {b64_base_q[PADDR_BITS-1:6], b64_beat_idx, 1'b0};
     assign burst_first_q = b64_first_q;
     assign burst_way_q = b64_way_q;
     assign burst_resp_owned = !slow_active && b64_inflight_q && !cache_cancel
@@ -721,34 +725,16 @@ module rapt_l1i #(
         b64_base_q     <= '0;
         b64_way_q      <= '0;
         b64_rx_cnt_q   <= 4'd0;
-        b64_word_rdy_q <= 16'd0;
       end else if (b64_start) begin
         b64_inflight_q <= 1'b1;
         b64_first_q    <= 1'b1;
         b64_base_q     <= l1i_addr[XLEN-1:6];
         b64_way_q      <= fill_way_r;
         b64_rx_cnt_q   <= 4'd0;
-        b64_word_rdy_q <= 16'd0;
       end else if (b64_inflight_q) begin
         if (b64_beat_fire) b64_rx_cnt_q <= b64_rx_cnt_q + 4'd1;
         if (burst_install_en) b64_first_q <= 1'b0;
-        if (b64_kill_install) begin
-          b64_word_rdy_q <= 16'd0;
-          if ((b64_rx_cnt_q == 4'd8) || (b64_beat_fire && (b64_rx_cnt_q == 4'd7)))
-            b64_inflight_q <= 1'b0;
-        end else begin
-          for (int w = 0; w < 16; w++) begin
-            automatic logic set_even = b64_beat_ok && b64_buf_has_word && (b64_even_idx == 4'(w));
-            automatic logic set_odd  = b64_beat_ok && (b64_odd_idx == 4'(w));
-            if (set_even) b64_buf_q[w] <= l1i_bus.rdata[31:0];
-            if (set_odd) b64_buf_q[w] <= l1i_bus.rdata[63:32];
-            if (set_even || set_odd) b64_word_rdy_q[w] <= 1'b1;
-            else if (b64_use_buf && (b64_buf_sel == 4'(w))) b64_word_rdy_q[w] <= 1'b0;
-          end
-          if ((b64_rx_cnt_q == 4'd8) && (b64_word_rdy_q == 16'd0)) begin
-            b64_inflight_q <= 1'b0;
-          end
-        end
+        if (b64_rx_cnt_q == 4'd8) b64_inflight_q <= 1'b0;
       end
     end
   end else begin : g_no_burst64
@@ -757,7 +743,6 @@ module rapt_l1i #(
     assign burst_finishing      = 1'b1;
     assign burst_install_en     = 1'b0;
     assign burst_install_paddr  = '0;
-    assign burst_install_data   = '0;
     assign burst_first_q        = 1'b0;
     assign burst_way_q          = '0;
     assign burst_resp_owned     = 1'b0;
@@ -828,7 +813,8 @@ module rapt_l1i #(
     install_valid_idx_q <= next_install_addr[L1I_LEN+L1I_LINE_LEN+2-1:L1I_LINE_LEN+2];
     install_valid_off_q <= next_install_addr[L1I_LINE_LEN+2-1:2];
     install_way_q <= burst_inflight_q ? burst_way_q : fill_way_r;
-    install_data_q <= burst_install_en ? burst_install_data : l1i_fill_data;
+    install_pair_q <= burst_install_en;
+    install_data_q <= burst_install_en ? 64'(l1i_bus.rdata) : {2{l1i_fill_data}};
     install_replace_q <= burst_install_en ? burst_first_q : (ifq_valid[0] == 0);
     install_valid_q <= (burst_install_en || scalar_install_en)
         && !install_stale_q && !invalid_l1i && !reset;
@@ -846,7 +832,7 @@ module rapt_l1i #(
   assign l1i_fill_en = install_valid_q && !invalid_l1i;
   assign l1i_tag_valid_set = l1i_fill_en && install_replace_q;
   assign l1i_tag_inv = invalid_l1i || (wait_invalid && (l1i_state == IDLE) && !burst_inflight_q);
-  assign fill_word_mask = {{L1I_LINE_SIZE - 1{1'b0}}, 1'b1} << offset_fetch;
+  assign fill_word_mask = (install_pair_q ? L1I_LINE_SIZE'(3) : L1I_LINE_SIZE'(1)) << offset_fetch;
   assign cache_ar_accept = cache_issue;
   assign ifq_push_en = cache_ar_accept && !l1i_bus.arburst;
 
@@ -856,36 +842,142 @@ module rapt_l1i #(
   if (`RAPT_ITLB_POLICY < 0 || `RAPT_ITLB_POLICY > 2) begin : g_invalid_itlb_policy
     initial $fatal(1, "RAPT_ITLB_POLICY must be 0, 1 or 2");
   end
+  wire itlb_flush = (`RAPT_SFENCE_SELECTIVE == 0 && cmu_bcast.fence_time)
+      || hgatp_itlb_flush || pmp_flush;
+  logic pf_fetch_tlb, pf_fetch_ptw;
+  logic [8:0] ptw_asid_q;
+  logic [1:0] ptw_mode_q;
+  localparam int ItlbIdxW = `RAPT_ITLB_ENTRIES <= 1 ? 1 : $clog2(`RAPT_ITLB_ENTRIES);
+  logic [ItlbIdxW-1:0] itlb_hit_idx, itlb_fill_idx;
+  logic [1:0] itlb_lookup_level;
+  wire ptw_context_changed = l1i_state == PTWAIT
+      && (itlb_asid != ptw_asid_q || itlb_mode != ptw_mode_q || !mmu_en);
+  wire ptw_cancel = cmu_bcast.flush_pipe || cmu_bcast.fence_time || cmu_bcast.sfence_valid
+      || hgatp_itlb_flush || pmp_flush || ptw_context_changed;
+  wire itlb_fill_valid = l1i_state == PTWAIT && ptw_done && !ptw_cancel
+      && (vs_bare_fetch || !pf_fetch_ptw) && rapt_pkg::tlb_ppn_fits(ptw_result_ptag);
+  always_ff @(posedge clock) begin
+    if (ptw_req) begin
+      ptw_asid_q <= itlb_asid;
+      ptw_mode_q <= itlb_mode;
+    end
+  end
+  logic l1_tlb_hit, l1_lookup_valid;
+  logic [XLEN-1:10] l1_itlb_ptag;
+  logic [6:0] l1_itlb_pte;
+  logic [1:0] l1_itlb_pbmt;
+
+  if (`RAPT_ITLB_ENTRIES > 4) begin : g_utlb
+    localparam int UtlbEntries = (`RAPT_ITLB_ENTRIES >= 16) ? 8 : 4;
+    localparam int UtlbIdxW = $clog2(UtlbEntries);
+    logic [UtlbEntries-1:0] utlb_valid, utlb_match;
+    logic [XLEN-1:12] utlb_vtag[UtlbEntries];
+    logic [PADDR_BITS-1:12] utlb_ptag[UtlbEntries];
+    logic [6:0] utlb_pte[UtlbEntries];
+    logic [1:0] utlb_pbmt[UtlbEntries];
+    logic [8:0] utlb_asid[UtlbEntries];
+    logic [1:0] utlb_mode[UtlbEntries], utlb_level[UtlbEntries];
+    logic [ItlbIdxW-1:0] utlb_backing_idx[UtlbEntries];
+    logic [UtlbEntries-1:0] fence_clear, fill_clear;
+    logic [UtlbIdxW-1:0] utlb_rr_q, fill_slot;
+    wire utlb_refill_en = !reset && !itlb_flush && !cmu_bcast.sfence_valid
+        && l1i_state == IDLE && mmu_en && !(|utlb_match) && l1_tlb_hit;
+
+    for (genvar i = 0; i < UtlbEntries; i++) begin : g_match
+      wire entry_global = utlb_pte[i][4];
+      assign utlb_match[i] = utlb_valid[i] && utlb_mode[i] == itlb_mode
+          && (entry_global || utlb_asid[i] == itlb_asid) && utlb_vtag[i] == fetch_pc[XLEN-1:12];
+      assign fence_clear[i] = rapt_pkg::tlb_sfence_match(
+          27'(utlb_vtag[i]), utlb_level[i], utlb_asid[i], entry_global, cmu_bcast.sfence_vpn,
+          cmu_bcast.sfence_asid, cmu_bcast.sfence_all_vpn, cmu_bcast.sfence_all_asid, XLEN == 64
+      );
+      assign fill_clear[i] = utlb_backing_idx[i] == itlb_fill_idx
+          || (utlb_vtag[i] == ptw_result_vtag && utlb_mode[i] == ptw_mode_q
+              && (entry_global || ptw_result_pte[4] || utlb_asid[i] == ptw_asid_q));
+    end
+    assign tlb_hit = |utlb_match;
+    assign l1_lookup_valid = utlb_refill_en;
+    always_comb begin
+      itlb_ptag = '0;
+      itlb_pte = '0;
+      itlb_pbmt = '0;
+      fill_slot = utlb_rr_q;
+      for (int i = UtlbEntries - 1; i >= 0; i--) begin
+        itlb_ptag |= utlb_match[i] ? (XLEN - 10)'(utlb_ptag[i]) : '0;
+        itlb_pte |= utlb_match[i] ? utlb_pte[i] : '0;
+        itlb_pbmt |= utlb_match[i] ? utlb_pbmt[i] : '0;
+        if (!utlb_valid[i] || (itlb_fill_valid && fill_clear[i])) fill_slot = UtlbIdxW'(i);
+      end
+    end
+
+    always_ff @(posedge clock) begin
+      if (reset || itlb_flush) begin
+        utlb_valid <= '0;
+        utlb_rr_q <= '0;
+      end else if (cmu_bcast.sfence_valid) begin
+        utlb_valid <= utlb_valid & ~fence_clear;
+      end else if (itlb_fill_valid || utlb_refill_en) begin
+        if (itlb_fill_valid) utlb_valid <= utlb_valid & ~fill_clear;
+        utlb_valid[fill_slot] <= 1'b1;
+        utlb_rr_q <= fill_slot + 1'b1;
+        utlb_asid[fill_slot] <= itlb_fill_valid ? ptw_asid_q : itlb_asid;
+        utlb_mode[fill_slot] <= itlb_fill_valid ? ptw_mode_q : itlb_mode;
+        utlb_level[fill_slot] <= itlb_fill_valid ? ptw_result_level : itlb_lookup_level;
+        utlb_backing_idx[fill_slot] <= itlb_fill_valid ? itlb_fill_idx : itlb_hit_idx;
+        utlb_vtag[fill_slot] <= itlb_fill_valid ? ptw_result_vtag : fetch_pc[XLEN-1:12];
+        utlb_ptag[fill_slot] <= (PADDR_BITS-12)'(itlb_fill_valid ? ptw_result_ptag : l1_itlb_ptag);
+        utlb_pte[fill_slot] <= itlb_fill_valid ? ptw_result_pte : l1_itlb_pte;
+        utlb_pbmt[fill_slot] <= itlb_fill_valid ? ptw_result_pbmt : l1_itlb_pbmt;
+      end
+    end
+    `RAPT_SVA(clock, reset, L1I_UTLB_ONEHOT0, $onehot0(utlb_match))
+`ifdef RAPT_SVA_ACTIVE
+    wire backing_matches = l1_tlb_hit && itlb_ptag == l1_itlb_ptag
+        && itlb_pte == l1_itlb_pte && itlb_pbmt == l1_itlb_pbmt;
+    `RAPT_SVA_IMPLY(clock, reset, L1I_UTLB_SUBSET_OF_ITLB, mmu_en && tlb_hit, backing_matches)
+`endif
+  end else begin : g_direct_itlb
+    assign tlb_hit = l1_tlb_hit;
+    assign itlb_ptag = l1_itlb_ptag;
+    assign itlb_pte = l1_itlb_pte;
+    assign itlb_pbmt = l1_itlb_pbmt;
+    assign l1_lookup_valid = mmu_en && ifu_l1i.consumed && !ifu_l1i.cancel && !cache_cancel;
+  end
+
   rapt_tlb #(
       .XLEN(XLEN),
       .ENTRIES(`RAPT_ITLB_ENTRIES),
+      .ExclusiveGlobal(`RAPT_ITLB_ENTRIES > 4),
       .TlbLru(`RAPT_ITLB_POLICY == 1),
       .TlbPlru(`RAPT_ITLB_POLICY == 2)
   ) u_itlb (
       .clock(clock),
       .reset(reset),
-      .flush((`RAPT_SFENCE_SELECTIVE == 0 && cmu_bcast.fence_time) || hgatp_itlb_flush),
+      .flush(itlb_flush),
       .sfence_valid(cmu_bcast.sfence_valid),
       .sfence_vpn(cmu_bcast.sfence_vpn),
       .sfence_asid(cmu_bcast.sfence_asid),
       .sfence_all_vpn(cmu_bcast.sfence_all_vpn),
       .sfence_all_asid(cmu_bcast.sfence_all_asid),
       .lookup_vtag(fetch_pc[XLEN-1:12]),
-      .lookup_valid(mmu_en && ifu_l1i.consumed && !ifu_l1i.cancel && !cache_cancel),
+      .lookup_valid(l1_lookup_valid),
       .lookup_asid(itlb_asid),
 `ifdef RAPT_H_EXTENSION
       .lookup_mode(itlb_mode),
 `endif
-      .hit(tlb_hit),
-      .ptag(itlb_ptag),
-      .pte_flags(itlb_pte),
-      .pbmt(itlb_pbmt),
-      .fill_valid((l1i_state == PTWAIT) && ptw_done),
+      .lookup_hit_idx(itlb_hit_idx),
+      .lookup_level(itlb_lookup_level),
+      .fill_idx(itlb_fill_idx),
+      .hit(l1_tlb_hit),
+      .ptag(l1_itlb_ptag),
+      .pte_flags(l1_itlb_pte),
+      .pbmt(l1_itlb_pbmt),
+      .fill_valid(itlb_fill_valid),
       .fill_ptag(ptw_result_ptag),
       .fill_vtag(ptw_result_vtag),
-      .fill_asid(itlb_asid),
+      .fill_asid(ptw_asid_q),
 `ifdef RAPT_H_EXTENSION
-      .fill_mode(itlb_mode),
+      .fill_mode(ptw_mode_q),
 `endif
       .fill_pbmt(ptw_result_pbmt),
       .fill_level(ptw_result_level),
@@ -903,9 +995,14 @@ module rapt_l1i #(
       .l2_rsp_i(l2tlb_rsp_i),
       .clock(clock),
       .reset(reset),
-      .flush_pwc(cmu_bcast.fence_time || cmu_bcast.sfence_valid || hgatp_itlb_flush),
+      .sfence_valid(cmu_bcast.sfence_valid),
+      .sfence_vpn(cmu_bcast.sfence_vpn),
+      .sfence_asid(cmu_bcast.sfence_asid),
+      .sfence_all_vpn(cmu_bcast.sfence_all_vpn),
+      .sfence_all_asid(cmu_bcast.sfence_all_asid),
+      .flush_pwc(itlb_flush),
       .req_valid(ptw_req),
-      .kill(cmu_bcast.fence_time || cmu_bcast.flush_pipe || (!slow_active && l1i_bus.ptw_rerr)),
+      .kill(ptw_cancel || (!slow_active && l1i_bus.ptw_rerr)),
       .vaddr(fetch_pc),
       .satp_ppn(csr_bcast.satp_ppn),
       .mmu_en(mmu_en),
@@ -947,7 +1044,7 @@ module rapt_l1i #(
       .busy(ptw_busy)
   );
 
-  logic pf_fetch_tlb, pf_fetch_ptw;
+
 `ifdef RAPT_FETCH_LOOKAHEAD
   logic [XLEN-1:0] lookahead_n1_addr, lookahead_n2_addr;
   logic [12:0] lookahead_n1_page, lookahead_n2_page;
@@ -1069,7 +1166,10 @@ module rapt_l1i #(
     logic hit_accepted;
     assign read_set[0] = addr_idx;
     assign read_set[1] = addr_idx_next;
-    assign hit_accepted = hit && (l1i_state == IDLE || l1i_state == RD_A) && rec_addr == ifu_l1i.pc;
+    // Track the word accepted by IFU even when the PC changes every cycle
+    // or the hit arrives while the remainder of a burst is outstanding.
+    assign hit_accepted = hit && !slow_select && !slow_active && l1i_state != TRAP
+        && ifu_l1i.valid && ifu_l1i.consumed;
     if (CacheLru && L1I_N_WAYS <= 16) begin : g_lru
       logic [L1I_LEN-1:0] update_set[3];
       logic [L1iWayW-1:0] update_way[3];
@@ -1158,15 +1258,13 @@ module rapt_l1i #(
       .write_word(offset_fetch),
       .write_way(install_way_q),
       .write_data(install_data_q),
+      .write_pair(install_pair_q),
       .read_data(data_bank_rdata),
       .read_index(data_bank_raddr_d1),
       .read_valid(data_bank_rvalid_d1)
   );
 
-  // A circular window shares each fixed word column's 32-bit way mux among
-  // every output. Selecting [way][word] separately per output duplicates a
-  // whole line-wide way mux. Word holes still select way zero, preserving
-  // instruction-length discovery and SRAM warmup on a miss.
+  // Column-first reference window, also used directly by short-line geometries.
   logic [31:0] fetch_window[L1I_LINE_SIZE];
   logic [L1iWayW-1:0] window_way_sel[L1I_LINE_SIZE];
   for (genvar word_idx = 0; word_idx < L1I_LINE_SIZE; word_idx++) begin : g_window
@@ -1189,12 +1287,46 @@ module rapt_l1i #(
     assign window_read_valid[word_idx] = data_bank_rvalid_d1[window_way_sel[word_idx]][word_idx];
   end
 
-  // Word selection from SRAM banks for instruction output
-  /* verilator lint_off UNUSEDSIGNAL */
-  logic [31:0] l1i_word_current, l1i_word_next;
-  /* verilator lint_on UNUSEDSIGNAL */
-  assign l1i_word_current = fetch_window[addr_offset];
-  assign l1i_word_next = fetch_window[addr_offset_next];
+  // Select each port's SRAM word and tracking bits in parallel with tag lookup.
+  // The late hit then selects one way, defaulting to way zero even on word holes.
+  assign port_offset[0] = addr_offset;
+  assign port_offset[1] = addr_offset_next;
+  assign port_hit[0] = way_hit;
+  assign port_hit[1] = way_hit_next;
+  for (genvar port = 0; port < WindowPorts; port++) begin : g_window_port
+    wire [L1I_LINE_LEN-1:0] offset = port_offset[port];
+    if (L1I_LINE_SIZE > 4) begin : g_long_line
+      logic [L1iWayW-1:0] selected_way;
+      logic [31:0] word_by_way[L1I_N_WAYS];
+      logic [L1I_LEN-1:0] index_by_way[L1I_N_WAYS];
+      logic valid_by_way[L1I_N_WAYS];
+      for (genvar w = 0; w < L1I_N_WAYS; w++) begin : g_way
+        assign word_by_way[w] = data_bank_rdata[w][offset];
+        assign index_by_way[w] = data_bank_raddr_d1[w][offset];
+        assign valid_by_way[w] = data_bank_rvalid_d1[w][offset];
+      end
+      always_comb begin
+        selected_way = '0;
+        for (int w = int'(L1I_N_WAYS) - 1; w >= 0; w--)
+        if (port_hit[port][w]) selected_way = L1iWayW'(w);
+      end
+      assign port_word[port] = word_by_way[selected_way];
+      assign port_index[port] = index_by_way[selected_way];
+      assign port_valid[port] = valid_by_way[selected_way];
+`ifdef RAPT_SVA_ACTIVE
+      wire matches_window = port_word[port] === fetch_window[offset]
+          && port_index[port] === window_read_index[offset]
+          && port_valid[port] === window_read_valid[offset];
+      `RAPT_SVA(clock, reset, L1I_WINDOW_PORT_EQUIVALENCE, matches_window)
+`endif
+    end else begin : g_short_line
+      assign port_word[port] = fetch_window[offset];
+      assign port_index[port] = window_read_index[offset];
+      assign port_valid[port] = window_read_valid[offset];
+    end
+  end
+  wire [31:0] l1i_word_current = port_word[0];
+  wire [31:0] l1i_word_next = port_word[1];
 
   assign inst_lo = pc_ifu[1] ? l1i_word_current[31:16] : l1i_word_current[15:0];
   assign inst_hi = pc_ifu[1] ? l1i_word_next[15:0] : l1i_word_current[31:16];
@@ -1230,14 +1362,8 @@ module rapt_l1i #(
   // inst_lo comes from bank[addr_offset]  -> check data_bank_raddr_d1[addr_offset] == addr_idx
   // The upper half comes from the next bank, whose saved index must equal addr_idx_next.
   //   (skipped when is_c=1, since only inst_lo is needed for 16-bit instructions)
-  assign first_half_ready = hit && addr_valid_r
-    && window_read_valid[addr_offset]
-    && window_read_index[addr_offset] == addr_idx;
-  assign sram_data_ready = addr_valid_r
-    && window_read_valid[addr_offset]
-    && (window_read_index[addr_offset] == addr_idx)
-    && (is_c || (window_read_valid[addr_offset_next]
-                 && window_read_index[addr_offset_next] == addr_idx_next));
+  assign first_half_ready = hit && addr_valid_r && current_bank_ready;
+  assign sram_data_ready = addr_valid_r && current_bank_ready && (is_c || next_bank_ready);
 
   assign ifu_l1i.inst_n0 = slow_active ? slow_inst : (l1i_state == TRAP)
       ? 'h00000013 : {{inst_hi}, {inst_lo}};
@@ -1310,7 +1436,11 @@ module rapt_l1i #(
     end
   endgenerate
 
+  assign port_offset[2] = addr_offset_n1;
+  assign port_hit[2] = way_hit_n1;
   assign hit_n1 = |way_hit_n1;
+  assign port_offset[3] = addr_offset_n2;
+  assign port_hit[3] = way_hit_n2;
   assign hit_n2 = |way_hit_n2;
   if (L1I_LINE_SIZE <= 2) begin : g_short_lookahead
     // A tiny line can give one column two line owners in the same window.
@@ -1331,12 +1461,12 @@ module rapt_l1i #(
     assign sram_n2_ready = addr_valid_r && data_bank_rvalid_d1[way_n2][addr_offset_n2]
         && data_bank_raddr_d1[way_n2][addr_offset_n2] == n2_expected_idx;
   end else begin : g_window_lookahead
-    assign l1i_word_n1 = fetch_window[addr_offset_n1];
-    assign l1i_word_n2 = fetch_window[addr_offset_n2];
-    assign sram_n1_ready = addr_valid_r && window_read_valid[addr_offset_n1]
-        && window_read_index[addr_offset_n1] == n1_expected_idx;
-    assign sram_n2_ready = addr_valid_r && window_read_valid[addr_offset_n2]
-        && window_read_index[addr_offset_n2] == n2_expected_idx;
+    assign l1i_word_n1 = port_word[2];
+    assign l1i_word_n2 = port_word[3];
+    assign sram_n1_ready = addr_valid_r && port_valid[2]
+        && port_index[2] == n1_expected_idx;
+    assign sram_n2_ready = addr_valid_r && port_valid[3]
+        && port_index[3] == n2_expected_idx;
   end
   // For 64B diagonal lines (L1I_LINE_LEN >= 3), the second tag port covers
   // the next line across the entire last quad (words 12..15).
@@ -1351,8 +1481,7 @@ module rapt_l1i #(
   assign ifu_l1i.inst_n1_valid = !slow_active && !slow_select && !pmp_n1_fetch_fault
     && (!mmu_en || !lookahead_n1_page[12])
     && (pc_ifu[1]
-      ? (hit_next && window_read_valid[addr_offset_next]
-         && (window_read_index[addr_offset_next] == addr_idx_next))
+      ? (hit_next && next_bank_ready)
       : (hit_n1 && sram_n1_ready));
   assign ifu_l1i.inst_n2 = l1i_word_n2;
   assign ifu_l1i.inst_n2_valid = !slow_active && !slow_select && !pmp_n2_fetch_fault
@@ -1396,7 +1525,11 @@ module rapt_l1i #(
         ? (way_tag_match_next4[w] && valid_next4[w][addr_offset_n4])
         : (way_tag_match[w] && valid_curr[w][addr_offset_n4]);
   end
+  assign port_offset[4] = addr_offset_n3;
+  assign port_hit[4] = way_hit_n3;
   assign hit_n3 = |way_hit_n3;
+  assign port_offset[5] = addr_offset_n4;
+  assign port_hit[5] = way_hit_n4;
   assign hit_n4 = |way_hit_n4;
   if (L1I_LINE_SIZE <= 4) begin : g_short_wide_lookahead
     logic [L1iWayW-1:0] way_n3, way_n4;
@@ -1415,12 +1548,12 @@ module rapt_l1i #(
     assign sram_n4_ready = addr_valid_r && data_bank_rvalid_d1[way_n4][addr_offset_n4]
         && data_bank_raddr_d1[way_n4][addr_offset_n4] == n4_expected_idx;
   end else begin : g_window_wide_lookahead
-    assign ifu_l1i.inst_n3 = fetch_window[addr_offset_n3];
-    assign ifu_l1i.inst_n4 = fetch_window[addr_offset_n4];
-    assign sram_n3_ready = addr_valid_r && window_read_valid[addr_offset_n3]
-        && window_read_index[addr_offset_n3] == n3_expected_idx;
-    assign sram_n4_ready = addr_valid_r && window_read_valid[addr_offset_n4]
-        && window_read_index[addr_offset_n4] == n4_expected_idx;
+    assign ifu_l1i.inst_n3 = port_word[4];
+    assign ifu_l1i.inst_n4 = port_word[5];
+    assign sram_n3_ready = addr_valid_r && port_valid[4]
+        && port_index[4] == n3_expected_idx;
+    assign sram_n4_ready = addr_valid_r && port_valid[5]
+        && port_index[5] == n4_expected_idx;
   end
   assign n3_same_line_as_next4 = !n3_wraps || (pc_ifu_next4[XLEN-1:L1I_LINE_LEN+2]
       == lookahead_n3_addr[XLEN-1:L1I_LINE_LEN+2]);
@@ -1440,22 +1573,44 @@ module rapt_l1i #(
   // Virtual address zero is valid: resolve every enabled-MMU TLB miss through
   // the page tables, then apply physical execute permissions to the result.
   assign ptw_req = !slow_active && !slow_select && !cache_orphan && (l1i_state == IDLE)
-      && mmu_en && !tlb_hit
+      && mmu_en && !tlb_hit && !l1_tlb_hit
       && !invalid_l1i && !wait_invalid
       && !cmu_bcast.flush_pipe && !flush_redirect_kills_fetch
-      && !ptw_busy;
+      && !ptw_busy && !ptw_cancel;
 
-  // Before SRAM data is ready, conservatively check four bytes; once decoded,
-  // compressed instructions narrow the checked range to two bytes. Like PMP
-  // in u_access, compute the fixed-size PMA checks before the late size select.
-  // Physical execute permission is independent of PMP and PTE.X. Device
-  // regions must fault even in Bare mode instead of endlessly retrying.
-  logic fetch_unmapped_fault;
-  assign fetch_unmapped_fault = sram_data_ready && is_c ? !rapt_pkg::addr_executable(
+  // Compare the first byte to constant interval bounds for each possible
+  // last byte. For interval [lo, hi), the address of the first byte must
+  // fall in [lo - displacement, hi - displacement). Clamp at zero before
+  // subtracting. The first-byte check also rejects invalid RV64 aliases.
+  function automatic rapt_pkg::pma_ranges_t fetch_end_ranges(input int unsigned displacement);
+    rapt_pkg::pma_ranges_t ranges;
+    ranges = rapt_pkg::pma_ranges(rapt_pkg::PmaCacheable, '0);
+    for (int i = 0; i < ranges.count; i++) begin
+      if (ranges.intervals[i].base_addr >= displacement)
+        ranges.intervals[i].base_addr -= rapt_pkg::PmaAddrW'(displacement);
+      else ranges.intervals[i].base_addr = '0;
+      if (ranges.intervals[i].end_addr >= displacement)
+        ranges.intervals[i].end_addr -= (rapt_pkg::PmaAddrW + 1)'(displacement);
+      else ranges.intervals[i].end_addr = '0;
+    end
+    return ranges;
+  endfunction
+  localparam rapt_pkg::pma_ranges_t HalfEndRanges = fetch_end_ranges(1);
+  localparam rapt_pkg::pma_ranges_t WordEndRanges = fetch_end_ranges(3);
+  wire [rapt_pkg::PmaAddrW-1:0] fetch_pma_addr = pc_ifu[rapt_pkg::PmaAddrW-1:0];
+  wire half_end_mapped = rapt_pkg::pma_in_ranges(fetch_pma_addr, HalfEndRanges, 1'b1);
+  wire word_end_mapped = rapt_pkg::pma_in_ranges(fetch_pma_addr, WordEndRanges, 1'b1);
+  wire fetch_unmapped_fault = !rapt_pkg::addr_cacheable(pc_ifu)
+      || !(sram_data_ready && is_c ? half_end_mapped : word_end_mapped);
+`ifdef RAPT_SVA_ACTIVE
+  wire expected_fetch_fault = sram_data_ready && is_c ? !rapt_pkg::addr_executable(
       pc_ifu, 4'd1
   ) : !rapt_pkg::addr_executable(
       pc_ifu, 4'd3
   );
+  `RAPT_SVA_IMPLY(clock, reset, L1I_FETCH_PMA_EQUIVALENCE, addr_valid_r,
+                  fetch_unmapped_fault == expected_fetch_fault)
+`endif
   assign pmp_fetch_fault = pmp_fetch_pmp_fault || fetch_unmapped_fault;
 
 
@@ -1484,7 +1639,6 @@ module rapt_l1i #(
   for (genvar w = 0; w < L1I_N_WAYS; w++) begin : g_way_pf_hit
     assign way_pf_hit[w] = way_tag_match_next4[w] && valid_next4[w][pf_probe_word];
   end
-  wire l1i_pf_same_page = (pc_ifu_next4[XLEN-1:12] == pc_ifu[XLEN-1:12]);
   wire l1i_pf_trigger = L1iPrefetchEnable && quad_end && !(|way_pf_hit)
       && l1i_pf_same_page && l1i_pf_page_pmp_uniform
       && rapt_pkg::addr_cacheable(pc_ifu_next4)
@@ -1497,6 +1651,30 @@ module rapt_l1i #(
       && rapt_pkg::addr_executable(fdip_head_pa, 4'd3)
       && (!mmu_en || (tlb_hit && itlb_pbmt == 2'b00 && !(!vs_bare_fetch && pf_fetch_tlb)))
       && !pmp_fetch_fault && !ifu_l1i.cancel && !cmu_bcast.flush_pipe;
+`ifdef RAPT_SVA_ACTIVE
+  if (L1I_LINE_LEN >= 3) begin : g_check_probe
+`ifdef RAPT_FETCH_LOOKAHEAD
+    wire near_wrap = n1_wraps || n2_wraps;
+    wire near_probe = (ifu_l1i.inst_n1_valid && n1_wraps) || (ifu_l1i.inst_n2_valid && n2_wraps);
+`ifdef RAPT_FETCH_WIDE
+    wire far_wrap = n3_wraps || n4_wraps;
+    wire far_probe = (ifu_l1i.inst_n3_valid && n3_wraps) || (ifu_l1i.inst_n4_valid && n4_wraps);
+`else
+    wire far_wrap = 1'b0, far_probe = 1'b0;
+`endif
+`else
+    wire near_wrap = 1'b0, near_probe = 1'b0;
+    wire far_wrap = 1'b0, far_probe = 1'b0;
+`endif
+    wire wraps = next_crosses_line || near_wrap || far_wrap;
+    wire demand_probe = !slow_select && next_crosses_line && (!mmu_en || tlb_hit);
+    wire consumed_probe = demand_probe || near_probe || far_probe
+        || l1i_pf_trigger || l1i_fdip_trigger;
+    wire probe_matches = {addr_tag_next4, addr_idx_next4} == pf_probe_pa[PADDR_BITS-1:LineOffBits];
+    `RAPT_SVA_IMPLY(clock, reset, L1I_WRAP_IN_LAST_QUAD, wraps, quad_end)
+    `RAPT_SVA_IMPLY(clock, reset, L1I_VIPT_NEXT4_EQUIVALENCE, consumed_probe, probe_matches)
+  end
+`endif
   wire fdip_pop = fdip_head_valid && (
       (fdip_head_sec == curr_v_line)
       || (fdip_probe_active && (|way_pf_hit))
@@ -1573,13 +1751,10 @@ module rapt_l1i #(
                     end
                   end
                 end
-              end else begin
-                if (!ptw_busy) begin
-                  // PTW request issued via ptw_req
-                  l1i_addr  <= fetch_pc;
-                  rec_addr  <= ifu_l1i.pc;
-                  l1i_state <= PTWAIT;
-                end
+              end else if (ptw_req) begin
+                l1i_addr  <= fetch_pc;
+                rec_addr  <= ifu_l1i.pc;
+                l1i_state <= PTWAIT;
               end
             end else begin
               if (pmp_fetch_fault) begin
@@ -1614,7 +1789,7 @@ module rapt_l1i #(
           end
         end
         PTWAIT: begin
-          if (cmu_bcast.flush_pipe) begin
+          if (ptw_cancel) begin
             l1i_state <= IDLE;
           end else if (l1i_bus.ptw_rerr || ptw_access_fault) begin
             cause <= `RAPT_CAUSE_INSTR_ACC_FAULT;
@@ -1631,7 +1806,6 @@ module rapt_l1i #(
               rec_tval <= ifu_l1i.pc;
               l1i_state <= TRAP;
             end else begin
-              // PTW completed: TLB filled by u_itlb, compute physical address
               l1i_addr  <= XLEN'({ptw_result_ptag, tlb_offset});
               l1i_state <= RD_A;
             end
@@ -1710,6 +1884,10 @@ module rapt_l1i #(
           end
         end
         FINA: begin
+          // After IFU accepts the demand packet, the remaining beats are prefetches.
+          if (burst_inflight_q && ifu_l1i.valid && ifu_l1i.consumed) begin
+            l1i_prefetch_active <= 1'b1;
+          end
           if (!raddr_valid) begin
             l1i_state <= IDLE;
             l1i_prefetch_active <= 1'b0;

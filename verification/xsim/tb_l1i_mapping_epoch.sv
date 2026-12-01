@@ -5,7 +5,8 @@ module tb_l1i_mapping_epoch #(
     parameter bit L2Tlb = 0,
     parameter bit InvalidateCache = 1
 );
-  localparam int Levels = `RAPT_XLEN == 64 ? 3 : 2;
+  localparam int PcWTest = `RAPT_PC_BITS_OF(`RAPT_XLEN);
+  localparam int Levels  = `RAPT_XLEN == 64 ? 3 : 2;
   `include "tb_l1i_epoch_tasks.svh"
 
   task automatic new_root_result(input bit spaced_data);
@@ -176,7 +177,77 @@ module tb_l1i_mapping_epoch #(
     end
   endtask
 
+  task automatic fill_fetch(input int vpn, input int owner, input bit global_bit);
+    ifu_l1i.pc = PcWTest'(vpn << 12);
+    csr_bcast.satp_asid = 9'(owner);
+    cmu_bcast.flush_pipe = 0;
+    wait_for_ptw_request("micro-TLB test did not walk");
+    accept_ptw_request();
+    return_ptw_pte((XLEN'('h80000000) >> 2) | (global_bit ? XLEN'('h6b) : XLEN'('h4b)));
+    for (int n = 0; n < 32 && !dut.itlb_fill_valid; n++) tick(1);
+    check(dut.itlb_fill_valid, "walk did not produce an ITLB fill");
+    tick(1);
+    check(dut.tlb_hit && dut.l1_tlb_hit, "micro-TLB missed on the backing fill edge");
+    cmu_bcast.flush_pipe = 1;
+    tick(1);
+  endtask
+
+  task automatic probe_fetch(input int vpn, input int owner, input bit expected);
+    ifu_l1i.pc = PcWTest'(vpn << 12);
+    csr_bcast.satp_asid = 9'(owner);
+    #1;
+    check(dut.tlb_hit == expected && dut.l1_tlb_hit == expected,
+          "ITLB/micro-TLB survivor mismatch");
+  endtask
+
+  task automatic selective_fetch;
+    int parent, child;
+    reset = 1;
+    init_inputs();
+    tick(3);
+    reset = 0;
+    parent = $urandom_range(1, 255);
+    child = parent + 256;
+    fill_fetch('h100, parent, 0);
+    fill_fetch('h40100, parent, 0);
+    fill_fetch('h40200, child, 0);
+    fill_fetch('h40300, child, 1);
+    cmu_bcast.sfence_all_vpn = 1;
+    cmu_bcast.sfence_all_asid = 0;
+    cmu_bcast.sfence_valid = 1;
+    cmu_bcast.sfence_asid = 9'(child);
+    tick(1);
+    cmu_bcast.sfence_valid = 0;
+    probe_fetch('h100, parent, 1);
+    probe_fetch('h40100, parent, 1);
+    probe_fetch('h40200, child, 0);
+    probe_fetch('h40300, parent, 1);
+    cmu_bcast.sfence_all_vpn = 0;
+    cmu_bcast.sfence_vpn = 'h40101;
+    cmu_bcast.sfence_asid = 9'(parent);
+    cmu_bcast.sfence_valid = 1;
+    tick(1);
+    cmu_bcast.sfence_valid = 0;
+    probe_fetch('h100, parent, 1);
+    probe_fetch('h40100, parent, 0);
+    probe_fetch('h40300, parent, 1);
+
+    // A live ASID change during a delayed I walk must discard its result.
+    ifu_l1i.pc = PcWTest'('h40500000);
+    cmu_bcast.flush_pipe = 0;
+    wait_for_ptw_request("context change test did not walk");
+    accept_ptw_request();
+    csr_bcast.satp_asid = 9'(child);
+    tick(1);
+    return_ptw_pte((XLEN'('h80000000) >> 2) | XLEN'('h4b));
+    cmu_bcast.flush_pipe = 1;
+    tick(3);
+    probe_fetch('h40500, child, 0);
+    probe_fetch('h40500, parent, 0);
+  endtask
+
   initial begin
+    if (`RAPT_SFENCE_SELECTIVE && `RAPT_ITLB_ENTRIES > 4) selective_fetch();
     for (int depth = 0; depth < Levels; depth++)
     for (int delayed = 0; delayed < 2; delayed++)
     for (int payload = 0; payload < 4; payload++)

@@ -724,6 +724,15 @@ demos-sim: demos-build ## Build and run all demos on NPC/sim via pk
 demos-nemu: demos-build ## Build and run all demos on NEMU via pk
 	$(call _pk_run_suite_with,Demo programs,nemu,nemu-run,$(APP_HOME)/build/rv$(XLEN)/demos,$(DEMOS))
 
+chawan-build: ## Cross-compile static RV64 Linux (musl) Chawan TUI browser demo
+	@$(MAKE) $(Q) -C $(APP_HOME)/demos/chawan build
+
+chawan-verify: ## Smoke-test RV64 Chawan binary under qemu-riscv64
+	@$(MAKE) $(Q) -C $(APP_HOME)/demos/chawan verify
+
+chawan-install: ## Install built RV64 Chawan demo into ROOTFS (Alpine/Debian/Ubuntu)
+	@$(MAKE) $(Q) -C $(APP_HOME)/demos/chawan install ROOTFS="$(ROOTFS)"
+
 # ============================================================================
 # Build all
 # ============================================================================
@@ -796,10 +805,10 @@ linux-build: $(LINUX_MEMPROBE_ELF) ## Build all user-mode suites as static RV64 
 	+@$(MAKE) $(Q) -C $(APP_HOME) $(LINUX_SUBMAKE_VARS) \
 		tests-build demos-build embench-build microbench-build
 	+@$(MAKE) $(Q) -C $(APP_HOME)/benchmarks/coremark $(LINUX_SUBMAKE_VARS) \
-		COREMARK_OPTIM_CFLAGS="-DHAS_FLOAT=1" \
+		COREMARK_EXTRA_CFLAGS="-DHAS_FLOAT=1" \
 		ITERATIONS=$(COREMARK_LINUX_ITERS) COREMARK_TIMEBASE_HZ=$(FPGA_TIMEBASE_HZ) build
 	+@$(MAKE) $(Q) -C $(APP_HOME)/benchmarks/coremark $(LINUX_SUBMAKE_VARS) \
-		BUILD_DIR=$(LINUX_OUT_ROOT)/coremark-quick COREMARK_OPTIM_CFLAGS="-DHAS_FLOAT=1" \
+		BUILD_DIR=$(LINUX_OUT_ROOT)/coremark-quick COREMARK_EXTRA_CFLAGS="-DHAS_FLOAT=1" \
 		ITERATIONS=$(COREMARK_QUICK_ITERS) COREMARK_TIMEBASE_HZ=$(FPGA_TIMEBASE_HZ) build
 	+@$(MAKE) $(Q) -C $(CMP_HOME) $(LINUX_SUBMAKE_VARS) \
 		MODE=linux CMP_ITERATIONS=1 CMP_TIMEBASE_HZ=$(FPGA_TIMEBASE_HZ) build
@@ -861,5 +870,6 @@ clean: ## Clean all build artifacts
 		security-tests-report \
 		tests-build tests-sim tests-nemu \
 		demos-build demos-sim demos-nemu \
+		chawan-build chawan-verify chawan-install \
 		linux-build fpga-ubuntu-install fpga-debian-install fpga-alpine-install \
         all clean

@@ -15,6 +15,7 @@ module tb_muldiv_stream;
       .TAG_W(4)
   ) dut (
       .cancel_tags('0),
+      .div_ready(),
       .*
   );
 
@@ -23,6 +24,7 @@ module tb_muldiv_stream;
   bit accepted_last = 0, flushed_last = 0, previous_mul = 0;
   int accepted = 0, retired = 0, killed = 0, mul_count = 0, div_count = 0;
   int back_to_back_mul = 0, simultaneous = 0, stalls = 0, flushes = 0;
+  int collisions = 0, overtakes = 0;
   logic [63:0] rng = 64'h6476_3230_2609_0517;
   function automatic logic [63:0] random_bits();
     rng ^= rng << 13;
@@ -53,6 +55,8 @@ module tb_muldiv_stream;
       previous_mul = 0;
       if (flush) flushes++;
     end else begin
+      if (dut.div_out_valid && dut.m2_v) collisions++;
+      if (dut.div_active && out_valid) overtakes++;
       if (out_valid) begin
         assert (pending[out_tag])
         else $fatal(1, "duplicate/stale completion tag=%0d", out_tag);
@@ -105,21 +109,25 @@ module tb_muldiv_stream;
         in_op = cycle < 200 || ((random_bits() & 3) != 0) ? `RAPT_ALU_MUL___ :
             ((random_bits() & 1) != 0 ? `RAPT_ALU_DIVU__ : `RAPT_ALU_REMU__);
         in_tag = 4'(accepted);
+        while (pending[in_tag]) in_tag++;
       end
     end
     @(negedge clock);
     in_valid = 0;
     flush = 0;
     repeat (X + 8) @(negedge clock);
+    assert (collisions > 0 && overtakes > 100)
+    else $fatal(1, "missing concurrent writebacks");
     assert (pending == 0)
     else $fatal(1, "completion lost at drain");
     assert (accepted > 500 && mul_count > 300 && div_count > 50 && killed > 0
         && back_to_back_mul > 100 && simultaneous > 100 && stalls > 100 && flushes > 20)
     else $fatal(1, "insufficient mixed-stream coverage");
-    $display(
-        "PASS: mixed mul/div XLEN=%0d accepted=%0d retired=%0d killed=%0d mul=%0d div=%0d consecutive_mul=%0d simultaneous=%0d stalls=%0d flushes=%0d",
-        X, accepted, retired, killed, mul_count, div_count, back_to_back_mul, simultaneous, stalls,
-        flushes);
+    $display("PASS: mixed mul/div XLEN=%0d accepted=%0d retired=%0d killed=%0d mul=%0d div=%0d", X,
+             accepted, retired, killed, mul_count, div_count);
+    $display("consecutive_mul=%0d simultaneous=%0d stalls=%0d flushes=%0d", back_to_back_mul,
+             simultaneous, stalls, flushes);
+    $display("collisions=%0d overtakes=%0d", collisions, overtakes);
     $finish;
   end
   initial begin

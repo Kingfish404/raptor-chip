@@ -72,7 +72,6 @@ module rapt_vpu_memory #(
   localparam int OffsetBits = IndexBits + 4;
 
   localparam logic [1:0] MaxBeatSize = XLEN == 64 && ELEN == 64 ? 2'd3 : 2'd2;
-  localparam int BeatBytes = 1 << MaxBeatSize;
 
   typedef enum logic [4:0] {
     IDLE,
@@ -112,9 +111,12 @@ module rapt_vpu_memory #(
   // Log2 of the register spacing between successive segment fields.
   logic [1:0] group_q, data_size_q, index_size_q;
   logic probe_q, coalesce_allow_q, wide_checked_q, wide;
-  logic [MaxBeatSize-1:0] element_mask_q;
+  logic [1:0] beat_size;
+  logic [MaxBeatSize:1] beat_fits;
+  logic [IndexBits-1:0] last_index[MaxBeatSize];
   logic [IndexBits-1:0] beat_last_index;
-  logic [63:0] data_q;
+  logic [63:0] data_q, prefetch_data_q;
+  logic prefetch_pending_q, prefetch_valid_q;
   logic load, indexed, strided, whole, mask_transfer, fof;
   logic valid_width, legal, overlap;
   logic [1:0] width_size, data_size, next_group_shift;
@@ -129,8 +131,8 @@ module rapt_vpu_memory #(
   logic accepted_response;
   wire [5:0] mask_bit_idx = {3'b0, index_q[2:0]};
 
-  assign cmd_ready = !reset && state == IDLE;
-  assign done_valid = !reset && state == COMPLETE;
+  assign cmd_ready = !reset && state == IDLE && !prefetch_pending_q;
+  assign done_valid = !reset && state == COMPLETE && !prefetch_pending_q;
   assign load = insn_q[6:0] == 7'h07;
   assign indexed = insn_q[26];
   assign strided = insn_q[27:26] == 2'b10;
@@ -211,46 +213,87 @@ module rapt_vpu_memory #(
     else if (MisalignedMemory && insn_q[31:29] == 0) element_entry = load ? REQUEST : STORE_REQ;
     else element_entry = PREPARE;
   end
-  // Each register starts on a beat boundary. The low element-index bits therefore
-  // determine VRF alignment, and setting them gives the last element of this beat.
-  assign beat_last_index = index_q | IndexBits'(element_mask_q);
-  assign wide = coalesce_allow_q && segment_base[MaxBeatSize-1:0] == '0
-      && (index_q[MaxBeatSize-1:0] & element_mask_q) == '0 && beat_last_index < limit_q;
-  assign next_index = (wide ? beat_last_index : index_q) + 1'b1;
+  // A register starts on a word boundary. For an aligned group of elements,
+  // setting its low index bits gives its inclusive end without an adder.
+  for (genvar size = 1; size <= MaxBeatSize; size++) begin : g_beat
+    wire [size-1:0] mask = {size{1'b1}} >> data_size_q;
+    assign last_index[size-1] = index_q | IndexBits'(mask);
+    assign beat_fits[size] = coalesce_allow_q && data_size_q < 2'(size)
+        && segment_base[size-1:0] == 0 && (index_q[size-1:0] & mask) == 0
+        && last_index[size-1] < limit_q;
+  end
+  always_comb begin
+    beat_size = data_size_q;
+    beat_last_index = index_q;
+    for (int size = 1; size <= MaxBeatSize; size++) begin
+      if (beat_fits[size]) begin
+        beat_size = 2'(size);
+        beat_last_index = last_index[size-1];
+      end
+    end
+  end
+  assign wide = |beat_fits;
+  assign next_index = beat_last_index + 1'b1;
   assign last_field = 4'(field_q) + 4'd1 == fields_q;
-  assign address_increment = state == STRIDE_RESTART ? base_q : wide ? XLEN'(BeatBytes) : stride_q;
+  assign address_increment = state == STRIDE_RESTART ? base_q
+      : wide ? XLEN'(1) << beat_size : stride_q;
+  wire [XLEN-1:0] next_segment_base = segment_base + address_increment;
+  // Each successful unit-stride beat advances by a multiple of EEW.
+  // The first alignment check therefore covers every later beat.
+  wire stream = insn_q[25] && !indexed && !strided && fields_q == 1;
   assign mem_addr = segment_base + (XLEN'(field_q) << data_size_q);
   assign mem_write = !load;
   // Only the adapter knows the translated PMA/PBMT. Probe without side effects
   // before combining accesses, so device registers retain their ISA access width.
   assign mem_probe = probe_q || (wide && !wide_checked_q);
-  assign mem_size = wide ? MaxBeatSize : data_size_q;
-  assign mem_wdata = data_q;
+  assign mem_size = beat_size;
+  // Forward a returned VRF word to the request port. If the bridge stalls,
+  // data_q owns the identical descriptor from the next cycle onward.
+  wire store_forward = state == STORE_RSP && vr_rsp_valid;
+  assign mem_wdata = store_forward ? vr_rdata : data_q;
   assign mem_tag = tag_q;
   assign mem_index = index_q;
   assign mem_field = field_q;
-  assign mem_valid = !reset && state == REQUEST;
+  assign mem_valid = !reset && (state == REQUEST || store_forward);
   // Permit a zero-cycle response on the accepted request edge. A mismatched
   // response is drained but never advances element or segment progress.
   assign mem_rsp_ready = !reset;
   assign accepted_response = mem_rsp_valid && mem_rsp_ready
-      && (state == RESPONSE || (state == REQUEST && mem_ready))
+      && (state == RESPONSE || (mem_valid && mem_ready))
       && mem_rsp_tag == tag_q && mem_rsp_index == index_q
       && mem_rsp_field == field_q && mem_rsp_probe == mem_probe;
   assign response_dropped = mem_rsp_valid && mem_rsp_ready && !accepted_response;
 
-  assign field_complete = (state == LOAD_RSP && vr_rsp_valid)
+  wire load_forward = state == RESPONSE && accepted_response && load && !mem_probe && !mem_fault;
+  wire load_fast_advance = load_forward && vr_ready && stream && last_field
+      && next_index != limit_q;
+  wire [MaxBeatSize-1:0] max_beat_mask = {MaxBeatSize{1'b1}} >> data_size_q;
+  wire [IndexBits-1:0] next_max_last = next_index | IndexBits'(max_beat_mask);
+  wire next_beat_unprobed_max = (data_size_q == MaxBeatSize)
+      || (coalesce_allow_q && wide_checked_q
+          && segment_base[12] == next_segment_base[12]
+          && next_segment_base[MaxBeatSize-1:0] == '0
+          && (next_index[MaxBeatSize-1:0] & max_beat_mask) == '0
+          && next_max_last < limit_q);
+  wire store_prefetch_req = state == RESPONSE && !mem_probe && stream && !load && last_field
+      && next_index != limit_q && next_beat_unprobed_max
+      && !prefetch_pending_q && !prefetch_valid_q;
+  wire store_prefetch_fire = store_prefetch_req && vr_ready;
+  wire wide_replay = accepted_response && wide
+      && (mem_fault || (mem_probe && mem_non_idempotent));
+
+  assign field_complete = (state == LOAD_RSP && vr_rsp_valid) || load_fast_advance
       || (accepted_response && !load && !mem_probe && !mem_fault);
   assign skip_element = state == MASK_RSP && vr_rsp_valid && !vr_rdata[mask_bit_idx];
 
   always_comb begin
-    vr_valid = !reset && (state == MASK_REQ || state == INDEX_REQ
-        || state == STORE_REQ || state == LOAD_REQ);
-    vr_write = state == LOAD_REQ;
-    vr_size = mem_size;
+    vr_valid = !reset && !prefetch_pending_q && (state == MASK_REQ || state == INDEX_REQ
+        || state == STORE_REQ || state == LOAD_REQ || load_forward || store_prefetch_req);
+    vr_write = state == LOAD_REQ || load_forward;
+    vr_size = store_prefetch_req ? MaxBeatSize : mem_size;
     vr_addr = AddrBits'((int'(insn_q[11:7]) + (int'(field_q) << group_q)) * VlenBytes
-        + (int'(index_q) << data_size_q));
-    vr_wdata = data_q;
+        + ((store_prefetch_req ? int'(next_index) : int'(index_q)) << data_size_q));
+    vr_wdata = load_forward ? mem_rdata : data_q;
     if (state == MASK_REQ) begin
       vr_size = 2'd0;
       vr_addr = AddrBits'(index_q >> 3);
@@ -258,8 +301,8 @@ module rapt_vpu_memory #(
       vr_size = index_size_q;
       vr_addr = AddrBits'(int'(insn_q[24:20]) * VlenBytes + (int'(index_q) << index_size_q));
     end
-    vr_rsp_ready = state == MASK_RSP || state == INDEX_RSP || state == STORE_RSP
-        || state == LOAD_RSP;
+    vr_rsp_ready = prefetch_pending_q || state == MASK_RSP || state == INDEX_RSP
+        || state == STORE_RSP || state == LOAD_RSP || (state == REQUEST && load);
   end
 
   logic fault_event, trim_fault;
@@ -302,9 +345,11 @@ module rapt_vpu_memory #(
       index_size_q <= 2'd0;
       probe_q <= 1'b0;
       coalesce_allow_q <= 1'b0;
-      element_mask_q <= '0;
       wide_checked_q <= 1'b0;
       data_q <= 64'd0;
+      prefetch_data_q <= 64'd0;
+      prefetch_pending_q <= 1'b0;
+      prefetch_valid_q <= 1'b0;
       done_trap <= 1'b0;
       done_update <= 1'b0;
       done_fof <= 1'b0;
@@ -350,7 +395,6 @@ module rapt_vpu_memory #(
             probe_q <= fields > 1;
             coalesce_allow_q <= !indexed && !strided && !mask_transfer && fields == 1
                 && insn_q[25] && data_size < MaxBeatSize;
-            element_mask_q <= MaxBeatSize'(BeatBytes - 1) >> data_size;
             wide_checked_q <= 1'b0;
             if (!strided) stride_q <= XLEN'(fields) << data_size;
             if (indexed || strided) segment_base <= base_q;
@@ -387,15 +431,28 @@ module rapt_vpu_memory #(
         STORE_RSP:
         if (vr_rsp_valid && vr_rsp_ready) begin
           data_q <= vr_rdata;
-          state <= REQUEST;
+          state <= mem_ready ? RESPONSE : REQUEST;
         end
         REQUEST: if (mem_valid && mem_ready) state <= RESPONSE;
         RESPONSE: ;
         LOAD_REQ: if (vr_valid && vr_ready) state <= LOAD_RSP;
         LOAD_RSP: ;
-        COMPLETE: if (done_ready) state <= IDLE;
+        COMPLETE: if (done_valid && done_ready) state <= IDLE;
         default: state <= IDLE;
       endcase
+      if (prefetch_pending_q && vr_rsp_valid) begin
+        prefetch_pending_q <= 1'b0;
+        if (state == RESPONSE && !accepted_response) begin
+          prefetch_valid_q <= 1'b1;
+          prefetch_data_q <= vr_rdata;
+        end
+      end
+      if (store_prefetch_fire) begin
+        if (!accepted_response || fault_event || wide_replay) begin
+          prefetch_pending_q <= 1'b1;
+        end
+      end
+      if (accepted_response) prefetch_valid_q <= 1'b0;
       if (accepted_response && !fault_event) begin
         if (wide && mem_probe) begin
           wide_checked_q <= 1'b1;
@@ -408,18 +465,41 @@ module rapt_vpu_memory #(
           state <= PREPARE;
         end else if (load) begin
           data_q <= mem_rdata;
-          state <= LOAD_REQ;
+          state <= load_forward && vr_ready ? LOAD_RSP : LOAD_REQ;
         end
       end
       // A load advances on VRF acknowledgement, a store on its matching
       // non-faulting response. A probe alone cannot complete a field.
       if (skip_element || (field_complete && last_field)) begin
-        wide_checked_q <= 1'b0;
+        // Wide transfers advance at most eight bytes. A change in address bit
+        // 12 crosses a translation/PBMT page, including address wraparound.
+        // Raptor device regions are page aligned. Every data request still
+        // undergoes its own permission, PMP and span checks.
+        wide_checked_q <= wide_checked_q && segment_base[12] == next_segment_base[12];
         index_q <= next_index;
-        segment_base <= segment_base + address_increment;
+        segment_base <= next_segment_base;
         field_q <= '0;
         probe_q <= fields_q > 1;
-        state <= next_index == limit_q ? COMPLETE : element_entry;
+        if (next_index == limit_q) begin
+          state <= COMPLETE;
+        end else if (stream) begin
+          if (load) begin
+            state <= REQUEST;
+          end else if (prefetch_valid_q) begin
+            data_q <= prefetch_data_q;
+            state <= REQUEST;
+          end else if (prefetch_pending_q && vr_rsp_valid) begin
+            data_q <= vr_rdata;
+            state <= REQUEST;
+          end else if (prefetch_pending_q || store_prefetch_fire) begin
+            prefetch_pending_q <= 1'b0;
+            state <= STORE_RSP;
+          end else begin
+            state <= STORE_REQ;
+          end
+        end else begin
+          state <= element_entry;
+        end
       end else if (field_complete) begin
         field_q <= field_q + 3'd1;
         state <= PREPARE;
@@ -455,7 +535,7 @@ module rapt_vpu_memory #(
 `endif
   // A single accepted memory descriptor is owned through its response.
   `RAPT_SVA_NEXT(clock, reset, VPU_MEMORY_DESCRIPTOR_OWNED,
-                 ((state == REQUEST && mem_ready) || state == RESPONSE) && !accepted_response,
+                 ((mem_valid && mem_ready) || state == RESPONSE) && !accepted_response,
                  $stable(sva_memory_descriptor))
   `RAPT_SVA_NEXT(clock, reset, VPU_MEMORY_DONE_HOLD, done_valid && !done_ready,
                  done_valid && $stable

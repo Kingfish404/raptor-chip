@@ -14,13 +14,17 @@ BENCHMARKS = """
 """.split()
 
 
-def build(output, cross):
+def build(output, cross, opt="O2", march="rv64gc"):
     output.mkdir(parents=True, exist_ok=True)
     core = REPO / "abstract-machine/app/am-kernels/benchmarks/coremark_eembc/src"
     embench = REPO / "app/build/src/embench-iot"
     header = REPO / "app/benchmarks/coremark/portme"
     cc = cross + "gcc"
-    flags = ["-O2", "-g", "-march=rv64gc", "-mabi=lp64d", "-fno-pie", "-no-pie",
+    opt_flags = (
+        ["-O3", "-fno-strict-aliasing", "-mno-strict-align", "-fomit-frame-pointer"]
+        if opt == "O3" else ["-" + opt]
+    )
+    flags = [*opt_flags, "-g", "-march=" + march, "-mabi=lp64d", "-fno-pie", "-no-pie",
              "-std=gnu99", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-unused-variable",
              "-Wno-sign-compare", "-Wno-unused-but-set-variable"]
     commands, inputs = [], set()
@@ -68,5 +72,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--cross", default="riscv64-linux-gnu-")
+    parser.add_argument("--opt", default="O2", choices=("O2", "O3"))
+    parser.add_argument("--march", default="rv64gc")
     args = parser.parse_args()
-    build(args.output.resolve(), args.cross)
+    build(args.output.resolve(), args.cross, args.opt, args.march)

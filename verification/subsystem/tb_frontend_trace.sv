@@ -249,6 +249,16 @@ module tb_frontend_trace;
                 || idu_rnu.slot[s].uop.execute.sys.fence_i
                 || (idu_rnu.slot[s].uop.execute.sys.fence
                     && idu_rnu.slot[s].uop.execute.sys.kind != rapt_pkg::SYS_CBO_ZERO);
+            begin
+              bit csr_read_only;
+              csr_read_only = trace_inst[idx][13] && trace_inst[idx][19:15] == 0;
+              if (idu_rnu.slot[s].uop.execute.sys.kind == rapt_pkg::SYS_FENCE
+                  || ((|idu_rnu.slot[s].uop.execute.sys.csr_csw)
+                      && (rapt_pkg::local_trap_csr(
+                      trace_inst[idx][31:20]
+                  ) || csr_read_only)))
+                serial = 1'b0;
+            end
             mismatch = idu_rnu.slot[s].pnpc != trace_npc[idx];
             if (raw_pnpc != idu_rnu.slot[s].pnpc) begin
               bp_decode_repairs++;

@@ -138,10 +138,14 @@ module formal_divsqrt (
 `ifdef FORMAL
   // Payload is owned only while dut_valid is asserted. Idle preloading may
   // change result/flags at any other time, including immediately after a result.
+  // Radix-4 retires two bits/cycle while cnt_q >= 3 and one bit/cycle at cnt_q == 2.
   logic launched_double_q, launched_divide_q;
-  logic [6:0] expected_iterations;
-  assign expected_iterations = launched_double_q ? (launched_divide_q ? 7'd55 : 7'd56)
+  logic [6:0] expected_bits, expected_cycles, expected_cnt;
+  assign expected_bits = launched_double_q ? (launched_divide_q ? 7'd55 : 7'd56)
       : (launched_divide_q ? 7'd26 : 7'd27);
+  assign expected_cycles = (expected_bits >> 1) + 7'd1;
+  assign expected_cnt = (!expected_bits[0] && (cycles_q == (expected_bits >> 1)))
+      ? 7'd1 : (expected_bits - (cycles_q << 1));
   always_ff @(posedge clock) begin
     if (reset) begin
       launched_double_q <= 1'b0;
@@ -161,14 +165,14 @@ module formal_divsqrt (
       end
       if (in_flight_q && !dut_valid) begin
         iter_busy : assert (!dut_ready);
-        iter_age : assert (cycles_q < expected_iterations);
-        iter_count : assert ({1'b0, cycles_q} + {1'b0, dut.cnt_q} == {1'b0, expected_iterations});
+        iter_age : assert (cycles_q < expected_cycles);
+        iter_count : assert (dut.cnt_q == expected_cnt);
       end
       if (in_flight_q && dut_valid) begin
-        iter_done : assert (cycles_q == expected_iterations);
+        iter_done : assert (cycles_q == expected_cycles);
       end
-      // ---- Liveness: an iterative op completes within 63 cycles ----
-      live : assert (!(in_flight_q && cycles_q == 7'd62) || dut_valid || flush);
+      // ---- Liveness: a radix-4 iterative op completes within 29 cycles ----
+      live : assert (!(in_flight_q && cycles_q == 7'd30) || dut_valid || flush);
 
       // ---- No spurious result_valid without a launched operation ----
       nospur : assert (!dut_valid || any_op_q);

@@ -56,6 +56,38 @@ class NativeToolsTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertEqual(payload["configuration"]["nharts"], 4)
 
+    def test_cu08_exact_mmcm_and_native_clock_domains(self):
+        profile = json.loads((FPGA / "mlk-cu08-ku15p/board.json").read_text())
+        table = profile["mmcm_mult_div_out"]
+        clocks = (25, 50, 60, 75, 80, 85, 90, 95, 96, 100, 105)
+        self.assertEqual(set(map(int, table)), set(clocks))
+        for mhz in clocks:
+            with self.subTest(mhz=mhz):
+                mult, div, out = table[str(mhz)]
+                self.assertEqual(mult * 8, int(mult * 8))
+                self.assertEqual(out * 8, int(out * 8))
+                self.assertTrue(2 <= out <= 128)
+                self.assertTrue(800 * div <= 100 * mult <= 1600 * div)
+                self.assertEqual(profile["reference_hz"] * mult, mhz * 1_000_000 * div * out)
+                cmd = [sys.executable, build.__file__, "--board", FPGA / "mlk-cu08-ku15p",
+                       "info", "--clock-mhz", str(mhz), "--cm005-bridge", "1",
+                       "--cm005-ethernet", "1", "--eth-dma", "1"]
+                result = subprocess.run(cmd, text=True, capture_output=True)
+                if mhz == 25:
+                    self.assertIn("CM005 forwarding requires", result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    cfg = json.loads(result.stdout)["configuration"]
+                    with tempfile.TemporaryDirectory() as tmp:
+                        build.device_tree(types.SimpleNamespace(**cfg), Path(tmp), 1 << 32)
+                        tree = (Path(tmp) / "native.dts").read_text()
+                    self.assertIn(f"clock-frequency = <{mhz * 1_000_000}>", tree)
+                    self.assertIn("timebase-frequency = <1000000>", tree)
+                    self.assertIn('compatible = "raptor,ethernet-v2"', tree)
+                    self.assertIn("ethernet@18002000", tree)
+                    self.assertIn("dma-noncoherent;", tree)
+
     def test_sampling_clock_has_an_exact_integer_timer_divider(self):
         for clock, sampling, valid in ((25, True, False), (50, True, True),
                                        (100, True, True), (25, False, True)):

@@ -14,6 +14,7 @@ module tb_l1i_reset_dominance;
   ifu_l1i_if ifu_l1i ();
   l1i_bus_if l1i_bus ();
   rapt_l1i dut (
+      .pmp_flush(1'b0),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .l2tlb_req_o(),
       .l2tlb_ready_i(1'b0),

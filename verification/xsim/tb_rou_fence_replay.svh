@@ -50,7 +50,7 @@ task automatic fence_replay_case(input int kind, input bit predecessor_store);
     young_u.execute.int_op.alu=`RAPT_ALU_LW__;
     dispatch_one(older_u, PLEN'(40), '0, RobW'(0));
     // Hold the fence and its younger load in one rename group. The fence
-    // waits for older retirement; its suffix must be discarded by its flush.
+    // waits for older retirement; its suffix must survive the ordering point.
     check(rapt_pkg::RenameWidth >= 2, "fence replay needs a two-lane rename group");
     rnu_rou.slot[0] = '0;
     rnu_rou.slot[0].uop = fence_u;
@@ -115,24 +115,28 @@ task automatic fence_replay_case(input int kind, input bit predecessor_store);
       replay_l1d.wready = 0;
     end
     saw_fence = 0;
+    saw_dispatch = 0;
     repeat (8) begin
       if (commit_fire) begin
         check(rou_cmu.slot[0].pc == fence_u.pc && !rou_cmu.slot[1].valid,
               "fence did not retire alone");
-        check(cmu_bcast.flush_pipe && rou_lsu.sq_empty, "fence lacks drain/flush completion");
+        check(!cmu_bcast.flush_pipe && rou_lsu.sq_empty, "fence failed to drain cleanly");
         saw_fence = 1;
       end
-      check(!dispatch_valid[0], "queued young instruction escaped before recovery");
+      if (dispatch_valid[0]) begin
+        check(saw_fence && !saw_dispatch && dispatch[0].uop.pc == young_u.pc,
+              "younger load crossed its fence or dispatched twice");
+        saw_dispatch = 1;
+      end
       tick(1);
     end
-    check(saw_fence && !replay_young_retired, "fence failed to discard queued young instruction");
-    dispatch_one(young_u, PLEN'(41), '0, RobW'(0));
+    check(saw_fence && saw_dispatch && !replay_young_retired, "queued load lost after fence");
     replay_pipe.rvalid=1;
     replay_pipe.raddr=XLEN'('h80001000);
     replay_l1d.rdata=replay_data;
     #1;
     check(replay_pipe.rready, "refetched load blocked after fence");
-    exu_ioq_bcast.dest=RobW'(0);
+    exu_ioq_bcast.dest=RobW'(2);
     exu_ioq_bcast.npc=young_u.pc + $bits(young_u.pc)'(young_u.c ? 2 : 4);
     exu_ioq_bcast.result=replay_pipe.rdata;
     exu_ioq_bcast.wen=0;
@@ -145,4 +149,46 @@ task automatic fence_replay_case(input int kind, input bit predecessor_store);
     $display("PASS FENCE REPLAY encoding=%h predecessor_store=%0d XLEN=%0d", encoding,
              predecessor_store, XLEN);
   end
+endtask
+
+// Hold the write response to make forwarding from this resident observable.
+task automatic local_csr_forward;
+  rapt_pkg::uop_t u;
+  reset_dut();
+  init_pmp_state_defaults(1);
+  replay_l1d.wready = 0;
+  replay_acquire = 0;
+  u = make_store_uop('h8000_0000, 32'h0010_2023);
+  dispatch_one(u, '0, '0, RobW'(0));
+  exu_ioq_bcast.dest = 0;
+  exu_ioq_bcast.npc = u.pc + 4;
+  exu_ioq_bcast.wen = 1;
+  exu_ioq_bcast.valid = 1;
+  exu_ioq_bcast.tval = 'h8000_1000;
+  exu_ioq_bcast.sq_waddr = 'h8000_1000;
+  exu_ioq_bcast.sq_wdata = 123;
+  exu_ioq_bcast.alu = 6'(`RAPT_SW_WSTRB);
+  tick(1);
+  clear_writebacks();
+  tick(1);
+  for (int n = 1; n <= 2; n++) begin
+    u = make_alu_uop('h8000_0000 + 4*n, n == 1 ? 32'h1402_1273 : 32'hc010_22f3, 5'd0);
+    u.execute.sys.valid = n == 1;
+    u.execute.sys.csr_csw = n == 1 ? 3'b001 : 3'b010;
+    u.imm = n == 1 ? 32'h4140 : 32'hc01;
+    dispatch_one(u, '0, '0, RobW'(n));
+    exu_rou.csr_wen = n == 1;
+    writeback_alu_one(RobW'(n), u.pc + 4);
+    check(commit_fire && !cmu_bcast.flush_pipe && !cmu_bcast.mem_context_invalidate,
+          "scratch write or time read changed data context");
+    tick(1);
+  end
+  replay_pipe.raddr = 'h8000_1000;
+  replay_pipe.rvalid = 1;
+  #1;
+  check(
+      replay_sq.fwd_hit && replay_pipe.rready && replay_pipe.rdata == 123
+        && !replay_l1d.rvalid && !rou_lsu.sq_empty,
+      "same-address load lost SQ forwarding");
+  replay_pipe.rvalid = 0;
 endtask

@@ -121,35 +121,66 @@ static constexpr unsigned beat_bytes = std::min(TEST_XLEN, TEST_ELEN) / 8;
 
 static void test_coalesced_memory() {
     const unsigned reg_base = 8 * TEST_VLEN / 8;
-    for (bool store : {false, true})
+    // Exercise both memory/VRF alignments, a partial final word, restart
+    // peeling and the first wide request on each side of a page boundary.
+    for (unsigned mode : {0u, 1u, 2u})
     for (unsigned width : {0u, 1u, 2u})
-    for (unsigned scenario : {0u, 1u, 2u}) {
+    for (unsigned displacement : {0u, 1u, 2u, 4u, 4088u, 4094u})
+    for (unsigned start : {0u, 3u}) {
         memory_fixture();
+        const bool store = mode == 1;
         const unsigned bytes = 1u << width;
         const unsigned vl = configure((width << 3) | 3, 37);
-        // An unaligned memory base never aligns with the VRF. With an aligned
-        // base, an unaligned restart peels elements and then reaches wide beats.
-        const unsigned start = scenario == 2 ? 3 : 0;
-        const uint64_t base = data_base + (scenario == 1 ? 3 * bytes : 0);
+        const uint64_t base = data_base + displacement * bytes;
         write_csr(8, start);
         for (unsigned i = start; i < vl; ++i)
             transfer_expected(store, reg_base + i * bytes, base + i * bytes, bytes);
-        const auto r = command(mem_insn(store, width), base);
+        const auto r = command(mem_insn(store, width, 1, 0, mode == 2 ? 16 : 0), base);
         require(!r.trap && r.dirty, "coalesced memory completion");
         unsigned i = start;
+        uint64_t checked_page = UINT64_MAX;
         for (const auto& req : bus_log) {
-            if (req.probe) continue;
             const unsigned offset = i * bytes;
             const auto addr = base + offset;
-            const bool fits = (vl - i) * bytes >= beat_bytes;
-            const bool aligned = addr % beat_bytes == 0 && offset % beat_bytes == 0;
-            const unsigned expected = fits && aligned ? beat_bytes : bytes;
+            unsigned expected = beat_bytes;
+            while (expected > bytes && ((addr | offset) % expected || (vl - i) * bytes < expected))
+                expected /= 2;
             require(req.index == i && req.addr == addr && req.write == store
-                        && (1u << req.size) == expected, "coalesced data beat");
-            i += expected / bytes;
+                        && (1u << req.size) == expected, "coalesced beat geometry");
+            const bool probe = expected > bytes && checked_page != (addr >> 12);
+            require(req.probe == probe, "first wide beat must probe exactly once per page");
+            if (probe) checked_page = addr >> 12;
+            else i += expected / bytes;
         }
         require(i == vl, "coalesced memory length");
         compare_data("coalesced memory bytes");
+    }
+
+    // The second page reports device memory on its first wide probe. Replay
+    // that beat at EEW and preserve the completed prefix of the first page.
+    for (unsigned mode : {0u, 1u, 2u}) {
+        memory_fixture();
+        const bool store = mode == 1;
+        const unsigned vl = configure(3, 16);
+        const uint64_t base = data_base + 4092;
+        non_idempotent_address = data_base + 4096;
+        for (unsigned i = 0; i < vl; ++i)
+            transfer_expected(store, reg_base + i, base + i, 1);
+        const auto r = command(mem_insn(store, 0, 1, 0, mode == 2 ? 16 : 0), base);
+        require(!r.trap && r.dirty, "device replay completion");
+        unsigned i = 0, probes = 0;
+        for (const auto& req : bus_log) {
+            require(req.index == i && req.addr == base + i, "device replay prefix");
+            if (req.probe) {
+                require((i == 0 || i == 4) && req.size == 2, "device page probe");
+                ++probes;
+            } else {
+                require(req.size == (i == 0 ? 2u : 0u), "device access must retain EEW");
+                i += 1u << req.size;
+            }
+        }
+        require(i == vl && probes == 2, "device page replay length");
+        compare_data("device page replay");
     }
 
     // A width-specific bus error can clear at EEW. Complete every native

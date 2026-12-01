@@ -18,6 +18,7 @@ module rapt_vpu_element #(
     input logic [AddrBits-1:0] req_addr,
     input logic [1:0] req_size,
     input logic [63:0] req_wdata,
+    input logic [7:0] req_byte_enable,
     output logic rsp_valid,
     input logic rsp_ready,
     output logic [63:0] rsp_rdata,
@@ -51,7 +52,8 @@ module rapt_vpu_element #(
   end
   assign selected_bank = BankIndexBits'((int'(req_addr) / (BankBits/8)) % Banks);
   assign byte_offset = ByteBits'(req_addr);
-  assign req_ready = !reset && state == IDLE && bank_ready[selected_bank];
+  wire slot_available = state == IDLE || (state == WRITE_ACK && rsp_ready);
+  assign req_ready = !reset && slot_available && bank_ready[selected_bank];
   assign rsp_valid = !reset && (state == WRITE_ACK || (state == READ && bank_rsp_valid[bank_q]));
   always_comb begin
     case (size_q)
@@ -70,13 +72,13 @@ module rapt_vpu_element #(
     bank_wdata = '0;
     bank_be = '0;
     bank_rsp_ready = '0;
-    if (!reset && state == IDLE) begin
+    if (!reset && slot_available) begin
       bank_valid[selected_bank] = req_valid;
       bank_write[selected_bank] = req_write;
       bank_row[selected_bank] = RowBits'(int'(req_addr) / (BankBits/8) / Banks);
       bank_wdata[selected_bank] = BankBits'(req_wdata) << (int'(byte_offset)*8);
       for (int byte_i = 0; byte_i < BankBits / 8; byte_i++)
-      bank_be[selected_bank][byte_i] = byte_i >= int'(byte_offset)
+      bank_be[selected_bank][byte_i] = req_byte_enable[byte_i%8] && byte_i >= int'(byte_offset)
             && byte_i < int'(byte_offset) + (1 << req_size);
     end
     if (!reset && state == READ) bank_rsp_ready[bank_q] = rsp_ready;
@@ -93,8 +95,7 @@ module rapt_vpu_element #(
         offset_q <= byte_offset;
         size_q <= req_size;
         state <= req_write ? WRITE_ACK : READ;
-      end
-      if (rsp_valid && rsp_ready) state <= IDLE;
+      end else if (rsp_valid && rsp_ready) state <= IDLE;
     end
   end
   `RAPT_SVA_IMPLY(clock, reset, VPU_ELEMENT_ALIGNED, req_valid && req_ready,

@@ -4,7 +4,7 @@ logic pmu_sq_full;
 logic [XLEN-1:0] sq_waddr_hi;
 logic [XLEN-1:0] sq_waddr_third;
 logic [2:0][1:0] sq_wpbmt;
-logic sq_acquire;
+logic sq_acquire, sq_atomic;
 rapt_pkg::mem_context_t sq_context;
 
 cmu_bcast_if cmu_bcast();
@@ -47,6 +47,7 @@ rapt_lsu_sq #(.SQ_SIZE(LsuTbSqSize)) dut (
     .sq_wpbmt,
     .sq_context,
     .sq_acquire,
+    .sq_atomic,
     .rou_lsu,
     .csr_bcast,
     .pmp_state,
@@ -67,6 +68,8 @@ task automatic init_lsu_inputs(
   begin
 `ifdef RAPT_LSU_TB_CMU
     rou_cmu.slot = '{default:'0};
+    rou_cmu.data_context_change = 0;
+    rou_cmu.branch_target_pc = 0;
     rou_cmu.next_pc = 0; rou_cmu.redirect_pc = 0;
     rou_cmu.btaken = 0; rou_cmu.ben = 0; rou_cmu.jen = 0; rou_cmu.jren = 0;
     rou_cmu.atomic_sc = 0; rou_cmu.fence_time = 0; rou_cmu.cbo_inval = 0; rou_cmu.cbo_block = '0; rou_cmu.fence_i = 0;
@@ -122,6 +125,7 @@ task automatic init_lsu_inputs(
     sq_waddr_third = '0;
     sq_wpbmt = '0;
     sq_acquire = 1'b0;
+    sq_atomic = 1'b0;
     lsu_l1d.rdata = XLEN'(default_rdata);
     lsu_l1d.trap = 1'b0;
     lsu_l1d.cause = '0;

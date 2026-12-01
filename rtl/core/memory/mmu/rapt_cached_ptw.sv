@@ -4,11 +4,17 @@
 // Cancellation drains accepted PTE reads through the PTW's original protocol.
 module rapt_cached_ptw #(
     parameter int XLEN = `RAPT_XLEN,
-    parameter bit Enable = 0
+    parameter bit Enable = 0,
+    parameter bit InspectDuringKill = 0
 ) (
     input clock,
     input reset,
     input logic flush_pwc,
+    input logic sfence_valid,
+    input logic [26:0] sfence_vpn,
+    input logic [8:0] sfence_asid,
+    input logic sfence_all_vpn,
+    input logic sfence_all_asid,
     input logic [8:0] asid,
     output rapt_pkg::l2tlb_req_t l2_req_o,
     input logic l2_ready_i,
@@ -65,7 +71,12 @@ module rapt_cached_ptw #(
 );
   if (!Enable) begin : g_bypass
     assign l2_req_o = '0;
-    rapt_ptw #(.XLEN(XLEN)) walker (.*);
+    rapt_ptw #(
+        .XLEN(XLEN),
+        .InspectDuringKill(InspectDuringKill)
+    ) walker (
+        .*
+    );
   end else begin : g_cached
     typedef enum logic [2:0] {
       IDLE,
@@ -127,10 +138,17 @@ module rapt_cached_ptw #(
     end
 
     rapt_ptw #(
-        .XLEN(XLEN)
+        .XLEN(XLEN),
+        .InspectDuringKill(InspectDuringKill)
     ) walker (
         .clock(clock),
         .reset(reset),
+        .asid(request_q.asid),
+        .sfence_valid(sfence_valid),
+        .sfence_vpn(sfence_vpn),
+        .sfence_asid(sfence_asid),
+        .sfence_all_vpn(sfence_all_vpn),
+        .sfence_all_asid(sfence_all_asid),
         .flush_pwc(flush_pwc),
         .req_valid(state == START),
         .kill(kill),

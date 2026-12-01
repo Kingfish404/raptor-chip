@@ -92,9 +92,9 @@ module rapt_feu #(
   logic [$bits(iss.uop.execute.fp)-1:0] issued_fp;
   fp_wake_t fp_wake[NumCompletions], fp_local_wake[NumCompletions];
   localparam bit Zfa = rapt_pkg::ZfaEnable && XLEN == 64;
-  localparam int Simple = 0, AddSub = 1, Product = 2, DivSqrt = 3,
-      Widen = 4, Narrow = 5, IntToFp = 6, FpToInt = 7,
-      HalfToFp = 8, FpToHalf = 9, Round = 10, Units = 10 + int'(Zfa);
+  localparam int Simple = 0, AddSub = 1, Mul = 2, Product = 3, DivSqrt = 4,
+      Widen = 5, Narrow = 6, IntToFp = 7, FpToInt = 8,
+      HalfToFp = 9, FpToHalf = 10, Round = 11, Units = 11 + int'(Zfa);
   // Empty-queue bypass depends on registered residents and ticket state.
   // Completion arbitration and the age selector do not control allocation.
   logic [$clog2(FPQ_SIZE):0] fpq_occupancy;
@@ -134,9 +134,10 @@ module rapt_feu #(
     case (uop.execute.fp.op)
       `RAPT_FP_OP_FADD_S, `RAPT_FP_OP_FSUB_S: unit_id = AddSub;
       `RAPT_FP_OP_FADD_D, `RAPT_FP_OP_FSUB_D: unit_id = AddSub;
-      `RAPT_FP_OP_FMUL_S, `RAPT_FP_OP_FMADD_S, `RAPT_FP_OP_FMSUB_S,
+      `RAPT_FP_OP_FMUL_S, `RAPT_FP_OP_FMUL_D: unit_id = Mul;
+      `RAPT_FP_OP_FMADD_S, `RAPT_FP_OP_FMSUB_S,
       `RAPT_FP_OP_FNMSUB_S, `RAPT_FP_OP_FNMADD_S: unit_id = Product;
-      `RAPT_FP_OP_FMUL_D, `RAPT_FP_OP_FMADD_D, `RAPT_FP_OP_FMSUB_D,
+      `RAPT_FP_OP_FMADD_D, `RAPT_FP_OP_FMSUB_D,
       `RAPT_FP_OP_FNMSUB_D, `RAPT_FP_OP_FNMADD_D: unit_id = Product;
       `RAPT_FP_OP_FDIV_S, `RAPT_FP_OP_FDIV_D,
       `RAPT_FP_OP_FSQRT_S, `RAPT_FP_OP_FSQRT_D: unit_id = DivSqrt;
@@ -486,9 +487,9 @@ module rapt_feu #(
   logic [63:0] fp_addsub_result;
   logic [4:0] fp_addsub_flags;
   logic fp_addsub_ready, fp_addsub_valid;
-  logic [63:0] fp_product_result;
-  logic [4:0] fp_product_flags;
-  logic fp_product_ready, fp_product_valid;
+  logic [63:0] fp_mul_result, fp_product_result;
+  logic [4:0] fp_mul_flags, fp_product_flags;
+  logic fp_mul_valid, fp_product_ready, fp_product_valid;
   logic [63:0] fp_convert_widen_result, fp_convert_narrow_result;
   logic [4:0] fp_convert_widen_flags, fp_convert_narrow_flags;
   logic fp_convert_widen_ready, fp_convert_widen_valid;
@@ -747,8 +748,10 @@ module rapt_feu #(
       .flags(fp_addsub_flags),
       .result_valid(fp_addsub_valid)
   );
-  // The S and D streams share one 53x53 product resource and owner ring.
-  rapt_fpu_fp_product u_mul_fma (
+  // S and D streams share one 53x53 product resource; FMUL exits after stage 4.
+  rapt_fpu_fp_product #(
+      .SplitMulResult(1'b1)
+  ) u_mul_fma (
       .clock(clock),
       .reset(reset),
       .flush(cmu_bcast.flush_pipe),
@@ -761,6 +764,9 @@ module rapt_feu #(
       .operand_b(fp_operand_b),
       .operand_c(fp_operand_c),
       .rounding_mode(fp_rounding_mode),
+      .mul_result_o(fp_mul_result),
+      .mul_flags_o(fp_mul_flags),
+      .mul_result_valid_o(fp_mul_valid),
       .result(fp_product_result),
       .flags(fp_product_flags),
       .result_valid(fp_product_valid)
@@ -839,6 +845,10 @@ module rapt_feu #(
   assign raw_valid[AddSub] = fp_addsub_valid;
   assign raw_result[AddSub] = fp_addsub_result;
   assign raw_flags[AddSub] = fp_addsub_flags;
+  assign arithmetic_ready[Mul] = fp_product_ready;
+  assign raw_valid[Mul] = fp_mul_valid;
+  assign raw_result[Mul] = fp_mul_result;
+  assign raw_flags[Mul] = fp_mul_flags;
   assign arithmetic_ready[Product] = fp_product_ready;
   assign raw_valid[Product] = fp_product_valid;
   assign raw_result[Product] = fp_product_result;
@@ -1009,7 +1019,8 @@ module rapt_feu #(
     // The eight-stage product pipe can launch every cycle. A three-stage
     // pipe needs five credits to launch while its oldest completion pops.
     // DIV/SQRT keeps one iterative owner.
-    localparam int Credits = unit_id == DivSqrt ? 1 : (unit_id == Product) ? 12 : 5;
+    localparam int Credits = unit_id == DivSqrt ? 1
+        : (unit_id == Product) ? 12 : (unit_id == Mul) ? 8 : 5;
     // Fixed pipelines accept every cycle outside recovery. Their ready outputs
     // include reset/flush, which must qualify transfer rather than selection.
     // Only the iterative engine contributes a registered busy condition.
@@ -1044,12 +1055,9 @@ module rapt_feu #(
   // wrapping to the first valid unit only when that suffix is empty.
   logic [Units-1:0] completion_after_cursor, completion_candidates, completion_first;
   typedef logic [$clog2(Units)-1:0] completion_index_t;
-  completion_index_t normalized_cursor;
-  assign normalized_cursor = completion_cursor >= completion_index_t'(Units)
-      ? completion_cursor - completion_index_t'(Units) : completion_cursor;
   always_comb begin
     for (int u = 0; u < Units; u++)
-    completion_after_cursor[u] = unit_completion[u].valid && u >= int'(normalized_cursor);
+    completion_after_cursor[u] = unit_completion[u].valid && u >= int'(completion_cursor);
     for (int u = 0; u < Units; u++)
     completion_candidates[u] = (|completion_after_cursor)
         ? completion_after_cursor[u] : unit_completion[u].valid;
@@ -1088,7 +1096,9 @@ module rapt_feu #(
     end else begin
       completion_held <= completion_grant && !completion_ready;
       if (completion_grant && !completion_ready) held_choice <= completion_choice;
-      if (completion_grant && completion_ready) completion_cursor <= completion_choice + 1'b1;
+      if (completion_grant && completion_ready)
+        completion_cursor <= completion_choice == completion_index_t'(Units - 1)
+            ? '0 : completion_choice + 1'b1;
     end
   end
   `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, FP_ISSUE_HAS_UNIT, iss.valid,

@@ -63,6 +63,7 @@ module rapt_l1d_mshr #(
     input logic [Xlen-1:0] store_addr,
     input logic [Xlen-1:0] store_data,
     input logic [Xlen/8-1:0] store_strobe,
+    output logic store_line_busy,
     output logic store_match,
     output logic store_free,
     // An uninstalled entry holds store bytes / holds them for lookup_addr.
@@ -84,7 +85,7 @@ module rapt_l1d_mshr #(
   logic [7:0] version[Entries];
   logic [Xlen-1:0] data[Entries][Words];
   logic [Words-1:0] errors[Entries], received[Entries], waiting[Entries];
-  logic [Entries-1:0] kill_line, kill_now, store_hit;
+  logic [Entries-1:0] kill_line, kill_store, kill_now, store_hit;
   logic [Entries-1:0] store_dirty;
   logic [Xlen/8-1:0] store_mask[Entries][Words];
   logic [Xlen/8-1:0] data_write[Entries][Words];
@@ -94,7 +95,7 @@ module rapt_l1d_mshr #(
   assign store_word = store_addr[OffsetBits-1:$clog2(Xlen/8)];
   logic [IdBits-1:0] fill_id;
   logic [WordBits-1:0] beat[Entries];
-  logic match_found, free_found, send_found;
+  logic lookup_match, free_found, send_found;
   logic [2:0] match_id, free_id;
   logic [2:0] replace_q;
   logic allocate, pf_allocate, pf_match;
@@ -106,15 +107,20 @@ module rapt_l1d_mshr #(
   logic [Entries-1:0] fill_candidate;
   wire any_inflight = |(valid & ~done);
   always_comb begin
+    store_line_busy = 1'b0;
     store_match = 1'b0;
     store_pending = 1'b0;
     lookup_store_match = 1'b0;
     for (int i = 0; i < Entries; i++) begin
-      kill_line[i] = (invalidate_line && tag[i] == invalidate_addr[Xlen-1:OffsetBits])
-          || ((StoreMerge ? installed[i] : !any_inflight) && store_valid
-              && tag[i] == store_addr[Xlen-1:OffsetBits]);
-      store_hit[i] = StoreMerge && valid[i] && !killed[i] && !installed[i]
+      automatic logic line_busy_hit;
+      line_busy_hit = valid[i] && !killed[i] && !installed[i]
           && tag[i] == store_addr[Xlen-1:OffsetBits];
+      store_line_busy |= line_busy_hit;
+      kill_store[i] = (StoreMerge ? installed[i] : !any_inflight) && store_valid
+          && tag[i] == store_addr[Xlen-1:OffsetBits];
+      kill_line[i] = kill_store[i]
+          || (invalidate_line && tag[i] == invalidate_addr[Xlen-1:OffsetBits]);
+      store_hit[i] = StoreMerge && line_busy_hit;
       store_match |= store_hit[i];
       store_pending |= store_dirty[i];
       lookup_store_match |= store_dirty[i] && tag[i] == lookup_addr[Xlen-1:OffsetBits];
@@ -162,7 +168,7 @@ module rapt_l1d_mshr #(
   `RAPT_SVA_IMPLY(clock, reset, MSHR_FILL_OWNER, fill_pending,
                   valid[fill_id] && done[fill_id] && !killed[fill_id] && !installed[fill_id])
   always_comb begin
-    match_found = 0;
+    lookup_match = 0;
     free_found = 0;
     send_found = 0;
     match_id = 0;
@@ -171,10 +177,10 @@ module rapt_l1d_mshr #(
     for (int i = Entries - 1; i >= 0; i--) begin
       // Translation is rechecked before this lookup. An old epoch's buffer is
       // refetched unless it holds store bytes that memory does not have yet.
-      if (valid[i] && !killed[i] && !kill_line[i]
+      if (valid[i] && !killed[i] && !kill_store[i]
           && tag[i] == lookup_addr[Xlen-1:OffsetBits]
           && (version[i] == lookup_version || store_dirty[i])) begin
-        match_found = 1;
+        lookup_match = 1;
         match_id = 3'(i);
       end
       if (!valid[i]) begin
@@ -208,7 +214,12 @@ module rapt_l1d_mshr #(
     end
   end
   assign store_free = free_found;
-  assign lookup_buffered = match_found
+  // Every matching entry has the lookup line address. Check line kill once,
+  // after the CAM, and keep invalidation off the buffered-word read address.
+  wire lookup_line_kill = invalidate_line
+      && lookup_addr[Xlen-1:OffsetBits] == invalidate_addr[Xlen-1:OffsetBits];
+  wire match_found = lookup_match && !lookup_line_kill;
+  assign lookup_buffered = lookup_match
       && received[IdBits'(match_id)][lookup_addr[OffsetBits-1:$clog2(
       Xlen/8
   )]] && !invalidate && !invalidate_line;

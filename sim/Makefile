@@ -281,6 +281,7 @@ CXXFLAGS += $(if $(filter h,$(RTL_ISA_EXTENSIONS)),-DRAPT_DUT_H_EXTENSION)
 CXXFLAGS += $(if $(filter zvbb,$(RTL_ISA_EXTENSIONS)),-DRAPT_DUT_ZVBB)
 CXXFLAGS += $(if $(filter zvfhmin,$(RTL_ISA_EXTENSIONS)),-DRAPT_DUT_ZVFHMIN)
 CXXFLAGS += $(if $(RTL_VECTOR_ZICCLSM),-DRAPT_DUT_ZICCLSM_VECTOR)
+CXXFLAGS += $(if $(filter zkn,$(RTL_ISA_EXTENSIONS)),-DRAPT_DUT_ZKN)
 # BUILD_PROFILE may intentionally differ from RAPT_CONFIG.  Include the actual
 # RTL preset in the signature so reusing a profile with another preset cannot
 # silently reuse an incompatible Verilated model.

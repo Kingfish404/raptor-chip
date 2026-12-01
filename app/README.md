@@ -138,6 +138,7 @@ Interactive terminal programs demonstrating various computational patterns.
 | `hanoi`      | Tower of Hanoi animated solver (8 disks, 255 moves)          |
 | `mandelbrot` | Mandelbrot set ASCII renderer (fixed-point Q12)              |
 | `sysinfo`    | Print RISC-V ISA info, performance counters, CPI measurement |
+| `chawan/`    | Static RV64 Linux Chawan TUI web/Markdown browser (`cha`)    |
 
 ## Running with QEMU
 

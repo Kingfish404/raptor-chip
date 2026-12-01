@@ -277,6 +277,9 @@ void init_difftest(char *ref_so_file, long img_size, int port, uint64_t isa_exte
 #ifdef RAPT_DUT_ZICCLSM_VECTOR
   isa_extensions |= NEMU_ISA_EXT_ZICCLSM_VECTOR;
 #endif
+#ifdef RAPT_DUT_ZKN
+  isa_extensions |= NEMU_ISA_EXT_ZKN;
+#endif
 
   void *handle;
   handle = dlopen(ref_so_file, RTLD_LAZY);

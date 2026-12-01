@@ -46,8 +46,7 @@
       .cmu_bcast,
       .csr_bcast,
       .exu_csr,
-      .wb_alu_csr(wb),
-      .csr_read_addr('0)
+      .wb_alu_csr(wb)
   );
   `undef TB_CSR_HART_ID
   `undef TB_CSR_TIME

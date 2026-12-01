@@ -51,6 +51,34 @@ def atomic_write_text(dst: Path, content: str, mode: int = 0o644) -> None:
     tmp.replace(dst)
 
 
+def copy_tree_preserve(src: Path, dst: Path) -> None:
+    if dst.exists() or dst.is_symlink():
+        if dst.is_dir() and not dst.is_symlink():
+            shutil.rmtree(dst)
+        else:
+            dst.unlink()
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(src, dst, symlinks=True)
+
+
+def install_optional_chawan(
+    build_root: Path, rootfs: Path, bin_base: Path, local_bin: Path
+) -> bool:
+    chawan_src = build_root / "demos" / "chawan"
+    if not (chawan_src / "bin" / "cha").is_file():
+        return False
+    chawan_dst = ensure_contained(rootfs, "opt/raptor/app/demos/chawan")
+    copy_tree_preserve(chawan_src, chawan_dst)
+    for name in ("cha", "mancha"):
+        if not (chawan_dst / "bin" / name).exists():
+            continue
+        target_abs = f"/opt/raptor/app/demos/chawan/bin/{name}"
+        atomic_symlink(target_abs, bin_base / name)
+        if not system_has_binary(rootfs, name):
+            atomic_symlink(target_abs, local_bin / name)
+    return True
+
+
 def ensure_contained(rootfs: Path, rel: str) -> Path:
     parts = Path(rel).parts
     if Path(rel).is_absolute() or ".." in parts:
@@ -115,7 +143,7 @@ def collect_binaries(build_root: Path, llm_profile: str) -> list[tuple[Path, str
     return entries
 
 
-def build_readme(entries: list[tuple[Path, str, str]]) -> str:
+def build_readme(entries: list[tuple[Path, str, str]], has_chawan: bool = False) -> str:
     lines = [
         "# Raptor RV64 Linux Application & Benchmark Suite",
         "",
@@ -138,13 +166,17 @@ def build_readme(entries: list[tuple[Path, str, str]]) -> str:
         "llm-ops.elf               # RLLMBench operator suite",
         "agent-tools.elf           # RAgentBench tool-dispatch suite",
         "RAPTOR_READ_CSR=1 memprobe.elf  # L1D/L2/DDR4 pointer-chase latency",
+    ]
+    if has_chawan:
+        lines.append("cha https://example.org   # Chawan TUI web/markdown browser")
+    lines.extend([
         "```",
         "",
         "## Installed Programs",
         "",
         f"Total binaries: {len(entries)}",
         "",
-    ]
+    ])
     by_dir: dict[str, list[str]] = {}
     for _, rel, alias in entries:
         parent = str(Path(rel).parent)
@@ -152,6 +184,8 @@ def build_readme(entries: list[tuple[Path, str, str]]) -> str:
         if alias != Path(rel).stem:
             label += f" (PATH alias: `{alias}.elf`)"
         by_dir.setdefault(parent, []).append(label)
+    if has_chawan:
+        by_dir.setdefault("demos", []).append("chawan/bin/cha (PATH alias: `cha`, `mancha`)")
     for folder in sorted(by_dir):
         lines.append(f"- `{folder}/`: " + ", ".join(by_dir[folder]))
     lines.append("")
@@ -219,7 +253,9 @@ def main() -> int:
             if item.is_file():
                 atomic_write_text(cmp_lic_dst / item.name, item.read_text(), 0o644)
 
-    atomic_write_text(app_base / "README.md", build_readme(entries), 0o644)
+    has_chawan = install_optional_chawan(build_root, rootfs, bin_base, local_bin)
+
+    atomic_write_text(app_base / "README.md", build_readme(entries, has_chawan=has_chawan), 0o644)
 
     root_home = ensure_contained(rootfs, "root")
     if root_home.is_dir():

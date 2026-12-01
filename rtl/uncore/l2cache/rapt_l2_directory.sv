@@ -304,14 +304,26 @@ module rapt_l2_directory #(
   end
 
   always_comb begin
+    automatic logic [WayBits-1:0] base_victim_way;
     // Visit invalid ways in descending order so the lowest invalid way wins.
-    // A matching bypass can reuse its invalidated way, and a real hit wins last.
+    // When full, prefer clean ways without L1 clients so misses can allocate
+    // into non-blocking MSHRs without back-invalidating hot L1 lines.
     first_invalid_way = '0;
     for (int way = Ways - 1; way >= 0; way--) begin
       if (!way_valid[way]) first_invalid_way = WayBits'(way);
     end
     result_hit = |way_hit;
-    result_way = UsePlru ? plru_victim_way : victim_way_q;
+    base_victim_way = UsePlru ? plru_victim_way : victim_way_q;
+    result_way = base_victim_way;
+    for (int offset = Ways - 1; offset >= 0; offset--) begin
+      automatic logic [WayBits-1:0] cand = Ways == 1 ? '0 : base_victim_way + WayBits'(offset);
+      if (eff_way_data[cand][TagBits+:ClientBits] == '0) result_way = cand;
+    end
+    for (int offset = Ways - 1; offset >= 0; offset--) begin
+      automatic logic [WayBits-1:0] cand = Ways == 1 ? '0 : base_victim_way + WayBits'(offset);
+      if (eff_way_data[cand][TagBits+:ClientBits] == '0 && !eff_way_data[cand][EntryBits-1])
+        result_way = cand;
+    end
     if (!(&way_valid)) result_way = first_invalid_way;
     if (bypass_valid_q && bypass_entry_q[TagBits-1:0] == read_tag_q) begin
       // Even an INVALID write keeps its way as the replacement target.

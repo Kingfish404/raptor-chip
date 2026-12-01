@@ -23,7 +23,8 @@ module rapt_fp_registers #(
     parameter int OperandEntries = rapt_pkg::CoreConfig.operand_spill_entries,
     parameter int OperandBits = rapt_pkg::index_bits(OperandEntries),
     // Completion ports that may carry fp_wen; each gets one result-file bank.
-    parameter logic [31:0] WritePorts = '1
+    parameter logic [31:0] WritePorts = '1,
+    parameter bit ScalarRs1Port = 0
 ) (
     input logic clock,
     input logic reset,
@@ -38,9 +39,10 @@ module rapt_fp_registers #(
     output logic [2:0][TagBits-1:0] read_tag[ReadPorts],
     // Dispatch-lane value resolution. A returned zero tag means the value is
     // complete; otherwise the destination queue waits for that producer.
-    input UopT resolve_uop[ReadPorts],
+    // An optional trailing RS1-only port reads committed data for serialized vector issue.
+    input UopT resolve_uop[ReadPorts+int'(ScalarRs1Port)],
     input logic [2:0][TagBits-1:0] resolve_tag[ReadPorts],
-    output logic [2:0][63:0] resolve_value[ReadPorts],
+    output logic [2:0][63:0] resolve_value[ReadPorts+int'(ScalarRs1Port)],
     output logic [2:0][TagBits-1:0] resolve_ready_tag[ReadPorts],
     output logic [2:0][GenerationBits-1:0] resolve_generation[ReadPorts],
     output logic retire_fp[CommitWidth],
@@ -156,7 +158,14 @@ module rapt_fp_registers #(
     endcase
   endfunction
 
+  localparam bit StandardUop = ($bits(UopT) == $bits(rapt_pkg::uop_t));
   for (genvar s = 0; s < AllocateWidth; s++) begin : g_allocate_operands
+    logic vector_writer;
+    if (StandardUop) begin : g_vec_writer
+      assign vector_writer = rapt_pkg::vector_writes_fpr(allocate_uop[s]);
+    end else begin : g_no_vec_writer
+      assign vector_writer = 1'b0;
+    end
     wire [2:0] sources = rapt_pkg::fp_sources(
         allocate_uop[s].execute.fp.valid,
         allocate_uop[s].execute.fp.op,
@@ -172,9 +181,7 @@ module rapt_fp_registers #(
             allocate_uop[s].execute.memory.load,
             allocate_uop[s].execute.memory.store,
             allocate_uop[s].imm)
-    ) || rapt_pkg::vector_writes_fpr(
-        allocate_uop[s]
-    )) && !allocate_uop[s].trap;
+    ) || vector_writer) && !allocate_uop[s].trap;
     for (genvar operand = 0; operand < 3; operand++) begin : g_source
       logic [4:0] reg_index;
       logic [TagBits-1:0] tag;
@@ -234,7 +241,19 @@ module rapt_fp_registers #(
 `ifndef SYNTHESIS
     logic [63:0] debug_word[32][CommitWidth];
 `endif
+    logic [63:0] scalar_bank_read[CommitWidth];
+    if (ScalarRs1Port) begin : g_scalar_select
+      wire [4:0] addr = resolve_uop[ReadPorts].execute.fp.rs1;
+      assign resolve_value[ReadPorts] = {
+        128'b0, valid_q[addr] ? scalar_bank_read[lane_q[addr]] : 64'b0
+      };
+    end
     for (genvar c = 0; c < CommitWidth; c++) begin : g_write_lane
+      if (ScalarRs1Port) begin : g_scalar_copy
+        logic [63:0] words[32];
+        always_ff @(posedge clock) if (write_valid[c]) words[write_index[c]] <= write_value[c];
+        assign scalar_bank_read[c] = words[resolve_uop[ReadPorts].execute.fp.rs1];
+      end
       assign write_valid[c] = commit_fp_valid[c];
       assign write_index[c] = commit_fp_rd[c];
       assign write_value[c] = result_commit[c];
@@ -279,6 +298,11 @@ module rapt_fp_registers #(
       end
     end
   end else begin : g_arch_flops
+    if (ScalarRs1Port) begin : g_scalar_read
+      assign resolve_value[ReadPorts] = {
+        128'b0, architectural[resolve_uop[ReadPorts].execute.fp.rs1]
+      };
+    end
     // Preserve architectural zero using a valid bit rather than data reset.
     for (genvar r = 0; r < 32; r++) begin : g_word
       logic written_q;

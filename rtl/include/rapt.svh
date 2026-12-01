@@ -40,6 +40,11 @@
 `ifndef RAPT_ZICCLSM_VECTOR
 `define RAPT_ZICCLSM_VECTOR
 `endif
+`ifndef RAPT_NO_ZKN
+`ifndef RAPT_ZKN
+`define RAPT_ZKN
+`endif
+`endif
 `endif
 `ifdef RAPT_RVA23S64
 `ifndef RAPT_SVNAPOT
@@ -208,6 +213,17 @@
 `endif
 `ifndef RAPT_TAGE_INDEX_BITS
 `define RAPT_TAGE_INDEX_BITS 7
+`endif
+
+// Lightweight User-Kernel BPU isolation via architectural VA MSB pc[PcW-1].
+// Separates low-half (pc[PcW-1]==0) and high-half (pc[PcW-1]==1) prediction
+// domains without XOR folding; enabled by default on RV64.
+`ifndef RAPT_BPU_PC_ISOLATION
+`ifdef RAPT_RV64
+`define RAPT_BPU_PC_ISOLATION 1
+`else
+`define RAPT_BPU_PC_ISOLATION 0
+`endif
 `endif
 
 // Physical integer issue topology is independent of every ordered pipeline
@@ -510,6 +526,9 @@
 // zero-extend rs1[31:0], produce full 64-bit result, no trunc+sext)
 `define RAPT_ALU_ADD_UW 'b111101
 `define RAPT_ALU_SLLI_UW 'b111110
+
+// Zkn (Zbkb / Zbkx / Zkne / Zknd / Zknh Scalar Cryptography)
+`define RAPT_ALU_ZKN 'b111111
 
 `define RAPT_ALU_MUL___ 'b11000
 `define RAPT_ALU_MULH__ 'b11001

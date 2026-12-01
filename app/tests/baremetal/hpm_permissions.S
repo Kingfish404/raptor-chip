@@ -1,6 +1,7 @@
-/* All 29 zero HPM counters/event selectors, both XLENs and M/S/U.
- * Machine writes must remain zero; user aliases are read-only and remain
- * inaccessible below M because their enable bits are WARL-zero.
+/* Zero HPM counters/event selectors across both XLENs and M/S/U (plus
+ * Sscofpmf mhpmcounter3/mhpmevent3 when mcounteren[3] is implemented).
+ * Machine writes to unimplemented counters must remain zero; user aliases are
+ * read-only and inaccessible below M when their enable bits are cleared.
  */
 .option norvc
 .option norelax
@@ -61,11 +62,16 @@ _start:
   li t0, -1
   csrw mcounteren, t0
   csrw scounteren, t0
-  csrr t0, mcounteren
+  csrr s1, mcounteren
   li t1, 7
-  bne t0, t1, fail
+  beq s1, t1, 1f
+  li t2, 15
+  bne s1, t2, fail
+1:
   csrr t0, scounteren
-  bne t0, t1, fail
+  bne t0, s1, fail
+  csrw mcounteren, t1
+  csrw scounteren, t1
   li t0, -1
   csrw pmpaddr0, t0
   li t0, 0x1f
@@ -83,7 +89,27 @@ body:
   li a2, -1
   li t0, 3
   bne s0, t0, lower_mode
-  .irp n,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+  li t1, 7
+  bne s1, t1, hpm3_implemented
+  zero_csr (0xb03)
+  zero_csr (0x323)
+  j hpm3_aliases
+hpm3_implemented:
+  csrw 0x323, zero
+  li t2, 0x5a5a
+  csrw 0xb03, t2
+  csrrw a1, 0xb03, zero
+  bne a1, t2, fail
+hpm3_aliases:
+  readonly_alias (0xc03)
+#if __riscv_xlen == 32
+  zero_csr (0xb83)
+  readonly_alias (0xc83)
+#else
+  forbidden_csr (0xb83)
+  forbidden_csr (0xc83)
+#endif
+  .irp n,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     zero_csr (0xb00+\n)
     zero_csr (0x320+\n)
     readonly_alias (0xc00+\n)

@@ -44,7 +44,13 @@ module sfence_walk_case #(
       .XLEN  (XLEN),
       .Enable(Enable)
   ) walker (
-      .flush_pwc(flush || sfence_valid),
+      .asid(asid),
+      .sfence_valid(sfence_valid),
+      .sfence_vpn(sfence_vpn),
+      .sfence_asid(sfence_asid),
+      .sfence_all_vpn(sfence_all_vpn),
+      .sfence_all_asid(sfence_all_asid),
+      .flush_pwc(flush),
       .access_fault(),
 `ifdef RAPT_H_EXTENSION
       .guest_en(1'b0),
@@ -63,7 +69,32 @@ module sfence_walk_case #(
       .fault_ptw(),
       .result_g_perm(),
 `endif
-      .*
+      .clock,
+      .reset,
+      .l2_req_o,
+      .l2_ready_i,
+      .l2_rsp_i,
+      .req_valid,
+      .kill,
+      .vaddr,
+      .satp_ppn,
+      .mmu_en,
+      .pbmte,
+      .sbe,
+      .req_store,
+      .bus_arvalid,
+      .bus_araddr,
+      .bus_arready,
+      .bus_rvalid,
+      .bus_rdata,
+      .done,
+      .fault,
+      .result_ptag,
+      .result_vtag,
+      .result_pte,
+      .result_pbmt,
+      .result_level,
+      .busy
   );
   rapt_l2tlb #(
       .XLEN(XLEN),
@@ -87,6 +118,9 @@ module sfence_walk_case #(
       .XLEN(XLEN),
       .ENTRIES(16)
   ) l1 (
+      .lookup_hit_idx(),
+      .fill_idx(),
+      .lookup_level(),
       .clock(clock),
       .reset(reset),
       .flush(flush || l1_flush),
@@ -144,7 +178,7 @@ module sfence_walk_case #(
           why
       );
   endtask
-  task automatic walk(input bit cached, input bit pwc_cached = 0);
+  task automatic walk(input bit cached, input bit pwc_cached);
     int prior_reads, expected_reads;
     prior_reads = reads;
     expected_reads = cached ? 0 : (pwc_cached ? 1 : Levels - leaf_level);
@@ -191,7 +225,7 @@ module sfence_walk_case #(
         leaf_level = level;
         global_path = 1'(g);
         asid = 7;
-        walk(0);
+        walk(0, 0);
         @(negedge clock);
         l1_flush = 1;
         tick();
@@ -209,8 +243,49 @@ module sfence_walk_case #(
         fence(1, int'(vaddr >> 12) + (level == 0 ? 0 : 6));
         check(!hit, "all-ASID fence retained matching leaf fragment");
         asid = 7;
-        walk(0);
+        walk(0, 0);
       end
+    end
+    if (XLEN == 64) begin
+      // Distinct VPNs bypass L2 fragment hits. A single leaf read proves
+      // the matching PDE survived, three reads prove it was invalidated.
+      flush = 1;
+      tick();
+      flush = 0;
+      leaf_level = 0;
+      global_path = 0;
+      asid = 7;
+      vaddr = 'h40001000;
+      walk(0, 0);
+      asid = 8;
+      walk(0, 0);
+      asid = 7;
+      vaddr = 'h40401000;
+      walk(0, 0);
+      global_path = 1;
+      vaddr = 'h40801000;
+      walk(0, 0);
+      sfence_asid = 8;
+      sfence_all_vpn = 1;
+      sfence_all_asid = 0;
+      sfence_valid = 1;
+      tick();
+      sfence_valid = 0;
+      asid = 500;
+      vaddr += 'h1000;
+      walk(0, 1);
+      global_path = 0;
+      asid = 7;
+      vaddr = 'h40003000;
+      walk(0, 1);
+      asid = 8;
+      walk(0, 0);
+      fence(0, 'h40008);
+      asid = 7;
+      vaddr = 'h40403000;
+      walk(0, 1);
+      vaddr = 'h40004000;
+      walk(0, 0);
     end
     $display("PASS: selective actual walk/inherited-G/leaf replay XLEN=%0d L2=%0d", XLEN, Enable);
     finished = 1;
@@ -258,10 +333,13 @@ module sfence_tlb_case #(
   logic [1:0] pbmt, fill_pbmt = 0, fill_level = 0;
   logic [9:0] verdict, fill_verdict = 0;
 
+`ifdef RAPT_H_EXTENSION
+  logic [1:0] mode = 2'b00;
+`endif
   if (DataTlb) begin : g_data
     rapt_data_tlb #(
         .XLEN(XLEN),
-        .ENTRIES(16),
+        .ENTRIES(64),
         .WAYS(Ways)
     ) dut (
         .hit_b(),
@@ -273,25 +351,72 @@ module sfence_tlb_case #(
         .lookup_b_vtag('0),
         .lookup_b_asid('0),
 `ifdef RAPT_H_EXTENSION
-        .lookup_mode(2'b00),
+        .lookup_mode(mode),
         .g_perm(),
-        .lookup_b_mode(2'b00),
+        .lookup_b_mode(mode),
         .g_perm_b(),
-        .fill_mode(2'b00),
+        .fill_mode(mode),
         .fill_g_perm(3'b111),
 `endif
-        .*
+        .clock,
+        .reset,
+        .flush,
+        .sfence_valid,
+        .sfence_vpn,
+        .sfence_asid,
+        .sfence_all_vpn,
+        .sfence_all_asid,
+        .lookup_valid,
+        .lookup_vtag,
+        .lookup_asid,
+        .hit,
+        .ptag,
+        .pte_flags,
+        .pbmt,
+        .verdict,
+        .fill_valid,
+        .fill_ptag,
+        .fill_vtag,
+        .fill_asid,
+        .fill_pte,
+        .fill_verdict,
+        .fill_pbmt,
+        .fill_level
     );
   end else begin : g_instruction
     rapt_tlb #(
         .XLEN(XLEN),
-        .ENTRIES(16)
+        .ENTRIES(64)
     ) dut (
+        .lookup_hit_idx(),
+        .fill_idx(),
+        .lookup_level(),
 `ifdef RAPT_H_EXTENSION
-        .lookup_mode(2'b00),
-        .fill_mode(2'b00),
+        .lookup_mode(mode),
+        .fill_mode(mode),
 `endif
-        .*
+        .clock,
+        .reset,
+        .flush,
+        .sfence_valid,
+        .sfence_vpn,
+        .sfence_asid,
+        .sfence_all_vpn,
+        .sfence_all_asid,
+        .lookup_valid,
+        .lookup_vtag,
+        .lookup_asid,
+        .hit,
+        .ptag,
+        .pte_flags,
+        .pbmt,
+        .fill_valid,
+        .fill_ptag,
+        .fill_vtag,
+        .fill_asid,
+        .fill_pte,
+        .fill_pbmt,
+        .fill_level
     );
     assign verdict = fill_verdict;
   end
@@ -301,8 +426,8 @@ module sfence_tlb_case #(
     if (!ok) $fatal(1, "XLEN=%0d data=%0d ways=%0d: %s", XLEN, DataTlb, Ways, why);
   endtask
   `include "tb_sfence_helpers.svh"
-  task automatic put(input int unsigned vpn, input int asid, input bit global_bit, input int level,
-                     input bit with_fence = 0, input bit with_flush = 0);
+  task automatic put_with_maintenance(input int unsigned vpn, input int asid, input bit global_bit,
+                                      input int level, input bit with_fence, input bit with_flush);
     @(negedge clock);
     fill_vtag = tag(vpn);
     fill_ptag = test_ppn(vpn);
@@ -350,34 +475,6 @@ module sfence_tlb_case #(
     sfence_valid = 0;
   endtask
 
-  function automatic bit expect_survive(input int unsigned entry_vpn, input int entry_asid,
-                                        input bit entry_global, input int entry_level,
-                                        input bit all_vpn, input bit all_asid,
-                                        input int unsigned target_vpn, input int target_asid);
-    if (!DataTlb) begin
-      return !rapt_pkg::tlb_sfence_match(
-          27'(tag(
-              entry_vpn
-          )),
-          2'(entry_level),
-          9'(entry_asid),
-          entry_global,
-          27'(target_vpn),
-          9'(target_asid),
-          all_vpn,
-          all_asid,
-          XLEN == 64
-      );
-    end else if (Ways == 0) begin
-      return entry_global && !all_asid;
-    end else begin
-      int unsigned sets;
-      sets = 16 / Ways;
-      return (entry_global && !all_asid)
-          || (!all_vpn && entry_level == 0 && (entry_vpn % sets) != (target_vpn % sets));
-    end
-  endfunction
-
   `include "tb_sfence_selective_cases.svh"
   initial begin
     tick();
@@ -385,6 +482,17 @@ module sfence_tlb_case #(
     @(negedge clock);
     reset = 0;
     run_selective_cases();
+`ifdef RAPT_H_EXTENSION
+    mode = 2'b01;
+    run_selective_cases();
+`endif
+    // Two complete sweeps catch invalidation of any resident entry.
+    clear_all();
+    for (int n = 0; n < 64; n++) put(n, 7, n % 4 == 0, 0);
+    fence(1, 0, 0, 8);
+    for (int n = 0; n < 64; n++) probe(n, 7, 1, n % 4 == 0, 0);
+    fence(0, 0, 17, 7);
+    for (int n = 0; n < 64; n++) probe(n, 7, n != 17, n % 4 == 0, 0);
     $display("PASS: selective TLB XLEN=%0d data=%0d ways=%0d cases=%0d", XLEN, DataTlb, Ways,
              checked_cases);
     finished = 1;
@@ -434,8 +542,8 @@ endmodule
 
 module tb_sfence_selective_l2;
   localparam int XLEN = `RAPT_XLEN;
-  localparam bit CanKeepSameVpn = 0;
-  localparam bit BulkInvalidate = 1;
+  localparam bit CanKeepSameVpn = 1;
+  localparam bit BulkInvalidate = 0;
   logic clock = 0, reset = 1, flush = 0, cancel = 0;
   always #5 clock = ~clock;
   logic sfence_valid = 0, sfence_all_vpn = 0, sfence_all_asid = 0;
@@ -446,9 +554,9 @@ module tb_sfence_selective_l2;
   logic [1:0] ready;
   logic [`RAPT_CSR_SATP_PPN_W-1:0] context_root = 1;
   rapt_l2tlb #(
-      .Entries(16),
+      .Entries(1024),
       .XLEN(XLEN),
-      .GenerationBits(2)
+      .Ways(4)
   ) dut (
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock(clock),
@@ -469,8 +577,8 @@ module tb_sfence_selective_l2;
     if (!ok) $fatal(1, "XLEN=%0d L2: %s", XLEN, why);
   endtask
   `include "tb_sfence_helpers.svh"
-  task automatic put(input int unsigned vpn, input int asid, input bit global_bit, input int level,
-                     input bit with_fence = 0, input bit with_flush = 0);
+  task automatic put_with_maintenance(input int unsigned vpn, input int asid, input bit global_bit,
+                                      input int level, input bit with_fence, input bit with_flush);
     while (ready == 0 && !cancel) tick();
     @(negedge clock);
     req[0] = '0;
@@ -532,25 +640,6 @@ module tb_sfence_selective_l2;
     sfence_valid = 0;
   endtask
 
-  bit fence_set_only_q = 0, fence_wrapped_q = 0;
-  always @(posedge clock) begin
-    if (!reset && sfence_valid && !flush && !dut.clearing) begin
-      fence_set_only_q <= dut.sfence_set_clear;
-      fence_wrapped_q <= !dut.sfence_set_clear
-          && ((&dut.local_gen) || (sfence_all_asid && (&dut.global_gen)));
-    end
-  end
-  function automatic bit expect_survive(input int unsigned entry_vpn, input int entry_asid,
-                                        input bit entry_global, input int entry_level,
-                                        input bit all_vpn, input bit all_asid,
-                                        input int unsigned target_vpn, input int target_asid);
-    bit _unused;
-    _unused = (entry_asid == target_asid) ^ (entry_level != 0) ^ all_vpn;
-    if (fence_wrapped_q) return 1'b0;
-    if (fence_set_only_q) return (entry_vpn % 16) != (target_vpn % 16);
-    return entry_global && !all_asid;
-  endfunction
-
   `include "tb_sfence_selective_cases.svh"
   initial begin
     req[0] = '0;
@@ -560,6 +649,111 @@ module tb_sfence_selective_l2;
     @(negedge clock);
     reset = 0;
     run_selective_cases();
+
+    clear_all();
+    put(1, 7, 1, 0);
+    put(1, 8, 0, 0);
+    fence(0, 0, 1, 8);
+    probe(1, 8, 1, 1, 0);
+    probe(1, 7, 1, 1, 0);
+
+    // Sixteen distinct resolved fragments fit. Refreshing one cannot
+    // consume another slot, even when every fragment has the same leaf.
+    clear_all();
+    for (int n = 0; n < 16; n++) put(n, 7, 0, 1);
+    put(1, 7, 0, 1);
+    for (int n = 0; n < 16; n++) probe(n, 7, 1, 0, 1);
+    put(16, 7, 0, 1);
+    probe(0, 7, 0, 0, 1);
+    for (int n = 1; n <= 16; n++) probe(n, 7, 1, 0, 1);
+    fence(0, 0, 31, 7);
+    for (int n = 1; n <= 16; n++) probe(n, 7, 0, 0, 1);
+
+    // Populate all four ways, including identical VPNs in two ASIDs.
+    clear_all();
+    put(1, 7, 0, 0);
+    put(1, 8, 0, 0);
+    put(257, 7, 1, 0);
+    put(513, 7, 0, 0);
+    repeat (8) put(1, 7, 0, 0);
+    fence(0, 0, 1, 7);
+    probe(1, 7, 0, 0, 0);
+    probe(1, 8, 1, 0, 0);
+    probe(257, 99, 1, 1, 0);
+    probe(513, 7, 1, 0, 0);
+
+    // A fill from a third ASID must reuse a stale local way before PLRU
+    // can evict a live sibling. Touch the eventual stale way last.
+    put(769, 8, 0, 0);
+    probe(769, 8, 1, 0, 0);
+    fence(1, 0, 0, 8);
+    put(769, 9, 0, 0);
+    put(1, 8, 0, 0);
+    probe(513, 7, 1, 0, 0);
+    probe(257, 99, 1, 1, 0);
+    probe(769, 9, 1, 0, 0);
+
+    // The broadcast interface does not backpressure consecutive VA fences.
+    sfence_valid = 1;
+    sfence_all_vpn = 0;
+    sfence_all_asid = 0;
+    sfence_asid = 8;
+    sfence_vpn = 1;
+    tick();
+    sfence_vpn = 513;
+    sfence_asid = 7;
+    tick();
+    sfence_valid = 0;
+    probe(1, 8, 0, 0, 0);
+    probe(513, 7, 0, 0, 0);
+    probe(257, 99, 1, 1, 0);
+
+    clear_all();
+    for (int n = 0; n < 1024; n++) put(n, 7, n % 8 == 0, 0);
+    fence(1, 0, 0, 8);
+    for (int n = 0; n < 1024; n++) probe(n, 7, 1, n % 8 == 0, 0);
+
+    for (int full = 0; full < 2; full++) begin
+      reset = 1;
+      tick();
+      reset = 0;
+      for (int n = 1; n <= 260; n++) begin
+        put(1, 8, 0, 0);
+        put(257, 7, 1, 0);
+        put(513, 7, 0, 0);
+        fence(1, 1'(full), 0, 7);
+        probe(513, 7, 0, 0, 0);
+        probe(1, 8, full == 0, 0, 0);
+        probe(257, 99, full == 0, 1, 0);
+      end
+    end
+
+    // Leave epoch-one rows cold across wrap. Interrupt the recycle scan
+    // with a second ASID wrap and a VA fence in another set.
+    reset = 1;
+    tick();
+    reset = 0;
+    put(253, 7, 0, 0);
+    put(254, 8, 0, 0);
+    put(255, 9, 0, 0);
+    put(252, 10, 1, 0);
+    put(251, 10, 0, 1);
+    repeat (254) begin
+      fence(1, 0, 0, 7);
+      fence(1, 0, 0, 8);
+    end
+    fence(1, 0, 0, 7);
+    fence(1, 0, 0, 8);
+    fence(0, 0, 255, 9);
+    put(1, 7, 0, 0);
+    put(2, 8, 0, 0);
+    probe(253, 7, 0, 0, 0);
+    probe(254, 8, 0, 0, 0);
+    probe(255, 9, 0, 0, 0);
+    probe(252, 500, 1, 1, 0);
+    probe(251, 10, 1, 0, 1);
+    probe(1, 7, 1, 0, 0);
+    probe(2, 8, 1, 0, 0);
 
     // Cancellation drops both a held response and an offered fill, while
     // preserving entries unrelated to the transaction being cancelled.
@@ -616,7 +810,6 @@ module tb_sfence_selective_operands;
   ) execute (
       .cmu_bcast(cmu_bcast),
       .iss(iss),
-      .csr_read_addr(12'b0),
       .csr_bcast(csr_bcast),
       .exu_csr(exu_csr),
       .wb_alu_csr(completed)

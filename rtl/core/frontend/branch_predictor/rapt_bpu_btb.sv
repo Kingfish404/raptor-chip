@@ -2,7 +2,9 @@
 
 // 2- or 4-way set-associative BTB (Branch Target Buffer). Each target way has
 // one clocked read and one write port, suitable for a synchronous RAM bank.
-// DEPTH = number of sets; total entries = DEPTH * WAYS.
+// DEPTH = number of sets; total entries = DEPTH * WAYS. When PcIsolation is
+// enabled by rapt_bpu, rtag[TAG_LEN-1] / wd_tag[TAG_LEN-1] carries un-hashed
+// pc[PcW-1] for explicit domain matching in way_hit and w_way_match.
 module rapt_bpu_btb #(
     parameter int DEPTH    = `RAPT_BTB_SIZE / 2,
     parameter int WAYS     = 2,

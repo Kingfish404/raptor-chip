@@ -480,6 +480,15 @@ def peripheral_wrapper(args, out):
              "output wire [15:0] peripheral_raddr, peripheral_waddr",
              "output wire [31:0] peripheral_wdata", "output wire [3:0] peripheral_wstrb",
              "input wire [31:0] peripheral_rdata"]
+    cm005_dma = args.eth_dma and args.cm005_ethernet
+    bus_ddr = "soc_ddr" if cm005_dma else "ddr"
+    if cm005_dma:
+        ports += ["input wire [31:0] cm_cpu_rx_data", "input wire [3:0] cm_cpu_rx_last_be",
+                  "input wire cm_cpu_rx_valid, cm_cpu_rx_last", "output wire cm_cpu_rx_ready",
+                  "output wire [31:0] cm_cpu_tx_data", "output wire [3:0] cm_cpu_tx_last_be",
+                  "output wire cm_cpu_tx_valid, cm_cpu_tx_last", "input wire cm_cpu_tx_ready",
+                  "output wire dma_irq, eth_ext_wr_valid",
+                  "output wire [63:0] eth_ext_wr_first, eth_ext_wr_last"]
     assignments = []
     for interface in ("cpu", "ddr"):
         for field, width in widths.items():
@@ -493,14 +502,29 @@ def peripheral_wrapper(args, out):
             assignments.append(f"assign {lhs} = {rhs};")
     text = "module rapt_native_bus_syn_top (\n" + ",\n".join(ports) + ");\n"
     text += f"axi4_if #(.XLEN({args.xlen})) cpu(), ddr();\n" + "\n".join(assignments)
+    if cm005_dma:
+        text += """
+axi4_if soc_ddr();
+wire [31:0] dma_rdata;
+logic dma_rd_sel;
+always_ff @(posedge clk) if (peripheral_rd) dma_rd_sel <= peripheral_raddr[15:12] == 4'h2;
+rapt_cu08_eth_dma dma (
+    .clk, .reset, .peripheral_rd, .peripheral_wr, .peripheral_raddr, .peripheral_waddr,
+    .peripheral_wdata, .peripheral_wstrb, .rdata(dma_rdata), .irq(dma_irq),
+    .eth_ext_wr_valid, .eth_ext_wr_first, .eth_ext_wr_last,
+    .cm_cpu_rx_data, .cm_cpu_rx_last_be, .cm_cpu_rx_valid, .cm_cpu_rx_last, .cm_cpu_rx_ready,
+    .cm_cpu_tx_data, .cm_cpu_tx_last_be, .cm_cpu_tx_valid, .cm_cpu_tx_last, .cm_cpu_tx_ready,
+    .cpu_ddr(soc_ddr), .ddr);
+"""
+    read_data = "dma_rd_sel ? dma_rdata : peripheral_rdata" if cm005_dma else "peripheral_rdata"
     text += f"""
 rapt_native_bus #(.XLEN({args.xlen}), .WithDdr({int(args.memory == 'ddr')}),
     .WithPeripheral({int(bool(args.ethernet or args.cm005_bridge))}),
     .RamBytes({args.ram_bytes}), .ClockHz({args.clock_mhz * 1_000_000}),
     .RomFile({json.dumps(str(out / 'boot.hex'))})) bus (
-    .clk, .reset, .uart_rx, .uart_tx, .uart_irq, .cpu, .ddr,
+    .clk, .reset, .uart_rx, .uart_tx, .uart_irq, .cpu, .ddr({bus_ddr}),
     .peripheral_rd, .peripheral_wr, .peripheral_raddr, .peripheral_waddr,
-    .peripheral_wdata, .peripheral_wstrb, .peripheral_rdata);
+    .peripheral_wdata, .peripheral_wstrb, .peripheral_rdata({read_data}), .idle_o());
 endmodule
 """
     (out / "sources/peripheral_top.sv").write_text(text)
@@ -583,6 +607,11 @@ def prepare(args, out):
 `define NATIVE_ROM_FILE "{out / 'boot.hex'}"
 `define NATIVE_SOURCE_ID 128'h{implemented['sha256'][:32]}
 """
+    if "mmcm_mult_div_out" in PROFILE:
+        mult, div, out_div = PROFILE["mmcm_mult_div_out"][str(args.clock_mhz)]
+        config += (f"`define NATIVE_MMCM_MULT {mult}\n"
+                   f"`define NATIVE_MMCM_DIV {div}\n"
+                   f"`define NATIVE_MMCM_OUT_DIV {out_div}\n")
     if args.memory == "ddr":
         config += "`define NATIVE_WITH_DDR\n"
     if getattr(args, "vector_device_test", False):
@@ -615,6 +644,8 @@ def prepare(args, out):
                   "rapt_native_io_soc.sv"]
     if getattr(args, "eth_dma", 0) or (io_soc and args.cm005_ethernet):
         names.append("rapt_eth_axi_dma.sv")
+    if args.eth_dma and args.cm005_ethernet:
+        names.append("rapt_cu08_eth_dma.sv")
     names.append("rapt_native_soc.sv")
     (sources / "soc_sources.sv").write_text("".join(f'`include "{name}"\n' for name in names))
     eth_names = ["rgmii_lfsr.sv", "axis_gmii_rx.sv", "axis_gmii_tx.sv", "eth_mac_1g.sv",
@@ -631,14 +662,33 @@ def prepare(args, out):
     names.append(PROFILE["top"] + ".sv")
     (sources / "board_sources.sv").write_text("".join(f'`include "{name}"\n' for name in names))
     peripheral_wrapper(args, out)
-    wide_rv64 = int(args.xlen == 64 and args.preset in (
-        "default-w3", "default-w4", "default-w4-cache", "default-w8", "large"
+    wide_rv64 = int(args.xlen == 64 and (
+        args.preset.startswith(("default-w", "default-smp", "default-l2-smp"))
+        or getattr(args, "nharts", 1) > 1
+        or args.preset in ("large", "middle-smp4")
     ))
-    sys_setup_margin = 0.6 if wide_rv64 else (0.3 if args.xlen == 64 else 0.0)
+    no_timing_driven = int(wide_rv64 and args.clock_mhz < 75)
+    high_density = int(args.xlen == 64 and (
+        args.preset in (
+            "default-smp2", "default-smp4", "default-l2-smp2",
+            "default-w8", "large", "middle-smp4",
+        )
+        or (
+            "xcku5p" in PROFILE["part"]
+            and args.preset.startswith("default")
+            and args.clock_mhz < 75
+        )
+    ))
+    if args.clock_mhz >= 75:
+        sys_setup_margin = 0.25 if args.xlen == 64 else 0.0
+    else:
+        sys_setup_margin = 0.5 if wide_rv64 else (0.3 if args.xlen == 64 else 0.0)
     cfg = {"out": out, "xlen": args.xlen, "with_ddr": int(args.memory == "ddr"),
            "with_ethernet": args.ethernet, "with_cm005_bridge": args.cm005_bridge,
+           "with_cm005_dma": int(args.eth_dma and args.cm005_ethernet),
            "with_sampling": int(args.sampling),
-           "no_timing_driven": wide_rv64, "sys_setup_margin_ns": sys_setup_margin,
+           "no_timing_driven": no_timing_driven, "high_density": high_density,
+           "sys_setup_margin_ns": sys_setup_margin,
            "ddr_part": args.ddr_part, "jobs": args.jobs, "clock_mhz": args.clock_mhz,
            **{key: PROFILE[key] for key in (
                "part", "top", "bitstream", "ddr_clock_port", "reference_hz"
@@ -745,7 +795,8 @@ def main():
                         help="number of coherent harts in the cluster (auto follows preset, or 1-16)")
     parser.add_argument("--preset", default="small")
     parser.add_argument("--memory", choices=("bram", "ddr"), default=PROFILE.get("default_memory", "bram"))
-    parser.add_argument("--clock-mhz", type=int, choices=(25, 50, 75, 100), default=50)
+    clock_choices = [int(mhz) for mhz in PROFILE.get("mmcm_mult_div_out", (25, 50, 75, 100))]
+    parser.add_argument("--clock-mhz", type=int, choices=clock_choices, default=50)
     parser.add_argument("--ram-bytes", type=int, default=131072)
     parser.add_argument("--reset-button", type=int, choices=(0, 1), default=0)
     parser.add_argument("--ethernet", type=int, choices=(0, 1), default=0,
@@ -763,7 +814,7 @@ def main():
     parser.add_argument("--vector-device-test", action="store_true",
                         help="include the isolated MMIO fault-test peripheral")
     parser.add_argument("--cm005-bridge", type=int, choices=(0, 1), default=PROFILE.get("cm005_bridge", 0),
-                        help="retain independent CM005 A/B forwarding on CU08 (50 MHz)")
+                        help="retain independent CM005 A/B forwarding on CU08 (at least 50 MHz)")
     parser.add_argument("--cm005-ethernet", type=int, choices=(0, 1), default=0,
                         help="attach the CPU to CM005 while retaining A/B forwarding")
     parser.add_argument("--bridge-python", default=str(REPO / "fpga/litex/.venv/bin/python"),
@@ -785,15 +836,20 @@ def main():
     if args.sampling and (args.xlen != 64 or BOARD.name != "mlk-cu08-ku15p"):
         parser.error("sampling transport currently supports RV64 on mlk-cu08-ku15p")
     if args.sampling and args.clock_mhz % 10:
-        parser.error("sampling requires an integer 10 MHz timer divider; use 50 or 100 MHz")
+        parser.error("sampling requires an integer 10 MHz timer divider")
     if args.ethernet and not PROFILE.get("ethernet"):
         parser.error("onboard Ethernet is not supported by this board")
     if args.cm005_bridge and not PROFILE.get("cm005_bridge"):
         parser.error("CM005 forwarding is not supported by this board")
     if args.cm005_ethernet and not (args.cm005_bridge and PROFILE.get("cm005_cpu_ethernet")):
         parser.error("CM005 CPU Ethernet requires this board's CM005 forwarder")
-    if args.cm005_bridge and args.clock_mhz not in (50, 75):
-        parser.error("CM005 forwarding currently requires CLOCK_MHZ in {50, 75}; disable it explicitly for other clocks")
+    if args.cm005_bridge and args.clock_mhz < 50:
+        parser.error("CM005 forwarding requires CLOCK_MHZ >= 50")
+    if args.eth_dma and PROFILE.get("cm005_bridge"):
+        if not (args.xlen == 64 and args.memory == "ddr" and args.cm005_ethernet):
+            parser.error("CU08 Ethernet ring DMA requires RV64 DDR and the CM005 CPU NIC")
+        if args.sampling:
+            parser.error("sampling does not support Ethernet ring DMA")
     if args.virtio_net or args.qemu_bridge:
         if args.sampling or args.eth_dma:
             parser.error("--virtio-net/--qemu-bridge cannot be combined with sampling or --eth-dma")
@@ -838,10 +894,15 @@ def main():
             verilator(args, out, "rapt_native_soc")
             if not args.sampling:
                 verilator(args, out, "rapt_native_io_soc")
+            if args.eth_dma and args.cm005_ethernet:
+                verilator(args, out, "rapt_native_bus_syn_top", out / "sources/peripheral_top.sv")
         elif args.action == "test":
             run([sys.executable, "-m", "unittest", "discover", "-s", COMMON / "tests", "-p", "test_*.py", "-v"])
-            for top in ("tb_native_bus", "tb_native_uart", "tb_goldfish_rtc",
-                        "tb_virtio_mmio_net", "tb_qemu_io_bridge"):
+            tops = ["tb_native_bus", "tb_native_uart", "tb_goldfish_rtc",
+                    "tb_virtio_mmio_net", "tb_qemu_io_bridge"]
+            if args.eth_dma:
+                tops.extend(("tb_axi4_dma_arb", "tb_eth_axi_dma"))
+            for top in tops:
                 verilator(args, out, top, COMMON / "tests" / (top + ".sv"), binary=True)
         elif args.action == "sim":
             verilator(args, out, "tb_native_boot", COMMON / "tests/tb_native_boot.sv", binary=True)

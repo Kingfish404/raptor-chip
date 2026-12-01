@@ -22,7 +22,7 @@ COREMARK_TIMEBASE_HZ ?= 10000000
 # plain `app-coremark-*` targets keep the -O2 baseline from CFLAGS_COMMON.
 CFLAGS := $(CFLAGS_COMMON) -std=gnu99 \
           -I$(COREMARK_DIR) -I$(PORTME_DIR) \
-          $(COREMARK_OPTIM_CFLAGS) \
+          $(COREMARK_OPTIM_CFLAGS) $(COREMARK_EXTRA_CFLAGS) \
           -DITERATIONS=$(ITERATIONS) -DPERFORMANCE_RUN=1 \
           -DCOREMARK_TIMEBASE_HZ=$(COREMARK_TIMEBASE_HZ) \
           -DCOMPILER_FLAGS=\""$(ARCH)"\"

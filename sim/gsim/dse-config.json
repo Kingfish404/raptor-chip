@@ -19,9 +19,9 @@
     {
       "frequency": 1000,
       "ifetch_buffer_size": 64,
-      "register_file_size": 96,
-      "rob_size": 64,
-      "lq_size": 16,
+      "register_file_size": 64,
+      "rob_size": 32,
+      "lq_size": 8,
       "sq_size": 16,
       "fetch_width": 2,
       "decode_width": 2,
@@ -31,7 +31,7 @@
       "writeback_width": 2,
       "retire_width": 2,
       "squash_width": 2,
-      "scheduler_size": 16,
+      "scheduler_size": 8,
       "m_fast": true,
       "branch_predictor": "tage",
       "btb": "simple_btb"
@@ -66,8 +66,8 @@
     "prefetcher": "no"
   },
   "BTB": {
-    "entries": 128,
-    "ways": 2,
+    "entries": 512,
+    "ways": 4,
     "tag_bits": 7,
     "type": "simple_btb"
   },
@@ -93,8 +93,8 @@
     "_comment": "Defaults mirror rtl/configs/default/rapt_config.svh + rapt_bpu_tage.sv: 1024-entry bimodal base (RAPT_TAGE_BIM_BITS=10) + 3 tagged tables of 1024 entries (RAPT_TAGE_INDEX_BITS=10) with tag widths 7/7/8 and history lengths 8/16/64. hist_buffer_size is the gem5 speculative-history rollback buffer, not hardware state. The RTL has no loop predictor or statistical corrector; gem5's plain TAGE wrapper models neither, so those sections are omitted.",
     "kind": "tage",
     "btb": {
-      "entries": 128,
-      "ways": 2,
+      "entries": 512,
+      "ways": 4,
       "tag_bits": 7
     },
     "pht": {

@@ -32,7 +32,8 @@ module rapt_bpu #(
     parameter int PHR_LEN = 8,
     parameter int RSB_SIZE = `RAPT_RSB_SIZE,
     parameter int XLEN = `RAPT_XLEN,
-    parameter bit SharedDecodeTarget = 1'b0
+    parameter bit SharedDecodeTarget = 1'b0,
+    parameter bit PcIsolation = (`RAPT_BPU_PC_ISOLATION != 0)
 ) (
     input clock,
 
@@ -51,6 +52,7 @@ module rapt_bpu #(
     input reset
 );
   localparam int PcW = `RAPT_PC_BITS_OF(XLEN);
+  localparam int BtbEffTagLen = BTB_TAG_LEN + int'(PcIsolation);
   /* verilator lint_off UNUSEDSIGNAL */
   /* verilator lint_off UNUSEDPARAM */
   typedef enum logic [1:0] {
@@ -75,7 +77,7 @@ module rapt_bpu #(
   logic [PHR_LEN-1:0] phr;
   logic [PHR_LEN-1:0] rphr;
   logic [BTB_LEN-1:0] rbtb_idx;
-  logic [BTB_TAG_LEN-1:0] rbtb_tag;
+  logic [BtbEffTagLen-1:0] rbtb_tag;
   logic btb_tag_match;
   logic taken;
   logic dirp_aux_taken, dirp_request_aux_taken;
@@ -87,9 +89,13 @@ module rapt_bpu #(
   // Its target remains a static branch immediate in IFU.
   assign ifu_bpu.aux_index = '0;
   assign ifu_bpu.request_aux_taken = dirp_request_aux_taken;
+  // Keep the combinational 32-entry loop-table auxiliary lookup off the
+  // unregistered L1I-response -> IFU -> pc_ifu path on wide presets.
+  localparam bit EnableAuxLoopPred = (`RAPT_FETCH_RESPONSE_STAGE != 0)
+      || (rapt_pkg::DecodeWidth <= 1);
   logic lp_aux_override, lp_aux_pred_taken;
   assign ifu_bpu.aux_taken = ifu_bpu.aux_query
-      && (lp_aux_override ? lp_aux_pred_taken : dirp_aux_taken);
+      && ((EnableAuxLoopPred && lp_aux_override) ? lp_aux_pred_taken : dirp_aux_taken);
 `endif
 
   logic [PcW-1:0] rpc;
@@ -101,17 +107,23 @@ module rapt_bpu #(
   // Read addresses are XOR-folded from nextpc and registered inside each
   // sub-module on ren, keeping predictor read indices independent of pc_ifu.
 
-  function automatic logic [BTB_TAG_LEN-1:0] btb_tag_of(input logic [PcW-1:0] pc);
+  // When PcIsolation is enabled, pc[PcW-1] is excluded from every XOR fold and
+  // placed explicitly in the tag MSB for exact User/Kernel domain matching.
+  localparam int BtbHashTop = PcIsolation ? (PcW - 1) : PcW;
+  function automatic logic [BtbEffTagLen-1:0] btb_tag_of(input logic [PcW-1:0] pc);
+    automatic logic [PcW-1:0] pc_hash;
     automatic logic [BTB_TAG_LEN-1:0] folded;
-    folded = '0;
-    for (int base = BTB_LEN + 1; base < PcW; base += BTB_TAG_LEN) begin
-      folded ^= BTB_TAG_LEN'(pc >> base);
+    pc_hash = PcIsolation ? {1'b0, pc[PcW-2:0]} : pc;
+    folded  = '0;
+    for (int base = BTB_LEN + 1; base < BtbHashTop; base += BTB_TAG_LEN) begin
+      folded ^= BTB_TAG_LEN'(pc_hash >> base);
     end
-    return folded;
+    if (PcIsolation) return BtbEffTagLen'({pc[PcW-1], folded});
+    return BtbEffTagLen'(folded);
   endfunction
 
   logic [BTB_LEN-1:0] fbtb_raddr;
-  logic [BTB_TAG_LEN-1:0] fbtb_rtag;
+  logic [BtbEffTagLen-1:0] fbtb_rtag;
   assign fbtb_raddr = ifu_bpu.nextpc[BTB_LEN-1+1:1] ^ ifu_bpu.nextpc[2*BTB_LEN-1+1:BTB_LEN+1];
   assign fbtb_rtag  = btb_tag_of(ifu_bpu.nextpc);
 
@@ -171,10 +183,11 @@ module rapt_bpu #(
                     ? 2 * (rapt_pkg::DecodeWidth - 1) : 0),
 `endif
 `endif
-      .XLEN   (XLEN),
-      .GHR_LEN(GHR_LEN),
-      .PHR_LEN(PHR_LEN),
-      .DEPTH  (PHT_SIZE)
+      .XLEN       (XLEN),
+      .GHR_LEN    (GHR_LEN),
+      .PHR_LEN    (PHR_LEN),
+      .DEPTH      (PHT_SIZE),
+      .PcIsolation(PcIsolation)
   ) u_dirp (
 `ifdef RAPT_BPU_DIRP_TAGE
 `ifdef RAPT_FETCH_LOOKAHEAD
@@ -219,10 +232,10 @@ module rapt_bpu #(
   // Commit-flush is rare and authoritative (carries true direction); IDU train
   // fires alongside an IDU early-resteer (static target derivable from imm).
   logic cmu_wen_entry, cmu_wen_type;
-  logic [            1:0] cmu_wd_type;
-  logic [       PcW-1:1] cmu_wd_full;
-  logic [    BTB_LEN-1:0] cmu_waddr;
-  logic [BTB_TAG_LEN-1:0] cmu_wd_tag;
+  logic [               1:0] cmu_wd_type;
+  logic [          PcW-1:1] cmu_wd_full;
+  logic [       BTB_LEN-1:0] cmu_waddr;
+  logic [BtbEffTagLen-1:0] cmu_wd_tag;
   assign cmu_wen_entry = cmu_bcast.flush_pipe
       && (cmu_bcast.jen || cmu_bcast.jren || (cmu_bcast.ben && rbtaken));
   `RAPT_SVA_IMPLY(clock, reset, BPU_COMMIT_ENTRY_IS_CONTROL, cmu_wen_entry,
@@ -235,10 +248,10 @@ module rapt_bpu #(
   assign cmu_wd_tag    = rbtb_tag;
 
   // IDU training/invalidation pulse: derive matching index/tag from train_pc.
-  logic                   idu_wen;
-  logic                   idu_inv;
-  logic [    BTB_LEN-1:0] idu_waddr;
-  logic [BTB_TAG_LEN-1:0] idu_wd_tag;
+  logic                      idu_wen;
+  logic                      idu_inv;
+  logic [       BTB_LEN-1:0] idu_waddr;
+  logic [BtbEffTagLen-1:0] idu_wd_tag;
   logic idu_wen_q;
   logic idu_inv_q;
   logic [PcW-1:1] idu_target_q;
@@ -273,12 +286,12 @@ module rapt_bpu #(
   //   - IDU train carries fresh target/tag/type for a new (or aliased) entry;
   //     it should preempt the type-only refresh.
   logic wen_entry_mux, inv_entry_mux, wen_type_mux;
-  logic [    BTB_LEN-1:0] waddr_mux;
-  logic [       PcW-1:1] wd_target_mux;
-  logic [BTB_TAG_LEN-1:0] wd_tag_mux;
-  logic [            1:0] wd_type_mux;
-  logic                   idu_grant;
-  logic                   idu_inv_grant;
+  logic [       BTB_LEN-1:0] waddr_mux;
+  logic [          PcW-1:1] wd_target_mux;
+  logic [BtbEffTagLen-1:0] wd_tag_mux;
+  logic [               1:0] wd_type_mux;
+  logic                      idu_grant;
+  logic                      idu_inv_grant;
   assign idu_grant     = idu_wen && !cmu_wen_entry;
   assign idu_inv_grant = idu_inv && !cmu_wen_entry;
   assign wen_entry_mux = cmu_wen_entry || idu_grant;
@@ -293,7 +306,7 @@ module rapt_bpu #(
   rapt_bpu_btb #(
       .DEPTH(BTB_SIZE / BTB_WAYS),
       .WAYS(BTB_WAYS),
-      .TAG_LEN(BTB_TAG_LEN),
+      .TAG_LEN(BtbEffTagLen),
       .XLEN(XLEN)
   ) u_btb (
       .clock(clock),
@@ -322,64 +335,93 @@ module rapt_bpu #(
   localparam int IttEntries = 32;
   localparam int IttIdxBits = $clog2(IttEntries);
   localparam int IttTagBits = 9;
+  localparam int IttEffTagBits = IttTagBits + int'(PcIsolation);
   logic [IttEntries-1:0] itt_valid;
-  logic [IttTagBits-1:0] itt_tag[IttEntries];
+  logic [IttEffTagBits-1:0] itt_tag[IttEntries];
   logic [PcW-1:1] itt_target[IttEntries];
-  logic itt_rd_hit_q;
+  logic itt_rd_valid_q;
+  logic [IttEffTagBits-1:0] itt_rd_tag_q, itt_rtag_q;
+  logic repeat_hit_q;
+  logic [PcW-1:1] repeat_target_q;
+  wire itt_rd_hit = itt_rd_valid_q && itt_rd_tag_q == itt_rtag_q;
   logic [PcW-1:1] itt_rd_target_q;
+  // Sample the same post-event context as TAGE. A redirect or a conditional
+  // in the preceding packet can change that context on this lookup edge.
   wire [IttIdxBits-1:0] itt_ridx = ifu_bpu.nextpc[IttIdxBits:1] ^ dirp_read_ghr[IttIdxBits-1:0];
-  wire [IttTagBits-1:0] itt_rtag = ifu_bpu.nextpc[IttIdxBits+IttTagBits:IttIdxBits+1]
+  wire [IttTagBits-1:0] itt_rtag_hash = ifu_bpu.nextpc[IttIdxBits+IttTagBits:IttIdxBits+1]
       ^ dirp_read_ghr[IttIdxBits+IttTagBits-1:IttIdxBits];
+  wire [IttEffTagBits-1:0] itt_rtag = PcIsolation
+      ? IttEffTagBits'({ifu_bpu.nextpc[PcW-1], itt_rtag_hash})
+      : IttEffTagBits'(itt_rtag_hash);
   wire [IttIdxBits-1:0] itt_widx = rpc[IttIdxBits:1] ^ rgshare[IttIdxBits-1:0];
-  wire [IttTagBits-1:0] itt_wtag = rpc[IttIdxBits+IttTagBits:IttIdxBits+1]
+  wire [IttTagBits-1:0] itt_wtag_hash = rpc[IttIdxBits+IttTagBits:IttIdxBits+1]
       ^ rgshare[IttIdxBits+IttTagBits-1:IttIdxBits];
+  wire [IttEffTagBits-1:0] itt_wtag = PcIsolation
+      ? IttEffTagBits'({rpc[PcW-1], itt_wtag_hash})
+      : IttEffTagBits'(itt_wtag_hash);
   wire bpu_clear = (`RAPT_SFENCE_KEEP_STATE < 3 && cmu_bcast.fence_time);
   // A dispatch loop can walk equally spaced code addresses while its branch
   // history stays constant. Track the most recently retired indirect site.
   // After two equal nonzero strides, write the extrapolated target into the
   // retiring context's ITT entry. The fetch lookup and BTB fallback are shared
   // with ordinary last-target prediction.
-  localparam int StreamPcBits = IttIdxBits + IttTagBits;
-  localparam int PageBits = 12;
-  logic stream_valid, stream_expected_valid;
-  logic [StreamPcBits:1] stream_pc;
+  // Adjacent code pages can belong to the same dispatch sequence. Limit
+  // extrapolation to a 64 KiB region to bound the commit-side subtractor.
+  localparam int TargetOffsetBits = 16;
+  logic stream_valid, stream_expected_valid, stream_repeated;
+  // Long runs of one target (e.g. a comparator callback) span many GHR
+  // contexts. Reuse the stride predictor's last site and target across them.
+  // Snapshot both with the BTB lookup so a held prediction stays coherent.
+  logic [PcW-1:1] stream_pc;
   logic [PcW-1:1] stream_last;
-  logic [PageBits-1:1] stream_expected;
-  wire same_stream = stream_valid && stream_pc == rpc[StreamPcBits:1]
-      && stream_last[PcW-1:PageBits] == cpc[PcW-1:PageBits];
+  logic [TargetOffsetBits-1:1] stream_expected;
+  wire same_site = stream_valid && stream_pc == rpc[PcW-1:1];
+  wire same_stream = same_site
+      && stream_last[PcW-1:TargetOffsetBits] == cpc[PcW-1:TargetOffsetBits];
   // Use halfword offsets. The two high bits of 2 * current - previous
-  // detect overflow and underflow, so extrapolation cannot wrap within a page.
-  wire [PageBits:0] next_offset = {1'b0, cpc[PageBits-1:1], 1'b0}
-      - (PageBits + 1)'(stream_last[PageBits-1:1]);
-  wire step_valid = same_stream && next_offset[PageBits:PageBits-1] == '0
-      && cpc[PageBits-1:1] != stream_last[PageBits-1:1];
+  // detect overflow and underflow, so extrapolation cannot wrap within the region.
+  wire [TargetOffsetBits:0] next_offset = {1'b0, cpc[TargetOffsetBits-1:1], 1'b0}
+      - (TargetOffsetBits + 1)'(stream_last[TargetOffsetBits-1:1]);
+  wire step_valid = same_stream && next_offset[TargetOffsetBits:TargetOffsetBits-1] == '0
+      && cpc[TargetOffsetBits-1:1] != stream_last[TargetOffsetBits-1:1];
   wire stride_repeated = step_valid && stream_expected_valid
-      && cpc[PageBits-1:1] == stream_expected;
-  wire [PageBits-1:1] target_offset = stride_repeated ? next_offset[PageBits-2:0]
-      : cpc[PageBits-1:1];
+      && cpc[TargetOffsetBits-1:1] == stream_expected;
+  wire [TargetOffsetBits-1:1] target_offset = stride_repeated ? next_offset[TargetOffsetBits-2:0]
+      : cpc[TargetOffsetBits-1:1];
 
   always_ff @(posedge clock) begin
     if (reset || bpu_clear) begin
       itt_valid <= '0;
-      itt_rd_hit_q <= 1'b0;
+      itt_rd_valid_q <= 1'b0;
+      repeat_hit_q <= 1'b0;
       itt_rd_target_q <= '0;
       stream_valid <= 1'b0;
+      stream_repeated <= 1'b0;
       stream_expected_valid <= 1'b0;
     end else begin
       if (ifu_bpu.pc_update) begin
-        itt_rd_hit_q <= itt_valid[itt_ridx] && (itt_tag[itt_ridx] == itt_rtag);
+        repeat_hit_q <= stream_repeated && stream_pc == ifu_bpu.nextpc[PcW-1:1];
+        repeat_target_q <= stream_last;
+        itt_rd_valid_q <= itt_valid[itt_ridx];
+        itt_rd_tag_q <= itt_tag[itt_ridx];
+        itt_rtag_q <= itt_rtag;
         itt_rd_target_q <= itt_target[itt_ridx];
       end
-      if (cmu_bcast.jren && !cmu_bcast.ret) begin
+      // A mispredicted jump is last in its commit group. On a correct
+      // prediction younger instructions may retire too, so cpc is then the
+      // group successor. Only advance a known stride when cpc confirms it.
+      if (cmu_bcast.jren && !cmu_bcast.ret && (cmu_bcast.flush_pipe || stride_repeated)) begin
         stream_valid <= 1'b1;
-        stream_pc <= rpc[StreamPcBits:1];
+        stream_repeated <= same_stream && stream_last == cpc[PcW-1:1];
+        stream_pc <= rpc[PcW-1:1];
         stream_last <= cpc[PcW-1:1];
-        stream_expected <= next_offset[PageBits-2:0];
+        stream_expected <= next_offset[TargetOffsetBits-2:0];
         stream_expected_valid <= step_valid;
         itt_valid[itt_widx] <= 1'b1;
         itt_tag[itt_widx] <= itt_wtag;
-        itt_target[itt_widx] <= {cpc[PcW-1:PageBits], target_offset};
-      end
+        itt_target[itt_widx] <= {cpc[PcW-1:TargetOffsetBits], target_offset};
+      end else if (cmu_bcast.jren && !cmu_bcast.ret && same_site && !stream_expected_valid)
+        stream_repeated <= 1'b1;
     end
   end
 
@@ -387,19 +429,21 @@ module rapt_bpu #(
   // Tracks backward conditional loop trip counts at commit, with synchronous
   // fetch lookup and exact 3-tier speculative rollback across decode_recover,
   // execute_recover (matched by snapshot_ghr ^ 1), and non-preserved flush.
-  localparam int LoopEntries = 32;
-  localparam int LoopIdxBits = $clog2(LoopEntries);
-  localparam int LoopTagBits = 10;
-  localparam int LoopCntBits = 10;
-  localparam int ActiveLoops = 4;
-  localparam int ActBits     = $clog2(ActiveLoops);
-  localparam int F2dDepth    = 16;
-  localparam int F2dBits     = $clog2(F2dDepth);
-  localparam int CkptDepth   = 16;
-  localparam int CkptBits    = $clog2(CkptDepth);
+  localparam int                     LoopEntries    = 32;
+  localparam int                     LoopIdxBits    = $clog2(LoopEntries);
+  localparam int                     LoopTagBits    = 10;
+  localparam int                     LoopEffTagBits = LoopTagBits + int'(PcIsolation);
+  localparam int                     LoopCntBits    = 10;
+  localparam logic [LoopCntBits-1:0] MinLoopTrip    = 8;
+  localparam int                     ActiveLoops    = 4;
+  localparam int                     ActBits        = $clog2(ActiveLoops);
+  localparam int                     F2dDepth       = 16;
+  localparam int                     F2dBits        = $clog2(F2dDepth);
+  localparam int                     CkptDepth      = 16;
+  localparam int                     CkptBits       = $clog2(CkptDepth);
 
   logic [LoopEntries-1:0] lp_valid;
-  logic [LoopTagBits-1:0] lp_tag[LoopEntries];
+  logic [LoopEffTagBits-1:0] lp_tag[LoopEntries];
   logic [LoopCntBits-1:0] lp_trip[LoopEntries];
   logic [1:0] lp_conf[LoopEntries];
   logic [LoopCntBits-1:0] lp_arch_iter[LoopEntries];
@@ -431,17 +475,45 @@ module rapt_bpu #(
 
   wire [LoopIdxBits-1:0] lp_ridx = ifu_bpu.nextpc[LoopIdxBits:1]
       ^ ifu_bpu.nextpc[2*LoopIdxBits:LoopIdxBits+1];
-  wire [LoopTagBits-1:0] lp_rtag = ifu_bpu.nextpc[LoopIdxBits+LoopTagBits:LoopIdxBits+1];
+  wire [LoopTagBits-1:0] lp_rtag_low = ifu_bpu.nextpc[LoopIdxBits+LoopTagBits:LoopIdxBits+1];
+  wire [LoopEffTagBits-1:0] lp_rtag = PcIsolation
+      ? LoopEffTagBits'({ifu_bpu.nextpc[PcW-1], lp_rtag_low})
+      : LoopEffTagBits'(lp_rtag_low);
   wire [LoopIdxBits-1:0] lp_widx = rpc[LoopIdxBits:1] ^ rpc[2*LoopIdxBits:LoopIdxBits+1];
-  wire [LoopTagBits-1:0] lp_wtag = rpc[LoopIdxBits+LoopTagBits:LoopIdxBits+1];
+  wire [LoopTagBits-1:0] lp_wtag_low = rpc[LoopIdxBits+LoopTagBits:LoopIdxBits+1];
+  wire [LoopEffTagBits-1:0] lp_wtag = PcIsolation
+      ? LoopEffTagBits'({rpc[PcW-1], lp_wtag_low})
+      : LoopEffTagBits'(lp_wtag_low);
   wire lp_c_hit = lp_valid[lp_widx] && (lp_tag[lp_widx] == lp_wtag);
-  wire lp_is_backward = cpc < rpc;
+  wire lp_is_backward = (!PcIsolation || (cpc[PcW-1] == rpc[PcW-1])) && (cpc < rpc);
   wire lp_fetch_hit_primary = btb_rd_tag_match && (btb_rd_type == COND) && lp_rd_match_q;
 
-  // Combinational lookup of the exact branch consumed by IFU (primary OR aux)
-  wire [LoopIdxBits-1:0] lp_upd_idx = ifu_bpu.history_pc[LoopIdxBits:1];
-  wire [LoopTagBits-1:0] lp_upd_tag =
-      ifu_bpu.history_pc[LoopTagBits+LoopIdxBits:LoopIdxBits+1];
+  wire lp_full_flush = cmu_bcast.flush_pipe && !preserve_fetch;
+  logic lp_fetch_pc_hi_q, lp_hist_pc_hi;
+`ifdef RAPT_FETCH_LOOKAHEAD
+  assign lp_hist_pc_hi = ifu_bpu.aux_pc[PcW-1];
+`else
+  assign lp_hist_pc_hi = lp_fetch_pc_hi_q;
+`endif
+  logic lp_upd_valid_q, lp_upd_taken_q, lp_upd_pc_hi_q;
+  logic [LoopTagBits+LoopIdxBits:1] lp_upd_pc_q;
+  always_ff @(posedge clock) begin
+    if (reset || bpu_clear) lp_fetch_pc_hi_q <= 1'b0;
+    else if (ifu_bpu.pc_update) lp_fetch_pc_hi_q <= ifu_bpu.nextpc[PcW-1];
+    lp_upd_valid_q <= ifu_bpu.history_valid;
+    if (reset || bpu_clear || lp_full_flush || execute_recover || idu_bpu.history_recover)
+      lp_upd_valid_q <= 1'b0;
+    lp_upd_taken_q <= ifu_bpu.history_taken;
+    lp_upd_pc_q <= ifu_bpu.history_pc[LoopTagBits+LoopIdxBits:1];
+    lp_upd_pc_hi_q <= lp_hist_pc_hi;
+  end
+  // The queued PC identifies the consumed branch, including auxiliary predictions.
+  wire [LoopIdxBits-1:0] lp_upd_idx = lp_upd_pc_q[LoopIdxBits:1]
+      ^ lp_upd_pc_q[2*LoopIdxBits:LoopIdxBits+1];
+  wire [LoopTagBits-1:0] lp_upd_tag_low = lp_upd_pc_q[LoopTagBits+LoopIdxBits:LoopIdxBits+1];
+  wire [LoopEffTagBits-1:0] lp_upd_tag = PcIsolation
+      ? LoopEffTagBits'({lp_upd_pc_hi_q, lp_upd_tag_low})
+      : LoopEffTagBits'(lp_upd_tag_low);
   wire lp_upd_hit = lp_valid[lp_upd_idx] && (lp_tag[lp_upd_idx] == lp_upd_tag);
 
   logic lp_upd_act_hit;
@@ -457,6 +529,16 @@ module rapt_bpu #(
     end
   end
 
+  wire lp_push = lp_upd_valid_q && f2d_count < (F2dBits + 1)'(F2dDepth);
+  wire [ActBits-1:0] lp_push_slot = lp_upd_act_hit ? lp_upd_act_slot : act_rr_ptr;
+  wire [LoopCntBits-1:0] lp_push_base = lp_upd_act_hit
+      ? fetch_iter[lp_upd_act_slot] : lp_arch_iter[lp_upd_idx];
+  function automatic logic [LoopCntBits-1:0] advance_iter(input logic [LoopCntBits-1:0] count,
+                                                          input logic taken);
+    return !taken ? '0 : (&count ? count : count + LoopCntBits'(1));
+  endfunction
+  wire [LoopCntBits-1:0] lp_push_iter = advance_iter(lp_push_base, lp_upd_taken_q);
+  wire lp_push_loop = lp_push && lp_upd_hit;
   logic lp_act_hit;
   logic [ActBits-1:0] lp_act_slot;
   logic [LoopCntBits-1:0] lp_cur_iter;
@@ -469,19 +551,31 @@ module rapt_bpu #(
         lp_act_slot = ActBits'(a);
       end
     end
-    lp_cur_iter = lp_act_hit ? fetch_iter[lp_act_slot] : lp_rd_arch_q;
+    if (lp_push_loop && lp_upd_idx == lp_rd_idx_q) lp_cur_iter = lp_push_iter;
+    else lp_cur_iter = lp_act_hit ? fetch_iter[lp_act_slot] : lp_rd_arch_q;
   end
 
-  // 64-bit GHR TAGE already tracks short loops (<32) accurately; override only
-  // long loops (>=32) where GHR saturates.
-  wire lp_override = lp_rd_match_q && (lp_rd_conf_q == 2'd3) && (lp_rd_trip_q >= 10'd32);
+  // Require three matching trip counts before overriding the direction table.
+  wire lp_override = lp_rd_match_q && (lp_rd_conf_q == 2'd3) && (lp_rd_trip_q >= MinLoopTrip);
   wire lp_pred_taken = (lp_cur_iter != lp_rd_trip_q);
   wire cond_taken = lp_override ? lp_pred_taken : dirp_taken;
 
 `ifdef RAPT_FETCH_LOOKAHEAD
-  wire [LoopIdxBits-1:0] lp_aux_idx = ifu_bpu.aux_pc[LoopIdxBits:1];
-  wire [LoopTagBits-1:0] lp_aux_tag =
-      ifu_bpu.aux_pc[LoopTagBits+LoopIdxBits:LoopIdxBits+1];
+  // The positional TAGE port receives the packet base and a zero-based
+  // halfword position. The loop table is trained with the branch's own PC.
+  logic [LoopTagBits+LoopIdxBits:1] lp_aux_pc;
+  if (!`RAPT_FETCH_RESPONSE_STAGE && rapt_pkg::DecodeWidth > 1) begin : g_positional_loop
+    assign lp_aux_pc = ifu_bpu.aux_pc[LoopTagBits+LoopIdxBits:1]
+        + (LoopTagBits + LoopIdxBits)'(ifu_bpu.aux_position) + 1'b1;
+  end else begin : g_exact_loop
+    assign lp_aux_pc = ifu_bpu.aux_pc[LoopTagBits+LoopIdxBits:1];
+  end
+  wire [LoopIdxBits-1:0] lp_aux_idx = lp_aux_pc[LoopIdxBits:1]
+      ^ lp_aux_pc[2*LoopIdxBits:LoopIdxBits+1];
+  wire [LoopTagBits-1:0] lp_aux_tag_low = lp_aux_pc[LoopTagBits+LoopIdxBits:LoopIdxBits+1];
+  wire [LoopEffTagBits-1:0] lp_aux_tag = PcIsolation
+      ? LoopEffTagBits'({ifu_bpu.aux_pc[PcW-1], lp_aux_tag_low})
+      : LoopEffTagBits'(lp_aux_tag_low);
   wire lp_aux_match = lp_valid[lp_aux_idx] && (lp_tag[lp_aux_idx] == lp_aux_tag);
   logic lp_aux_act_hit;
   logic [ActBits-1:0] lp_aux_act_slot;
@@ -495,10 +589,11 @@ module rapt_bpu #(
         lp_aux_act_slot = ActBits'(a);
       end
     end
-    lp_aux_cur_iter = lp_aux_act_hit ? fetch_iter[lp_aux_act_slot] : lp_arch_iter[lp_aux_idx];
+    if (lp_push_loop && lp_upd_idx == lp_aux_idx) lp_aux_cur_iter = lp_push_iter;
+    else lp_aux_cur_iter = lp_aux_act_hit ? fetch_iter[lp_aux_act_slot] : lp_arch_iter[lp_aux_idx];
   end
   assign lp_aux_override = lp_aux_match
-      && (lp_conf[lp_aux_idx] == 2'd3) && (lp_trip[lp_aux_idx] >= 10'd32);
+      && (lp_conf[lp_aux_idx] == 2'd3) && (lp_trip[lp_aux_idx] >= MinLoopTrip);
   assign lp_aux_pred_taken = (lp_aux_cur_iter != lp_trip[lp_aux_idx]);
 `endif
 
@@ -522,17 +617,17 @@ module rapt_bpu #(
 
   // Combinational next decode_iter (used for checkpoint write and decode_recover)
   logic [LoopCntBits-1:0] decode_iter_next[ActiveLoops];
-  wire f2d_pop_valid = idu_bpu.history_valid && (f2d_count != '0);
-  wire f2d_pop_has_loop = f2d_pop_valid && f2d_has_loop[f2d_head];
-  wire [ActBits-1:0] f2d_pop_slot = f2d_slot[f2d_head];
+  wire f2d_empty = f2d_count == '0;
+  wire f2d_pop_valid = idu_bpu.history_valid && (!f2d_empty || lp_push);
+  wire f2d_pop_has_loop = f2d_pop_valid && (f2d_empty ? lp_upd_hit : f2d_has_loop[f2d_head]);
+  wire [ActBits-1:0] f2d_pop_slot = f2d_empty ? lp_push_slot : f2d_slot[f2d_head];
+  wire allocate_active = lp_push_loop && !lp_upd_act_hit;
+  wire [LoopCntBits-1:0] pop_iter_before = (f2d_empty && allocate_active)
+      ? lp_push_base : decode_iter[f2d_pop_slot];
   always_comb begin
     for (int a = 0; a < ActiveLoops; a++) decode_iter_next[a] = decode_iter[a];
-    if (f2d_pop_has_loop) begin
-      decode_iter_next[f2d_pop_slot] = idu_bpu.history_taken
-          ? ((decode_iter[f2d_pop_slot] == '1)
-              ? decode_iter[f2d_pop_slot] : (decode_iter[f2d_pop_slot] + LoopCntBits'(1)))
-          : '0;
-    end
+    if (f2d_pop_has_loop)
+      decode_iter_next[f2d_pop_slot] = advance_iter(pop_iter_before, idu_bpu.history_taken);
   end
 
   // Match execute_recover against checkpoint table (newest match wins)
@@ -551,7 +646,6 @@ module rapt_bpu #(
     end
   end
 
-  wire lp_full_flush = cmu_bcast.flush_pipe && !preserve_fetch;
   always_ff @(posedge clock) begin
     if (reset || bpu_clear) begin
       lp_valid <= '0;
@@ -651,6 +745,11 @@ module rapt_bpu #(
           end
         end
       end else if (idu_bpu.history_recover) begin
+        if (f2d_empty && f2d_pop_has_loop && allocate_active) begin
+          act_valid[lp_push_slot] <= 1'b1;
+          act_idx[lp_push_slot] <= lp_upd_idx;
+          act_rr_ptr <= act_rr_ptr + ActBits'(1);
+        end
         f2d_head <= '0;
         f2d_tail <= '0;
         f2d_count <= '0;
@@ -664,34 +763,27 @@ module rapt_bpu #(
           for (int a = 0; a < ActiveLoops; a++) ckpt_iter[ckpt_wptr][a] <= decode_iter_next[a];
           ckpt_has_loop[ckpt_wptr] <= f2d_pop_has_loop;
           ckpt_slot[ckpt_wptr] <= f2d_pop_slot;
-          ckpt_iter_before[ckpt_wptr] <= decode_iter[f2d_pop_slot];
+          ckpt_iter_before[ckpt_wptr] <= pop_iter_before;
           ckpt_wptr <= ckpt_wptr + CkptBits'(1);
         end
       end else begin
-        automatic logic push_en = ifu_bpu.history_valid && (f2d_count < (F2dBits + 1)'(F2dDepth));
-        automatic logic pop_en  = f2d_pop_valid;
+        automatic logic pop_en = f2d_pop_valid;
         if (pop_en) begin
           f2d_head <= f2d_head + F2dBits'(1);
           for (int a = 0; a < ActiveLoops; a++) decode_iter[a] <= decode_iter_next[a];
         end
-        if (push_en) begin
-          automatic logic [ActBits-1:0] use_slot = lp_upd_act_hit ? lp_upd_act_slot : act_rr_ptr;
+        if (lp_push) begin
           f2d_has_loop[f2d_tail] <= lp_upd_hit;
-          f2d_slot[f2d_tail] <= use_slot;
+          f2d_slot[f2d_tail] <= lp_push_slot;
           f2d_tail <= f2d_tail + F2dBits'(1);
           if (lp_upd_hit) begin
-            automatic
-            logic [LoopCntBits-1:0]
-            base_i = lp_upd_act_hit ? fetch_iter[lp_upd_act_slot] : lp_arch_iter[lp_upd_idx];
             if (!lp_upd_act_hit) begin
-              act_valid[use_slot] <= 1'b1;
-              act_idx[use_slot] <= lp_upd_idx;
-              decode_iter[use_slot] <= lp_arch_iter[lp_upd_idx];
+              act_valid[lp_push_slot] <= 1'b1;
+              act_idx[lp_push_slot] <= lp_upd_idx;
+              if (!(f2d_empty && pop_en)) decode_iter[lp_push_slot] <= lp_push_base;
               act_rr_ptr <= act_rr_ptr + ActBits'(1);
             end
-            fetch_iter[use_slot] <= ifu_bpu.history_taken
-                ? ((base_i == '1) ? base_i : (base_i + LoopCntBits'(1)))
-                : '0;
+            fetch_iter[lp_push_slot] <= lp_push_iter;
           end
         end
         if (idu_bpu.history_valid) begin
@@ -700,10 +792,10 @@ module rapt_bpu #(
           for (int a = 0; a < ActiveLoops; a++) ckpt_iter[ckpt_wptr][a] <= decode_iter_next[a];
           ckpt_has_loop[ckpt_wptr] <= f2d_pop_has_loop;
           ckpt_slot[ckpt_wptr] <= f2d_pop_slot;
-          ckpt_iter_before[ckpt_wptr] <= decode_iter[f2d_pop_slot];
+          ckpt_iter_before[ckpt_wptr] <= pop_iter_before;
           ckpt_wptr <= ckpt_wptr + CkptBits'(1);
         end
-        f2d_count <= f2d_count + (F2dBits + 1)'(push_en) - (F2dBits + 1)'(pop_en);
+        f2d_count <= f2d_count + (F2dBits + 1)'(lp_push) - (F2dBits + 1)'(pop_en);
       end
     end
   end
@@ -711,15 +803,15 @@ module rapt_bpu #(
   // Prediction logic: all inputs are registered sub-module outputs,
   // NO combinational dependency on pc_ifu/fpc.
   assign btb_tag_match = btb_rd_tag_match;
-  assign taken = btb_tag_match && ((btb_rd_type != COND) || cond_taken);
+  assign taken = repeat_hit_q || (btb_tag_match && ((btb_rd_type != COND) || cond_taken));
 
   // Fetch and decode represent different instruction-stream positions. Never
   // override a fetch target with the decode RAS's live top: a preceding return
   // may already have popped it, or a call may not yet have reached decode.
   // Fetch uses its request-aligned BTB result; IDU repairs/trains return targets
   // with its own ordered RAS. A future fetch RAS needs checkpoints + rollback.
-  assign npc = (btb_rd_type == INDR && itt_rd_hit_q)
-      ? {itt_rd_target_q, 1'b0} : {btb_rd_target, 1'b0};
+  assign npc = repeat_hit_q ? {repeat_target_q, 1'b0}
+      : (btb_rd_type == INDR && itt_rd_hit) ? {itt_rd_target_q, 1'b0} : {btb_rd_target, 1'b0};
 
   // Commit-path index computation
   assign rbtb_idx = rpc[BTB_LEN-1+1:1] ^ rpc[2*BTB_LEN-1+1:BTB_LEN+1];

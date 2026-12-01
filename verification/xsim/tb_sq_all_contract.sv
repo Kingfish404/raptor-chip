@@ -42,6 +42,7 @@ module tb_sq_atomic_context;
       rou_cmu.slot[0].valid = reason != 4;
       rou_cmu.slot[0].atomic = 1;
       rou_cmu.slot[0].trap = reason == 1;
+      rou_cmu.data_context_change = reason == 1 || reason == 4;
       rou_cmu.time_trap = reason == 2;
       rou_cmu.fence_time = reason == 3;
       rou_cmu.flush_pipe = 1;
@@ -52,6 +53,7 @@ module tb_sq_atomic_context;
       rou_lsu.valid = 0;
       rou_lsu.store = 0;
       rou_cmu.slot = '{default:'0};
+      rou_cmu.data_context_change = 0;
       rou_cmu.time_trap = 0;
       rou_cmu.fence_time = 0;
       rou_cmu.cbo_inval = 0;
@@ -65,7 +67,8 @@ module tb_sq_atomic_context;
       check(exu_lsu.rready == (reason == 0 && aq == 0), $sformatf(
             "A atomic forwarding reason=%0d aq=%0d mode=%0d", reason, aq, mode));
 `ifdef RAPT_LSU_HUM
-      check(exu_lsu.rready_b == (reason == 0 && aq == 0), "B atomic forwarding/order");
+      check(exu_lsu.rready_b == (mode == 0 && reason == 0 && aq == 0), "B atomic forwarding/order");
+      if (mode == 1) check(exu_lsu.rretry_b, "translated B alias must retry");
 `endif
       check(!lsu_l1d.rvalid && !lsu_l1d.rvalid_b, "atomic load escaped pending store");
       if (reason == 0 && aq == 0) check(exu_lsu.rdata == 123, "atomic forwarded data");
@@ -146,6 +149,7 @@ module tb_sq_branch_context;
       rou_cmu.slot[0].jen = branch_kind == 1;
       rou_cmu.slot[0].jren = branch_kind == 2;
       rou_cmu.slot[0].trap = reason == 1;
+      rou_cmu.data_context_change = reason == 1;
       rou_cmu.time_trap = reason == 2;
       rou_cmu.fence_time = reason == 3;
       rou_cmu.flush_pipe = 1;
@@ -156,6 +160,7 @@ module tb_sq_branch_context;
       rou_lsu.valid = 0;
       rou_lsu.store = 0;
       rou_cmu.slot = '{default:'0};
+      rou_cmu.data_context_change = 0;
       rou_cmu.time_trap = 0;
       rou_cmu.fence_time = 0;
       rou_cmu.cbo_inval = 0;
@@ -174,8 +179,9 @@ module tb_sq_branch_context;
             simultaneous
             ));
 `ifdef RAPT_LSU_HUM
-      check(exu_lsu.rready_b == (reason == 0), "B forwarding recovery classification");
-      if (reason == 0) check(exu_lsu.rdata_b == 123, "B retained forwarding data");
+      check(exu_lsu.rready_b == (mode == 0 && reason == 0), "B forwarding recovery classification");
+      if (mode == 1) check(exu_lsu.rretry_b, "translated B alias must retry");
+      if (mode == 0 && reason == 0) check(exu_lsu.rdata_b == 123, "B retained forwarding data");
 `endif
       check(!lsu_l1d.rvalid && !lsu_l1d.rvalid_b, "load escaped retained store");
       if (reason == 0) check(exu_lsu.rdata == 123, "A retained forwarding data");
@@ -242,6 +248,8 @@ module tb_sq_context;
   endtask
   task automatic probe(input logic [XLEN-1:0] addr, input int expected);
     // expected: 0 = blocked, 1 = SQ forwarding, 2 = request to L1D.
+    // B retries a translated VA match because its SQ port cannot authorize the read.
+    bit b_forward = expected == 1 && !exu_lsu.rcontext_b.mmu_en;
     exu_lsu.rvalid = 1;
     exu_lsu.raddr = addr;
     #1;
@@ -250,18 +258,20 @@ module tb_sq_context;
     if (expected == 1) check(exu_lsu.rdata == XLEN'(123), "A forwarded data");
     exu_lsu.rvalid = 0;
 `ifdef RAPT_LSU_HUM
+    // B retries a translated alias through the ordered load path.
     exu_lsu.rvalid_b = 1;
     exu_lsu.raddr_b = addr;
     #1;
     check(lsu_l1d.rvalid_b == (expected == 2), "B request ownership");
-    check(exu_lsu.rready_b == (expected == 1), "B completion ownership");
-    if (expected == 1) check(exu_lsu.rdata_b == XLEN'(123), "B forwarded data");
+    check(exu_lsu.rready_b == b_forward, "B completion ownership");
+    if (b_forward) check(exu_lsu.rdata_b == XLEN'(123), "B forwarded data");
+    if (!b_forward && expected == 1) check(exu_lsu.rretry_b, "B translated alias must retry");
     // Ready may remain asserted at the downstream interface. A local alias
     // stall must still suppress completion; an admitted query must complete.
     lsu_l1d.rready_b = 1;
     lsu_l1d.rdata_b = XLEN'(456);
     #1;
-    check(exu_lsu.rready_b == (expected != 0), "B downstream ready escaped admission");
+    check(exu_lsu.rready_b == (expected == 2 || b_forward), "B downstream ready escaped admission");
     if (expected == 2) check(exu_lsu.rdata_b == XLEN'(456), "B admitted response data");
     exu_lsu.rvalid_b = 0;
     #1;
@@ -286,11 +296,13 @@ module tb_sq_context;
         rou_lsu.valid = 0;
         rou_lsu.store = 0;
       end
+      cmu_bcast.mem_context_invalidate = 1;
       cmu_bcast.flush_pipe = ((round_id & 2) == 0);
       cmu_bcast.fence_time = ((round_id & 2) != 0);
       tick(1);
       cmu_bcast.flush_pipe = 0;
       cmu_bcast.fence_time = 0;
+      cmu_bcast.mem_context_invalidate = 0;
       rou_lsu.valid = 0;
       rou_lsu.store = 0;
       csr_bcast.dmmu_en = 0;
@@ -804,7 +816,8 @@ module tb_sq_write_error;
   localparam logic [XLEN-1:0] Base = 'h80001000, Next = 'h80002000;
   `include "tb_lsu_harness.svh"
 
-  task automatic allocate(input int owner, input logic [XLEN-1:0] addr, input int kind);
+  task automatic allocate(input int owner, input logic [XLEN-1:0] addr, input int kind,
+                          input logic [4:0] ordinary_mask = `RAPT_SW_WSTRB);
     exu_ioq_bcast='0;
     exu_ioq_bcast.dest=rapt_pkg::rob_index_t'(owner);
     exu_ioq_bcast.tval=addr;
@@ -812,11 +825,11 @@ module tb_sq_write_error;
     sq_waddr_hi=Base+XLEN'(XLEN/8);
     sq_waddr_third=Base+8;
     exu_ioq_bcast.sq_wdata = (kind == 1 && XLEN == 64)
-        ? XLEN'(64'h1234_5678_9abc_def0) : XLEN'('h1234_5678);
+        ? XLEN'(64'h1234_5678_9abc_def0) : XLEN'(32'h1234_5678 ^ owner);
     exu_ioq_bcast.sq_wdata64='h123456789abcdef0;
     exu_ioq_bcast.sq_fp64=kind==1;
     exu_ioq_bcast.alu=kind==2 ? {1'b0,`RAPT_CBO_ZERO_WALU}
-        : kind==1 ? {1'b0,`RAPT_SD_WSTRB} : {1'b0,`RAPT_SW_WSTRB};
+        : kind==1 ? {1'b0,`RAPT_SD_WSTRB} : {1'b0,ordinary_mask};
     exu_ioq_bcast.valid=1;
     exu_ioq_bcast.wen=1;
     tick(1);
@@ -831,7 +844,116 @@ module tb_sq_write_error;
     rou_lsu.valid=0;
     rou_lsu.store=0;
   endtask
+  task automatic covered_pair(input bit atomic_store, typed_store, stale, speculative,
+                              input int offset, input bit older_byte = 0);
+    automatic logic [XLEN-1:0] older = Next + XLEN'(older_byte ? 3 : 0);
+    automatic logic [XLEN-1:0] younger = Next + XLEN'(offset);
+    automatic bit covered = !(atomic_store || typed_store || stale || speculative || offset != 0);
+    reset = 1;
+    init_lsu_inputs(1, 0, 0);
+    tick(3);
+    reset = 0;
+    tick(1);
+    allocate(0, Base, 0);
+    allocate(1, older, 0, older_byte ? `RAPT_SB_WSTRB : `RAPT_SW_WSTRB);
+    sq_atomic = atomic_store;
+    sq_wpbmt[0] = typed_store ? 2'b01 : 2'b00;
+    allocate(2, younger, 0);
+    sq_atomic = 0;
+    sq_wpbmt = '0;
+    commit_store(0, Base);
+    commit_store(1, older);
+    if (!speculative) commit_store(2, younger);
+    cmu_bcast.fence_time = stale;
+    tick(1);
+    cmu_bcast.fence_time = 0;
+    check(lsu_l1d.wvalid && lsu_l1d.waddr == Base, "coalescing replaced an outstanding offer");
+    lsu_l1d.wready = 1;
+    tick(1);
+    check(dut.skip_write_q == covered && lsu_l1d.wvalid == !covered,
+          "store coalescing lost commit, coverage, or memory-type ownership");
+    tick(1);
+    if (speculative) begin
+      check(!lsu_l1d.wvalid, "uncommitted successor escaped");
+      commit_store(2, younger);
+    end
+    check(lsu_l1d.wvalid, "surviving committed successor did not reach L1D");
+    if (covered)
+      check(
+          lsu_l1d.waddr == younger && lsu_l1d.wdata == XLEN'(32'h1234_567a)
+            && lsu_l1d.walu == 8'(`RAPT_SW_WSTRB),
+          "covering store lost the younger bytes");
+    tick(3);
+    check(dut.sq_all_empty, "coalesced pair lost a queue credit");
+  endtask
+  task automatic merged_pair(input int first_offset, first_size, second_offset, second_size,
+                             input bit write_error = 0);
+    automatic logic [XLEN-1:0] first = Next + XLEN'(first_offset);
+    automatic logic [XLEN-1:0] second = Next + XLEN'(second_offset);
+    automatic int start = first_offset < second_offset ? first_offset : second_offset;
+    automatic int limit = first_offset + first_size > second_offset + second_size
+        ? first_offset + first_size : second_offset + second_size;
+    automatic logic [7:0] strobe = 8'((1 << (limit - start)) - 1);
+    automatic logic [XLEN-1:0] expected = '0;
+    automatic logic [XLEN-1:0] data_mask = '0;
+    for (int b = start; b < limit; b++) begin
+      expected[(b-start)*8+:8] = b >= second_offset && b < second_offset + second_size
+          ? 8'(32'h1234_567a >> (8 * (b - second_offset)))
+          : 8'(32'h1234_5679 >> (8 * (b - first_offset)));
+      data_mask[(b-start)*8+:8] = '1;
+    end
+    reset = 1;
+    init_lsu_inputs(1, 0, 0);
+    tick(3);
+    reset = 0;
+    tick(1);
+    allocate(0, Base, 0);
+    allocate(1, first, 0, 5'((1 << first_size) - 1));
+    allocate(2, second, 0, 5'((1 << second_size) - 1));
+    commit_store(0, Base);
+    commit_store(1, first);
+    commit_store(2, second);
+    lsu_l1d.wready = 1;
+    tick(1);
+    lsu_l1d.wready = 0;
+    cmu_bcast.fence_time = 1;
+    repeat (3) begin
+      check(
+          dut.merged_write_q && lsu_l1d.wvalid && lsu_l1d.waddr == Next + XLEN'(start)
+            && lsu_l1d.walu == strobe && (lsu_l1d.wdata & data_mask) == expected
+            && $countones(
+          dut.sq_valid) == 2, "held merged write lost data or forwarding owners");
+      tick(1);
+      cmu_bcast.fence_time = 0;
+    end
+    lsu_l1d.wready = 1;
+    lsu_l1d.werr = write_error;
+    tick(1);
+    lsu_l1d.werr = 0;
+    check(lsu_l1d.wvalid == write_error && dut.skip_write_q == !write_error,
+          "merged response did not account for the younger store");
+    if (write_error)
+      check(
+          lsu_l1d.waddr == second && lsu_l1d.walu == 8'((1 << second_size) - 1)
+            && lsu_l1d.wdata[7:0] == 8'h7a,
+          "younger store did not retry individually");
+    tick(2);
+    check(dut.sq_all_empty, "merged stores failed to drain");
+  endtask
   initial begin
+    covered_pair(0, 0, 0, 0, 0);
+    covered_pair(0, 0, 0, 0, 0, 1);
+    merged_pair(2, 1, 3, 1);
+    merged_pair(3, 1, 2, 1);
+    merged_pair(2, 1, 3, 1, 1);
+    merged_pair(0, 2, 2, 2);
+    merged_pair(0, 4, 1, 2);
+    if (XLEN == 64) merged_pair(4, 4, 0, 4);
+    covered_pair(1, 0, 0, 0, 0);
+    covered_pair(0, 1, 0, 0, 0);
+    covered_pair(0, 0, 1, 0, 0);
+    covered_pair(0, 0, 0, 1, 0);
+    covered_pair(0, 0, 0, 0, 2);
     for (int kind = 0; kind < 3; kind++) begin
       for (int bad = -1; bad < (kind == 2 ? 1 : kind == 1 ? (XLEN == 32 ? 3 : 2) : 1); bad++) begin
         automatic int beats=kind==2 ? 1 : kind==1 ? (XLEN==32 ? 3 : 2) : 1;

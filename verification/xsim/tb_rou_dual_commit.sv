@@ -770,7 +770,9 @@ rapt_cmu dut_cmu (
     check(rou_cmu.slot[0].valid && !dut_rou.deq_fire[0], "serial passed an incomplete owner");
     tick(1);
     writeback_alu_one(RobW'(1), 32'h8000_0008);
-    check(rou_cmu.slot[0].valid && dut_rou.deq_fire[0], "last retire missed serial admission");
+    check(rou_cmu.slot[0].valid && !dut_rou.deq_fire[0], "serial admission requires empty ROB");
+    tick(1);
+    check(dut_rou.rob_empty && dut_rou.deq_fire[0], "serial did not enter the empty ROB");
     tick(1);
     check(dut_rou.rob_head == RobW'(2) && dut_rou.serialize_in_flight,
           "serial handoff lost head ownership");
@@ -796,6 +798,33 @@ rapt_cmu dut_cmu (
       check(rou_cmu.rob_head == RobW'(2), "ROB head did not advance by 2 for store pair");
       check(!rou_cmu.slot[0].valid, "store follower committed twice");
     end
+  endtask
+
+  task automatic expect_jalr_with_follower;
+    rapt_pkg::uop_t jump;
+    reset_dut();
+    jump = make_alu_uop(32'h8000_2030, 32'h0000_8067, '0);
+    jump.execute.branch.jump = 1;
+    jump.execute.branch.indirect = 1;
+    jump.execute.branch.predicted_taken = 1;
+    dispatch_one(jump, '0, '0, RobW'(0));
+    dispatch_one(make_alu_uop(32'h8000_2034, 32'h0010_0093, 5'd1), 6'd33, 6'd1, RobW'(1));
+    exu_rou_b.dest = RobW'(1);
+    exu_rou_b.npc = 'h8000_2038;
+    exu_rou_b.valid = 1;
+    exu_rou.dest = RobW'(0);
+    exu_rou.npc = 'h8000_2034;
+    exu_rou.btaken = 1;
+    exu_rou.valid = 1;
+    tick(1);
+    clear_writebacks();
+    #1;
+    check(dut_cmu.count == 2 && cmu_bcast.jren && !cmu_bcast.flush_pipe,
+          "correctly predicted JALR failed to co-retire");
+    check(
+        cmu_bcast.rpc == 'h8000_2030 && cmu_bcast.cpc == 'h8000_2034
+          && rou_cmu.next_pc == 'h8000_2038,
+        "JALR target differs from retired successor");
   endtask
 
   task automatic expect_slot1_branch_flush;
@@ -1315,7 +1344,11 @@ rapt_cmu dut_cmu (
   task automatic expect_recovery_trap_priority;
     for (int mode = 0; mode < 3; mode++) begin
       reset_dut();
-      dispatch_one(make_alu_uop('h8007_0000, 32'h0010_0093, 5'd1), 6'd33, 6'd1, RobW'(0));
+      // Two ready branches cannot share a retirement group. This leaves a
+      // boundary at PC+4 for the interrupt and younger-exception cases.
+      if (mode == 0)
+        dispatch_one(make_alu_uop('h8007_0000, 32'h0010_0093, 5'd1), 6'd33, 6'd1, RobW'(0));
+      else dispatch_one(make_branch_uop('h8007_0000, 32'h0000_0863), '0, '0, RobW'(0));
       dispatch_one(make_branch_uop('h8007_0004, 32'h0000_0863), '0, '0, RobW'(1));
       dispatch_one(make_alu_uop('h8007_0008, 32'h0020_0113, 5'd2), 6'd34, 6'd2, RobW'(2));
       exu_rou_b.dest = RobW'(1);
@@ -1351,6 +1384,8 @@ rapt_cmu dut_cmu (
         check(rou_cmu.flush_pipe && rou_cmu.slot[0].trap && !recovery.preserve_fetch,
               "older exception incorrectly kept recovery-target fetch");
       end else begin
+        check(rou_cmu.slot[0].valid && !rou_cmu.slot[1].valid && !rou_cmu.flush_pipe,
+              "older correct branch did not retire ahead of the recovery owner");
         clint_timer_trap = mode == 1;
         tick(1);
         check(rou_cmu.flush_pipe, "owner/interrupt did not request precise cleanup");
@@ -1441,7 +1476,6 @@ rapt_cmu dut_cmu (
     begin
       reset_dut();
       u = make_store_uop(XLEN'('h8000_2000), 32'h0040_a00f);
-      u.execute.sys.valid = 1'b1;
       u.execute.sys.fence = 1'b1;
       u.execute.sys.kind = rapt_pkg::SYS_CBO_ZERO;
       dispatch_one(u, '0, '0, RobW'(0));
@@ -1457,8 +1491,8 @@ rapt_cmu dut_cmu (
       #1;
       check(commit_fire && rou_lsu.valid && rou_lsu.store,
             "CBO.ZERO waits for its own uncommitted SQ resident to drain");
-      check(rou_cmu.flush_pipe && !rou_cmu.slot[1].valid,
-            "CBO.ZERO must still retire alone and resume fetch through recovery");
+      check(!rou_cmu.flush_pipe && !cmu_bcast.mem_context_invalidate,
+            "CBO.ZERO restarted fetch or invalidated SQ forwarding");
       check(!cmu_bcast.cbo_inval && !cmu_bcast.fence_time,
             "CBO.ZERO must not invalidate cache or TLB");
       tick(1);
@@ -1466,7 +1500,7 @@ rapt_cmu dut_cmu (
       // A real fence does not own an SQ resident and must still drain stores.
       reset_dut();
       u = make_alu_uop(XLEN'('h8000_2004), 32'h0ff0_000f, '0);
-      u.execute.sys.fence = 1'b1;
+      u.execute.sys.valid = 1'b1;
       u.execute.sys.kind = rapt_pkg::SYS_FENCE;
       dispatch_one(u, '0, '0, RobW'(0));
       tb_sq_empty = 1'b0;
@@ -1482,7 +1516,8 @@ rapt_cmu dut_cmu (
       check(tb_writeback_drain, "FENCE dropped writeback drain before completion");
       tb_writeback_idle = 1'b1;
       #1;
-      check(commit_fire && rou_cmu.flush_pipe, "FENCE did not retire after SQ drain");
+      check(commit_fire && !rou_cmu.flush_pipe && !cmu_bcast.mem_context_invalidate,
+            "FENCE failed to retire cleanly after SQ drain");
       tick(1);
     end
   endtask
@@ -1796,6 +1831,7 @@ rapt_cmu dut_cmu (
     expect_basic_dual_commit();
     expect_serial_handoff();
     expect_slot0_store_blocks_dual();
+    expect_jalr_with_follower();
     expect_slot1_branch_flush();
     expect_checkpoint_direction_mismatch();
     expect_dual_checkpoint_capture();

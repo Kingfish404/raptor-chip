@@ -26,6 +26,8 @@ module rapt_dispatch_iq_adapter #(
     assign capacity.ready[s] = queue.free_found[s];
     assign capacity.free_index[s] = $bits(capacity.free_index[s])'(queue.free_idx[s]);
     assign queue.accept[s] = grant.accept[s];
+    /* verilator lint_off WIDTHTRUNC */
     assign queue.rs_idx[s] = grant.index[s];
+    /* verilator lint_on WIDTHTRUNC */
   end
 endmodule

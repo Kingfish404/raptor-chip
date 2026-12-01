@@ -152,21 +152,15 @@ module rapt_l2_mshr_scheduler #(
 
   // The selected MSHR is lowest priority next time. As in BOOM, only
   // requests whose bank, directory, and output resources are ready compete.
+  wire [NumMshrs-1:0] ready_slots = schedule_request & schedule_resources_ready & ~schedule_stalled;
+  wire [NumMshrs-1:0] after_last = ready_slots & (({NumMshrs{1'b1}} << 1) << last_schedule);
+  wire [NumMshrs-1:0] candidates = |after_last ? after_last : ready_slots;
+  assign schedule_valid = |ready_slots;
+  assign schedule_onehot = candidates & (~candidates + NumMshrs'(1));
   always_comb begin
-    int candidate;
-    schedule_valid = 1'b0;
     schedule_index = '0;
-    schedule_onehot = '0;
-    for (int offset = 1; offset <= NumMshrs; offset++) begin
-      candidate = int'(last_schedule) + offset;
-      if (candidate >= NumMshrs) candidate -= NumMshrs;
-      if (!schedule_valid && schedule_request[candidate] && schedule_resources_ready[candidate]
-          && !schedule_stalled[candidate]) begin
-        schedule_valid = 1'b1;
-        schedule_index = MshrBits'(candidate);
-        schedule_onehot[candidate] = 1'b1;
-      end
-    end
+    for (int s = 0; s < NumMshrs; s++)
+    schedule_index |= MshrBits'(s) & {MshrBits{schedule_onehot[s]}};
   end
 
   always_ff @(posedge clock) begin

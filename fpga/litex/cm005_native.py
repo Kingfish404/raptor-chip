@@ -181,7 +181,7 @@ class NativeCM005Bridge(LiteXModule):
         elif cpu_ethernet:
             profile = json.loads((REPO / 'fpga/mlk-cu08-ku15p/board.json').read_text())
             self.cpu_mac = cpu_mac = NativeCPUFrameMAC(profile['cm005_cpu_ethernet'])
-        add_cm005_forwarder(self, platform, cpu_mac=cpu_mac)
+        add_cm005_forwarder(self, platform, sys_clk_freq, cpu_mac=cpu_mac)
         self.ident = CSRStatus(32, name='bridge_id', reset=0x434d3035)
         self.version = CSRStatus(32, name='bridge_version', reset=1)
         descriptions = [('identity', [self.ident, self.version])]

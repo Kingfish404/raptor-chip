@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 RVA23_BASE_EXTENSIONS = (
-    "b", "d", "f", "za64rs", "zba", "zbb", "zbs", "zcb", "zcmop", "zfhmin",
+    "b", "d", "f", "za64rs", "zba", "zbb", "zbc", "zbs", "zcb", "zcmop", "zfhmin",
     "zic64b", "zicbom", "zicbop", "zicboz", "ziccamoa", "ziccif", "zicclsm",
     "ziccrse", "zicntr", "zicond", "zicsr", "zifencei", "zihintntl", "zihintpause",
     "zihpm", "zimop", "zkt",
@@ -22,6 +22,13 @@ RVA23_SUPERVISOR_EXTENSIONS = (
 RVA23_SCALAR_MACROS = {
     "zawrs": "RAPT_ZAWRS",
     "zfa": "RAPT_ZFA",
+    "zbkb": "RAPT_ZKN",
+    "zbkc": "RAPT_ZKN",
+    "zbkx": "RAPT_ZKN",
+    "zknd": "RAPT_ZKN",
+    "zkne": "RAPT_ZKN",
+    "zknh": "RAPT_ZKN",
+    "zkn": "RAPT_ZKN",
     "ssnpm": "RAPT_SSNPM",
     "smnpm": "RAPT_SMNPM",
     "svnapot": "RAPT_SVNAPOT",
@@ -36,7 +43,10 @@ RVA23_SCALAR_MACROS = {
     "shvsatpa": "RAPT_H_EXTENSION",
     "shgatpa": "RAPT_H_EXTENSION",
 }
-RVA23_XLEN_ANY_MACROS = {"zawrs", "sscofpmf", "smstateen", "ssstateen"}
+RVA23_XLEN_ANY_MACROS = {
+    "zawrs", "sscofpmf", "smstateen", "ssstateen",
+    "zbkb", "zbkc", "zbkx", "zknd", "zkne", "zknh", "zkn",
+}
 RVA23_VECTOR_MACROS = {"zvbb": "RAPT_ZVBB", "zvfhmin": "RAPT_ZVFHMIN", "zvkt": "RAPT_ZVKT",
                       "zicclsm": "RAPT_ZICCLSM_VECTOR"}
 

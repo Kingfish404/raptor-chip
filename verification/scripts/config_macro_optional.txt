@@ -39,3 +39,5 @@ RAPT_SMSTATEEN # Optional Smstateen/Ssstateen state-enable CSRs and access gatin
 RAPT_H_EXTENSION # Optional RV64 Hypervisor extension (Sha, Sstc vstimecmp, Svinval H-fences).
 RAPT_NO_H_EXTENSION # Keep RVA23S64 sub-extensions without enabling the Hypervisor extension.
 RAPT_SMNPM # Optional RV64 HS-mode pointer masking through menvcfg.PMM.
+RAPT_ZKN # Optional Zkn scalar cryptography suite (Zbkb, Zbkc, Zbkx, Zkne, Zknd, Zknh).
+RAPT_NO_ZKN # Disable Zkn scalar cryptography on RVA23U64 presets when testing baseline Zbb.

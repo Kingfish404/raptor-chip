@@ -472,6 +472,11 @@ package rapt_pkg;
 `else
   localparam bit VectorMisaligned = 1'b0;
 `endif
+`ifdef RAPT_ZKN
+  localparam bit ZknEnable = 1'b1;
+`else
+  localparam bit ZknEnable = 1'b0;
+`endif
 `ifdef RAPT_SVNAPOT
   localparam bit SvnapotEnable = `RAPT_XLEN == 64;
 `else
@@ -599,6 +604,24 @@ package rapt_pkg;
     SYS_WRS
   } system_kind_t;
 
+  function automatic logic local_trap_csr(input logic [11:0] addr);
+    case (addr)
+      `RAPT_CSR_SSCRATC, `RAPT_CSR_SEPC___, `RAPT_CSR_STVEC__, `RAPT_CSR_SCAUSE_, `RAPT_CSR_STVAL__,
+      `RAPT_CSR_MSCRATCH, `RAPT_CSR_MEPC___, `RAPT_CSR_MTVEC__, `RAPT_CSR_MCAUSE_, `RAPT_CSR_MTVAL__: return 1'b1;
+      default: return 1'b0;
+    endcase
+  endfunction
+
+  function automatic logic fast_read_csr(input logic [11:0] addr);
+    case (addr)
+      `RAPT_CSR_SCOUNTE, `RAPT_CSR_SENVCFG, `RAPT_CSR_SATP___, `RAPT_CSR_MCOUNTE,
+      `RAPT_CSR_MENVCFG, `RAPT_CSR_MHARTID__, `RAPT_CSR_MVENDORID, `RAPT_CSR_MARCHID__,
+      `RAPT_CSR_IMPID____, `RAPT_CSR_MCONFIGPTR, `RAPT_CSR_MEDELEG, `RAPT_CSR_MIDELEG,
+      `RAPT_CSR_MIE____, `RAPT_CSR_SIE____, `RAPT_CSR_CYCLE__, `RAPT_CSR_TIME___, `RAPT_CSR_MCYCLE_: return 1'b1;
+      default: return local_trap_csr(addr);
+    endcase
+  endfunction
+
   typedef struct packed {
     logic valid;
     logic ecall;
@@ -668,7 +691,7 @@ package rapt_pkg;
   /* verilator lint_off UNUSEDSIGNAL */
   function automatic logic uop_is_mdq(input rapt_pkg::uop_t u);
     logic is_mdq_op;
-    is_mdq_op = (u.execute.int_op.alu[5:4] == 2'b01) ||
+    is_mdq_op = (u.execute.int_op.alu[5:3] == 3'b011) ||
         (MdqHandlesClmul && alu_is_clmul(u.execute.int_op.alu));
     return is_mdq_op
         && !u.execute.memory.store && !u.execute.memory.load && !u.execute.memory.atomic
@@ -762,10 +785,11 @@ package rapt_pkg;
         || u.execute.sys.mret || u.execute.sys.sret || (u.execute.sys.csr_csw != '0);
   endfunction
   /* verilator lint_on UNUSEDSIGNAL */
-  // Count (including W forms) and carry-less multiply exist only on the
-  // system port. Keep this capability separate from serializing CSR semantics.
+  // Count (including W forms), carry-less multiply, and Zkn crypto ops exist
+  // only on the system port, separate from serializing CSR semantics.
   function automatic logic alu_requires_system_port(input logic [5:0] op);
     return (op == `RAPT_ALU_CLZ_) || (op == `RAPT_ALU_CTZ_) || (op == `RAPT_ALU_CPOP)
+        || (ZknEnable && op == `RAPT_ALU_ZKN)
         || (!MdqHandlesClmul && alu_is_clmul(op));
   endfunction
 

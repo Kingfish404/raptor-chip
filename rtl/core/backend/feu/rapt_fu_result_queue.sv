@@ -48,20 +48,10 @@ module rapt_fu_result_queue #(
   function automatic logic [PtrBits-1:0] advance(input logic [PtrBits-1:0] ptr);
     return ptr == PtrBits'(Depth - 1) ? '0 : ptr + 1'b1;
   endfunction
-  function automatic logic [PtrBits-1:0] offset_pointer(input logic [PtrBits-1:0] base,
-                                                        input logic [CountBits-1:0] distance);
-    logic [PtrBits:0] sum;
-    sum = {1'b0, base} + (PtrBits + 1)'(distance);
-    return PtrBits'(sum >= (PtrBits + 1)'(Depth) ? sum - (PtrBits + 1)'(Depth) : sum);
-  endfunction
   function automatic logic killed_now(input logic [IndexBits-1:0] owner);
     return cancel_valid && `RAPT_ROB_YOUNGER(owner, cancel_owner, cancel_head);
   endfunction
 
-  // Occupancy locates both write positions relative to the oldest owner. Each
-  // sum is below twice Depth, so one subtraction replaces redundant pointers.
-  assign tail = offset_pointer(head, count);
-  assign result_head = offset_pointer(head, completed);
   // A credit covers an owner from launch through completion acceptance. Full
   // queues do not reclaim a departing credit until the following cycle.
   // Selection may observe capacity during recovery; only ready permits a push.
@@ -94,10 +84,15 @@ module rapt_fu_result_queue #(
   always_ff @(posedge clock) begin
     if (reset || flush) begin
       head <= '0;
+      tail <= '0;
+      result_head <= '0;
       count <= '0;
       credit_available <= 1'b1;
       completed <= '0;
     end else begin
+      // Independent cursors keep occupancy arithmetic off the RAM address ports.
+      if (push) tail <= advance(tail);
+      if (capture) result_head <= advance(result_head);
       if (pop) head <= advance(head);
       // Mirror next occupancy so selection does not wait on a count comparison.
       if (push && !pop) credit_available <= int'(count) < Depth - 1;
@@ -117,9 +112,6 @@ module rapt_fu_result_queue #(
     always_ff @(posedge clock) begin
       if (reset || flush) killed[e] <= 1'b0;
       else if (push && tail == PtrBits'(e)) killed[e] <= killed_now(launch.dest);
-      // Preserve the original ROB-indexed table's launch priority, including
-      // destination reuse while an earlier cancelled arithmetic pulse drains.
-      else if (push && launch.dest == destinations[e]) killed[e] <= killed_now(launch.dest);
       else if (killed_now(destinations[e])) killed[e] <= 1'b1;
     end
   end
