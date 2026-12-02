@@ -146,3 +146,87 @@ force-riscv-check: ## Check external FORCE-RISCV checkout availability for RVV/H
 		echo "Clone https://github.com/openhwgroup/force-riscv and set FORCE_RISCV_ROOT=<path>."; \
 		exit 1; }
 	@echo "[force-riscv] Found checkout at $(FORCE_RISCV_ROOT)"
+
+# RISCover (CISPA differential Linux user-space CPU fuzzer) and continuous Linux Cascade.
+RISCOVER_ROOT ?= $(BUILD_DIR)/riscover
+RISCOVER_OUT ?= $(RISCOVER_ROOT)/campaign
+RISCOVER_PROFILE ?= rv64gcv
+RISCOVER_SEQ_LEN ?= 5
+RISCOVER_PORT ?= 13370
+RISCOVER_SEED ?= 1
+RISCOVER_REMOTE_SSH ?=
+RISCOVER_SERVER_IP ?=
+RISCOVER_DUT_NAME ?= raptor-ku15p
+RISCOVER_MAX_HOURS ?= 0
+RISCOVER_MAX_BUGS ?= 0
+RISCOVER_STATUS_INTERVAL ?= 15
+RISCOVER_CROSS ?= riscv64-linux-gnu-
+
+CASCADE_LINUX_RUNNER ?= $(CASCADE_ROOT)/bin/cascade-linux-runner
+CASCADE_CAMPAIGN_OUT ?= $(CASCADE_ROOT)/linux-campaign
+CASCADE_BACKEND ?= linux-local
+CASCADE_REMOTE_SSH ?=
+CASCADE_START_SEED ?= 0
+CASCADE_MAX_SEEDS ?= 0
+CASCADE_MAX_HOURS ?= 0
+CASCADE_MAX_BUGS ?= 0
+CASCADE_WORKERS ?= 4
+CASCADE_STATUS_INTERVAL ?= 15
+
+.PHONY: riscover-setup riscover-build-client riscover-smoke riscover-fuzz
+.PHONY: cascade-build-linux-runner cascade-linux-smoke cascade-linux-campaign
+
+riscover-setup: ## Clone pinned CISPA RISCover, fetch LFS assets, build static zlib and venv
+	$(PYTHON) "$(VERIFY_HOME)/scripts/riscover_fuzz.py" setup \
+		--root "$(RISCOVER_ROOT)" --cross "$(RISCOVER_CROSS)"
+
+riscover-build-client: ## Cross-compile static riscv64 RISCover clients (rv64gc and rv64gcv)
+	$(PYTHON) "$(VERIFY_HOME)/scripts/riscover_fuzz.py" build-client \
+		--root "$(RISCOVER_ROOT)" --cross "$(RISCOVER_CROSS)" \
+		--profile rv64gc --seq-len $(RISCOVER_SEQ_LEN)
+	$(PYTHON) "$(VERIFY_HOME)/scripts/riscover_fuzz.py" build-client \
+		--root "$(RISCOVER_ROOT)" --cross "$(RISCOVER_CROSS)" \
+		--profile rv64gcv --seq-len $(RISCOVER_SEQ_LEN)
+
+riscover-smoke: ## Run short local dual-QEMU RISCover end-to-end smoke test
+	$(PYTHON) "$(VERIFY_HOME)/scripts/riscover_fuzz.py" run \
+		--root "$(RISCOVER_ROOT)" --output "$(RISCOVER_ROOT)/smoke" \
+		--profile "$(RISCOVER_PROFILE)" --seq-len $(RISCOVER_SEQ_LEN) \
+		--port $(RISCOVER_PORT) --seed $(RISCOVER_SEED) \
+		--smoke-dual-qemu --max-hours 0.005 --status-interval 4
+
+riscover-fuzz: ## Run continuous RISCover server + QEMU ref against remote Linux board
+	$(PYTHON) "$(VERIFY_HOME)/scripts/riscover_fuzz.py" run \
+		--root "$(RISCOVER_ROOT)" --output "$(RISCOVER_OUT)" \
+		--profile "$(RISCOVER_PROFILE)" --seq-len $(RISCOVER_SEQ_LEN) \
+		--port $(RISCOVER_PORT) --seed $(RISCOVER_SEED) \
+		$(if $(RISCOVER_REMOTE_SSH),--remote-ssh "$(RISCOVER_REMOTE_SSH)") \
+		$(if $(RISCOVER_SERVER_IP),--server-ip "$(RISCOVER_SERVER_IP)") \
+		--dut-name "$(RISCOVER_DUT_NAME)" \
+		--max-hours $(RISCOVER_MAX_HOURS) --max-bugs $(RISCOVER_MAX_BUGS) \
+		--status-interval $(RISCOVER_STATUS_INTERVAL)
+
+cascade-build-linux-runner: ## Cross-compile static riscv64 Linux user-space Cascade runner
+	$(PYTHON) "$(VERIFY_HOME)/scripts/cascade_campaign.py" build-linux-runner \
+		--cross "$(RISCOVER_CROSS)" --out "$(CASCADE_LINUX_RUNNER)"
+
+cascade-linux-smoke: cascade-build-linux-runner ## Run short local QEMU Cascade Linux-user smoke
+	$(PYTHON) "$(VERIFY_HOME)/scripts/cascade_campaign.py" run \
+		--repo "$(CASCADE_REPO)" --cascade-python "$(CASCADE_PYTHON)" \
+		--spike "$(CASCADE_SPIKE)" --linux-runner "$(CASCADE_LINUX_RUNNER)" \
+		--output "$(CASCADE_ROOT)/linux-smoke" --backend linux-local \
+		--isa-profile "$(CASCADE_ISA_PROFILE)" --objcopy "$(RISCOVER_CROSS)objcopy" \
+		--max-seeds 8 --workers $(CASCADE_WORKERS) --status-interval 2
+
+cascade-linux-campaign: cascade-build-linux-runner ## Run continuous Cascade campaign on Linux board
+	$(PYTHON) "$(VERIFY_HOME)/scripts/cascade_campaign.py" run \
+		--repo "$(CASCADE_REPO)" --cascade-python "$(CASCADE_PYTHON)" \
+		--spike "$(CASCADE_SPIKE)" --linux-runner "$(CASCADE_LINUX_RUNNER)" \
+		--output "$(CASCADE_CAMPAIGN_OUT)" --backend "$(CASCADE_BACKEND)" \
+		$(if $(CASCADE_REMOTE_SSH),--remote-ssh "$(CASCADE_REMOTE_SSH)") \
+		--isa-profile "$(CASCADE_ISA_PROFILE)" --objcopy "$(RISCOVER_CROSS)objcopy" \
+		--start-seed $(CASCADE_START_SEED) --max-seeds $(CASCADE_MAX_SEEDS) \
+		--max-hours $(CASCADE_MAX_HOURS) --max-bugs $(CASCADE_MAX_BUGS) \
+		--blocks $(CASCADE_BLOCKS) --instructions $(CASCADE_INSTRUCTIONS) \
+		--mem-bytes $(CASCADE_MEM_BYTES) --timeout $(CASCADE_TIMEOUT) \
+		--workers $(CASCADE_WORKERS) --status-interval $(CASCADE_STATUS_INTERVAL)

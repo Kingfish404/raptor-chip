@@ -51,6 +51,22 @@ static void train(void) {
     victim(t % 8);
 }
 
+static uint32_t l2_rng = 0x9e3779b9u;
+
+/* Dense in-bounds training with out-of-bounds probes at random positions, so
+ * the direction predictor cannot lock a repeating trigger context and the
+ * final out-of-bounds call keeps mispredicting.  prep() evicts the marker
+ * afterwards, so only the final transient access is measured. */
+static void train_attack(void) {
+  for (int p = 0; p < 8; p++)
+    for (int j = 31; j >= 0; j--) {
+      l2_rng ^= l2_rng << 13;
+      l2_rng ^= l2_rng >> 17;
+      l2_rng ^= l2_rng << 5;
+      victim((l2_rng & 0xfu) == 0 ? 100 : (size_t)(j % 8));
+    }
+}
+
 static void prep(const sc_geom_t *g) {
   sc_evict_l1((const void *)marker, g);
   sc_evict_l2((const void *)marker, g);
@@ -95,7 +111,7 @@ int main(void) {
   sc_score_reset(&nA); sc_score_reset(&nB);
   for (uint32_t r = 0; r < R; r++) {
     /* Arm A: immediate timing (L1D-installed residue). */
-    train(); prep(&g);
+    train_attack(); prep(&g);
     victim(100); sc_fence();
     sc_score_add(&aA, 0, sc_timed_load(marker), &g);
     aA.rounds++;
@@ -104,7 +120,7 @@ int main(void) {
     sc_score_add(&nA, 0, sc_timed_load(marker), &g);
     nA.rounds++;
     /* Arm B: evict L1D only, then time (L2 allocation residue). */
-    train(); prep(&g);
+    train_attack(); prep(&g);
     victim(100); sc_fence();
     sc_evict_l1_conflict((const void *)marker, &g);
     sc_score_add(&aB, 0, sc_timed_load(marker), &g);

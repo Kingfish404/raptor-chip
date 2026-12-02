@@ -71,22 +71,23 @@ Selected benchmark results for the configurations below. FPGA run Linux with a 5
 
 | SW & HW Environment | Preset Config / XLEN | DMIPS/MHz | CM/MHz | Embench-IoT | SPECrate 2006/2017/2026 ((INT/FP)/GHz) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| BM sim | default/RV32 | 1.81-2.28 | 5.8632 | 2.0134x | - |
-| BM sim | default/RV64 | 2.00-2.62 | 5.6396 | 2.0487x | - |
-| BM sim | default-w4/RV64 | 2.46-3.33 | 7.0254 | 2.7078x | - |
-| Linux sim | default/RV32 | 1.32-1.65 | 4.4489 | 1.5275x | - |
-| Linux sim | default/RV64 | 1.56-2.15 | 3.4355 | 1.7278x | 4.14/3.25, 0.49/0.45, 0.24/0.23 |
-| Linux sim | default-w4/RV64 | 1.74-2.44 | 3.9872 | 2.1133x | 4.59/3.55, 0.55/0.51, 0.31/0.26 |
-| FPGA, KU5P | default/RV64 | 1.51-2.15 | 3.8925 | 1.1991x | 3.28/2.37, 0.53/0.30, 0.16/0.17 |
-| FPGA, KU15P | default-w4/RV64 | 1.70-2.47 | 4.6844 | 1.4154x | 3.07/2.36, 0.53/0.31, 0.16/0.17 |
+| BM sim | default/RV32 | 2.04-2.62 | 5.9603 | 2.1841x | - |
+| BM sim | default/RV64 | 2.21-2.90 | 5.7562 | 2.2329x | - |
+| BM sim | default-w4/RV64 | 2.97-3.91 | 7.3031 | 3.1095x | - |
+| Linux sim | default/RV32 | 2.03-2.66 | 4.9597 | 1.9114x | - |
+| Linux sim | default/RV64 | 2.54-3.38 | 3.7205 | 2.1333x | 5.60/4.68, 0.71/0.63, 0.29/0.34 |
+| Linux sim | default-w4/RV64 | 3.57-4.85 | 4.5578 | 2.8790x | 6.47/5.48, 0.85/0.76, 0.38/0.40 |
+| FPGA, KU5P | default/RV64 | 2.46-3.38 | 4.3451 | 1.4811x | 3.70/2.76, ~0.61/0.34, ~0.18/0.20 |
+| FPGA, KU15P | default-w4/RV64 | 3.37-4.96 | 5.5510 | 1.9654x | 4.16/3.10, 0.72/0.40, ~0.21/0.22 |
 
 All figures are measured directly on RTL (Verilator or FPGA; no architectural models).
 DMIPS/MHz reports strict (`-O3 -fno-inline`) to standard (`-O3 -fno-inline-functions`) with
 `-mno-strict-align`; Embench-IoT is the 19-workload geomean vs KU5P (50 MHz scaling); KU5P
-(`default`) and KU15P (`default-w4-l2`) both score 2 / 2 (SC/MC, 1 hart @ 50 MHz) in
-Geekbench 5.4.1 Preview (`+18.6%` SC / `+17.9%` MC geomean throughput on `default-w4-l2`).
+(`default`) scores 3 / 3 and KU15P (`default-w4-l2`) scores 4 / 4 (SC/MC, 1 hart @ 50 MHz) in
+Geekbench 5.4.1 Preview (`+67.7%` / `+55.7%` SC geomean throughput over prior RTL).
 SPEC CPU 2006/2017/2026 scores (`-O2 -march=rv64gc`; not official SPEC submissions) use RTL
-Linux SimPoint in simulation and `test`-set IPC on no-L2 DDR4 FPGA -- see
+Linux SimPoint in simulation and `test`-set IPC on no-L2 DDR4 FPGA (`~` denotes ratio-projected
+`8772e5378` tails over completed `cf58640f3` FPGA runs while remaining workloads finish) -- see
 [Performance Evaluation](./docs/performance.md) for details.
 
 ### PPA
@@ -105,8 +106,8 @@ Open-PDK pre-layout synthesis and STA on the `rapt` cluster (`Yosys + Slang + Op
 Fmax includes external I/O delays (`50 MHz` target on RV32 ASAP7/NanGate45, `25 MHz` on RV64
 and SKY130HD); register-to-register Fmax reaches `307.4 / 273.3 MHz` on `small` ASAP7
 (RV32/RV64) and `150.8 MHz` on `default/RV32` NanGate45. Routed Vivado FPGA SoCs close timing
-from `36.1k` LUT (`chip32-small/RV32`, Arty A7 @ 20 MHz) and `109.8k` / `183.6k` LUT (`small` /
-`default` RV64, KU5P @ 75 MHz) to `301.7k` / `311.3k` LUT (`default-w4` / `default-w4-l2` RV64,
+from `36.1k` LUT (`chip32-small/RV32`, Arty A7 @ 20 MHz) and `109.8k` / `208.0k` LUT (`small` /
+`default` RV64, KU5P @ 75 MHz) to `305.0k` / `330.0k` LUT (`default-w4` / `default-w4-l2` RV64,
 KU15P @ 50 MHz) and coherent multi-hart `small-smp2` (`139.6k` / `206.9k`, KU5P), `default-smp2`
 (`343.7k`, KU15P) and 4-hart `middle-smp4` (`380.7k`, KU15P) -- see
 [PPA Details](./docs/performance.md#6-ppa-open-pdk-sta-and-fpga-implementation).

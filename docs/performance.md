@@ -6,8 +6,8 @@ permalink: /performance.html
 # Current Performance Evaluation
 
 Each table identifies its evaluation engine and revision. The RTL simulation
-results include `cf58640f3`, and the six-preset gem5 O3 sweep uses `046c95621`.
-For the current implementation, see the [core overview](./README.md).
+and live FPGA results include `8772e5378`, and the six-preset gem5 O3 sweep uses
+`046c95621`. For the current implementation, see the [core overview](./README.md).
 Earlier measurements are in [Performance iterations](./perf-iterations.md).
 
 ## Target Presets & Evaluation Setup
@@ -187,158 +187,164 @@ weight coverage across 3/4 passing clusters):
 | `default-w4` | 92.0% | **0.6994** | 17.5 / 0.2 / 2.9 / 79.5 |
 | `default-cache` | 92.0% | **0.6905** | 34.5 / 1.1 / 3.2 / 61.2 |
 
-### 4.4 Real RTL Simulation (`cf58640f3`: Bare-metal, Linux Sim, and SPEC SimPoint)
+### 4.4 Real RTL Simulation (`8772e5378`: Bare-metal, Linux Sim, and SPEC SimPoint)
 
-Measured directly on Verilator RTL (`cf58640f3`: dual-issued Sv39 translated
-loads + Channel B Hit-Under-Miss, 64-bit coalesced RVV loads/stores, PTW walk
-cache, selective `SFENCE.VMA`, non-blocking L1D write-miss allocation, ITT
-stride extrapolation, TAGE cold-fill seeding, and RNU/ROU/BPU area cuts) for
-bare-metal (`abstract-machine` / `embench-baremetal`) and NEMU Linux 6.18.51
-checkpoints (`sim/gsim/linux_sim_bench.py`, `sim/gsim/spec_simpoint.py`):
+Measured directly on Verilator RTL (`8772e5378`: user/kernel BPU index isolation,
+RV64 `Zkn` scalar crypto, pipelined 128-bit RowSimd RVV execution, widened
+L1D/MMU/L2/DDR4 paths and Radix-4 `div/sqrt`, Sv39 Channel-B Hit-Under-Miss
+dual-issued loads, PTE walk cache, and selective `SFENCE.VMA`) for bare-metal
+(`abstract-machine` / `embench-baremetal`) and NEMU Linux 6.18.51 checkpoints
+(`sim/gsim/linux_sim_bench.py`, `sim/gsim/spec_simpoint.py`):
 
 | Environment | Preset / XLEN | DMIPS/MHz | CM/MHz | Embench-IoT (vs KU5P) | RTL SPECrate 2006/2017/2026 (INT/FP / GHz) |
 |---|---|---:|---:|---:|---:|
-| Bare-metal sim | `default` / RV32 | 1.81-2.28 | 5.8632 | 2.0134x *(19/19)* | - |
-| Bare-metal sim | `default` / RV64 | 2.00-2.62 | 5.6396 | 2.0487x *(19/19)* | - |
-| Bare-metal sim | `default-w4` / RV64 | 2.46-3.33 | 7.0254 | 2.7078x *(19/19)* | - |
-| Linux sim | `default` / RV32 | 1.32-1.65 | 4.4489 | 1.5275x *(19/19)* | - |
-| Linux sim | `default` / RV64 | 1.56-2.15 | 3.4355 | 1.7278x *(19/19)* | 4.14/3.25, 0.49/0.45, 0.24/0.23 |
-| Linux sim | `default-w4` / RV64 | 1.74-2.44 | 3.9872 | 2.1133x *(19/19)* | 4.59/3.55, 0.55/0.51, 0.31/0.26 |
+| Bare-metal sim | `default` / RV32 | 2.04-2.62 | 5.9603 | 2.1841x *(19/19)* | - |
+| Bare-metal sim | `default` / RV64 | 2.21-2.90 | 5.7562 | 2.2329x *(19/19)* | - |
+| Bare-metal sim | `default-w4` / RV64 | 2.97-3.91 | 7.3031 | 3.1095x *(19/19)* | - |
+| Linux sim | `default` / RV32 | 2.03-2.66 | 4.9597 | 1.9114x *(19/19)* | - |
+| Linux sim | `default` / RV64 | 2.54-3.38 | 3.7205 | 2.1333x *(19/19)* | 5.60/4.68, 0.71/0.63, 0.29/0.34 |
+| Linux sim | `default-w4` / RV64 | 3.57-4.85 | 4.5578 | 2.8790x *(19/19)* | 6.47/5.48, 0.85/0.76, 0.38/0.40 |
 
-Compared to `b2caaa2ad`, the Sv39 dual-load / Hit-Under-Miss LSU, PTW walk cache,
-and BPU/L1 upgrades deliver broad Linux-mode gains across every suite:
-Linux-sim CoreMark rises to **`4.4489` / `3.4355` / `3.9872`** (`+3.1%` / `+2.1%` /
-`+3.4%`), Linux-sim Embench-IoT jumps to **`1.5275x` / `1.7278x` / `2.1133x`**
-(`+3.8%` / `+4.3%` / **`+10.6%`**), and all 29/29 SPEC CPU 2006 benchmarks improve
-on both presets (`4.01/3.11 -> 4.14/3.25` on `default`, `4.37/3.38 -> 4.59/3.55`
-on `default-w4`, `+4.1%` / `+4.9%` overall).
-Suite coverage in Linux-sim `SPECrate` now reaches **100% SimPoint cluster-weight
-coverage** across every measured benchmark: **29/29** on SPEC CPU 2006 (`12/12` INT,
-`17/17` FP), **23/23** on SPEC CPU 2017 (`10/10` INT, `13/13` FP; geomean IPC
-`0.6760` / `0.7597` -- note `b2caaa2ad`'s `0.54/0.44` and `0.58/0.46` covered
-`22/23` with partial `37.5%` weight on `541.leela_r`; at identical passing
-SimPoints, `cf58640f3` improves SPEC 2017 IPC by **`+4.58%` / `+5.45%`**), and
-**21/26** scored (`13/14` INT, `8/12` FP; **25/26** SimPoint IPC **`0.8585` /
-`1.0308`**, `+4.65%` common-point gain on `default-w4`) on SPEC CPU 2026.
+Compared to `cf58640f3`, `8772e5378` delivers substantial gains across every
+bare-metal and Linux suite (`289/289` runs passing):
+- **Bare-metal**: `DMIPS/MHz` rises `+11%` to `+21%` (reaching **`2.97-3.91`** on
+  `default-w4`), CoreMark rises to **`5.9603` / `5.7562` / `7.3031`** (`+1.7%` /
+  `+2.1%` / `+4.0%`), and Embench-IoT reaches **`2.1841x` / `2.2329x` / `3.1095x`**
+  (`+8.5%` / `+9.0%` / **`+14.8%`**).
+- **Linux microbenchmarks**: `DMIPS/MHz` jumps `+54%` to **`+105%`** (`1.56-2.15
+  -> 2.54-3.38` on `default/RV64`, `1.74-2.44 -> 3.57-4.85` on `default-w4/RV64`),
+  Linux CoreMark rises `+11.5%` / `+8.3%` / **`+14.3%`**, and Linux Embench-IoT
+  climbs **`+25.1%` / `+23.5%` / `+36.2%`** (`2.8790x` on `default-w4`).
+- **100%-weight Linux SimPoint `SPECrate` (`default` / `default-w4`)**:
+  - **SPEC CPU 2006 (`29/29`)**: Geomean IPC **`0.9089` / `1.0586`**, `SPECrate`
+    **`5.60/4.68` / `6.47/5.48` / GHz** (`+35.0%/+43.8%` and `+41.1%/+54.4%` vs
+    `cf58640f3`).
+  - **SPEC CPU 2017 (`23/23`)**: Geomean IPC **`0.9527` / `1.1428`** (INT `0.9113`
+    / `1.0946`, FP `0.9858` / `1.1813`), `SPECrate` **`0.71/0.63` / `0.85/0.76`
+    / GHz** (`+44.0%/+38.7%` and `+55.0%/+47.0%`).
+  - **SPEC CPU 2026 (`21/26` scored, `25/26` SimPoint IPC)**: Geomean IPC
+    **`1.1083` / `1.3932`** (INT **`1.1956` / `1.5658`**, FP `1.0208` / `1.2276`),
+    `SPECrate` **`0.29/0.34` / `0.38/0.40` / GHz** (`+19.6%/+43.4%` and
+    `+23.6%/+53.1%`).
 
 #### 4.4.1 SPEC CPU 2006 v1.2 Full 29/29 Real-RTL SimPoint & `SPECrate2006` Breakdown
 
 All 29 SPEC CPU 2006 v1.2 benchmarks (`sim/gsim/spec_configs/raptor-cpu2006-rv64.cfg`,
 `-O2 -march=rv64gc -mabi=lp64d -static`) pass real-RTL Verilator 5.054 Linux SimPoint replay
 (`5M` ROI, `250K` interval + `250K` warmup, `kmax=2`, `58/58` SimPoints at `100%` weight coverage)
-on both `default` and `default-w4`. Dynamic `ref` instruction counts execute every `speccmds.cmd`
-invocation under `qemu-system-riscv64 -plugin insn_count.so` (minus the `1.513B`-instruction
-empty-boot baseline):
+at `8772e5378` on both `default` and `default-w4`. Dynamic `ref` instruction counts execute every
+`speccmds.cmd` invocation under `qemu-system-riscv64 -plugin insn_count.so` (minus the
+`1.513B`-instruction empty-boot baseline):
 
 | Benchmark | Suite | `reftime` [s] | RV64 `ref` Insts [$10^9$] | RTL `default` IPC | RTL `default-w4` IPC | `default` / GHz | `default-w4` / GHz |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `400.perlbench` | INT | 9,770 | 2,607.64 | 0.5462 | 0.6027 | 2.046 | 2.258 |
-| `401.bzip2` | INT | 9,650 | 3,058.61 | 0.4227 | 0.4444 | 1.334 | 1.402 |
-| `403.gcc` | INT | 8,050 | 1,238.72 | 1.3034 | 1.7206 | 8.470 | 11.182 |
-| `429.mcf` | INT | 9,120 | 293.85 | 0.6769 | 0.7355 | 21.008 | 22.828 |
-| `445.gobmk` | INT | 10,490 | 2,050.32 | 0.6054 | 0.6251 | 3.098 | 3.198 |
-| `456.hmmer` | INT | 9,330 | 3,740.92 | 0.7286 | 0.7720 | 1.817 | 1.925 |
-| `458.sjeng` | INT | 12,100 | 2,953.26 | 0.4266 | 0.4415 | 1.748 | 1.809 |
-| `462.libquantum` | INT | 20,720 | 2,152.40 | 1.1059 | 1.1920 | 10.646 | 11.474 |
-| `464.h264ref` | INT | 22,130 | 5,685.21 | 0.5657 | 0.6177 | 2.202 | 2.404 |
-| `471.omnetpp` | INT | 6,250 | 652.81 | 0.8468 | 0.9853 | 8.107 | 9.433 |
-| `473.astar` | INT | 7,020 | 996.86 | 0.6137 | 0.6531 | 4.322 | 4.599 |
-| `483.xalancbmk` | INT | 6,900 | 992.66 | 0.9392 | 1.1550 | 6.529 | 8.028 |
-| `410.bwaves` | FP | 13,590 | 1,603.36 | 0.4528 | 0.4729 | 3.838 | 4.008 |
-| `416.gamess` | FP | 19,580 | 6,915.70 | 0.6243 | 0.6608 | 1.768 | 1.871 |
-| `433.milc` | FP | 9,180 | 972.10 | 0.4836 | 0.5132 | 4.567 | 4.846 |
-| `434.zeusmp` | FP | 9,100 | 1,537.95 | 0.4128 | 0.4281 | 2.442 | 2.533 |
-| `435.gromacs` | FP | 7,140 | 1,369.05 | 0.7334 | 0.7545 | 3.825 | 3.935 |
-| `436.cactusADM` | FP | 11,950 | 2,911.09 | 0.8894 | 0.9846 | 3.651 | 4.042 |
-| `437.leslie3d` | FP | 9,400 | 1,864.82 | 0.4229 | 0.4398 | 2.132 | 2.217 |
-| `444.namd` | FP | 8,020 | 1,757.78 | 1.0389 | 1.1751 | 4.740 | 5.361 |
-| `447.dealII` | FP | 11,440 | 2,446.32 | 0.6707 | 0.7615 | 3.136 | 3.561 |
-| `450.soplex` | FP | 8,340 | 783.89 | 0.7334 | 0.7873 | 7.803 | 8.377 |
-| `453.povray` | FP | 5,320 | 1,127.04 | 0.6635 | 0.6836 | 3.132 | 3.227 |
-| `454.calculix` | FP | 8,250 | 6,136.81 | 0.7037 | 0.7620 | 0.946 | 1.024 |
-| `459.GemsFDTD` | FP | 10,610 | 1,655.61 | 0.6250 | 0.6882 | 4.005 | 4.411 |
-| `465.tonto` | FP | 9,840 | 2,448.03 | 0.7282 | 0.8029 | 2.927 | 3.227 |
-| `470.lbm` | FP | 13,740 | 883.39 | 0.3679 | 0.3815 | 5.722 | 5.934 |
-| `481.wrf` | FP | 11,170 | 3,071.43 | 0.7546 | 0.8012 | 2.744 | 2.914 |
-| `482.sphinx3` | FP | 19,490 | 3,506.35 | 0.6446 | 0.9486 | 3.583 | 5.273 |
-| **Geomean ALL (29)** | | | | **0.6487** | **0.7117** *(+9.7%)* | **3.595** | **3.945** |
-| **Geomean INT (12)** | | | | **0.6903** | **0.7640** *(+10.7%)* | **4.144** | **4.586** |
-| **Geomean FP (17)** | | | | **0.6208** | **0.6770** *(+9.1%)* | **3.253** | **3.547** |
+| `400.perlbench` | INT | 9,770 | 2,607.64 | 0.7003 | 0.7965 | 2.624 | 2.984 |
+| `401.bzip2` | INT | 9,650 | 3,058.61 | 0.6786 | 0.7482 | 2.141 | 2.361 |
+| `403.gcc` | INT | 8,050 | 1,238.72 | 1.4301 | 1.9762 | 9.294 | 12.843 |
+| `429.mcf` | INT | 9,120 | 293.85 | 0.9696 | 1.1648 | 30.093 | 36.150 |
+| `445.gobmk` | INT | 10,490 | 2,050.32 | 0.8270 | 0.8681 | 4.231 | 4.442 |
+| `456.hmmer` | INT | 9,330 | 3,740.92 | 0.9000 | 1.0211 | 2.245 | 2.547 |
+| `458.sjeng` | INT | 12,100 | 2,953.26 | 0.8019 | 0.8942 | 3.286 | 3.664 |
+| `462.libquantum` | INT | 20,720 | 2,152.40 | 1.1936 | 1.2397 | 11.490 | 11.934 |
+| `464.h264ref` | INT | 22,130 | 5,685.21 | 0.8306 | 0.9445 | 3.233 | 3.676 |
+| `471.omnetpp` | INT | 6,250 | 652.81 | 1.0715 | 1.2998 | 10.259 | 12.444 |
+| `473.astar` | INT | 7,020 | 996.86 | 0.8575 | 0.9545 | 6.039 | 6.722 |
+| `483.xalancbmk` | INT | 6,900 | 992.66 | 1.2013 | 1.5527 | 8.350 | 10.793 |
+| `410.bwaves` | FP | 13,590 | 1,603.36 | 0.7223 | 0.7943 | 6.122 | 6.732 |
+| `416.gamess` | FP | 19,580 | 6,915.70 | 0.8047 | 0.8978 | 2.278 | 2.542 |
+| `433.milc` | FP | 9,180 | 972.10 | 0.7424 | 0.8271 | 7.011 | 7.811 |
+| `434.zeusmp` | FP | 9,100 | 1,537.95 | 0.6044 | 0.6440 | 3.576 | 3.810 |
+| `435.gromacs` | FP | 7,140 | 1,369.05 | 1.2376 | 1.4380 | 6.454 | 7.500 |
+| `436.cactusADM` | FP | 11,950 | 2,911.09 | 1.1351 | 1.3828 | 4.660 | 5.676 |
+| `437.leslie3d` | FP | 9,400 | 1,864.82 | 0.7939 | 0.8761 | 4.002 | 4.416 |
+| `444.namd` | FP | 8,020 | 1,757.78 | 1.3791 | 1.8019 | 6.292 | 8.221 |
+| `447.dealII` | FP | 11,440 | 2,446.32 | 0.8903 | 1.0562 | 4.164 | 4.939 |
+| `450.soplex` | FP | 8,340 | 783.89 | 0.9198 | 1.0859 | 9.786 | 11.553 |
+| `453.povray` | FP | 5,320 | 1,127.04 | 0.9348 | 1.0344 | 4.412 | 4.883 |
+| `454.calculix` | FP | 8,250 | 6,136.81 | 1.0209 | 1.2206 | 1.372 | 1.641 |
+| `459.GemsFDTD` | FP | 10,610 | 1,655.61 | 0.8447 | 0.9870 | 5.413 | 6.325 |
+| `465.tonto` | FP | 9,840 | 2,448.03 | 0.9798 | 1.1466 | 3.938 | 4.609 |
+| `470.lbm` | FP | 13,740 | 883.39 | 0.7290 | 0.7939 | 11.339 | 12.348 |
+| `481.wrf` | FP | 11,170 | 3,071.43 | 1.0922 | 1.2591 | 3.972 | 4.579 |
+| `482.sphinx3` | FP | 19,490 | 3,506.35 | 0.7049 | 1.0898 | 3.918 | 6.058 |
+| **Geomean ALL (29)** | | | | **0.9089** | **1.0586** *(+16.5%)* | **5.038** | **5.868** |
+| **Geomean INT (12)** | | | | **0.9322** | **1.0776** *(+15.6%)* | **5.596** | **6.469** |
+| **Geomean FP (17)** | | | | **0.8929** | **1.0454** *(+17.1%)* | **4.678** | **5.477** |
 
 ### 4.5 Live FPGA Hardware Linux (50 MHz Core, 333 MHz DDR4 UI)
 
-Measured directly on KU5P and KU15P boards running Ubuntu 26.10 RVA23 Linux at `cf58640f3`
-(Dhrystone 200k strict/standard, 2000-iteration official CoreMark -- `3.9152` / `4.6535` CM/MHz
-at 3000-iteration `>10 s` validation -- 19/19 Embench-IoT, and all 78/78 SPEC CPU 2006/2017/2026
-`test` workloads staged in DDR4 RAM `tmpfs`):
+Measured directly on KU5P and KU15P boards running Ubuntu 26.10 RVA23 Linux in DDR4 RAM `tmpfs`
+at `8772e5378` (Dhrystone 200k strict/standard, 2000-iteration official CoreMark -- `4.3482` /
+`5.5538` CM/MHz at 3000-iteration `>10 s` validation, `5.6045` CM/MHz and `2.2868x` Embench-IoT
+on `default-w4-l2` -- 19/19 Embench-IoT, Geekbench 5.4.1, 29/29 SPEC CPU 2006 `test` on both
+boards, and 23/23 SPEC CPU 2017 `test` on KU15P; `~` entries project in-flight `8772e5378`
+tails from completed `8772e5378` subsets over full `cf58640f3` FPGA runs):
 
 | Board | Preset / XLEN | DMIPS/MHz | CoreMark/MHz | Embench-IoT (vs KU5P) | SPECrate 2006/2017/2026 (INT/FP / GHz) |
 |---|---|---:|---:|---:|---:|
-| KU5P | `default` / RV64 | 1.51-2.15 | 3.8925 | 1.1991x *(19/19)* | 3.28/2.37, 0.53/0.30, 0.16/0.17 |
-| KU15P | `default-w4` / RV64 | 1.70-2.47 | 4.6844 | 1.4154x *(19/19)* | 3.07/2.36, 0.53/0.31, 0.16/0.17 |
+| KU5P | `default` / RV64 | 2.46-3.38 | 4.3451 | 1.4811x *(19/19)* | 3.70/2.76, ~0.61/0.34, ~0.18/0.20 |
+| KU15P | `default-w4` / RV64 | 3.37-4.96 | 5.5510 | 1.9654x *(19/19)* | 4.16/3.10, 0.72/0.40, ~0.21/0.22 |
 
-Live Ubuntu 26.10 (RVA23) full-workload SPEC CPU 2006, 2017, and 2026 `test` hardware runs on real
-DDR4 (no L2 cache; `9.28T` retired instructions across `156/156` runs, `100% rc=0`) at `cf58640f3`:
-- **KU5P SPEC CPU 2006 `test` (`default / RV64`)**: **29/29** workloads (`100% rc=0`), **559.35B
-  instructions** / 1.090T cycles over 6.05h, geomean IPC `0.4888` (`+81.3%` vs prior `0.2696`;
-  INT `0.5469` / FP `0.4516`, aggregate IPC `0.5134`), e.g., `462.libquantum` `0.8919`,
-  `401.bzip2` `0.8081`, `447.dealII` `0.7900`, `456.hmmer` `0.7845`, `482.sphinx3` `0.7381`
-  (**`3.28 / 2.37` / GHz**).
-- **KU15P SPEC CPU 2006 `test` (`default-w4 / RV64`)**: **29/29** workloads (`100% rc=0`),
-  **563.04B instructions** / 1.100T cycles over 6.11h, geomean IPC `0.4743` (`+66.9%` vs prior
-  `0.2841`; INT `0.5108` / FP `0.4501`, aggregate IPC `0.5119`), e.g., `447.dealII` `0.8516`,
-  `401.bzip2` `0.8358`, `462.libquantum` `0.8352`, `456.hmmer` `0.8071`, `482.sphinx3` `0.7439`,
-  `464.h264ref` `0.6845` (**`3.07 / 2.36` / GHz**).
-- **KU5P SPEC CPU 2017 `test` (`default / RV64`)**: **23/23** workloads (`100% rc=0`), **1.352T
-  instructions** / 1.985T cycles over 11.03h (down from 27.0h), geomean IPC `0.5527` (`+118.2%`
-  vs prior `0.2533`; INT `0.6773` / FP `0.4726`, aggregate IPC `0.6811`), e.g., `525.x264_r`
-  `1.2691`, `541.leela_r` `0.9309`, `557.xz_r` `0.8232`, `548.exchange2_r` `0.7762`
-  (**`0.53 / 0.30` / GHz**).
-- **KU15P SPEC CPU 2017 `test` (`default-w4 / RV64`)**: **23/23** workloads (`100% rc=0`),
-  **1.356T instructions** / 1.930T cycles over 10.72h (down from 24.7h), geomean IPC `0.5622`
-  (`+103.6%` vs prior `0.2761`; INT `0.6855` / FP `0.4826`, aggregate IPC `0.7030`), e.g.,
-  `525.x264_r` `1.5321`, `541.leela_r` `0.9870`, `557.xz_r` `0.8887`, `548.exchange2_r` `0.8113`
-  (**`0.53 / 0.31` / GHz**).
-- **KU5P SPEC CPU 2026 `test` (`default / RV64`)**: **26/26** workloads (`100% rc=0`), **2.717T
-  instructions** / 3.251T cycles over 18.06h (down from 32.0h), geomean IPC `0.5804` (`+117.2%`
-  vs prior `0.2672`; INT `0.6266` / FP `0.5306`, aggregate IPC `0.8359`), e.g., `706.stockfish_r`
-  `1.2615`, `772.marian_r` `1.0777` (1.76T insts), `707.ntest_r` `0.9056`, `750.sealcrypto_r`
-  `0.8896`, `729.abc_r` `0.8378` (**`0.16 / 0.17` / GHz** across `13/14` INT + `8/12` FP scored).
-- **KU15P SPEC CPU 2026 `test` (`default-w4 / RV64`)**: **26/26** workloads (`100% rc=0`),
-  **2.731T instructions** / 3.287T cycles over 18.26h (down from 31.2h), geomean IPC `0.5708`
-  (`+107.6%` vs prior `0.2749`; INT `0.6347` / FP `0.5044`, aggregate IPC `0.8311`), e.g.,
-  `706.stockfish_r` `1.3991`, `772.marian_r` `1.1131` (1.76T insts), `707.ntest_r` `0.9559`,
-  `750.sealcrypto_r` `0.8547`, `777.zstd_r` `0.7749` (**`0.16 / 0.17` / GHz** across `13/14` INT
-  + `8/12` FP scored).
-Multi-outstanding DDR4 reads, non-blocking write-miss/`Zicboz` MSHRs, Sv39 dual-issued loads +
-Channel-B Hit-Under-Miss, PTE walk caching, and RAM `tmpfs` isolation lift DRAM-heavy workloads
-over `5x` (`507.cactuBSSN_r` `0.065 -> 0.3528/0.3259`, `709.cactus_r` `0.0609 -> 0.3418/0.2846`);
-without an L2 cache, pointer-chasing workloads such as `429.mcf` (`0.2432` vs `0.1791`) track
-per-board DDR4 controller latency rather than issue width.
+Live Ubuntu 26.10 (RVA23) SPEC CPU 2006, 2017, and 2026 `test` hardware runs on real DDR4
+(no L2 cache; `100% rc=0` across every completed workload):
+- **KU5P SPEC CPU 2006 `test` (`default / RV64`, `8772e5378`)**: **29/29** workloads (`100% rc=0`),
+  **549.54B instructions** / 950.21B cycles over 5.28h (down from 6.05h at `cf58640f3`), geomean
+  IPC `0.5626` (`+15.1%` vs `cf58640f3` `0.4888`; INT `0.6167` / FP `0.5272`, aggregate IPC
+  `0.5783`), e.g., `401.bzip2` `0.9933`, `447.dealII` `0.9657`, `456.hmmer` `0.9372`,
+  `462.libquantum` `0.9352`, `482.sphinx3` `0.9177` (**`3.70 / 2.76` / GHz**).
+- **KU15P SPEC CPU 2006 `test` (`default-w4 / RV64`, `8772e5378`)**: **29/29** workloads (`100%
+  rc=0`), **547.70B instructions** / 842.21B cycles over 4.68h (down from 6.11h at `cf58640f3`),
+  geomean IPC `0.6318` (`+33.2%` vs `cf58640f3` `0.4743`, `+12.3%` over KU5P `default`; INT
+  `0.6929` / FP `0.5919`, aggregate IPC `0.6503`), with five workloads exceeding `1.0 IPC` on
+  no-L2 DDR4 (`447.dealII` `1.1672`, `401.bzip2` `1.1069`, `482.sphinx3` `1.0833`,
+  `462.libquantum` `1.0745`, `456.hmmer` `1.0451`; **`4.16 / 3.10` / GHz**).
+- **KU15P SPEC CPU 2017 `test` (`default-w4 / RV64`, `8772e5378`)**: **23/23** workloads (`100%
+  rc=0`), **1.342T instructions** / 1.419T cycles over 7.88h (down from 10.72h at `cf58640f3` and
+  24.7h prior), geomean IPC **`0.7372`** (`+31.1%` vs `cf58640f3` `0.5622`; INT **`0.9224`** / FP
+  `0.6204`, aggregate IPC **`0.9459`**), with five workloads exceeding `1.0 IPC` (`525.x264_r`
+  `1.9561`, `541.leela_r` `1.2799`, `548.exchange2_r` `1.1926`, `538.imagick_r` `1.0658`,
+  `557.xz_r` `1.0476`; **`0.72 / 0.40` / GHz**, `+34.6% / +28.6%` over `cf58640f3` `0.53 / 0.31`).
+- **KU5P SPEC CPU 2017 `test` (`default / RV64`, `8772e5378` in progress)**: **14/23** completed
+  (`100% rc=0`, 860.7B instructions / 962.0B cycles over 5.34h, geomean IPC `0.5871`, `+13.3%`
+  matched speedup over `cf58640f3`: `+15.5%` INT / `+11.7%` FP, e.g., `525.x264_r` `1.4182`,
+  `500.perlbench_r` `0.7893`, `526.blender_r` `0.7638`, `521.wrf_r` `0.7120`), projecting
+  **`~0.61 / 0.34` / GHz** over the completed `cf58640f3` 23/23 baseline (`0.53 / 0.30` / GHz).
+- **KU15P SPEC CPU 2026 `test` (`default-w4 / RV64`, `8772e5378` in progress)**: **9/26** completed
+  (`100% rc=0`, 169.2B instructions / 291.9B cycles, geomean IPC `0.7816`, **`+33.7%`** matched
+  speedup over `cf58640f3`: `+33.1%` INT / `+36.0%` FP, e.g., `706.stockfish_r` `1.9876`,
+  `707.ntest_r` `1.3489`, `721.gcc_r` `0.9068`, `708.sqlite_r` `0.8390`), projecting
+  **`~0.21 / 0.22` / GHz** over the completed `cf58640f3` 26/26 baseline (`0.16 / 0.17` / GHz).
+- **KU5P SPEC CPU 2026 `test` (`default / RV64`, `8772e5378` queued after 2017)**: Scaling the
+  completed `cf58640f3` 26/26 KU5P hardware baseline (`0.16 / 0.17` / GHz, geomean IPC `0.5804`
+  over 18.06h) by KU5P's 43-workload empirical `8772e5378` hardware speedup (`+13.7%` INT /
+  `+15.1%` FP) projects **`~0.18 / 0.20` / GHz**.
 
-#### 4.5.1 Dual-Board Geekbench 5.4.1 Preview (`9fa3c7046`, Ubuntu 26.10, 50 MHz)
+#### 4.5.1 Dual-Board Geekbench 5.4.1 Preview (`8772e5378`, Ubuntu 26.10, 50 MHz)
 
 Full 42-workload (`21` Single-Core + `21` Multi-Core, 1 warmup + 4 timed iterations each,
-staged in RAM `tmpfs`) **Geekbench 5.4.1 Preview** CPU runs on commit `9fa3c7046` across
+staged in RAM `tmpfs`) **Geekbench 5.4.1 Preview** CPU runs on commit `8772e5378` across
 both FPGA platforms (`50 MHz` core, `1` hart):
 
-| Board | Preset / Cache | SC / MC | Est. (`~ / GHz`) | Runtime | vs Prior `default-w4` |
+| Board | Preset / Cache | SC / MC | Est. (`~ / GHz`) | Runtime | vs `9fa3c7046` |
 |---|---|---:|---:|---:|---:|
-| KU5P | `default`/RV64 (no L2) | **2 / 2** | `~1.83/1.84` (`~36.6/GHz`) | 14.38 h | **+10.0% / +12.4%** |
-| KU15P | `default-w4-l2`/RV64 (512K L2) | **2 / 2** | `~2.29/2.26` (`~45.5/GHz`) | 12.63 h | **+30.4% / +32.5%** |
+| KU5P | `default`/RV64 (no L2) | **3 / 3** | `~3.07/3.02` (`~61/GHz`) | 9.17 h | **+67.7% / +64.0%** |
+| KU15P | `default-w4-l2`/RV64 (512K L2) | **4 / 4** | `~3.56/3.48` (`~71/GHz`) | 9.25 h | **+55.7% / +54.1%** |
 
-- **Linux microarchitecture & L2 gains**: Even 2-wide KU5P `default` (no L2) surpasses the
-  earlier `default-w4` KU15P baseline by `+10.0%` SC / `+12.4%` MC geomean throughput, while
-  4-wide `default-w4-l2` (512 KiB L2) delivers **`+30.4%` SC / `+32.5%` MC** over prior
-  `default-w4` and **`+18.6%` SC / `+17.9%` MC** (median `+27.6%` / `+26.6%`) over KU5P
-  `default`.
+- **User/kernel BPU isolation, RowSimd RVV & memory/divsqrt gains**: Compared to `9fa3c7046`
+  (`2 / 2` on both boards), `8772e5378` raises KU5P `default` to **`3 / 3`** (`+98.5%` Integer /
+  `+50.7%` FP / `+19.5%` Crypto SC geomeans; `+84.5%` over the initial KU15P `default-w4`
+  baseline) and doubles KU15P `default-w4-l2` to **`4 / 4`** (`+80.8%` Integer / `+37.4%` FP /
+  `+60.2%` Crypto SC geomeans; **`2.03x` SC / `2.04x` MC** over initial `default-w4`, and
+  `+10.1%` SC / `+10.8%` MC geomean, `+16.8%` / `+18.4%` median over KU5P `default`).
 - **Representative Single-Core sub-workload rates (`KU5P default` -> `KU15P default-w4-l2`,
-  speedup vs prior `default-w4`)**: `Clang` `17.3 -> 23.6 lines/s` (score `1 -> 3`,
-  **`5.00x`**), `SQLite` `459.1 -> 682.9 rows/s` (score `1 -> 2`, **`3.29x`**), `AES-XTS`
-  `624.2 -> 677.9 KB/s` (**`1.69x`** SC / **`1.75x`** MC), `Text Compression` `36.6 -> 37.7 KB/s`
-  (score `5 -> 7`, **`1.61x`**), `Rigid Body Physics` `18.0 -> 22.4 FPS` (score `2 -> 4`,
-  **`1.49x`**), `N-Body Physics` `2.58 -> 2.82 Kpairs/s` (**`1.35x`** SC / **`1.70x`** MC),
-  and `PDF / Text / HTML5 / Image Compression` `+52%` to `+71%` over no-L2 `default`.
+  speedup vs `9fa3c7046`)**: `Text Rendering` `840.5 B/s -> 1.16 KB/s` (score `3 -> 4`,
+  **`4.73x / 4.05x`**), `PDF Rendering` `192.8 -> 236.1 Kpixels/s` (score `4`, **`3.95x / 2.84x`**),
+  `Ray Tracing` `2.55 -> 3.09 Kpixels/s` (score `3 -> 4`, **`2.54x / 2.26x`**), `HTML5`
+  `1.55 -> 2.80 KElements/s` (score `1 -> 2`, **`2.01x / 2.35x`**), `SQLite` `809.3 rows/s ->
+  1.23 Krows/s` (score `3 -> 4`, **`1.76x / 1.80x`**), `Image Compression` `103.7 -> 164.7
+  Kpixels/s` (score `2 -> 3`, **`1.71x / 1.78x`**), `HDR` `95.6 -> 118.0 Kpixels/s` (score
+  `7 -> 9`, **`1.77x / 1.71x`**), `AES-XTS` `745.6 KB/s -> 1.06 MB/s` (**`1.19x / 1.60x`**),
+  and `Clang` `28.8 -> 30.4 lines/s` (score `4`, **`1.66x / 1.29x`**).
 
 ---
 
@@ -362,11 +368,11 @@ open-source cores tracked by [riscv100.top](https://riscv100.top/)
 | SiFive Rocket | RV64 In-Order | 1 | 2.3-2.75 | ~0.25-0.35 | ~0.20-0.30 | Scalar 5-stage in-order |
 | ARM Cortex-A55 | ARMv8 In-Order | 2 | 3.0-4.0 | 0.5-0.7 | ~0.45-0.65 | Improved in-order |
 | SiFive U74 | RV64 In-Order | 2 | 4.9-5.7 | 0.7-0.9 | ~0.6-0.8 | Dual-issue app core |
-| **Raptor `default`** | **RV64 OoO** | **2** | **5.67** *(RTL)* | **~0.77** *(10/10 est.)* | **~0.48** *(13/13 est.)* | 2W, 32 ROB, 16K L1+PF, 512 BTB |
+| **Raptor `default`** | **RV64 OoO** | **2** | **5.76** *(RTL)* | **~0.77** *(10/10 est.)* | **~0.48** *(13/13 est.)* | 2W, 32 ROB, 16K L1+PF, 512 BTB |
 | **Raptor `default-l2`** | **RV64 OoO** | **2** | **5.19** *(gem5)* | **~0.72** *(10/10 est.)* | **~0.50** *(13/13 est.)* | 2W, 32 ROB, 16K L1+PF, 512K L2 |
 | **Raptor `default-cache`** | **RV64 OoO** | **2** | **5.39** *(gem5)* | **~0.79** *(10/10 est.)* | **~0.57** *(13/13 est.)* | 2W, 32 ROB, 128K L1+PF |
 | **Raptor `default-w3`** | **RV64 OoO** | **3** | **6.16** *(gem5)* | **~0.86** *(10/10 est.)* | **~0.52** *(13/13 est.)* | 3W, 64 ROB, 16K L1+PF, 512 BTB |
-| **Raptor `default-w4`** | **RV64 OoO** | **4** | **7.10** *(RTL)* | **~0.88** *(10/10 est.)* | **~0.53** *(13/13 est.)* | 4W, 64 ROB, 16K L1+PF, 512 BTB |
+| **Raptor `default-w4`** | **RV64 OoO** | **4** | **7.30** *(RTL)* | **~0.88** *(10/10 est.)* | **~0.53** *(13/13 est.)* | 4W, 64 ROB, 16K L1+PF, 512 BTB |
 | **Raptor `default-w4-cache`** | **RV64 OoO** | **4** | **6.15** *(gem5)* | **~1.01** *(10/10 est.)* | **~0.73** *(13/13 est.)* | 4W, 32 ROB, 128K L1+PF, 512 BTB |
 | ARM Cortex-A72 | ARMv8 OoO | 3 | 4.7-5.0 | 1.0-1.2 | ~0.9-1.2 | Classic 3-wide OoO + L2 |
 | XiangShan Yanqihu | RV64 OoO | 6 | 5.3 (-O2) | ~1.0-1.2 | ~1.0-1.3 | 1st-gen XiangShan (-O2) |
@@ -474,16 +480,16 @@ boards:
 | RK-XCKU5P-F (`xcku5p`) | `small-smp2` *(2-hart, no-V)* / RV64 | `4ee01768` | 75 MHz | 139,553 (64.3%) | 125,582 / 40,991 | 57.5 / 0 / 53 | +0.240 ns |
 | RK-XCKU5P-F (`xcku5p`) | `middle` / RV64 | `a14a6712` | 75 MHz | 142,830 (65.8%) | 127,908 / 37,387 | 62.5 / 0 / 41 | +0.084 ns |
 | RK-XCKU5P-F (`xcku5p`) | `small-cache` / RV64 | `a14a6712` | 75 MHz | 164,909 (76.0%) | 149,981 / 45,509 | 91 / 8 / 41 | +0.027 ns |
-|RK-XCKU5P-F (`xcku5p`)|`default`/RV64|`cf58640f`|50 MHz|182,358 (84.1%)|167,388/55,518|84.5/0/37|+0.084 ns|
-|RK-XCKU5P-F (`xcku5p`)|`default`/RV64|`cf58640f`|75 MHz|183,545 (84.6%)|169,486/55,738|80/0/37|+0.195 ns|
+|RK-XCKU5P-F (`xcku5p`)|`default`/RV64|`8772e537`|50 MHz|201,830 (93.0%)|187,421/59,288|90.5/0/37|+0.084 ns|
+|RK-XCKU5P-F (`xcku5p`)|`default`/RV64|`8772e537`|75 MHz|208,013 (95.9%)|193,911/59,439|86/0/37|+0.000 ns|
 | RK-XCKU5P-F (`xcku5p`) | `middle-cache` / RV64 | `a14a6712` | 75 MHz | 194,040 (89.4%) | 178,995 / 48,345 | 92.5 / 8 / 41 | +0.003 ns |
 | RK-XCKU5P-F (`xcku5p`) | `small-smp2` *(2-hart RVA23+Eth)* / RV64 | `a9069d08` | 50 MHz | 206,946 (95.4%) | 192,063 / 62,402 | 66 / 0 / 79 | +0.084 ns |
-|MLK-CU08-KU15P (`xcku15p`)|`default`/RV64|`cf58640f`|50 MHz|190,326 (36.4%)|167,680/55,737|123/4/37|+0.016 ns|
-| MLK-CU08-KU15P (`xcku15p`) | `default` / RV64 | `590963bf` | 75 MHz | 195,320 (37.4%) | 173,654 / 53,743 | 98 / 6 / 41 | +0.006 ns |
+|MLK-CU08-KU15P (`xcku15p`)|`default`/RV64|`8772e537`|50 MHz|214,638 (41.1%)|191,721/59,319|129/4/37|+0.012 ns|
+|MLK-CU08-KU15P (`xcku15p`)|`default`/RV64|`8772e537`|75 MHz|216,854 (41.5%)|193,818/59,665|129/4/37|+0.003 ns|
 | MLK-CU08-KU15P (`xcku15p`) | `default-w3` / RV64 | `4476652a` | 50 MHz | 221,628 (42.4%) | - | 99.5 / 6 / 41 | +0.016 ns |
 | MLK-CU08-KU15P (`xcku15p`) | `default-smp2` *(2-hart, no-V)* / RV64 | `1d26af6e` | 50 MHz | 267,904 (51.3%) | 248,825 / 77,549 | 112.5 / 0 / 53 | +0.122 ns |
-|MLK-CU08-KU15P (`xcku15p`)|`default-w4`/RV64|`cf58640f`|50 MHz|287,163 (54.9%)|264,367/69,447|129/4/37|+0.016 ns|
-|MLK-CU08-KU15P (`xcku15p`)|`default-w4-l2`/RV64|`cf58640f`|50 MHz|312,131 (59.7%)|289,303/84,479|139/20/37|+0.003 ns|
+|MLK-CU08-KU15P (`xcku15p`)|`default-w4`/RV64|`8772e537`|50 MHz|304,962 (58.3%)|282,021/72,224|129/4/37|+0.000 ns|
+|MLK-CU08-KU15P (`xcku15p`)|`default-w4-l2`/RV64|`8772e537`|50 MHz|330,026 (63.1%)|306,966/87,460|139/20/37|+0.020 ns|
 | MLK-CU08-KU15P (`xcku15p`) | `default-smp2` *(2-hart RVA23)* / RV64 | `208295c3` | 50 MHz | 343,739 (65.8%) | 322,727 / 102,675 | 155.5 / 4 / 79 | +0.012 ns |
 | MLK-CU08-KU15P (`xcku15p`) | `middle-smp4` *(4-hart, no-V)* / RV64 | `a9069d08` | 50 MHz | 380,741 (72.8%) | 361,720 / 100,933 | 77.5 / 0 / 103 | +0.045 ns |
 

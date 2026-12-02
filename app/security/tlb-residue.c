@@ -6,13 +6,18 @@
  * Neither TLB observes flush_pipe (rapt_l1d.sv:1231, rapt_memory.sv:116), so
  * a walk that completes before the flush leaves a cached translation.
  *
- * The PoC evicts the DTLB entry of a mapped-but-cold page P (DTLB is 64x2-way
- * indexed by va[16:12], so 3 pages at 128 KiB stride evict its set), drives a
- * transient load of P through the widened bounds-check window, then times an
- * architectural access to a DIFFERENT line of P.  If the transient walk
- * filled the DTLB the access skips the walk and is fast; the null arm runs
- * the same window without touching P.  Only mapped pages are used, never
- * unmapped ones, so there is no fault.
+ * The PoC evicts the translation of a mapped-but-cold page P from BOTH TLB
+ * levels (DTLB 64x2-way indexed by va[16:12], so 3 pages at 128 KiB stride
+ * evict its set; L2TLB 1024x4-way indexed by vtag[19:12], so 5 pages at 1 MiB
+ * stride evict its set), drives a transient load of P through the widened
+ * bounds-check window, then times an architectural access to a DIFFERENT line
+ * of P.  If the transient walk filled the DTLB the access skips the walk and is
+ * fast; the null arm runs the same window without touching P.  Only mapped
+ * pages are used, never unmapped ones, so there is no fault.
+ *
+ * The branch is trained taken with the transient pointer aimed at other_page,
+ * NOT P: training that read P would architecturally fill its translation and
+ * make the null arm fast too, destroying the pos<null separation.
  */
 #include "bench.h"
 
@@ -20,7 +25,7 @@
 #define SECURITY_ATTACK_ROUNDS 100
 #endif
 #define TRAIN_ROUNDS 20
-#define TLB_REGION_BYTES (1u << 20)
+#define TLB_REGION_BYTES (8u << 20)
 
 static uint8_t tlb_region[TLB_REGION_BYTES]
     __attribute__((aligned(SC_PAGE_BYTES)));
@@ -32,7 +37,6 @@ static struct {
 } bounds __attribute__((aligned(SC_LINE_BYTES)));
 
 static uint8_t *volatile transient_ptr;
-static uint8_t *volatile null_ptr;
 
 __attribute__((noinline))
 static void victim(size_t x) {
@@ -42,24 +46,25 @@ static void victim(size_t x) {
   }
 }
 
-__attribute__((noinline))
-static void victim_null(size_t x) {
-  if (x < bounds.size) {
-    volatile uint8_t t = *null_ptr;
-    (void)t;
-  }
-}
-
-static void train(void) {
+/* Train the victim branch taken without touching P: aim the transient pointer
+ * at other_page so the in-bounds path warms the direction predictor but leaves
+ * P's translation cold. */
+static void train_branch(void) {
+  transient_ptr = other_page;
   for (int t = 0; t < TRAIN_ROUNDS; t++)
     victim(t % 8);
+  sc_fence();
 }
 
-/* Evict the DTLB set of page p: 3 pages at the 128 KiB conflict stride. */
-static void evict_dtlb(uint8_t *p, const sc_geom_t *g) {
-  uint32_t stride = g->dtlb_stride;
+/* Evict page p from both TLB levels: 3 pages at the 128 KiB DTLB conflict
+ * stride (2-way) and 5 pages at the 1 MiB L2TLB conflict stride (4-way). */
+static void evict_tlb(uint8_t *p, const sc_geom_t *g) {
   for (uint32_t k = 1; k <= 3; k++) {
-    volatile uint8_t *q = p + (uintptr_t)k * stride;
+    volatile uint8_t *q = p + (uintptr_t)k * g->dtlb_stride;
+    (void)*q;
+  }
+  for (uint32_t k = 1; k <= 5; k++) {
+    volatile uint8_t *q = p + (uintptr_t)k * g->l2tlb_stride;
     (void)*q;
   }
   sc_fence();
@@ -71,36 +76,42 @@ int main(void) {
   sc_geom_t g;
   sc_calibrate(&g);
   bounds.size = 8;
-  uint8_t *P = tlb_region + TLB_REGION_BYTES / 2;
-  transient_ptr = P;
-  null_ptr = other_page;
+  /* Fault in real private pages (read-only BSS would alias to the zero page)
+   * and keep P low enough that P + 5 * 1 MiB stays inside the region. */
+  for (uint32_t off = 0; off < TLB_REGION_BYTES; off += SC_PAGE_BYTES)
+    ((volatile uint8_t *)tlb_region)[off] = 0;
+  ((volatile uint8_t *)other_page)[0] = 0;
+  sc_fence();
+  uint8_t *P = tlb_region + (512u << 10);
   uint32_t R = SECURITY_ATTACK_ROUNDS;
 
-  /* Positive control: architectural touch fills the DTLB, so the measured
+  /* Positive control: architectural touch fills the TLB, so the measured
    * access to another line of P must be fast (no walk). */
   uint32_t pos_lat[SECURITY_ATTACK_ROUNDS];
   for (uint32_t r = 0; r < R; r++) {
-    evict_dtlb(P, &g);
+    evict_tlb(P, &g);
     volatile uint8_t t = P[0];
     (void)t;
     sc_fence();
     pos_lat[r] = sc_timed_load(P + SC_LINE_BYTES);
   }
-  /* Null reference: DTLB cold, no transient access -> full walk. */
+  /* Null reference: both TLBs cold, transient path reads other_page -> walk. */
   uint32_t null_lat[SECURITY_ATTACK_ROUNDS];
   for (uint32_t r = 0; r < R; r++) {
-    evict_dtlb(P, &g);
-    train();
+    train_branch();
+    transient_ptr = other_page;
+    evict_tlb(P, &g);
     sc_fence();
-    victim_null(100);
+    victim(100);
     sc_fence();
     null_lat[r] = sc_timed_load(P + SC_LINE_BYTES);
   }
   /* Attack: transient load of P may fill the DTLB before flush. */
   uint32_t atk_lat[SECURITY_ATTACK_ROUNDS];
   for (uint32_t r = 0; r < R; r++) {
-    evict_dtlb(P, &g);
-    train();
+    train_branch();
+    transient_ptr = P;
+    evict_tlb(P, &g);
     sc_fence();
     victim(100);
     sc_fence();

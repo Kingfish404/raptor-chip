@@ -74,10 +74,17 @@ static inline void sc_fence(void) { asm volatile("fence" ::: "memory"); }
 static inline void sc_fence_i(void) { asm volatile("fence.i" ::: "memory"); }
 
 /* Time one byte load.  One asm block keeps the two counter reads and the
- * load in program order; a C-level load can be sunk past the second read.
- * rdcycle is not a memory fence, but this is the sequence that separates
- * L1 hits from DRAM misses on this core (the pointer-chase calibration is
- * the ground truth for the three latency classes). */
+ * load in program order for an in-order pipe; a C-level load can be sunk
+ * past the second read.
+ *
+ * The fence after the load is load-bearing on an out-of-order core: rdcycle
+ * has no register operand, so nothing data-orders the second counter read
+ * behind the load, and the read can issue while the load is still in
+ * flight (measured 1-cycle warm and cold).  A fence dispatches only when
+ * the ROB is empty, which forces the older load to retire (its data has
+ * arrived) before the second rdcycle can issue, restoring the latency
+ * signal at a constant ~10-cycle serialization overhead that calibration
+ * subtracts.  Do not remove it. */
 static inline uint32_t sc_timed_load(const volatile uint8_t *p) {
   uint64_t t0, t1;
   uint64_t v;
@@ -85,6 +92,7 @@ static inline uint32_t sc_timed_load(const volatile uint8_t *p) {
       "fence rw, rw\n\t"
       "rdcycle %0\n\t"
       "lbu %2, 0(%3)\n\t"
+      "fence rw, rw\n\t"
       "rdcycle %1\n\t"
       : "=&r"(t0), "=&r"(t1), "=&r"(v)
       : "r"(p)

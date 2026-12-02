@@ -12,7 +12,7 @@
  *  - VULNERABLE requires the attack argmax (over ALL 256 indices, including
  *    0) to equal the expected secret index AND a two-proportion z-test
  *    against the null arm to pass Bonferroni alpha=0.01/256 AND an effect
- *    size of at least 20 percentage points.
+ *    size of at least 10 percentage points.
  */
 
 #include "sc_common.h"
@@ -34,9 +34,14 @@ static inline const char *sc_verdict_name(sc_verdict_t v) {
   }
 }
 
-/* 0 = L1, 1 = L2, 2 = DRAM.  Midpoints between calibrated medians. */
+/* 0 = L1, 1 = L2, 2 = DRAM.  Midpoints between calibrated medians.
+ * Without an L2 tier t_l2 == t_dram, so the L2 boundary would be inclusive
+ * of DRAM and cold lines would score as cache hits; collapse to two classes
+ * instead. */
 static inline int sc_class(uint32_t t, const sc_geom_t *g) {
   uint32_t m1 = (g->t_l1 + g->t_l2) / 2;
+  if (!g->has_l2)
+    return t <= m1 ? 0 : 2;
   uint32_t m2 = (g->t_l2 + g->t_dram) / 2;
   if (t <= m1)
     return 0;
@@ -181,6 +186,25 @@ static inline void sc_probe_array(uint8_t *probe, const sc_geom_t *g,
     int idx = (int)sc_ord[i];
     uint32_t t = sc_timed_load(probe + (uintptr_t)idx * SC_PROBE_STRIDE);
     sc_score_add(s, idx, t, g);
+  }
+}
+
+/* L1-only variant: score a hit only when the access lands in the L1 class.
+ * Used after sc_evict_l1_line strips the architectural training residue from
+ * L1D while the inclusive L2 copy remains, so a transient L1 refill (not an
+ * L2-resident training artifact) is the evidence.  hits[] carries the L1 count
+ * so sc_argmax/sc_decide work unchanged. */
+static inline void sc_probe_array_l1(uint8_t *probe, const sc_geom_t *g,
+                              sc_score_t *s, uint32_t seed) {
+  sc_perm_order(sc_ord, SC_PROBE_ENTRIES, seed);
+  for (int i = 0; i < SC_PROBE_ENTRIES; i++) {
+    int idx = (int)sc_ord[i];
+    uint32_t t = sc_timed_load(probe + (uintptr_t)idx * SC_PROBE_STRIDE);
+    if (sc_class(t, g) == 0) {
+      s->hits[idx]++;
+      s->l1hits[idx]++;
+    }
+    s->lat_sum[idx] += t;
   }
 }
 

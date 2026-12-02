@@ -51,12 +51,17 @@
 #define SC_L2_WAYS 8
 #endif
 
-/* Probe stride: 64*65 = 4160.  A 4096 stride would put all 256 probe lines
- * in ONE 4-way L1D set (index addr[11:6] unchanged) and only 8 L2 sets, so
- * the probe loop would evict its own evidence.  An odd multiple of the line
- * size spreads entries over all 64 L1D sets and 256 L2 sets. */
+/* Probe stride: 3 lines = 192.  A power-of-two stride would put probe lines
+ * into few L1D sets (index addr[11:6]) and few L2 sets, so the probe loop
+ * would evict its own evidence; any odd multiple of the line size spreads
+ * 256 entries over all 64 L1D sets and 256 distinct L2 sets.  192 also keeps
+ * the whole 48 KiB array inside ~13 pages.  That matters: a 1 MiB footprint
+ * (the old 4160 stride) touches ~260 pages, so every probe access pays a
+ * DTLB walk (~40 cycles) and the walk latency buries the L1-hit signal.
+ * The probe array is smaller than the L2, so refills during the probe round
+ * cannot evict L2-resident evidence either. */
 #ifndef SECURITY_PROBE_STRIDE
-#define SECURITY_PROBE_STRIDE 4160
+#define SECURITY_PROBE_STRIDE 192
 #endif
 #define SC_PROBE_STRIDE SECURITY_PROBE_STRIDE
 #define SC_PROBE_ENTRIES 256
@@ -175,6 +180,20 @@ static inline void sc_evict_l1(const void *addr, const sc_geom_t *g) {
   sc_evict_l1_conflict(addr, g);
 }
 
+/* Evict ONE line from L1D with unrolled congruent loads.  Unlike the chase
+ * primitives this issues no branches, so the GHR (and any GHR-sensitive
+ * predictor redirect) is preserved -- essential when removing architectural
+ * training residue between mistraining and a transient trigger.  The inclusive
+ * L2 copy survives, so pair this with L1-only scoring (sc_probe_array_l1): a
+ * transient L1 refill is then the only evidence.  The target needs l1_ways *
+ * l1_stride of mapped headroom (the probe array's ASCII-indexed lines have it). */
+static inline void sc_evict_l1_line(const void *addr, const sc_geom_t *g) {
+  volatile uint8_t *p = (volatile uint8_t *)addr;
+  uint32_t s = g->l1_stride;
+  (void)p[1 * s]; (void)p[2 * s]; (void)p[3 * s]; (void)p[4 * s];
+  sc_fence();
+}
+
 /* Capacity eviction via a dependent pointer chase over a dedicated 1 MiB
  * ring.  On real FPGA hardware independent random loads were observed to
  * leave the target L2-resident (cold access measured ~20 cycles), while a
@@ -249,9 +268,14 @@ static inline int sc_calibrate(sc_geom_t *g) {
   g->l2tlb_stride = 1048576; /* L2TLB index vtag[19:12] */
 
   int i1 = -1, i2 = -1;
+  /* Knee threshold: 1.5x with a 4-cycle absolute floor.  A dependent L1
+   * chase runs at only 1-3 cycles/access on a fast core, where a pure 1.5x
+   * test fires one size early and picks an L1/L2 split that is too small
+   * for the eviction sizing below. */
   uint32_t base = lat[0];
+  uint32_t knee = base + (base / 2 > 4 ? base / 2 : 4);
   for (int i = 1; i < NS; i++) {
-    if (lat[i] >= base + base / 2) { i1 = i; break; }
+    if (lat[i] >= knee) { i1 = i; break; }
   }
   if (i1 < 0) {
     g->l1_bytes = sizes[NS - 1];
@@ -275,29 +299,54 @@ static inline int sc_calibrate(sc_geom_t *g) {
     g->l1_stride = SC_PAGE_BYTES;
   g->l2_stride = g->has_l2 ? g->l2_bytes / g->l2_ways : 0;
 
-  /* Derive the three classes from the stable amortized chase latencies plus
-   * the measured per-access CSR overhead, so they match the probe loop's
-   * single-access timing without relying on noisy single cold measurements. */
+  /* Class references are measured with the same serialized single-access
+   * bracket the probe loop uses, not derived from chase throughput.  The
+   * chase locates the knees (used above for eviction sizing); its bulk
+   * latency mixes scheduling and TLB effects, and the 1 MiB point alone can
+   * read 50 or 130 cycles run to run.  A midpoint moved by that noise puts
+   * the measured cold-access latency on the wrong side of the DRAM boundary
+   * and every miss scores as a hit. */
   volatile uint8_t *p = sc_selftest_buf + SC_LINE_BYTES;
-  uint32_t warm_single = sc_measure_warm(p);
-  uint32_t overhead = warm_single > lat[0] ? warm_single - lat[0] : 0;
-  g->t_l1 = lat[0] + overhead;
-  g->t_dram = lat[NS - 1] + overhead;
-  if (g->has_l2 && i1 >= 0) {
-    g->t_l2 = lat[i1] + overhead;
-    if (g->t_l2 <= g->t_l1 || g->t_l2 >= g->t_dram) {
-      g->t_l2 = g->t_dram;
-      g->has_l2 = 0;
+  uint32_t warm = sc_measure_warm(p);
+  uint32_t l2lat = UINT32_MAX, dramlat = UINT32_MAX;
+  for (int rep = 0; rep < 3; rep++) {
+    sc_evict_l1_conflict((const void *)p, g);
+    uint32_t t = sc_timed_load(p);
+    if (t < l2lat)
+      l2lat = t;
+  }
+  for (int rep = 0; rep < 3; rep++) {
+    sc_evict_capacity(g);
+    uint32_t t = sc_timed_load(p);
+    if (t < dramlat)
+      dramlat = t;
+  }
+  g->t_l1 = warm;
+  g->t_dram = dramlat;
+  if (g->has_l2) {
+    g->t_l2 = l2lat;
+    if (g->t_l2 <= g->t_l1 + 1 || g->t_dram <= g->t_l2 + 1) {
+      /* Eviction sizing or the tier itself disagrees with the chase ladder;
+       * fall back to chase-amortized latency plus single-access overhead. */
+      uint32_t overhead = warm > lat[0] ? warm - lat[0] : 0;
+      uint32_t ch_l2 = i1 >= 0 ? lat[i1] : lat[NS - 1];
+      g->t_l1 = lat[0] + overhead;
+      g->t_l2 = ch_l2 + overhead;
+      g->t_dram = lat[NS - 1] + overhead;
+      if (g->t_l2 <= g->t_l1 || g->t_dram <= g->t_l2) {
+        g->t_l2 = g->t_dram;
+        g->has_l2 = 0;
+      }
     }
   } else {
     g->t_l2 = g->t_dram;
-    g->has_l2 = 0;
   }
 #ifdef SC_CALIB_DEBUG
   fprintf(stderr, "[calib] lat0=%u lat_i1=%d latN=%u i1=%d i2=%d has_l2=%d "
-          "ovh=%u t_l1=%u t_l2=%u t_dram=%u\n",
+          "warm=%u l2=%u dram=%u t_l1=%u t_l2=%u t_dram=%u\n",
           (unsigned)lat[0], i1 >= 0 ? (int)lat[i1] : -1,
-          (unsigned)lat[NS - 1], i1, i2, g->has_l2, (unsigned)overhead,
+          (unsigned)lat[NS - 1], i1, i2, g->has_l2, (unsigned)warm,
+          (unsigned)l2lat, (unsigned)dramlat,
           (unsigned)g->t_l1, (unsigned)g->t_l2, (unsigned)g->t_dram);
 #endif
   return 0;

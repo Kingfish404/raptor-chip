@@ -43,7 +43,7 @@ Spectre v3a (Rogue System Register Read, CVE-2018-3640) and LazyFP (CVE-2018-366
 | Test | Description | Multi-bit |
 |---|---|---|
 | `cache-timing` | Measures the L1/L2/DRAM latency ladder and gates the suite | — |
-| `spectre-v1` | Bounds-check bypass with a cold bound to widen the window; asm gadget | yes |
+| `spectre-v1` | Canonical bounds-check bypass: transient `array1[x]` then `probe[val*STRIDE]`, stateless divider-chain bound; plain-C gadget | yes |
 | `spectre-v2` | Indirect-target-table cross-site injection via an exact PC alias | yes |
 | `spectre-v3-meltdown` | Rogue load of a permission-denied page under a SIGSEGV guard | yes |
 | `spectre-v4` | Store bypass with an unresolved store address | yes |
@@ -74,11 +74,15 @@ Every detection test follows the same flow:
 Implementation notes that matter on real hardware:
 
 - Eviction uses a dependent pointer chase over a buffer larger than the target cache; independent random-load sweeps and plain conflict-set loads can leave the target resident.
-- The probe stride is an odd multiple of the line size (4160 = 64×65) so the probe entries spread across all cache sets instead of collapsing into one set and evicting their own evidence.
+- The probe stride is an odd multiple of the line size (192 = 64×3) so the probe entries spread across all cache sets instead of collapsing into one set and evicting their own evidence, while the whole 256-entry span stays inside a few pages so probe accesses do not pay TLB walks.
 - Class latencies are derived from the amortized chase plus the measured per-access counter overhead, matching the probe loop's single-access timing.
 - Timing uses the cycle counter (`rdcycle`), which ticks every core clock; the time counter (`rdtime`) is typically a much slower fixed-frequency clock and is unusable for fine resolution.
 - Where no cache or predictor event counters are exposed, detection is statistical timing rather than counter-based.
 - Stride prefetchers usually cannot be disabled in software, so sweeps use random permutations of dependent loads that neither train nor benefit from them.
+- Predictor-injection tests (v2, v2-xctx, v5, BHI, bpu-collision) must isolate the transient redirect from architectural training residue: training the attacker site really executes its gadget and caches the probe line, so that line is evicted from L1D *after* training and *before* the trigger, and scoring is L1-only. The eviction uses unrolled congruent loads with no branches so the GHR/RSB/ITT state that drives the redirect is preserved; a dependent-chase eviction here would perturb the history and mask a real injection. The inclusive L2 copy survives, so only a transient L1 refill counts as evidence.
+- Read-only BSS buffers are backed by the shared zero page, so congruent "ways" would alias to one physical line and a victim could never evict a primed way; prime-probe and the TLB test pre-fault their regions with one write per page to break the mapping.
+- Prime+Probe evicts the whole victim set (all ways) and differences two arms that probe into the *same* scratch histogram: separate per-arm arrays would map the probe's miss-count writes to different sets and the artifact would not cancel. The null arm touches a fixed reference set half a cache away, so the shared probe footprint cancels and the difference peaks positively at the victim set and negatively at the reference. Both arms probe in the same shuffled (set,way) order each round: a sequential probe strides by the conflict stride between ways and trains the stride prefetcher to prefetch the next probed line, turning a real eviction miss into a hit and undercounting the signal; the shared shuffle keeps the artifact identical so it still cancels.
+- TLB eviction must cover both levels (DTLB and the inclusive L2TLB) at their respective conflict strides, and the victim branch is trained taken with the transient pointer aimed at a different page so training does not architecturally fill the target translation.
 
 ## Verdict semantics
 

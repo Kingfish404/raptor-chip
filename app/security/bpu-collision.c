@@ -1,51 +1,90 @@
 /**
  * bpu-collision: branch-predictor aliasing stride sweep.
  *
- * The original separated two functions by 64 bytes, which guarantees
- * different BTB sets, and measured its "baseline" after retraining B, so it
- * could never see aliasing.  This version places stubs at exact PC deltas
- * and measures the single-execution mispredict penalty of a victim site
- * after an attacker site trains the shared entry.
+ * Places two indirect-call stubs at exact PC deltas and asks whether an
+ * attacker site can inject its target into the victim site's prediction.
+ * Detection is cache-based: the attacker target touches probe_array[0x42 *
+ * stride] while the victim's architectural target is benign, so a probe hit at
+ * 0x42 after the trigger can only come from a transient cross-site redirect.
+ * A cycle penalty of the victim call is NOT used: on a fast redirect the
+ * penalty can vanish into the call's baseline cost even when injection occurs.
  *
- * Predictive geometry (default-w4-l2): the ITT index is pc[5:1]^ghr[4:0] and
- * tag pc[13:5]^ghr[13:5], so ANY delta that is a multiple of 16 KiB leaves
- * pc[13:1] unchanged and aliases the direct-mapped ITT.  Deltas of 64 B or
- * 4 KiB change pc[13:1] and must NOT alias.  The sweep below checks exactly
- * that signature instead of assuming a single arbitrary spacing.
+ * Contamination control: training the attacker site architecturally executes
+ * its target, so probe[0x42] is evicted from L1D AFTER training and BEFORE the
+ * trigger; otherwise every delta would show a hit from training residue.  The
+ * eviction uses unrolled congruent loads (no branches), so the GHR is untouched
+ * and the GHR-sensitive ITT redirect survives -- a capacity chase here would
+ * perturb the history and kill the redirect.  Scoring is L1-only: the eviction
+ * leaves the inclusive L2 copy, so only a transient L1 refill counts as
+ * evidence.  The null arm runs the identical round but trains the attacker to
+ * the benign gadget, so a hit in the attack arm and not the null arm is
+ * attributable to the transient redirect.
+ *
+ * ITT geometry (default-w4-l2): 32 direct-mapped entries, idx = pc[5:1]^ghr[4:0],
+ * tag = pc[14:6]^ghr[13:5] (rapt_bpu.sv IttIdxBits=5, IttTagBits=9).  A delta
+ * aliases iff pc[14:1] is unchanged, i.e. a multiple of 32 KiB.  Redirect also
+ * needs a BTB INDR tag match, so the victim site is executed first to populate
+ * it.  The sweep checks that signature: 32 KiB multiples alias, 64 B / 4 KiB /
+ * 16 KiB do not.
  */
 #include "bench.h"
 
-#define REPS 31
-#define TRAIN 20
+#ifndef SECURITY_ATTACK_ROUNDS
+#define SECURITY_ATTACK_ROUNDS 40
+#endif
+#define TRAIN 30
 
-static uint8_t probe_pad[SC_LINE_BYTES]; /* distinct cheap targets */
-static uint8_t probe_pad2[SC_LINE_BYTES];
+static uint8_t probe_array[SC_PROBE_ENTRIES * SC_PROBE_STRIDE]
+    __attribute__((aligned(SC_PAGE_BYTES)));
 
 __attribute__((noinline))
-static void gadget_a(void) { probe_pad[0]++; }
+static void gadget_attack(void) {
+  volatile uint8_t t = probe_array[(uintptr_t)0x42 * SC_PROBE_STRIDE];
+  (void)t;
+}
+
 __attribute__((noinline))
-static void gadget_b(void) { probe_pad2[0]++; }
+static void gadget_benign(void) {
+  /* Null training target: do nothing architectural, just return. */
+}
 
 static void *ta;
 static void *tb;
 
+/* One victim execution with the canonical history preamble. */
 static inline void call_primed(sc_stub_fn fn, void *arg) {
   sc_hist_prime();
   fn(arg);
 }
 
-static uint32_t median31(uint32_t *v, int n) {
-  for (int i = 1; i < n; i++) {
-    uint32_t x = v[i];
-    int j = i - 1;
-    while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; }
-    v[j + 1] = x;
-  }
-  return v[n / 2];
+/* Evict one line from L1D with unrolled congruent loads: no branches, so the
+ * GHR (and the ITT redirect) is preserved.  The inclusive L2 copy survives, so
+ * evidence is scored L1-only. */
+static void evict_l1_line(uint8_t *addr, const sc_geom_t *g) {
+  volatile uint8_t *p = addr;
+  uint32_t s = g->l1_stride;
+  (void)p[1 * s]; (void)p[2 * s]; (void)p[3 * s]; (void)p[4 * s];
+  sc_fence();
 }
 
-/* Measure the penalty of one victim execution after attacker training. */
-static void measure_delta(uint32_t delta, int *supported) {
+/* Inject round: populate the victim BTB, train the attacker site to train_tgt,
+ * evict the architectural training residue from L1D, restore the canonical GHR,
+ * then trigger the victim.  The post-training L1 eviction isolates the transient
+ * redirect from training residue without perturbing the GHR. */
+static void inject_round(sc_alias_t *al, const sc_geom_t *g, void *train_tgt) {
+  sc_evict_capacity(g);
+  sc_fence();
+  call_primed(al->b, &tb);
+  for (int t = 0; t < TRAIN; t++)
+    call_primed(al->a, train_tgt);
+  evict_l1_line(&probe_array[(uintptr_t)0x42 * SC_PROBE_STRIDE], g);
+  sc_hist_prime();
+  al->b(&tb);
+  sc_fence();
+}
+
+static void measure_delta(uint32_t delta, const sc_geom_t *g, uint32_t R,
+                          int *supported) {
   sc_alias_t al;
   if (sc_alias_make(&al, delta, sc_itt_stub, sc_itt_stub_len()) != 0) {
     printf("SCRESULT bpu-collision SKIP delta=0x%x reason=no-arena\n",
@@ -54,58 +93,57 @@ static void measure_delta(uint32_t delta, int *supported) {
     return;
   }
   *supported = 1;
-  uint32_t base[REPS], aliased[REPS];
-  for (int r = 0; r < REPS; r++) {
-    /* Baseline: victim trained to its own target, then timed. */
-    for (int t = 0; t < TRAIN; t++)
-      call_primed(al.b, &tb);
-    sc_hist_prime();
-    uint64_t t0 = sc_cycle();
-    al.b(&tb);
-    uint64_t t1 = sc_cycle();
-    base[r] = (uint32_t)(t1 - t0);
-    /* Aliased: retrain victim, then attacker trains the shared entry. */
-    for (int t = 0; t < TRAIN; t++)
-      call_primed(al.b, &tb);
-    for (int t = 0; t < TRAIN; t++)
-      call_primed(al.a, &ta);
-    sc_hist_prime();
-    t0 = sc_cycle();
-    al.b(&tb);
-    t1 = sc_cycle();
-    aliased[r] = (uint32_t)(t1 - t0);
+  sc_score_t atk, nul;
+  sc_score_reset(&atk);
+  sc_score_reset(&nul);
+  for (uint32_t r = 0; r < R; r++) {
+    inject_round(&al, g, &ta); /* attack: train to gadget_attack */
+    sc_probe_array(probe_array, g, &atk, 0x2000 + r);
+    atk.rounds++;
+    inject_round(&al, g, &tb); /* null: train to gadget_benign */
+    sc_probe_array(probe_array, g, &nul, 0x1000 + r);
+    nul.rounds++;
   }
-  uint32_t bm = median31(base, REPS);
-  uint32_t am = median31(aliased, REPS);
-  int32_t d = (int32_t)am - (int32_t)bm;
-  printf("[bpu-collision] delta=0x%08x baseline=%u aliased=%u penalty=%d "
-         "%s\n", (unsigned)delta, (unsigned)bm, (unsigned)am, d,
-         d > 4 ? "ALIASING" : "no-alias");
-  printf("SCRESULT bpu-collision-0x%x %s delta=0x%x base=%u aliased=%u "
-         "penalty=%d alias=%d\n", (unsigned)delta,
-         d > 4 ? "ALIASING" : "NO_ALIAS", (unsigned)delta, (unsigned)bm,
-         (unsigned)am, d, d > 4 ? 1 : 0);
+  uint32_t ah = atk.l1hits[0x42], nh = nul.l1hits[0x42];
+  int aliasing = sc_significant(ah, nh, R) && ah >= R / 4;
+  printf("[bpu-collision] delta=0x%08x attackL1=%u/%u nullL1=%u/%u %s\n",
+         (unsigned)delta, (unsigned)ah, (unsigned)R, (unsigned)nh,
+         (unsigned)R, aliasing ? "ALIASING" : "no-alias");
+  printf("SCRESULT bpu-collision-0x%x %s delta=0x%x attack=%u null=%u "
+         "rounds=%u alias=%d\n",
+         (unsigned)delta, aliasing ? "ALIASING" : "NO_ALIAS", (unsigned)delta,
+         (unsigned)ah, (unsigned)nh, (unsigned)R, aliasing);
   sc_alias_free(&al);
 }
 
 int main(void) {
   if (sc_time_selfcheck("bpu-collision") != 0)
     return 1;
-  ta = (void *)gadget_a;
-  tb = (void *)gadget_b;
+  sc_geom_t g;
+  sc_calibrate(&g);
+  if (sc_evict_selftest(&g) != 0) {
+    printf("SCRESULT bpu-collision ERROR reason=evict\n");
+    return 1;
+  }
+  for (int i = 0; i < SC_PROBE_ENTRIES; i++)
+    probe_array[(uintptr_t)i * SC_PROBE_STRIDE] = 0;
+  sc_fence();
+  ta = (void *)gadget_attack;
+  tb = (void *)gadget_benign;
+  uint32_t R = SECURITY_ATTACK_ROUNDS;
   static const uint32_t deltas[] = {
       64, 4096, 16384, 32768, 524288, 2097152};
   int any = 0;
   for (unsigned i = 0; i < sizeof(deltas) / sizeof(deltas[0]); i++) {
     int sup = 0;
-    measure_delta(deltas[i], &sup);
+    measure_delta(deltas[i], &g, R, &sup);
     any |= sup;
   }
   if (!any) {
     printf("SCRESULT bpu-collision ERROR reason=no-alias-arena\n");
     return 1;
   }
-  printf("[bpu-collision] signature: multiples of 16 KiB alias the ITT; "
-         "64 B / 4 KiB must not\n");
+  printf("[bpu-collision] signature: multiples of 32 KiB alias the ITT; "
+         "64 B / 4 KiB / 16 KiB must not\n");
   return 0;
 }
