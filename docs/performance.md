@@ -5,14 +5,10 @@ permalink: /performance.html
 
 # Current Performance Evaluation
 
-This living document records performance evaluation results for the **current
-Raptor RTL (`cf58640f3`: dual-issued Sv39 translated loads + Channel B
-Hit-Under-Miss, 64-bit coalesced RVV memory beats, PTW walk cache, selective
-`SFENCE.VMA`, non-blocking L1D write-miss / `Zicboz` allocation, ITT stride
-extrapolation, TAGE cold-fill seeding, and RNU/ROU/BPU area cuts) and aligned
-gem5 O3 performance model (`046c95621` 6-preset sweep)**. Historical
-commit-by-commit logs live in [Performance Iterations](./perf-iterations.md);
-this page is updated in place as the microarchitecture evolves.
+Each table identifies its evaluation engine and revision. The RTL simulation
+results include `cf58640f3`, and the six-preset gem5 O3 sweep uses `046c95621`.
+For the current implementation, see the [core overview](./README.md).
+Earlier measurements are in [Performance iterations](./perf-iterations.md).
 
 ## Target Presets & Evaluation Setup
 
@@ -271,46 +267,54 @@ empty-boot baseline):
 
 ### 4.5 Live FPGA Hardware Linux (50 MHz Core, 333 MHz DDR4 UI)
 
-Measured directly on KU5P and KU15P boards running Ubuntu 26.10 Linux (`cf58640f3` for
-Dhrystone 200k strict/standard, 2000-iteration official CoreMark -- `3.9152` / `4.6535` CM/MHz
-at 3000-iteration `>10 s` validation -- and 19/19 Embench-IoT staged in RAM `/tmp`):
+Measured directly on KU5P and KU15P boards running Ubuntu 26.10 RVA23 Linux at `cf58640f3`
+(Dhrystone 200k strict/standard, 2000-iteration official CoreMark -- `3.9152` / `4.6535` CM/MHz
+at 3000-iteration `>10 s` validation -- 19/19 Embench-IoT, and all 78/78 SPEC CPU 2006/2017/2026
+`test` workloads staged in DDR4 RAM `tmpfs`):
 
 | Board | Preset / XLEN | DMIPS/MHz | CoreMark/MHz | Embench-IoT (vs KU5P) | SPECrate 2006/2017/2026 (INT/FP / GHz) |
 |---|---|---:|---:|---:|---:|
-| KU5P | `default` / RV64 | 1.51-2.15 | 3.8925 | 1.1991x *(19/19)* | 1.58/1.43, 0.21/0.16, 0.06/0.10 |
-| KU15P | `default-w4` / RV64 | 1.70-2.47 | 4.6844 | 1.4154x *(19/19)* | 1.65/1.52, 0.23/0.17, 0.06/0.10 |
+| KU5P | `default` / RV64 | 1.51-2.15 | 3.8925 | 1.1991x *(19/19)* | 3.28/2.37, 0.53/0.30, 0.16/0.17 |
+| KU15P | `default-w4` / RV64 | 1.70-2.47 | 4.6844 | 1.4154x *(19/19)* | 3.07/2.36, 0.53/0.31, 0.16/0.17 |
 
 Live Ubuntu 26.10 (RVA23) full-workload SPEC CPU 2006, 2017, and 2026 `test` hardware runs on real
-DDR4 (no L2 cache) completed across both boards:
-- **KU5P SPEC CPU 2006 `test` (`default / RV64`)**: **29/29** workloads (`100% rc=0`), **554.1B
-  instructions** / 1.576T cycles over 8.75h, geomean IPC `0.2696` (INT `0.2637` / FP `0.2738`,
-  aggregate IPC `0.3517`), e.g., `462.libquantum` `0.7977`, `456.hmmer` `0.6848`, `401.bzip2`
-  `0.6640`, `447.dealII` `0.5812`, `464.h264ref` `0.4648` (**`1.58 / 1.43` / GHz**).
-- **KU15P SPEC CPU 2006 `test` (`default-w4 / RV64`)**: **29/29** workloads (`100% rc=0`), **550.1B
-  instructions** / 1.440T cycles over 8.00h, geomean IPC `0.2841` (INT `0.2749` / FP `0.2907`,
-  aggregate IPC `0.3820`, +5.4% geomean / +8.6% aggregate IPC over KU5P `default`), e.g.,
-  `462.libquantum` `0.8628`, `456.hmmer` `0.7232`, `401.bzip2` `0.6956`, `447.dealII` `0.6341`,
-  `464.h264ref` `0.5254`, `481.wrf` `0.4828` (**`1.65 / 1.52` / GHz**).
-- **KU5P SPEC CPU 2017 `test` (`default / RV64`)**: **23/23** workloads (`rc=0`), **1.40T
-  instructions** / 4.87T cycles over 27.0h, geomean IPC `0.2533` (INT `0.2644` / FP `0.2451`,
-  aggregate IPC `0.2874`), e.g., `525.x264_r` `0.6286`, `548.exchange2_r` `0.6304`, `541.leela_r`
-  `0.6112`, `557.xz_r` `0.3778`.
-- **KU15P SPEC CPU 2017 `test` (`default-w4 / RV64`)**: **23/23** workloads (`rc=0`), **1.38T
-  instructions** / 4.45T cycles, geomean IPC `0.2761` (INT `0.2938` / FP `0.2633`, aggregate IPC
-  `0.3105`, +9.0% over `default`), e.g., `525.x264_r` `0.7061`, `548.exchange2_r` `0.6625`,
-  `541.leela_r` `0.6433`, `557.xz_r` `0.4248`.
-- **KU15P SPEC CPU 2026 `test` (`default-w4 / RV64`)**: **25/26** workloads (`rc=0`, **2.74T
-  instructions** / 5.61T cycles over 31.2h, geomean IPC `0.2749`, INT `0.2518` / FP `0.3023`,
-  aggregate IPC `0.4875`), e.g., `772.marian_r` `0.9756` (1.76T insts), `750.sealcrypto_r`
-  `0.9132`, `706.stockfish_r` `0.7277`, `777.zstd_r` `0.5928`, `731.astcenc_r` `0.4911`.
-- **KU5P SPEC CPU 2026 `test` (`default / RV64`)**: **25/26** workloads (`rc=0`, **2.74T
-  instructions** / 5.76T cycles over 32.0h, geomean IPC `0.2672`, INT `0.2422` / FP `0.2973`,
-  aggregate IPC `0.4761`), e.g., `772.marian_r` `0.9902` (1.76T insts), `706.stockfish_r` `0.6501`,
-  `750.sealcrypto_r` `0.6488`, `777.zstd_r` `0.5670`, `731.astcenc_r` `0.4493` (`0.06 / 0.10`
-  across `13/14` INT + `8/12` FP scored workloads).
-All runs demonstrate full real-hardware Linux + glibc + DDR4 stability while highlighting
-DRAM-bound sensitivity (e.g., `507.cactuBSSN_r` IPC `~0.065`, `709.cactus_r` IPC `0.0609`)
-without an L2 cache.
+DDR4 (no L2 cache; `9.28T` retired instructions across `156/156` runs, `100% rc=0`) at `cf58640f3`:
+- **KU5P SPEC CPU 2006 `test` (`default / RV64`)**: **29/29** workloads (`100% rc=0`), **559.35B
+  instructions** / 1.090T cycles over 6.05h, geomean IPC `0.4888` (`+81.3%` vs prior `0.2696`;
+  INT `0.5469` / FP `0.4516`, aggregate IPC `0.5134`), e.g., `462.libquantum` `0.8919`,
+  `401.bzip2` `0.8081`, `447.dealII` `0.7900`, `456.hmmer` `0.7845`, `482.sphinx3` `0.7381`
+  (**`3.28 / 2.37` / GHz**).
+- **KU15P SPEC CPU 2006 `test` (`default-w4 / RV64`)**: **29/29** workloads (`100% rc=0`),
+  **563.04B instructions** / 1.100T cycles over 6.11h, geomean IPC `0.4743` (`+66.9%` vs prior
+  `0.2841`; INT `0.5108` / FP `0.4501`, aggregate IPC `0.5119`), e.g., `447.dealII` `0.8516`,
+  `401.bzip2` `0.8358`, `462.libquantum` `0.8352`, `456.hmmer` `0.8071`, `482.sphinx3` `0.7439`,
+  `464.h264ref` `0.6845` (**`3.07 / 2.36` / GHz**).
+- **KU5P SPEC CPU 2017 `test` (`default / RV64`)**: **23/23** workloads (`100% rc=0`), **1.352T
+  instructions** / 1.985T cycles over 11.03h (down from 27.0h), geomean IPC `0.5527` (`+118.2%`
+  vs prior `0.2533`; INT `0.6773` / FP `0.4726`, aggregate IPC `0.6811`), e.g., `525.x264_r`
+  `1.2691`, `541.leela_r` `0.9309`, `557.xz_r` `0.8232`, `548.exchange2_r` `0.7762`
+  (**`0.53 / 0.30` / GHz**).
+- **KU15P SPEC CPU 2017 `test` (`default-w4 / RV64`)**: **23/23** workloads (`100% rc=0`),
+  **1.356T instructions** / 1.930T cycles over 10.72h (down from 24.7h), geomean IPC `0.5622`
+  (`+103.6%` vs prior `0.2761`; INT `0.6855` / FP `0.4826`, aggregate IPC `0.7030`), e.g.,
+  `525.x264_r` `1.5321`, `541.leela_r` `0.9870`, `557.xz_r` `0.8887`, `548.exchange2_r` `0.8113`
+  (**`0.53 / 0.31` / GHz**).
+- **KU5P SPEC CPU 2026 `test` (`default / RV64`)**: **26/26** workloads (`100% rc=0`), **2.717T
+  instructions** / 3.251T cycles over 18.06h (down from 32.0h), geomean IPC `0.5804` (`+117.2%`
+  vs prior `0.2672`; INT `0.6266` / FP `0.5306`, aggregate IPC `0.8359`), e.g., `706.stockfish_r`
+  `1.2615`, `772.marian_r` `1.0777` (1.76T insts), `707.ntest_r` `0.9056`, `750.sealcrypto_r`
+  `0.8896`, `729.abc_r` `0.8378` (**`0.16 / 0.17` / GHz** across `13/14` INT + `8/12` FP scored).
+- **KU15P SPEC CPU 2026 `test` (`default-w4 / RV64`)**: **26/26** workloads (`100% rc=0`),
+  **2.731T instructions** / 3.287T cycles over 18.26h (down from 31.2h), geomean IPC `0.5708`
+  (`+107.6%` vs prior `0.2749`; INT `0.6347` / FP `0.5044`, aggregate IPC `0.8311`), e.g.,
+  `706.stockfish_r` `1.3991`, `772.marian_r` `1.1131` (1.76T insts), `707.ntest_r` `0.9559`,
+  `750.sealcrypto_r` `0.8547`, `777.zstd_r` `0.7749` (**`0.16 / 0.17` / GHz** across `13/14` INT
+  + `8/12` FP scored).
+Multi-outstanding DDR4 reads, non-blocking write-miss/`Zicboz` MSHRs, Sv39 dual-issued loads +
+Channel-B Hit-Under-Miss, PTE walk caching, and RAM `tmpfs` isolation lift DRAM-heavy workloads
+over `5x` (`507.cactuBSSN_r` `0.065 -> 0.3528/0.3259`, `709.cactus_r` `0.0609 -> 0.3418/0.2846`);
+without an L2 cache, pointer-chasing workloads such as `429.mcf` (`0.2432` vs `0.1791`) track
+per-board DDR4 controller latency rather than issue width.
 
 #### 4.5.1 Dual-Board Geekbench 5.4.1 Preview (`9fa3c7046`, Ubuntu 26.10, 50 MHz)
 

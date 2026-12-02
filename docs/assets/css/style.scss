@@ -688,7 +688,15 @@ img, svg { max-width: 100%; height: auto; }
     flex-direction: column;
     align-items: flex-start;
   }
-  .js .nav-links.is-open { display: flex; }
+  .js .nav-links.is-open {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+    align-items: stretch;
+    max-height: calc(100dvh - 5rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  .js .nav-links .theme-switch { justify-self: start; align-self: center; }
   .nav-links a { padding: 0.5rem 0; }
   .term-hint { display: none; }
 }
@@ -861,6 +869,22 @@ body.is-explore .term {
 .quick-run h2 { font: 600 1.5rem var(--display); margin: 0 0 0.5rem; }
 .quick-run p:not(.eyebrow) { font-size: 0.9rem; color: var(--muted); }
 .quick-run pre { border: 0; background: var(--bg); padding: 1.1rem; font-size: 0.82rem; }
+.run-target:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+  font-family: var(--display);
+}
+.run-target select {
+  padding: 0.4rem 0.7rem;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 0.35rem;
+  font: inherit;
+}
+.run-example { position: relative; }
+.run-example:has(.copy-code) pre { padding-top: 2.7rem; }
 .quick-run > a { font-size: 0.88rem; }
 .code-comment { color: var(--muted); }
 .hero-actions .btn { padding: 0.7rem 1rem; }

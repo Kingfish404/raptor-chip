@@ -180,6 +180,7 @@ export function buildArchitecture(data) {
         'flags and traps complete through the integer system port.',
         [
           ['Registers', `32 × ${value('vector_vlen')}-bit vector registers`],
+          ['Default geometry', 'Two 64-bit banks execute eligible unmasked integer operations by row'],
           ['Restart', 'vstart after a precise fault'],
           ['Guest memory', 'Shares the data MMU for VS-stage and G-stage translation'],
           ['RV64 profile', 'Zvbb, Zvfhmin and Zvkt']]),
@@ -311,7 +312,7 @@ export function buildArchitecture(data) {
         'device accesses. Checks are not a serial pipeline stage.',
         [['Default PA bits', `RV32: ${value('paddr_bits')}; RV64: ${value('rv64_paddr_bits')}`]]),
       block(
-        'l2tlb', 'Shared L2 TLB', `${value('l2tlb_entries')} entries · direct-mapped`,
+        'l2tlb', 'Shared L2 TLB', `${value('l2tlb_entries')} entries · ${value('l2tlb_ways')}-way`,
         384, 328, 392, 70, 'memory', ['rapt_l2tlb', 'rapt_cached_ptw'],
         'Host instruction and data TLB misses probe this shared translation cache. ' +
         'A hit refills the requesting L1 TLB, and a miss proceeds to its walker. ' +

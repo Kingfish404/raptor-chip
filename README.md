@@ -77,8 +77,8 @@ Selected benchmark results for the configurations below. FPGA run Linux with a 5
 | Linux sim | default/RV32 | 1.32-1.65 | 4.4489 | 1.5275x | - |
 | Linux sim | default/RV64 | 1.56-2.15 | 3.4355 | 1.7278x | 4.14/3.25, 0.49/0.45, 0.24/0.23 |
 | Linux sim | default-w4/RV64 | 1.74-2.44 | 3.9872 | 2.1133x | 4.59/3.55, 0.55/0.51, 0.31/0.26 |
-| FPGA, KU5P | default/RV64 | 1.51-2.15 | 3.8925 | 1.1991x | 1.58/1.43, 0.21/0.16, 0.06/0.10 |
-| FPGA, KU15P | default-w4/RV64 | 1.70-2.47 | 4.6844 | 1.4154x | 1.65/1.52, 0.23/0.17, 0.06/0.10 |
+| FPGA, KU5P | default/RV64 | 1.51-2.15 | 3.8925 | 1.1991x | 3.28/2.37, 0.53/0.30, 0.16/0.17 |
+| FPGA, KU15P | default-w4/RV64 | 1.70-2.47 | 4.6844 | 1.4154x | 3.07/2.36, 0.53/0.31, 0.16/0.17 |
 
 All figures are measured directly on RTL (Verilator or FPGA; no architectural models).
 DMIPS/MHz reports strict (`-O3 -fno-inline`) to standard (`-O3 -fno-inline-functions`) with

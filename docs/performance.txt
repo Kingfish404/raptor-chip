@@ -1,0 +1,8 @@
+---
+layout: markdown
+permalink: /performance.html.md
+markdown_source: performance.md
+title: Performance evaluation
+description: RTL simulation, FPGA and gem5 results by revision and preset.
+nav_order: 16
+---

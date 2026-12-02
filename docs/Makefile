@@ -37,6 +37,11 @@
 PORT ?= 4000
 HOST ?= 0.0.0.0
 
+# Linux inotify instances are shared across all processes of the same user.
+ifeq ($(shell uname -s),Linux)
+WATCH_FLAGS ?= --force_polling
+endif
+
 # -----------------------------------------------------------------------------
 # Toolchain discovery
 #
@@ -111,7 +116,7 @@ install: check-ruby Gemfile
 	$(BUNDLE) install
 
 serve: install portal-data
-	$(BUNDLE) exec jekyll serve --host $(HOST) --port $(PORT) --livereload --incremental
+	$(BUNDLE) exec jekyll serve --host $(HOST) --port $(PORT) --livereload --incremental $(WATCH_FLAGS)
 
 PYTHON ?= python3
 NODE ?= node

@@ -69,7 +69,8 @@ CC = $(call remove_quote,$(CONFIG_CC))
 endif
 CFLAGS_BUILD += $(call remove_quote,$(CONFIG_CC_OPT))
 ifeq ($(or $(CONFIG_CC_DEBUG),$(CONFIG_CC_ASAN),$(CONFIG_CC_O0),$(CONFIG_TARGET_AM)),)
-CFLAGS_BUILD += -O3 -flto=auto -march=native
+NEMU_ARCH_FLAGS ?= $(if $(CI),,-march=native)
+CFLAGS_BUILD += -O3 -flto=auto $(NEMU_ARCH_FLAGS)
 endif
 NEMU_PGO ?=
 NEMU_PGO_DIR ?= /tmp/raptor-nemu-pgo

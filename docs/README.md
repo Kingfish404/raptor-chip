@@ -30,7 +30,7 @@ Values below describe `rtl/configs/default/rapt_config.svh` and the integrated
 | L1 caches | 16 KiB each, four-way, 64-byte lines; L1I hit-under-prefetch + 8-entry FDIP; L1D write-back, 4 MSHRs (8 in `default-w4`), 2 writeback buffers, degree-2 IP-stride prefetcher |
 | Translation | ITLB 16, fully associative; DTLB 64, two-way, replicated for load/store; shared L2 TLB 512 (four-way) |
 | Core boundary | `l2_client_if` (via `rapt_coherence_hub` when `NHARTS >= 2`) to the always-present `rapt_l2_subsystem` |
-| L2 cache | Disabled; `default-l2` / `default-l2-smp2` / `chip64-rva23` enable 512 KiB (`default-w4-l2`: 256 KiB), eight-way write-back (non-inclusive when `NHARTS > 1`) |
+| L2 cache | Disabled; `default-l2` / `default-l2-smp2` / `default-w4-l2` / `chip64-rva23` enable 512 KiB (`default-w4-l2-smp2`: 256 KiB), eight-way write-back (non-inclusive when `NHARTS > 1`) |
 | Addresses | Physical: 32 bits by default; RV64 allows 32-38. RV64 stored PC: 64 bits with H enabled (40 bits when H is off) |
 | Platform | M/S/U, HS/VS/VU on RV64, Sv32/Bare or Sv39/Bare, Sv39x4 for guests, 8 usable PMP entries |
 | Interrupts / debug | CLINT; PLIC with 31 sources and M/S contexts; Debug Module / JTAG DTM bring-up path |
@@ -47,6 +47,10 @@ bit manipulation **Zba/Zbb/Zbc/Zbs**, and the extensions below.
 - **System and hints:** Zicsr, Zifencei, Zicntr, Zihpm, Zicond, Zihintntl, Zihintpause, Zimop.
 - **Cache management:** Zicbom, Zicbop, Zicboz.
 - **Compressed:** Zca, Zcb, Zcmop, alongside C's F/D memory forms.
+- **Scalar cryptography:** The default RV64 application profile also enables Zkn.
+  Zkne and Zknd provide AES round and key-schedule instructions, Zknh provides
+  SHA-256/SHA-512 operations, and Zbkb/Zbkc/Zbkx supply the supporting bit operations.
+  Set `RAPT_NO_ZKN` to omit this optional extension from the profile build.
 - **Execution timing:** Zkt on the default RV64 configuration.
 - **Supervisor:** Svade and Svinval in both modes. The default RV64 configuration
   provides Svpbmt and the [RVA23S64 facilities](#rva23s64-support).

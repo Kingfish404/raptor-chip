@@ -250,8 +250,7 @@ LATENCY_NOTES = (
     "operand-reading UOQ.",
     "All accepted completions are registered before ROB writeback. Local ALQ/BRQ and FPQ operand "
     "capture can precede the global registered wakeup.",
-    "L1D hit returns from the registered access state. ITLB/DTLB misses probe the shared 256-entry "
-    "direct-mapped L2 TLB before rapt_ptw.",
+    "L1D hits return from the registered access state. Host TLB misses probe the shared L2 TLB.",
     "Default write-back L1D has 4 MSHRs and 2 writeback buffers; translated misses replay through "
     "IOQ. The cluster L2 subsystem always manages AXI; presets such as default-l2 add its cache.",
     "PMEM/UART cycle costs are abstract PMA-window delays, not board measurements.",
@@ -590,6 +589,7 @@ def collect_config(repo: Path) -> dict[str, Any]:
             "btb_ways": ival("RAPT_BTB_WAYS", default=2),
             "rsb_entries": ival("RAPT_RSB_SIZE", default=4),
             "itlb_entries": ival("RAPT_ITLB_ENTRIES", default=16),
+            "l2tlb_ways": ival("RAPT_L2TLB_WAYS", default=1),
             "l2tlb_entries": ival("RAPT_L2TLB_ENTRIES", default=0),
             "dtlb_entries": ival("RAPT_DTLB_ENTRIES", default=16),
             "dtlb_ways": ival("RAPT_DTLB_WAYS", default=0),
@@ -842,7 +842,7 @@ def buffer_model(values: dict[str, Any], extra: dict[str, int]) -> dict[str, dic
 
     return {
         "rapt_l1i": tile(1.2, 1.15, l1i, 1, f"{l1i} KiB 4-way I$; sequential hit ~1 cycle", "cache"),
-        "rapt_bpu": tile(1.05, 0.95, btb, 1, "TAGE + 128-entry 2-way BTB", "predictor"),
+        "rapt_bpu": tile(1.05, 0.95, btb, 1, f"Branch prediction with a {btb}-entry BTB", "predictor"),
         "rapt_ifu": tile(0.95, 0.85, decode, 1 + fetch_stage, f"fetch window; FETCH_RESPONSE_STAGE={fetch_stage}", "stage"),
         "rapt_fqu": tile(0.85, 0.8, decode * 2, 1, "fetch stream queue; DEPTH=2 times decode width", "queue"),
         "rapt_idu": tile(0.9, 0.85, decode, 1, f"decode width {decode}", "stage"),
@@ -868,7 +868,7 @@ def buffer_model(values: dict[str, Any], extra: dict[str, int]) -> dict[str, dic
         "rapt_tlb": tile(0.95, 0.9, 0, 1, tlb_note, "cache"),
         "rapt_l2tlb": tile(
             0.95, 0.9, values.get("l2tlb_entries") or 0, 1,
-            "shared direct-mapped translation cache before I/D page-table walkers", "cache"),
+            "shared translation cache for host instruction and data TLB misses", "cache"),
         "rapt_ptw": tile(0.9, 0.85, 1, 1, "Sv32/Sv39 page-table walk", "stage"),
         "rapt_pmp_state": tile(0.85, 0.8, pmp, 1, f"{pmp} usable PMP entries; checks fetch, data, and PTW", "stage"),
         "rapt_bus": tile(1.0, 0.95, 8, 2, "private L1/PTW arbitration to l2_client_if", "bus"),

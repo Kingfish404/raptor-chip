@@ -4,21 +4,20 @@ title: Raptor
 description: Superscalar RV32/RV64 RISC-V core with V 1.0 and the RV64 supervisor profile
 ---
 
-# A RISC-V core. Room to explore.
-
-Open hardware · RV32 / RV64
+# Raptor RV32 and RV64 out-of-order core
 
 A configurable, superscalar out-of-order processor with TAGE prediction,
 scalar floating point, [V 1.0](./vpu.md) and Sv32/Sv39 virtual memory.
 The default RV64 preset enables the
 [RVA23U64 user profile](./README.md#rva23u64-support) and
-[RVA23S64 supervisor profile](./README.md#rva23s64-support).
+[RVA23S64 supervisor profile](./README.md#rva23s64-support), with hardware guest translation
+and optional Zkn scalar cryptography.
 
 SystemVerilog RTL · Verilator + NEMU difftest · FPGA and LiteX support
 
 [Read the architecture](./uarch.md).
 
-## From source to simulation
+## Run the simulator
 
 From the repository root, after cloning:
 
@@ -28,12 +27,15 @@ make setup-rtl
 
 # RV32 · batch mode · no waveform
 make run-rv32 ARGS="-b -n"
+
+# RV64 equivalent
+make run-rv64 ARGS="-b -n"
 ```
 
 See [Getting started](./getting-started.md) for prerequisites and RV64 commands.
 The [default configuration](./uarch.md#default-configuration) documents the RTL defaults.
 
-## Build. Understand. Integrate.
+## Documentation
 
 - [Core overview](./README.md): Capabilities, default configuration, and verification scope.
 - [Quick start](./getting-started.md): Build RV32 or RV64 and run your first program.
@@ -42,11 +44,11 @@ The [default configuration](./uarch.md#default-configuration) documents the RTL 
 - [Platform integration ↗](./ecosystem.md): FPGA boards, memory maps, and the software stack.
 - [Vector extension](./vpu.md): Integrated V 1.0 execution, precise memory faults and verification.
 - [Chip top and off-chip link](./chip.md): Chip hierarchy and board-side octal link.
-- [Performance evaluation](./performance.md): Current RTL bare-metal, Linux sim, FPGA, and SPEC 2017/2026 results.
+- [Performance evaluation](./performance.md): RTL, FPGA and gem5 measurements by workload and revision.
 - [Performance history](./perf-iterations.md): Earlier measurements tied to their source revisions.
 - [References](./REFERENCE.md): AXI protocol diagrams and public PPA resources.
 
-## Follow the instruction.
+## Architecture explorer
 
 Default preset · RV32 / RV64 · V 1.0
 

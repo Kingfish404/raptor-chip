@@ -142,8 +142,18 @@ function bootNav() {
   });
 }
 
+function bootRunTarget() {
+  const select = document.getElementById("run-target");
+  if (!select) return;
+  const xlen = document.getElementById("run-xlen");
+  const update = () => { xlen.textContent = select.value; };
+  update();
+  select.addEventListener("change", update);
+  select.closest(".run-target").hidden = false;
+}
+
 function bootCopyButtons() {
-  document.querySelectorAll("main.article .highlight").forEach((block) => {
+  document.querySelectorAll("main.article .highlight, .run-example").forEach((block) => {
     if (block.querySelector(".copy-code")) return;
     const pre = block.querySelector("pre");
     if (!pre) return;
@@ -221,6 +231,7 @@ async function main() {
   bootToc();
   bootHeadingLinks();
   wrapTables();
+  bootRunTarget();
   bootCopyButtons();
   bootMermaid();
   if (!portalUrl) return;

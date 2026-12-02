@@ -213,7 +213,8 @@ endif
 # even though they only run at startup. Apply Kconfig's optimization to hot
 # code and the runtime library, and leave cold code at -O0.
 SIM_OPT ?= $(if $(filter 1,$(SIM_FAST)),-O3,$(call remove_quote,$(CONFIG_CC_OPT)))
-SIM_ARCH_FLAGS := $(if $(filter 1,$(SIM_FAST)),-march=native,)
+# Avoid host-specific -march=native on CI where build caches cross runner CPUs.
+SIM_ARCH_FLAGS ?= $(if $(and $(filter 1,$(SIM_FAST)),$(if $(CI),,1)),-march=native,)
 # Verilator's installed verilated.mk may carry clang-only flags when built with
 # clang++; override them cleanly when the user selects g++ (which also produces
 # much smaller .text and fewer host L1I misses on wide out-of-order cores).

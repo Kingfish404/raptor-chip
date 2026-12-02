@@ -1,0 +1,6 @@
+---
+layout: markdown
+permalink: /performance.md
+markdown_source: performance.md
+markdown_alias: true
+---

@@ -17,10 +17,13 @@ test('default capacity labels follow extracted configuration', () => {
   assert.equal(model.memory.nodes.find((n) => n.id === 'dtlb').subtitle, '64 entries · 2-way');
   assert.equal(model.memory.nodes.find((n) => n.id === 'l2').subtitle, 'Default: no cache');
   const alternate = structuredClone(data);
+  alternate.config.values.l2tlb_ways = 2;
   alternate.config.values.dtlb_entries = 128;
   alternate.config.values.l2_enabled = true;
   alternate.config.values.vector_vlen = 256;
   const changed = buildArchitecture(alternate);
+  assert.equal(model.memory.nodes.find((n) => n.id === 'l2tlb').subtitle, '512 entries · 4-way');
+  assert.equal(changed.memory.nodes.find((n) => n.id === 'l2tlb').subtitle, '512 entries · 2-way');
   assert.match(changed.memory.nodes.find((n) => n.id === 'dtlb').subtitle, /^128 entries/);
   assert.equal(changed.memory.nodes.find((n) => n.id === 'l2').subtitle, 'Enabled in this preset');
   assert.match(changed.core.nodes.find((n) => n.id === 'vpu').subtitle, /VLEN 256/);

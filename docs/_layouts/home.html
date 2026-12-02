@@ -9,14 +9,14 @@
   <main id="content" class="home-main">
     <section class="hero">
       <div class="hero-copy">
-        <p class="eyebrow">Open hardware · RV32 / RV64</p>
-        <h1>A RISC-V core.<br>Room to explore.</h1>
+        <p class="eyebrow">Raptor · SystemVerilog</p>
+        <h1>RV32 and RV64<br>out-of-order core</h1>
         <p class="lede">A configurable, superscalar out-of-order processor with
           TAGE prediction, scalar floating point, <a href="{{ '/vpu.html' | relative_url }}">V 1.0</a>
           and Sv32/Sv39 virtual memory. The default RV64 preset enables
           <a href="{{ '/overview.html#rva23u64-support' | relative_url }}">RVA23U64</a> and
           <a href="{{ '/overview.html#rva23s64-support' | relative_url }}">RVA23S64</a>,
-          including hardware guest translation.</p>
+          with hardware guest translation and optional Zkn scalar cryptography.</p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="{{ '/getting-started.html' | relative_url }}">
             Get started <span aria-hidden="true">↗</span></a>
@@ -26,14 +26,17 @@
           FPGA and LiteX support</p>
       </div>
       <aside class="quick-run" aria-label="First simulation">
-        <p class="eyebrow">01 / Run the core</p>
-        <h2>From source to simulation.</h2>
+        <h2>Run the simulator</h2>
         <p>From the repository root, after cloning:</p>
-        <pre><code><span class="code-comment"># Prepare the RTL workspace</span>
+        <div class="run-target" hidden>
+          <label for="run-target">Simulator target</label>
+          <select id="run-target"><option value="32">RV32</option><option value="64">RV64</option></select>
+        </div>
+        <div class="run-example"><pre><code><span class="code-comment"># Prepare the RTL workspace</span>
 make setup-rtl
 
-<span class="code-comment"># RV32 · batch mode · no waveform</span>
-make run-rv32 ARGS="-b -n"</code></pre>
+<span class="code-comment"># Batch mode · no waveform</span>
+make run-rv<span id="run-xlen">32</span> ARGS="-b -n"</code></pre></div>
         <a href="{{ '/getting-started.html' | relative_url }}">
           Prerequisites and RV64 commands <span aria-hidden="true">→</span></a>
       </aside>
@@ -50,8 +53,7 @@ make run-rv32 ARGS="-b -n"</code></pre>
     </section>
     <section class="doc-index" aria-labelledby="manual-title">
       <div class="section-head">
-        <p class="eyebrow">02 / Find your path</p>
-        <h2 id="manual-title">Build. Understand. Integrate.</h2>
+        <h2 id="manual-title">Documentation</h2>
       </div>
       <div class="doc-grid">
         <a class="doc-card" href="{{ '/overview.html' | relative_url }}">
@@ -74,6 +76,10 @@ make run-rv32 ARGS="-b -n"</code></pre>
           <h3>Platform integration <span aria-hidden="true">↗</span></h3>
           <p>FPGA boards, memory maps, and the software stack.</p>
         </a>
+        <a class="doc-card" href="{{ '/performance.html' | relative_url }}">
+          <h3>Performance evaluation <span aria-hidden="true">→</span></h3>
+          <p>Compare RTL, FPGA and gem5 measurements by workload and revision.</p>
+        </a>
         <a class="doc-card" href="{{ '/vpu.html' | relative_url }}">
           <h3>Vector extension <span aria-hidden="true">↗</span></h3>
           <p>Integrated RVV execution, precise memory faults and verification.</p>
@@ -82,7 +88,7 @@ make run-rv32 ARGS="-b -n"</code></pre>
     </section>
     <section class="home-explorer" aria-labelledby="diagram-title">
       <div class="section-head">
-        <div><p class="eyebrow">03 / Look inside</p><h2 id="diagram-title">Follow the instruction.</h2></div>
+        <h2 id="diagram-title">Architecture explorer</h2>
         <a href="{{ '/explore.html' | relative_url }}">Open full explorer →</a>
       </div>
       {% include architecture-explorer.html %}

@@ -127,10 +127,8 @@ export function createExplorer(root, data) {
   function showDetails(node) {
     livePanel = null;
     inspect.replaceChildren();
-    inspect.append(
-      htmlElement('p', node ? 'Selected block' : 'Reading the architecture', 'eyebrow'),
-    );
     inspect.append(htmlElement('h2', node?.title || view.title));
+    if (node) inspect.append(htmlElement('p', node.subtitle, 'muted'));
     inspect.append(htmlElement('p', node?.summary || view.description));
     if (!node) {
       inspect.append(

@@ -231,14 +231,10 @@ overwriting a valid completion. A finite tag cannot distinguish a delayed result
 from a later reuse of the identical tag: future memory completion must guarantee
 all accepted work has drained before releasing ownership.
 
-The engine generally processes active elements sequentially and issues vector
-memory accesses per element. With `PackLogic=1` (the default), unmasked e8
-vector-vector AND, OR and XOR process each complete aligned group of eight bytes
-as one operation; leading, trailing and masked elements use the ordinary path.
-Byte-oriented vector loops can still have lower throughput than tuned scalar code.
-Memory coalescing would need to preserve masking, `vstart`, fault-only-first
-behavior and device-memory access semantics; measure it with real workloads as
-well as block-level tests before enabling it.
+With `PackLogic=1`, eligible same-width integer and Zvbb operations process
+packed 64-bit words. With VLEN=128 and two 64-bit banks, an unmasked operation
+that writes data can process a full 128-bit row. Lane enables respect
+`vstart` and `vl`. Masked operations and mask destinations use other paths.
 
 `vector_enabled` supplies architectural VS availability when the engine accepts
 the authorized command. Scalar operands are supplied by the host after resolving
@@ -473,11 +469,15 @@ vstart WARL truncation before computing active elements.
 
 ### Sequential memory contract and validation
 
-The memory leaf issues naturally aligned element accesses with virtual byte
-addresses. `mem_size` is log2(bytes); load responses and store data are normalized
+For unmasked, single-field unit-stride transfers, the memory leaf can combine
+aligned elements into one beat of up to eight bytes on RV64 or four on RV32.
+A wide probe that identifies a device, or a fault on a wide request, triggers
+a retry at element width to resolve restart and fault-only-first behavior.
+
+`mem_size` is log2(bytes). Load responses and store data are normalized
 to the low bits of the 64-bit data bus. The adapter owns translation, PMP/PMA,
-cache/order semantics and final errors. Misalignment traps before request issue;
-masked elements issue no accesses. Indexed offsets are zero-extended, with index
+cache/order semantics and final errors. The RV64 profile supports split misaligned elements
+in ordinary memory. Masked-off elements issue no accesses. Indexed offsets are zero-extended, with index
 EEW limited to XLEN. Both ordered and unordered indexed forms execute serially.
 
 Every response must echo tag, element index, field and probe phase. A matching

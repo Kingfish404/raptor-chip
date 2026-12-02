@@ -546,14 +546,14 @@ jobs:
 
   litex-test:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         xlen: [32, 64]
     name: litex-test-rv${{ matrix.xlen }}
     env:
-      SIM_JOBS: "2"
+      SIM_JOBS: "4"
       XLEN: ${{ matrix.xlen }}
       # BIOS tests the smaller of the RAM size and its 2 MiB test window.
       LITEX_BIOS_SIM_FLAGS: --integrated-main-ram-size=0x10000

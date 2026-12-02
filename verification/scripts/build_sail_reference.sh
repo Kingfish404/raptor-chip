@@ -32,7 +32,7 @@ esac
 fetch() {
   local url="$1" archive="$2" digest="$3"
   if [[ ! -f "$archive" ]]; then
-    curl --fail --location --retry 3 --connect-timeout 30 --max-time 600 \
+    curl --fail --location --retry 5 --retry-all-errors --connect-timeout 30 --max-time 600 \
       --output "$archive.partial" "$url"
     echo "$digest  $archive.partial" | sha256sum --check --strict
     mv "$archive.partial" "$archive"
@@ -71,10 +71,22 @@ mkdir -p "$build_dir"
 build_dir="$(cd "$build_dir" && pwd -P)"
 
 # Do not let upstream's git describe identify a containing Raptor checkout.
-cmake -S "$source_dir" -B "$build_dir" \
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_DISABLE_FIND_PACKAGE_Git=TRUE \
-  -DCMAKE_INSTALL_PREFIX="$install_prefix" -DSAIL_BIN="$compiler_dir/bin/sail" \
-  -DDOWNLOAD_GMP=OFF -DFIRST_PARTY_TESTS=OFF -DENABLE_RISCV_TESTS=OFF
+# Retry CMake configure on transient FetchContent CDN errors (e.g. GitHub HTTP 618).
+cmake_ok=0
+for attempt in 1 2 3; do
+  if cmake -S "$source_dir" -B "$build_dir" \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_DISABLE_FIND_PACKAGE_Git=TRUE \
+      -DCMAKE_INSTALL_PREFIX="$install_prefix" -DSAIL_BIN="$compiler_dir/bin/sail" \
+      -DDOWNLOAD_GMP=OFF -DFIRST_PARTY_TESTS=OFF -DENABLE_RISCV_TESTS=OFF; then
+    cmake_ok=1
+    break
+  fi
+  echo "cmake configure attempt $attempt failed; retrying in 5s..." >&2
+  rm -rf "$build_dir"
+  mkdir -p "$build_dir"
+  sleep 5
+done
+test "$cmake_ok" -eq 1
 cmake --build "$build_dir" --target sail_riscv_sim --parallel "${JOBS:-2}"
 cmake --install "$build_dir"
 test "$("$install_prefix/bin/sail_riscv_sim" --version)" = "$model_version"
