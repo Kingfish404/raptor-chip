@@ -276,17 +276,16 @@ at `8772e5378` on both `default` and `default-w4`. Dynamic `ref` instruction cou
 Measured directly on KU5P and KU15P boards running Ubuntu 26.10 RVA23 Linux in DDR4 RAM `tmpfs`
 at `8772e5378` (Dhrystone 200k strict/standard, 2000-iteration official CoreMark -- `4.3482` /
 `5.5538` CM/MHz at 3000-iteration `>10 s` validation, `5.6045` CM/MHz and `2.2868x` Embench-IoT
-on `default-w4-l2` -- 19/19 Embench-IoT, Geekbench 5.4.1, 29/29 SPEC CPU 2006 `test` on both
-boards, and 23/23 SPEC CPU 2017 `test` on KU15P; `~` entries project in-flight `8772e5378`
-tails from completed `8772e5378` subsets over full `cf58640f3` FPGA runs):
+on `default-w4-l2` -- 19/19 Embench-IoT, Geekbench 5.4.1, and all `78/78` SPEC CPU 2006/2017/2026
+`test` workloads on both boards, retiring `9.21T` instructions with `156/156` `rc=0`):
 
 | Board | Preset / XLEN | DMIPS/MHz | CoreMark/MHz | Embench-IoT (vs KU5P) | SPECrate 2006/2017/2026 (INT/FP / GHz) |
 |---|---|---:|---:|---:|---:|
-| KU5P | `default` / RV64 | 2.46-3.38 | 4.3451 | 1.4811x *(19/19)* | 3.70/2.76, ~0.61/0.34, ~0.18/0.20 |
-| KU15P | `default-w4` / RV64 | 3.37-4.96 | 5.5510 | 1.9654x *(19/19)* | 4.16/3.10, 0.72/0.40, ~0.21/0.22 |
+|KU5P|`default`/RV64|2.46-3.38|4.3451|1.4811x *(19/19)*|3.70/2.76, 0.61/0.35, 0.19/0.20|
+|KU15P|`default-w4`/RV64|3.37-4.96|5.5510|1.9654x *(19/19)*|4.16/3.10, 0.72/0.40, 0.22/0.23|
 
 Live Ubuntu 26.10 (RVA23) SPEC CPU 2006, 2017, and 2026 `test` hardware runs on real DDR4
-(no L2 cache; `100% rc=0` across every completed workload):
+(no L2 cache; `156/156` `rc=0` across all `78` workloads on both boards):
 - **KU5P SPEC CPU 2006 `test` (`default / RV64`, `8772e5378`)**: **29/29** workloads (`100% rc=0`),
   **549.54B instructions** / 950.21B cycles over 5.28h (down from 6.05h at `cf58640f3`), geomean
   IPC `0.5626` (`+15.1%` vs `cf58640f3` `0.4888`; INT `0.6167` / FP `0.5272`, aggregate IPC
@@ -298,26 +297,31 @@ Live Ubuntu 26.10 (RVA23) SPEC CPU 2006, 2017, and 2026 `test` hardware runs on 
   `0.6929` / FP `0.5919`, aggregate IPC `0.6503`), with five workloads exceeding `1.0 IPC` on
   no-L2 DDR4 (`447.dealII` `1.1672`, `401.bzip2` `1.1069`, `482.sphinx3` `1.0833`,
   `462.libquantum` `1.0745`, `456.hmmer` `1.0451`; **`4.16 / 3.10` / GHz**).
+- **KU5P SPEC CPU 2017 `test` (`default / RV64`, `8772e5378`)**: **23/23** workloads (`100% rc=0`),
+  **1.343T instructions** / 1.687T cycles over 9.37h (down from 11.03h at `cf58640f3`), geomean
+  IPC **`0.6413`** (`+16.0%` vs `cf58640f3` `0.5527`; INT **`0.7812`** / FP `0.5511`, aggregate
+  IPC `0.7960`), with three workloads exceeding `1.0 IPC` (`525.x264_r` `1.4182`, `541.leela_r`
+  `1.0743`, `548.exchange2_r` `1.0007`; **`0.61 / 0.35` / GHz**, `+15.3% / +16.6%` over
+  `cf58640f3` `0.53 / 0.30`).
 - **KU15P SPEC CPU 2017 `test` (`default-w4 / RV64`, `8772e5378`)**: **23/23** workloads (`100%
   rc=0`), **1.342T instructions** / 1.419T cycles over 7.88h (down from 10.72h at `cf58640f3` and
   24.7h prior), geomean IPC **`0.7372`** (`+31.1%` vs `cf58640f3` `0.5622`; INT **`0.9224`** / FP
   `0.6204`, aggregate IPC **`0.9459`**), with five workloads exceeding `1.0 IPC` (`525.x264_r`
   `1.9561`, `541.leela_r` `1.2799`, `548.exchange2_r` `1.1926`, `538.imagick_r` `1.0658`,
   `557.xz_r` `1.0476`; **`0.72 / 0.40` / GHz**, `+34.6% / +28.6%` over `cf58640f3` `0.53 / 0.31`).
-- **KU5P SPEC CPU 2017 `test` (`default / RV64`, `8772e5378` in progress)**: **14/23** completed
-  (`100% rc=0`, 860.7B instructions / 962.0B cycles over 5.34h, geomean IPC `0.5871`, `+13.3%`
-  matched speedup over `cf58640f3`: `+15.5%` INT / `+11.7%` FP, e.g., `525.x264_r` `1.4182`,
-  `500.perlbench_r` `0.7893`, `526.blender_r` `0.7638`, `521.wrf_r` `0.7120`), projecting
-  **`~0.61 / 0.34` / GHz** over the completed `cf58640f3` 23/23 baseline (`0.53 / 0.30` / GHz).
-- **KU15P SPEC CPU 2026 `test` (`default-w4 / RV64`, `8772e5378` in progress)**: **9/26** completed
-  (`100% rc=0`, 169.2B instructions / 291.9B cycles, geomean IPC `0.7816`, **`+33.7%`** matched
-  speedup over `cf58640f3`: `+33.1%` INT / `+36.0%` FP, e.g., `706.stockfish_r` `1.9876`,
-  `707.ntest_r` `1.3489`, `721.gcc_r` `0.9068`, `708.sqlite_r` `0.8390`), projecting
-  **`~0.21 / 0.22` / GHz** over the completed `cf58640f3` 26/26 baseline (`0.16 / 0.17` / GHz).
-- **KU5P SPEC CPU 2026 `test` (`default / RV64`, `8772e5378` queued after 2017)**: Scaling the
-  completed `cf58640f3` 26/26 KU5P hardware baseline (`0.16 / 0.17` / GHz, geomean IPC `0.5804`
-  over 18.06h) by KU5P's 43-workload empirical `8772e5378` hardware speedup (`+13.7%` INT /
-  `+15.1%` FP) projects **`~0.18 / 0.20` / GHz**.
+- **KU5P SPEC CPU 2026 `test` (`default / RV64`, `8772e5378`)**: **26/26** workloads (`100% rc=0`),
+  **2.711T instructions** / 2.647T cycles over 14.70h (down from 18.06h at `cf58640f3`), geomean
+  IPC **`0.6960`** (`+19.9%` vs `cf58640f3` `0.5804`; INT **`0.7682`** / FP `0.6367`, aggregate
+  IPC **`1.0244`**), with four workloads exceeding `1.0 IPC` (`706.stockfish_r` `1.4307`,
+  `772.marian_r` `1.3354`, `707.ntest_r` `1.0809`, `777.zstd_r` `1.0279`; **`0.19 / 0.20` / GHz**,
+  `+19.8% / +17.8%` over `cf58640f3` `0.16 / 0.17`).
+- **KU15P SPEC CPU 2026 `test` (`default-w4 / RV64`, `8772e5378`)**: **26/26** workloads (`100%
+  rc=0`), **2.711T instructions** / 2.168T cycles over 12.04h (down from 18.26h at `cf58640f3`),
+  geomean IPC **`0.8008`** (**`+40.3%`** vs `cf58640f3` `0.5708`, `+15.1%` over KU5P `default`;
+  INT **`0.9031`** / FP `0.7168`, aggregate IPC **`1.2507`**), with seven workloads exceeding
+  `1.0 IPC` (`706.stockfish_r` `1.9918`, `772.marian_r` `1.7696`, `707.ntest_r` `1.3535`,
+  `777.zstd_r` `1.2227`, `729.abc_r` `1.1809`, `750.sealcrypto_r` `1.1427`, `766.femflow_r`
+  `1.0145`; **`0.22 / 0.23` / GHz**, `+39.2% / +36.4%` over `cf58640f3` `0.16 / 0.17`).
 
 #### 4.5.1 Dual-Board Geekbench 5.4.1 Preview (`8772e5378`, Ubuntu 26.10, 50 MHz)
 

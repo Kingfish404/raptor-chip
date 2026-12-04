@@ -77,8 +77,8 @@ Selected benchmark results for the configurations below. FPGA run Linux with a 5
 | Linux sim | default/RV32 | 2.03-2.66 | 4.9597 | 1.9114x | - |
 | Linux sim | default/RV64 | 2.54-3.38 | 3.7205 | 2.1333x | 5.60/4.68, 0.71/0.63, 0.29/0.34 |
 | Linux sim | default-w4/RV64 | 3.57-4.85 | 4.5578 | 2.8790x | 6.47/5.48, 0.85/0.76, 0.38/0.40 |
-| FPGA, KU5P | default/RV64 | 2.46-3.38 | 4.3451 | 1.4811x | 3.70/2.76, ~0.61/0.34, ~0.18/0.20 |
-| FPGA, KU15P | default-w4/RV64 | 3.37-4.96 | 5.5510 | 1.9654x | 4.16/3.10, 0.72/0.40, ~0.21/0.22 |
+| FPGA, KU5P | default/RV64 | 2.46-3.38 | 4.3451 | 1.4811x | 3.70/2.76, 0.61/0.35, 0.19/0.20 |
+| FPGA, KU15P | default-w4/RV64 | 3.37-4.96 | 5.5510 | 1.9654x | 4.16/3.10, 0.72/0.40, 0.22/0.23 |
 
 All figures are measured directly on RTL (Verilator or FPGA; no architectural models).
 DMIPS/MHz reports strict (`-O3 -fno-inline`) to standard (`-O3 -fno-inline-functions`) with
@@ -86,9 +86,8 @@ DMIPS/MHz reports strict (`-O3 -fno-inline`) to standard (`-O3 -fno-inline-funct
 (`default`) scores 3 / 3 and KU15P (`default-w4-l2`) scores 4 / 4 (SC/MC, 1 hart @ 50 MHz) in
 Geekbench 5.4.1 Preview (`+67.7%` / `+55.7%` SC geomean throughput over prior RTL).
 SPEC CPU 2006/2017/2026 scores (`-O2 -march=rv64gc`; not official SPEC submissions) use RTL
-Linux SimPoint in simulation and `test`-set IPC on no-L2 DDR4 FPGA (`~` denotes ratio-projected
-`8772e5378` tails over completed `cf58640f3` FPGA runs while remaining workloads finish) -- see
-[Performance Evaluation](./docs/performance.md) for details.
+Linux SimPoint in simulation and full `test`-set IPC (`78/78` per board) on no-L2 DDR4 FPGA --
+see [Performance Evaluation](./docs/performance.md) for details.
 
 ### PPA
 
