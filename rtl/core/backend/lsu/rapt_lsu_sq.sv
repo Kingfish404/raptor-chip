@@ -6,11 +6,15 @@
 module rapt_lsu_sq #(
     parameter type CompletionT = rapt_pkg::completion_t,
     parameter unsigned SQ_SIZE = `RAPT_SQ_SIZE,
+    parameter unsigned ROB_SIZE = `RAPT_ROB_SIZE,
     parameter int XLEN = `RAPT_XLEN
 ) (
     input clock,
 
     cmu_bcast_if.in cmu_bcast,
+    input logic cancel_valid,
+    input logic [$clog2(ROB_SIZE)-1:0] cancel_head,
+    input logic [$clog2(ROB_SIZE)-1:0] cancel_owner,
 
     lsu_l1d_if.master lsu_l1d,
 
@@ -41,9 +45,7 @@ module rapt_lsu_sq #(
   localparam int WordOffBits = $clog2(XLEN / 8);
   localparam int PageOffBits = 12;
   localparam int SQLen = $clog2(SQ_SIZE);
-`ifndef SYNTHESIS
-  localparam int ROBLen = $clog2(`RAPT_ROB_SIZE);
-`endif
+  localparam int ROBLen = $clog2(ROB_SIZE);
   localparam int CboBlockBytes = 64;
   localparam int CboBeats = CboBlockBytes / (XLEN / 8);
 `ifdef RAPT_RV64
@@ -103,6 +105,8 @@ module rapt_lsu_sq #(
   logic [SQ_SIZE-1:0] sq_valid;
   logic [SQ_SIZE-1:0] sq_committed;
   logic sq_alloc_fire;
+  logic sq_cancel_any;
+  logic alloc_cancelled;
   // Recovery can change privilege, SATP or mappings while committed stores
   // survive. Their saved VA is no longer a forwarding identity. Keep this
   // per entry so new allocations can forward without waiting for all stores.
@@ -115,17 +119,13 @@ module rapt_lsu_sq #(
   always_ff @(posedge clock) begin
     if (reset) sq_stale_context <= '0;
     else if (sq_context_invalidated) sq_stale_context <= sq_stale_context | sq_valid;
-    else if (sq_alloc_fire) sq_stale_context[sq_tail] <= 1'b0;
+    else if (sq_alloc_fire && !alloc_cancelled && !sq_cancel_any) sq_stale_context[sq_tail] <= 1'b0;
   end
   logic [SQ_SIZE-1:0] sq_acquire_q;
   logic sq_has_acquire;
   assign sq_has_acquire = |(sq_valid & sq_acquire_q);
   logic [4:0] sq_alu[SQ_SIZE];
-`ifndef SYNTHESIS
-  /* verilator lint_off UNUSEDSIGNAL */
-  logic [ROBLen-1:0] sq_dest[SQ_SIZE];  // ROB id: assertions/debug only
-  /* verilator lint_on UNUSEDSIGNAL */
-`endif
+  logic [ROBLen-1:0] sq_dest[SQ_SIZE];
   logic [XLEN-1:0] sq_vaddr[SQ_SIZE];  // virtual: retirement/exception identity
   logic [XLEN-1:0] sq_compare_addr[SQ_SIZE];
   logic [XLEN-1:0] alloc_compare_addr;
@@ -269,20 +269,49 @@ module rapt_lsu_sq #(
 
   logic [SQ_SIZE-1:0] sq_alloc_oh;
   logic [SQ_SIZE-1:0] sq_flush_clear_oh;
+  logic [SQ_SIZE-1:0] sq_cancel_eligible;
+  logic [SQ_SIZE-1:0] sq_cancel_oh;
+  logic [SQLen-1:0] sq_cancel_tail;
+  wire [SQLen-1:0] sq_rollback_tail = sq_cmt + SQLen'(sq_commit_fire);
+  wire [SQ_SIZE-1:0] sq_rollback_oh = SQ_SIZE'(1) << sq_rollback_tail;
+  assign alloc_cancelled = cancel_valid && `RAPT_ROB_YOUNGER(
+          exu_ioq_bcast.dest, cancel_owner, cancel_head);
   always_comb begin
-    sq_alloc_oh = '0;
     sq_commit_oh = '0;
     sq_drain_oh = '0;
     sq_flush_clear_oh = '0;
-    if (sq_alloc_fire && !(cmu_bcast.flush_pipe || cmu_bcast.fence_time))
-      sq_alloc_oh[sq_tail] = 1'b1;
+    sq_cancel_eligible = '0;
+    sq_cancel_oh = '0;
+    sq_cancel_any = 1'b0;
+    sq_cancel_tail = sq_tail;
     if (sq_commit_fire) sq_commit_oh[sq_cmt] = 1'b1;
     if (sq_drain_fire) sq_drain_oh[sq_head] = 1'b1;
+    // Compute per-entry ROB age at fixed index i to avoid barrel-shifting
+    // sq_dest across the ring before age comparison.
+    for (int i = 0; i < SQ_SIZE; i++) begin
+      sq_cancel_eligible[i] = sq_valid[i] && !sq_committed[i] && !sq_commit_oh[i] &&
+          `RAPT_ROB_YOUNGER(
+          sq_dest[i], cancel_owner, cancel_head);
+    end
     if (cmu_bcast.flush_pipe || cmu_bcast.fence_time) begin
       for (int i = 0; i < SQ_SIZE; i++) begin
         if (sq_valid[i] && !sq_committed[i] && !sq_commit_oh[i]) sq_flush_clear_oh[i] = 1'b1;
       end
+    end else if (cancel_valid) begin
+      sq_cancel_oh = sq_cancel_eligible;
+      for (int k = 0; k < SQ_SIZE; k++) begin
+        automatic logic [SQLen-1:0] idx;
+        idx = sq_rollback_tail + SQLen'(k);
+        if (sq_cancel_eligible[idx] && !sq_cancel_any) begin
+          sq_cancel_any = 1'b1;
+          sq_cancel_tail = idx;
+        end
+      end
     end
+    sq_alloc_oh = '0;
+    if (sq_alloc_fire && !(cmu_bcast.flush_pipe || cmu_bcast.fence_time)
+        && !alloc_cancelled && !sq_cancel_any)
+      sq_alloc_oh[sq_tail] = 1'b1;
   end
 
   // A vacant tail may pre-sample payload. Only the allocation valid bit
@@ -323,9 +352,7 @@ module rapt_lsu_sq #(
       if (sq_tail_pa_oh[i] && !sq_valid[i]) begin
         sq_alu[i]           <= exu_ioq_bcast.alu[4:0];
         sq_acquire_q[i]     <= sq_acquire;
-`ifndef SYNTHESIS
-        sq_dest[i] <= exu_ioq_bcast.dest;
-`endif
+        sq_dest[i]          <= exu_ioq_bcast.dest;
         sq_paddr[i]         <= exu_ioq_bcast.sq_waddr;
         sq_paddr_hi[i]      <= sq_waddr_hi[XLEN-1:WordOffBits];
         sq_paddr_third[i]   <= sq_waddr_third[XLEN-1:WordOffBits];
@@ -347,13 +374,12 @@ module rapt_lsu_sq #(
     sq_valid_next = sq_valid;
     for (int i = 0; i < SQ_SIZE; i++) begin
       if (sq_alloc_oh[i]) sq_valid_next[i] = 1'b1;
-      if (sq_flush_clear_oh[i] || sq_drain_oh[i]) sq_valid_next[i] = 1'b0;
+      if (sq_flush_clear_oh[i] || sq_cancel_oh[i] || sq_drain_oh[i]) sq_valid_next[i] = 1'b0;
     end
     if (reset) sq_valid_next = '0;
   end
 
-  wire [SQLen-1:0] sq_rollback_tail = sq_cmt + SQLen'(sq_commit_fire);
-  wire [SQ_SIZE-1:0] sq_rollback_oh = SQ_SIZE'(1) << sq_rollback_tail;
+  wire [SQ_SIZE-1:0] sq_cancel_tail_oh = SQ_SIZE'(1) << sq_cancel_tail;
   always_ff @(posedge clock) begin
     sq_valid <= sq_valid_next;
     if (reset) begin
@@ -392,8 +418,18 @@ module rapt_lsu_sq #(
           report_store_diff(difftest_store_addr, difftest_store_data, difftest_store_wstrb,
                             sq_alu[sq_cmt]);
         end
+      end else if (sq_cancel_any) begin
+        sq_tail       <= sq_cancel_tail;
+        sq_tail_va_oh <= sq_cancel_tail_oh;
+        sq_tail_pa_oh <= sq_cancel_tail_oh;
+        sq_tail_wd_oh <= sq_cancel_tail_oh;
+        if (sq_commit_fire) begin
+          sq_cmt <= sq_cmt + 1'b1;
+          report_store_diff(difftest_store_addr, difftest_store_data, difftest_store_wstrb,
+                            sq_alu[sq_cmt]);
+        end
       end else begin
-        if (sq_alloc_fire) begin
+        if (sq_alloc_fire && !alloc_cancelled) begin
           sq_tail       <= sq_tail + 1'b1;
           sq_tail_va_oh <= {sq_tail_va_oh[SQ_SIZE-2:0], sq_tail_va_oh[SQ_SIZE-1]};
           sq_tail_pa_oh <= {sq_tail_pa_oh[SQ_SIZE-2:0], sq_tail_pa_oh[SQ_SIZE-1]};
@@ -450,22 +486,26 @@ module rapt_lsu_sq #(
   assign sq_fwd_data = forward_data[0];
   logic [ForwardPorts-1:0] narrow_allowed;
   for (genvar p = 0; p < ForwardPorts; p++) begin : g_narrow_context
-    if (p == 0) begin : g_primary
-      assign narrow_allowed[p] = 1'b1;
-    end else begin : g_secondary
-      assign narrow_allowed[p] = !exu_lsu.rcontext_b.mmu_en;
-    end
+    assign narrow_allowed[p] = 1'b1;
   end
   // Only block same-cycle loads when the impending SQ handoff could touch one
-  // of the active load query page-offset spans (or CBO.ZERO / multi-word).
+  // of the active load query spans (or CBO.ZERO / multi-word). Inactive B
+  // retains its previous address register and must not falsely alias A.
+`ifdef RAPT_LSU_HUM
+  wire sq_mmu_en = exu_lsu.rcontext.mmu_en || (exu_lsu.rvalid_b && exu_lsu.rcontext_b.mmu_en);
+`else
+  wire sq_mmu_en = exu_lsu.rcontext.mmu_en;
+`endif
   logic [ForwardPorts-1:0] handoff_alias;
   wire [3:0] handoff_size_m1 = exu_ioq_bcast.sq_fp64
       ? 4'd7 : rapt_pkg::store_bytes(sq_handoff_alu, 4'd4) - 4'd1;
   wire [3:0] handoff_last_byte = 4'(alloc_compare_addr[WordOffBits-1:0]) + handoff_size_m1;
   for (genvar p = 0; p < ForwardPorts; p++) begin : g_handoff_alias
     wire [3:0] load_last_byte = 4'(forward_addr[p][WordOffBits-1:0]) + forward_size_m1[p];
-    assign handoff_alias[p] = |load_last_byte[3:WordOffBits]
-        || alloc_compare_addr[11:WordOffBits] == forward_addr[p][11:WordOffBits];
+    wire port_active = (p == 0) ? 1'b1 : exu_lsu.rvalid_b;
+    assign handoff_alias[p] = port_active
+        && (|load_last_byte[3:WordOffBits]
+            || alloc_compare_addr[11:WordOffBits] == forward_addr[p][11:WordOffBits]);
   end
   wire handoff_is_cbo_zero = (sq_handoff_alu == `RAPT_CBO_ZERO_WALU);
   wire sq_alloc_alias_pending = sq_forward_pending
@@ -486,7 +526,7 @@ module rapt_lsu_sq #(
       .store_alu(sq_alu),
       .full_store_mask(FullStoreWstrb),
       .store_fp64(sq_fp64),
-      .mmu_enabled(exu_lsu.rcontext.mmu_en),
+      .mmu_enabled(sq_mmu_en),
       .narrow_allowed(narrow_allowed),
       .alloc_valid(sq_alloc_alias_pending),
       .alloc_alu(sq_handoff_alu),
@@ -638,15 +678,21 @@ module rapt_lsu_sq #(
   wire b_bare_allowed = exu_lsu.rcontext_b.eff_priv == `RAPT_PRIV_M && (&pmp_state.pmp_mode_off)
       && rapt_pkg::addr_cacheable(raddr_b)
       && rapt_pkg::addr_data_span_capable(raddr_b, b_size_m1, 1'b0);
-  // The SQ has no read translation port. Even a full VA match cannot authorize
-  // a translated load. A page-offset conflict waits for the store to drain.
-  // The CAM follows A's address mode, so a translated B with a Bare A must
-  // also wait if any resident store would have used a full-address comparison.
+  // A translated same-context store already passed Sv32/Sv39 R/W/A/D and
+  // privilege checks (writable leaf PTEs must also be readable). Allow B to
+  // forward full or narrow hits unless a write-only PMP region exists (which
+  // requires A's precise permission check) or B's context differs from A.
+  wire pmp_write_only_exists = |((~pmp_state.pmp_mode_off) & pmp_state.pmp_cfg_w
+      & (~pmp_state.pmp_cfg_r));
   wire b_translated = exu_lsu.rcontext_b.mmu_en;
+  wire b_translated_fwd_ok = b_translated && !pmp_write_only_exists
+      && (!exu_lsu.rvalid || exu_lsu.rcontext_b == exu_lsu.rcontext);
   wire b_local_block = ma_span_b || sq_has_acquire || sq_has_typed_store
       || csr_bcast.eff_data_guest || cmu_bcast.mem_context_invalidate
-      || (b_translated ? (!exu_lsu.rcontext.mmu_en && (|sq_valid)) : !b_bare_allowed);
-  wire fwd_hit_b = exu_lsu.rvalid_b && !b_local_block && !b_translated
+      || (b_translated
+          ? (exu_lsu.rvalid && !exu_lsu.rcontext.mmu_en && (|sq_valid))
+          : !b_bare_allowed);
+  wire fwd_hit_b = exu_lsu.rvalid_b && !b_local_block && (!b_translated || b_translated_fwd_ok)
       && load_in_sq_b && sq_fwd_ok_b;
   assign lsu_l1d.rvalid_b = exu_lsu.rvalid_b && !b_local_block && !load_in_sq_b;
   assign lsu_l1d.raddr_b  = raddr_b;

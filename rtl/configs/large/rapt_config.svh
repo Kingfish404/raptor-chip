@@ -52,9 +52,11 @@
 // Branch predictor: large tables for high prediction accuracy.
 `define RAPT_PHT_SIZE 1024
 `define RAPT_BPU_DIRP_TAGE
+`define RAPT_TAGE_BIM_BITS 10
+`define RAPT_TAGE_INDEX_BITS 10
 `define RAPT_BTB_SIZE 512
-`define RAPT_BTB_WAYS 2
-`define RAPT_RSB_SIZE 4
+`define RAPT_BTB_WAYS 4
+`define RAPT_RSB_SIZE 16
 
 // OoO window. Two-wide RNQ/UOQ need no more than the default eight entries:
 // RV32 CoreMark changed by 0.03% when 16 was reduced to 8 (2026-10-06).
@@ -132,7 +134,8 @@
 `define RAPT_DTLB_ENTRIES 64
 `define RAPT_DTLB_WAYS 2
 // Shared instruction/data second-level translation cache; zero bypasses it.
-`define RAPT_L2TLB_ENTRIES 256
+`define RAPT_L2TLB_ENTRIES 512
+`define RAPT_L2TLB_WAYS 4
 
 // L2 unified cache: 64B line * 2048 sets * 1 way = 128 KiB
 `ifndef RAPT_NO_L2

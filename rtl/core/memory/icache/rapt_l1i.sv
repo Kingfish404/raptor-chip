@@ -752,7 +752,10 @@ module rapt_l1i #(
 
   // Cache refills and IPTW reads have distinct AXI IDs. A cache response may
   // therefore complete while the walker is busy and must still be consumed.
-  logic sram_data_ready;
+  logic sram_data_ready, fetch_data_ready;
+  logic prev_install_valid_q, prev_install_pair_q;
+  logic [PADDR_BITS-1:2] prev_install_addr_q;
+  logic [63:0] prev_install_data_q;
   logic cache_response_owned, cache_error_current, cache_error_second;
   logic first_half_ready, second_error_seen, second_error_pending;
   logic [PcW-1:0] second_error_pc;
@@ -827,6 +830,20 @@ module rapt_l1i #(
     if (reset) begin
       cache_detached_q <= 1'b0;
       install_stale_q <= 1'b0;
+    end
+  end
+  // Retain the just-installed beat for one extra cycle so a follow-on fetch
+  // hitting the 1RW SRAM bank that was busy writing does not stall for a re-read.
+  always_ff @(posedge clock) begin
+    if (reset || cache_cancel || wait_invalid) begin
+      prev_install_valid_q <= 1'b0;
+    end else begin
+      prev_install_valid_q <= l1i_fill_en && !cache_detached_q;
+      if (l1i_fill_en) begin
+        prev_install_addr_q <= install_addr_q;
+        prev_install_data_q <= install_data_q;
+        prev_install_pair_q <= install_pair_q;
+      end
     end
   end
   assign l1i_fill_en = install_valid_q && !invalid_l1i;
@@ -1079,7 +1096,7 @@ module rapt_l1i #(
       .shared_check_read_fault(slow_pmp_read_fault),
       .pc_ifu(pc_ifu),
       .ptw_araddr(ptw_araddr),
-      .sram_data_ready(sram_data_ready),
+      .sram_data_ready(fetch_data_ready),
       .is_c(is_c),
       .tlb_hit(tlb_hit),
       .itlb_pte(itlb_pte),
@@ -1325,8 +1342,50 @@ module rapt_l1i #(
       assign port_valid[port] = window_read_valid[offset];
     end
   end
-  wire [31:0] l1i_word_current = port_word[0];
-  wire [31:0] l1i_word_next = port_word[1];
+  // Critical-word refill bypass from registered install buffers (current and
+  // just-installed beat). Eliminates the 1RW SRAM write-then-re-read bubble
+  // without exposing a combinational path from the bus into IFU.
+  function automatic logic install_word_match(input logic valid, input logic pair,
+                                              input logic [PADDR_BITS-1:2] inst_addr,
+                                              input logic [PADDR_BITS-1:2] query_addr);
+    return valid && (pair
+        ? (inst_addr[PADDR_BITS-1:3] == query_addr[PADDR_BITS-1:3])
+        : (inst_addr == query_addr));
+  endfunction
+  function automatic logic [31:0] install_word_data(input logic pair, input logic [63:0] data,
+                                                    input logic word_odd);
+    return (pair && word_odd) ? data[63:32] : data[31:0];
+  endfunction
+
+  wire bypass_allow = !slow_active && !slow_select && !cache_cancel && !cache_detached_q
+      && !wait_invalid && (!mmu_en || tlb_hit) && (l1i_state != PTWAIT) && (l1i_state != TRAP)
+      && (l1i_state == IDLE || l1i_prefetch_active || rec_addr == ifu_l1i.pc);
+  wire [PADDR_BITS-1:2] curr_pword = pc_ifu[PADDR_BITS-1:2];
+  wire [PADDR_BITS-1:2] next_pword = pc_ifu_next[PADDR_BITS-1:2];
+  wire bypass_curr_s0 = bypass_allow
+      && install_word_match(l1i_fill_en, install_pair_q, install_addr_q, curr_pword);
+  wire bypass_curr_s1 = bypass_allow
+      && install_word_match(prev_install_valid_q, prev_install_pair_q,
+                            prev_install_addr_q, curr_pword);
+  wire bypass_curr_hit = bypass_curr_s0 || bypass_curr_s1;
+  wire [31:0] bypass_curr_word = bypass_curr_s0
+      ? install_word_data(install_pair_q, install_data_q, curr_pword[2])
+      : install_word_data(prev_install_pair_q, prev_install_data_q, curr_pword[2]);
+  wire bypass_next_s0 = bypass_allow
+      && install_word_match(l1i_fill_en, install_pair_q, install_addr_q, next_pword);
+  wire bypass_next_s1 = bypass_allow
+      && install_word_match(prev_install_valid_q, prev_install_pair_q,
+                            prev_install_addr_q, next_pword);
+  wire bypass_next_hit = bypass_next_s0 || bypass_next_s1;
+  wire [31:0] bypass_next_word = bypass_next_s0
+      ? install_word_data(install_pair_q, install_data_q, next_pword[2])
+      : install_word_data(prev_install_pair_q, prev_install_data_q, next_pword[2]);
+  wire sram_curr_ready = hit && addr_valid_r && current_bank_ready;
+  wire sram_next_ready = hit_next && addr_valid_r && next_bank_ready;
+  wire use_bypass_curr = !sram_curr_ready && bypass_curr_hit;
+  wire use_bypass_next = !sram_next_ready && bypass_next_hit;
+  wire [31:0] l1i_word_current = use_bypass_curr ? bypass_curr_word : port_word[0];
+  wire [31:0] l1i_word_next = use_bypass_next ? bypass_next_word : port_word[1];
 
   assign inst_lo = pc_ifu[1] ? l1i_word_current[31:16] : l1i_word_current[15:0];
   assign inst_hi = pc_ifu[1] ? l1i_word_next[15:0] : l1i_word_current[31:16];
@@ -1343,7 +1402,10 @@ module rapt_l1i #(
     end
     assign way_is_c[way] = word_is_c[addr_offset];
   end
-  assign is_c = way_is_c[hit_way_sel];
+  wire bypass_is_c = pc_ifu[1]
+      ? (bypass_curr_word[17:16] != 2'b11)
+      : (bypass_curr_word[1:0] != 2'b11);
+  assign is_c = use_bypass_curr ? bypass_is_c : way_is_c[hit_way_sel];
 `ifdef RAPT_SVA_ACTIVE
   logic length_class_matches;
   assign length_class_matches = is_c == !(inst_lo[1:0] == 2'b11);
@@ -1362,8 +1424,10 @@ module rapt_l1i #(
   // inst_lo comes from bank[addr_offset]  -> check data_bank_raddr_d1[addr_offset] == addr_idx
   // The upper half comes from the next bank, whose saved index must equal addr_idx_next.
   //   (skipped when is_c=1, since only inst_lo is needed for 16-bit instructions)
-  assign first_half_ready = hit && addr_valid_r && current_bank_ready;
+  assign first_half_ready = sram_curr_ready;
   assign sram_data_ready = addr_valid_r && current_bank_ready && (is_c || next_bank_ready);
+  assign fetch_data_ready = (sram_curr_ready || bypass_curr_hit)
+      && (is_c || sram_next_ready || bypass_next_hit);
 
   assign ifu_l1i.inst_n0 = slow_active ? slow_inst : (l1i_state == TRAP)
       ? 'h00000013 : {{inst_hi}, {inst_lo}};
@@ -1380,7 +1444,7 @@ module rapt_l1i #(
   assign ifu_l1i.valid = slow_active ? slow_result_valid : slow_select ? 1'b0
       : l1i_state == TRAP ? rec_addr == ifu_l1i.pc
       : (!pmp_fetch_fault && !(mmu_en && !vs_bare_fetch && pf_fetch_tlb)
-          && hit && sram_data_ready && (hit_next || is_c) && !wait_invalid);
+          && fetch_data_ready && !wait_invalid);
 
 `ifdef RAPT_FETCH_LOOKAHEAD
   // --- Word lookahead, independent of frontend instruction-slot count ---
@@ -1473,7 +1537,19 @@ module rapt_l1i #(
   assign n2_same_line_as_next4 = !n2_wraps || (pc_ifu_next4[XLEN-1:L1I_LINE_LEN+2]
                               == lookahead_n2_addr[XLEN-1:L1I_LINE_LEN+2]);
 
-  assign ifu_l1i.inst_n1 = pc_ifu[1] ? l1i_word_next : l1i_word_n1;
+  wire [PADDR_BITS-1:2] n1_pword = lookahead_n1_addr[PADDR_BITS-1:2];
+  wire bypass_n1_s0 = bypass_allow
+      && install_word_match(l1i_fill_en, install_pair_q, install_addr_q, n1_pword);
+  wire bypass_n1_s1 = bypass_allow
+      && install_word_match(prev_install_valid_q, prev_install_pair_q,
+                            prev_install_addr_q, n1_pword);
+  wire bypass_n1_hit = bypass_n1_s0 || bypass_n1_s1;
+  wire [31:0] bypass_n1_word = bypass_n1_s0
+      ? install_word_data(install_pair_q, install_data_q, n1_pword[2])
+      : install_word_data(prev_install_pair_q, prev_install_data_q, n1_pword[2]);
+  wire use_bypass_n1 = !(hit_n1 && sram_n1_ready) && bypass_n1_hit;
+  assign ifu_l1i.inst_n1 = pc_ifu[1] ? l1i_word_next
+      : (use_bypass_n1 ? bypass_n1_word : l1i_word_n1);
 
   // Each lookahead valid authorizes the complete aligned word, not merely
   // the halfword consumed by the former two-slot path. Suppression forces
@@ -1481,8 +1557,8 @@ module rapt_l1i #(
   assign ifu_l1i.inst_n1_valid = !slow_active && !slow_select && !pmp_n1_fetch_fault
     && (!mmu_en || !lookahead_n1_page[12])
     && (pc_ifu[1]
-      ? (hit_next && next_bank_ready)
-      : (hit_n1 && sram_n1_ready));
+      ? ((hit_next && next_bank_ready) || bypass_next_hit)
+      : ((hit_n1 && sram_n1_ready) || bypass_n1_hit));
   assign ifu_l1i.inst_n2 = l1i_word_n2;
   assign ifu_l1i.inst_n2_valid = !slow_active && !slow_select && !pmp_n2_fetch_fault
       && n2_same_line_as_next4
@@ -1601,9 +1677,9 @@ module rapt_l1i #(
   wire half_end_mapped = rapt_pkg::pma_in_ranges(fetch_pma_addr, HalfEndRanges, 1'b1);
   wire word_end_mapped = rapt_pkg::pma_in_ranges(fetch_pma_addr, WordEndRanges, 1'b1);
   wire fetch_unmapped_fault = !rapt_pkg::addr_cacheable(pc_ifu)
-      || !(sram_data_ready && is_c ? half_end_mapped : word_end_mapped);
+      || !(fetch_data_ready && is_c ? half_end_mapped : word_end_mapped);
 `ifdef RAPT_SVA_ACTIVE
-  wire expected_fetch_fault = sram_data_ready && is_c ? !rapt_pkg::addr_executable(
+  wire expected_fetch_fault = fetch_data_ready && is_c ? !rapt_pkg::addr_executable(
       pc_ifu, 4'd1
   ) : !rapt_pkg::addr_executable(
       pc_ifu, 4'd3
@@ -1892,8 +1968,17 @@ module rapt_l1i #(
             l1i_state <= IDLE;
             l1i_prefetch_active <= 1'b0;
           end else if ((ifq_valid == 0) && burst_finishing) begin
-            l1i_state <= IDLE;
-            l1i_prefetch_active <= 1'b0;
+            if (!slow_select && !slow_active && !invalid_l1i && !wait_invalid
+                && !cache_detached_q && !cache_cancel && l1i_pf_trigger) begin
+              l1i_addr <= pc_ifu_next4;
+              l1i_fill_issue_idx <= '0;
+              l1i_state <= RD_0;
+              fill_way_r <= fill_way_pf_calc;
+              l1i_prefetch_active <= 1'b1;
+            end else begin
+              l1i_state <= IDLE;
+              l1i_prefetch_active <= 1'b0;
+            end
           end
         end
         default begin

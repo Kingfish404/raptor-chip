@@ -102,6 +102,7 @@ module formal_l2_evict_ctrl #(
     input logic aw_fire_i,
     input logic read_ready_i,
     input logic w_fire_i,
+    input logic w_stream_ready_i,
     input logic b_fire_i,
     input logic done_ready_i,
     input logic capture_valid_i,

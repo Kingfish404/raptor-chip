@@ -2,7 +2,9 @@
 // 0 is FMA with independent sign controls; 1/2/3 are add/subtract/multiply and
 // ignore c and the sign controls. No intermediate product rounding is added.
 /* verilator lint_off DECLFILENAME */
-module rapt_vpu_fp_arith_multi (
+module rapt_vpu_fp_arith_multi #(
+    parameter bit Pipelined = 0
+) (
     input logic clock,
     input logic reset,
     input logic req_valid,
@@ -42,7 +44,9 @@ module rapt_vpu_fp_arith_multi (
       end
     end
   end
-  rapt_vpu_fma_multi u_fma (
+  rapt_vpu_fma_multi #(
+      .Pipelined(Pipelined)
+  ) u_fma (
       .clock(clock),
       .reset(reset),
       .req_valid(req_valid),
@@ -64,7 +68,8 @@ endmodule
 /* verilator lint_on DECLFILENAME */
 
 module rapt_vpu_fp_arith #(
-    parameter bit Double = 1
+    parameter bit Double = 1,
+    parameter bit Pipelined = 0
 ) (
     input logic clock,
     input logic reset,
@@ -105,7 +110,8 @@ module rapt_vpu_fp_arith #(
     end
   end
   rapt_vpu_fma #(
-      .Double(Double)
+      .Double(Double),
+      .Pipelined(Pipelined)
   ) u_fma (
       .clock(clock),
       .reset(reset),

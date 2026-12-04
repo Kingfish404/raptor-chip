@@ -126,6 +126,7 @@ module rapt_core #(
   logic history_restore;
   logic [63:0] snapshot_ghr, restore_ghr;
   logic [7:0] snapshot_phr, restore_phr;
+  logic [15:0] snapshot_ras_ckpt, restore_ras_ckpt;
 
   // Constant operands travel as selectors from decode to the ROU dispatch
   // lanes; frontend and backend must agree on the encoding.
@@ -143,9 +144,11 @@ module rapt_core #(
       .empty_o(frontend_empty),
       .snapshot_ghr(snapshot_ghr),
       .snapshot_phr(snapshot_phr),
+      .snapshot_ras_ckpt(snapshot_ras_ckpt),
       .history_restore(history_restore),
       .restore_ghr(restore_ghr),
-      .restore_phr(restore_phr)
+      .restore_phr(restore_phr),
+      .restore_ras_ckpt(restore_ras_ckpt)
   );
 
   logic cache_writeback_done;
@@ -203,9 +206,11 @@ module rapt_core #(
       .recovery(recovery),
       .snapshot_ghr(snapshot_ghr),
       .snapshot_phr(snapshot_phr),
+      .snapshot_ras_ckpt(snapshot_ras_ckpt),
       .history_restore(history_restore),
       .restore_ghr(restore_ghr),
       .restore_phr(restore_phr),
+      .restore_ras_ckpt(restore_ras_ckpt),
       .pmp_update(pmp_update),
       .lsu_l1d(lsu_l1d),
       .exu_l1d(exu_l1d),

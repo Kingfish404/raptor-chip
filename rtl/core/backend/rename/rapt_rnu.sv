@@ -30,9 +30,13 @@ module rapt_rnu #(
     checkpoint_release_if.sink checkpoint_release,
     input logic [63:0] snapshot_ghr,
     input logic [7:0] snapshot_phr,
+    input logic [15:0] snapshot_ras_ckpt,
     output logic history_restore,
     output logic [63:0] restore_ghr,
     output logic [7:0] restore_phr,
+    output logic [15:0] restore_ras_ckpt,
+    output logic checkpoint_restored,
+    output logic [PNUM-1:0] prf_reclaim_mask,
     output logic [PLEN-1:0] map_snapshot[RNUM],
     output logic [PLEN-1:0] rat_snapshot[RNUM]
 );
@@ -47,6 +51,7 @@ module rapt_rnu #(
     logic [XLEN-1:0] op1, op2;
     logic [RLEN-1:0] rs1, rs2;
     history_position_t history_position;
+    logic [15:0] ras_ckpt;
   } decoded_t;
   typedef struct packed {
     UopT uop;
@@ -64,7 +69,7 @@ module rapt_rnu #(
   renamed_t renamed[RenameWidth], buffered[RenameWidth];
   logic renamed_valid[RenameWidth], renamed_ready[RenameWidth];
   logic [PLEN-1:0] map_q[RNUM], rat_q[RNUM], map_next[RNUM], rat_next[RNUM];
-  logic [PNUM-1:0] free_q, free_next, free_after_commit;
+  logic [PNUM-1:0] free_q, free_next, free_after_commit, commit_free_mask;
   logic [PNUM-1:0] arch_allocated_q, arch_allocated_next;
   logic allocation_found[RenameWidth];
   logic [PLEN-1:0] allocation_index[RenameWidth];
@@ -73,15 +78,17 @@ module rapt_rnu #(
   logic [CheckpointBits-1:0] checkpoint_index[RenameWidth], checkpoint_allocate_id[RenameWidth];
   typedef logic [RNUM-1:1][PLEN-1:0] checkpoint_map_t;
   checkpoint_map_t slot_post_map[RenameWidth], checkpoint_restore_map;
+  logic [PNUM-1:0] slot_post_free[RenameWidth], checkpoint_restore_free;
   logic checkpoint_restore_hit;
   logic rename_ahead_active_q;
-  logic [PNUM-1:0] ahead_prd_mask_q, allocated_prds;
+  logic [PNUM-1:0] ahead_prd_mask_q, allocated_prds, reclaim_mask_q;
   logic [CheckpointEntries-1:0] ahead_ckpt_mask_q, allocated_checkpoints;
   wire preserve_ahead = recovery.preserve_fetch && rename_ahead_active_q;
   wire rename_enable = !reset && !cmu_bcast.flush_pipe && !recovery.redirect_valid
       && (!recovery.pending || rename_ahead_active_q);
   logic [63:0] checkpoint_restore_ghr, checkpoint_allocate_ghr[RenameWidth];
   logic [7:0] checkpoint_restore_phr, checkpoint_allocate_phr[RenameWidth];
+  logic [15:0] checkpoint_restore_ras, checkpoint_allocate_ras[RenameWidth];
   logic checkpoint_restore_conditional, checkpoint_allocate_conditional[RenameWidth];
   logic destination_needed[RenameWidth], checkpoint_needed[RenameWidth];
   logic [PLEN-1:0] chosen[RenameWidth];
@@ -121,7 +128,8 @@ module rapt_rnu #(
       .RenameWidth(RenameWidth),
       .ResolvePorts(ResolvePorts),
       .CheckpointBits(CheckpointBits),
-      .MapBits($bits(checkpoint_map_t))
+      .MapBits($bits(checkpoint_map_t)),
+      .FreeBits(PNUM)
   ) checkpoints (
       .clock(clock),
       .reset(reset),
@@ -134,8 +142,11 @@ module rapt_rnu #(
       .allocate_id(checkpoint_allocate_id),
       .allocate_ghr(checkpoint_allocate_ghr),
       .allocate_map(slot_post_map),
+      .allocate_free(slot_post_free),
       .allocate_phr(checkpoint_allocate_phr),
+      .allocate_ras(checkpoint_allocate_ras),
       .allocate_conditional(checkpoint_allocate_conditional),
+      .commit_free_mask(commit_free_mask),
       .release_valid(checkpoint_release.valid),
       .release_id(checkpoint_release.checkpoint),
       .restore_valid(recovery.redirect_valid && recovery.checkpoint_valid),
@@ -143,11 +154,14 @@ module rapt_rnu #(
       .restore_hit(checkpoint_restore_hit),
       .restore_ghr(checkpoint_restore_ghr),
       .restore_map(checkpoint_restore_map),
+      .restore_free(checkpoint_restore_free),
       .restore_phr(checkpoint_restore_phr),
+      .restore_ras(checkpoint_restore_ras),
       .restore_conditional(checkpoint_restore_conditional),
       .live(checkpoint_live)
   );
   assign history_restore = checkpoint_restore_hit;
+  assign restore_ras_ckpt = checkpoint_restore_ras;
   always_comb begin
     restore_ghr = checkpoint_restore_ghr;
     restore_phr = checkpoint_restore_phr;
@@ -214,7 +228,7 @@ module rapt_rnu #(
   for (genvar s = 0; s < DecodeWidth; s++) begin : g_decode_copy
     // IDU accepts at most one control-flow edge per cycle. Its post-decode
     // watermark includes this edge, even when it waits for a checkpoint.
-    assign decoded[s] = {idu_rnu.slot[s], enqueue_position};
+    assign decoded[s] = {idu_rnu.slot[s], enqueue_position, snapshot_ras_ckpt};
   end
   rapt_stream_queue #(
       .ItemT(decoded_t),
@@ -323,10 +337,11 @@ module rapt_rnu #(
 
   // Allocation reads free_q, never these same-cycle releases.
   always_comb begin
-    free_after_commit = free_q;
+    commit_free_mask = '0;
     for (int c = 0; c < CommitWidth; c++)
     if (rou_cmu.slot[c].valid && rou_cmu.slot[c].rd != 0)
-      free_after_commit[rou_cmu.slot[c].prs] = 1'b1;
+      commit_free_mask[rou_cmu.slot[c].prs] = 1'b1;
+    free_after_commit = free_q | commit_free_mask;
   end
   always_comb begin
     arch_allocated_next = arch_allocated_q;
@@ -370,6 +385,8 @@ module rapt_rnu #(
         renamed[s].prd = chosen[s];
         allocated_prds[chosen[s]] = 1'b1;
       end
+      slot_post_free[s] = free_after_commit & ~allocated_prds;
+      slot_post_free[s][0] = 1'b0;
       renamed[s].checkpoint_valid = renamed_valid[s] && control_flow(candidate[s].uop);
       renamed[s].checkpoint = checkpoint_chosen[s];
       checkpoint_allocate_valid[s] = renamed[s].checkpoint_valid;
@@ -379,12 +396,15 @@ module rapt_rnu #(
           HistoryPositionBits'(enqueue_position - candidate[s].history_position));
       checkpoint_allocate_phr[s] = 8'(queued_phr >>
           HistoryPositionBits'(enqueue_position - candidate[s].history_position));
+      checkpoint_allocate_ras[s] = candidate[s].ras_ckpt;
       checkpoint_allocate_conditional[s] = candidate[s].uop.execute.branch.conditional;
     end
     free_next = free_after_commit & ~allocated_prds;
     if (cmu_bcast.flush_pipe)
       free_next = ~(arch_allocated_next | (preserve_ahead ? ahead_prd_mask_q : '0));
-    else if (recovery.redirect_valid) free_next = free_after_commit | ahead_prd_mask_q;
+    else if (recovery.redirect_valid)
+      free_next = checkpoint_restore_hit ? checkpoint_restore_free
+          : (free_after_commit | ahead_prd_mask_q);
 
     for (int r = 1; r < RNUM; r++) begin
       map_next[r] = slot_post_map[RenameWidth-1][r];
@@ -414,11 +434,24 @@ module rapt_rnu #(
       end
     end
   end
+  wire [PNUM-1:0] redirect_reclaim_mask = (recovery.redirect_valid && checkpoint_restore_hit)
+      ? (free_next & ~free_after_commit) : '0;
+  assign checkpoint_restored = checkpoint_restore_hit || rename_ahead_active_q;
+  assign prf_reclaim_mask = recovery.fast_rewind
+      ? ((reclaim_mask_q | redirect_reclaim_mask)
+          & (free_next | ahead_prd_mask_q | allocated_prds)) : '0;
   always_ff @(posedge clock) begin
-    if (reset || cmu_bcast.flush_pipe || recovery.redirect_valid) begin
-      rename_ahead_active_q <= !reset && !cmu_bcast.flush_pipe && checkpoint_restore_hit;
+    if (reset || cmu_bcast.flush_pipe || recovery.fast_rewind) begin
+      rename_ahead_active_q <= 1'b0;
       ahead_prd_mask_q <= '0;
       ahead_ckpt_mask_q <= '0;
+      reclaim_mask_q <= '0;
+    end else if (recovery.redirect_valid) begin
+      rename_ahead_active_q <= checkpoint_restore_hit;
+      ahead_prd_mask_q <= '0;
+      ahead_ckpt_mask_q <= '0;
+      reclaim_mask_q <= checkpoint_restore_hit
+          ? ((reclaim_mask_q | redirect_reclaim_mask) & free_next) : '0;
     end else if (rename_ahead_active_q) begin
       ahead_prd_mask_q <= ahead_prd_mask_q | allocated_prds;
       ahead_ckpt_mask_q <= ahead_ckpt_mask_q | allocated_checkpoints;

@@ -61,6 +61,8 @@ module rapt_cmu #(
   assign cmu_bcast.atomic_retired = atomic_valid;
   assign cmu_bcast.btaken = branch_valid && !rou_cmu.slot[branch_index].trap
       && rou_cmu.slot[branch_index].btaken;
+  assign cmu_bcast.bmispredict = branch_valid && !rou_cmu.slot[branch_index].trap
+      && rou_cmu.slot[branch_index].branch_mispredict;
   assign commit_ras_action = rou_cmu.slot[branch_index].ras;
   assign cmu_bcast.call = branch_valid && !rou_cmu.slot[branch_index].trap
       && commit_ras_action.push;

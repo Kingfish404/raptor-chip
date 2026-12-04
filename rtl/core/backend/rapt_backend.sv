@@ -63,9 +63,11 @@ module rapt_backend #(
     input logic [XLEN-1:0] dbg_gpr_wdata_i,
     input logic [63:0] snapshot_ghr,
     input logic [7:0] snapshot_phr,
+    input logic [15:0] snapshot_ras_ckpt,
     output logic history_restore,
     output logic [63:0] restore_ghr,
     output logic [7:0] restore_phr,
+    output logic [15:0] restore_ras_ckpt,
 `ifdef RAPT_H_EXTENSION
     input logic [XLEN-1:2] ifetch_gpf_gpa_i,
     input logic ifetch_gpf_ptw_i,
@@ -127,7 +129,7 @@ module rapt_backend #(
 
   dpu_iq_if disp_alq ();
   dpu_iq_if #(.RS_SIZE(rapt_pkg::BranchQueueEntries)) disp_brq ();
-  dpu_iq_if #(.RS_SIZE(4)) disp_mdq ();
+  dpu_iq_if #(.RS_SIZE(rapt_pkg::MulDivQueueEntries)) disp_mdq ();
   dpu_iq_if #(.RS_SIZE(rapt_pkg::CoreConfig.iq_entries)) disp_fpq ();
   dpu_ioq_if disp_ioq ();
 
@@ -1146,6 +1148,11 @@ module rapt_backend #(
   // Selected operand ports reuse this boundary; other producer ports retain
   // their accepted same-cycle wake latency.
   for (genvar p = 0; p < rapt_pkg::CompletionPorts; p++) begin : g_completion_stage
+    wire stage_flush = cmu_bcast.flush_pipe
+        || (recovery.fast_rewind && completion_accepted[p].valid
+            &&
+    `RAPT_ROB_YOUNGER(completion_accepted[p].dest, recovery.owner, recovery.head)
+    );
     if (p == BranchPort) begin : g_branch
       rapt_pkg::branch_completion_t accepted, registered;
       assign accepted = rapt_pkg::pack_branch_completion(completion_accepted[p]);
@@ -1155,7 +1162,7 @@ module rapt_backend #(
       ) stage (
           .clock(clock),
           .reset(reset),
-          .flush(cmu_bcast.flush_pipe),
+          .flush(stage_flush),
           .accepted(accepted),
           .completion(registered)
       );
@@ -1168,7 +1175,7 @@ module rapt_backend #(
       ) stage (
           .clock(clock),
           .reset(reset),
-          .flush(cmu_bcast.flush_pipe),
+          .flush(stage_flush),
           .accepted(accepted),
           .completion(registered)
       );
@@ -1181,7 +1188,7 @@ module rapt_backend #(
       ) stage (
           .clock(clock),
           .reset(reset),
-          .flush(cmu_bcast.flush_pipe),
+          .flush(stage_flush),
           .accepted(accepted),
           .completion(registered)
       );
@@ -1194,7 +1201,7 @@ module rapt_backend #(
       ) stage (
           .clock(clock),
           .reset(reset),
-          .flush(cmu_bcast.flush_pipe),
+          .flush(stage_flush),
           .accepted(accepted),
           .completion(registered)
       );
@@ -1205,7 +1212,7 @@ module rapt_backend #(
       ) stage (
           .clock(clock),
           .reset(reset),
-          .flush(cmu_bcast.flush_pipe),
+          .flush(stage_flush),
           .accepted(completion_accepted[p]),
           .completion(completion[p])
       );
@@ -1218,7 +1225,7 @@ module rapt_backend #(
       ) stage (
           .clock(clock),
           .reset(reset),
-          .flush(cmu_bcast.flush_pipe),
+          .flush(stage_flush),
           .accepted(accepted),
           .completion(registered)
       );
@@ -1232,7 +1239,7 @@ module rapt_backend #(
       ) stage (
           .clock(clock),
           .reset(reset),
-          .flush(cmu_bcast.flush_pipe),
+          .flush(stage_flush),
           .accepted(accepted),
           .completion(registered)
       );
@@ -1363,6 +1370,9 @@ module rapt_backend #(
   // RNU (Re-naming Unit): pure rename: RNQ + freelist + maptable
   logic [`RAPT_PHY_LEN-1:0] rnu_map_snapshot[`RAPT_REG_SIZE];
   logic [`RAPT_PHY_LEN-1:0] rnu_rat_snapshot[`RAPT_REG_SIZE];
+  logic rnu_checkpoint_restored;
+  logic [rapt_pkg::CoreConfig.phys_regs-1:0] rnu_prf_reclaim_mask;
+  logic lsu_younger_busy;
 
   rapt_rnu rnu (
       .clock(clock),
@@ -1376,9 +1386,13 @@ module rapt_backend #(
       .checkpoint_release(checkpoint_release),
       .snapshot_ghr(snapshot_ghr),
       .snapshot_phr(snapshot_phr),
+      .snapshot_ras_ckpt(snapshot_ras_ckpt),
       .history_restore(history_restore),
       .restore_ghr(restore_ghr),
       .restore_phr(restore_phr),
+      .restore_ras_ckpt(restore_ras_ckpt),
+      .checkpoint_restored(rnu_checkpoint_restored),
+      .prf_reclaim_mask(rnu_prf_reclaim_mask),
 
       .map_snapshot(rnu_map_snapshot),
       .rat_snapshot(rnu_rat_snapshot),
@@ -1453,6 +1467,8 @@ module rapt_backend #(
       .RegisteredDispatchPayload(RegisteredDispatchPayload && !DirectDispatch),
       .DirectRenameInput(rapt_pkg::RenameWidth == rapt_pkg::DispatchWidth),
       .DirectDispatch(DirectDispatch),
+      .EarlyBranchRecovery(1'b1),
+      .FastBranchRewind(1'b1),
       .DerivedConstants(DerivedConstants),
       .TagOnlyDispatch(TagOnlyBackend),
       .SteerCandidates(SteerCandidates)
@@ -1473,6 +1489,9 @@ module rapt_backend #(
       .fp_retire_owner,
       .fp_retire_generation,
       .operand_wake(operand_wake),
+      .early_branch(completion_accepted[BranchPort]),
+      .checkpoint_restore_hit_i(rnu_checkpoint_restored),
+      .lsu_younger_busy_i(lsu_younger_busy),
       .writeback_done(drain_completion),
 `ifdef RAPT_BACKEND_VM_BRIDGE
       .writeback_drain(rou_writeback_drain),
@@ -1563,6 +1582,7 @@ module rapt_backend #(
 
       .rou_cmu  (rou_cmu),
       .cmu_bcast(cmu_bcast),
+      .reclaim_mask(rnu_prf_reclaim_mask),
 
       .map_snapshot(rnu_map_snapshot),
       .rat_snapshot(rnu_rat_snapshot),
@@ -1624,29 +1644,40 @@ module rapt_backend #(
   );
 
   // Only ALQ/BRQ resident data registers receive these local integer/load/
-  // branch-link/MUL copies. ROU, PRF, MUL/DIV, FP and memory consumers keep
+  // branch-link/MUL/FPU copies. ROU, PRF, MUL/DIV and memory consumers keep
   // the global edge. Local capture cannot feed same-cycle selection or
   // dispatch readiness, so a BRQ may capture its own registered link result.
   rapt_pkg::completion_t local_integer_wake[rapt_pkg::CompletionPorts];
   for (genvar p = 0; p < rapt_pkg::CompletionPorts; p++) begin : g_local_integer_wake
-    localparam bit RegisteredLinkOrMul = RegisteredOperandWakePorts[p]
-        && (p == BranchPort || p == MulPort);
+    localparam bit RegisteredCrossDomain = RegisteredOperandWakePorts[p]
+        && (p == BranchPort || p == MulPort || p == FpuPort);
     localparam bit LocalPort = p < IntegerIssuePorts
-        || (LocalMemoryWake && p == MemoryPort) || RegisteredLinkOrMul;
+        || (LocalMemoryWake && p == MemoryPort) || RegisteredCrossDomain;
     if (LocalIntegerWake && LocalPort) begin : g_live
       assign local_integer_wake[p] = completion_accepted[p];
     end else begin : g_none
       assign local_integer_wake[p] = '0;
     end
   end
-  // FPQ residents capture the live FP result; integer, memory and spill
-  // consumers see it on the registered edge, off the FP arbiter path.
+  // Live FEU result for LSU resident FP store data.
   rapt_pkg::completion_t local_fp_wake[rapt_pkg::CompletionPorts];
   for (genvar p = 0; p < rapt_pkg::CompletionPorts; p++) begin : g_local_fp_wake
     if (LocalFpWake && RegisteredOperandWakePorts[p] && p == FpuPort) begin : g_live
       assign local_fp_wake[p] = completion_accepted[p];
     end else begin : g_none
       assign local_fp_wake[p] = '0;
+    end
+  end
+  // FPQ residents capture live FP, load, and integer producer completions so
+  // FLD/FLW -> FADD/FMA and Int -> FCVT/FMV avoid an extra broadcast cycle.
+  rapt_pkg::completion_t feu_local_wake[rapt_pkg::CompletionPorts];
+  for (genvar p = 0; p < rapt_pkg::CompletionPorts; p++) begin : g_feu_local_wake
+    localparam bit FeLocalPort = p < IntegerIssuePorts || p == BranchPort
+        || p == MulPort || p == FpuPort || (LocalMemoryWake && p == MemoryPort);
+    if (LocalFpWake && RegisteredOperandWakePorts[p] && FeLocalPort) begin : g_live
+      assign feu_local_wake[p] = completion_accepted[p];
+    end else begin : g_none
+      assign feu_local_wake[p] = '0;
     end
   end
   rapt_ieu #(
@@ -1722,7 +1753,7 @@ module rapt_backend #(
         .int_operand_address(int_operand_address[IeuReadPorts]),
         .int_operand_value(int_operand_value[IeuReadPorts]),
         .int_operand_valid(int_operand_valid[IeuReadPorts]),
-        .local_fp_wake(local_fp_wake),
+        .local_fp_wake(feu_local_wake),
         .cancel_valid(recovery.redirect_valid),
         .cancel_head(recovery.head),
         .cancel_owner(recovery.owner),
@@ -1811,6 +1842,11 @@ module rapt_backend #(
       .clock(clock),
       .reset(reset),
       .cmu_bcast(cmu_bcast),
+      .cancel_pending(recovery.pending),
+      .cancel_valid(recovery.fast_rewind),
+      .cancel_head(recovery.head),
+      .cancel_owner(recovery.owner),
+      .lsu_younger_busy(lsu_younger_busy),
 `ifdef RAPT_BACKEND_VM_BRIDGE
       .lsu_l1d(scalar_l1d),
       .exu_l1d(scalar_mmu),

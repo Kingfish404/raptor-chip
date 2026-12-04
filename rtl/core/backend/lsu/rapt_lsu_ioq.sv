@@ -45,6 +45,11 @@ module rapt_lsu_ioq #(
     cmu_bcast_if.in cmu_bcast,
     csr_bcast_if.in csr_bcast,
     pmp_state_if.in pmp_state,
+    input logic cancel_pending,
+    input logic cancel_valid,
+    input logic [$clog2(ROB_SIZE)-1:0] cancel_head,
+    input logic [$clog2(ROB_SIZE)-1:0] cancel_owner,
+    output logic lsu_younger_busy,
 
     // Dispatch source (read-only view of rou_exu, drive accepts via disp.io)
     input SlotT dispatch[NumSlots],
@@ -152,6 +157,69 @@ module rapt_lsu_ioq #(
   logic [ROBLen-1:0] ioq_dest[IOQ_SIZE];
   logic [11:0] ioq_imm[IOQ_SIZE];
   logic [4:0] ioq_store_walu[IOQ_SIZE];
+
+  logic [ROBLen-1:0] rob_head_prev_q;
+  logic [IOQ_SIZE-1:0] ioq_rob_committed_q;
+  logic [IOQ_SIZE-1:0] ioq_rob_committed_now;
+  logic [IOQ_SIZE-1:0] ioq_rob_committed;
+  logic [IOQ_SIZE-1:0] ioq_younger;
+  logic [IOQ_SIZE-1:0] ioq_cancel_mask;
+  logic ioq_cancel_any;
+  logic [IOQLen-1:0] ioq_cancel_tail;
+  logic [IOQLen:0] ioq_cancel_count;
+  wire [ROBLen-1:0] rob_head_delta = cmu_bcast.rob_head - rob_head_prev_q;
+  always_ff @(posedge clock) begin
+    if (reset) rob_head_prev_q <= '0;
+    else rob_head_prev_q <= cmu_bcast.rob_head;
+  end
+  for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_ioq_younger
+    // An early-broadcasted load may commit in the ROB while still waiting to
+    // pop from the 2-wide IOQ head under wider commit widths. Once rob_head
+    // passes ioq_dest[e], circular ROB age comparison wraps and would falsely
+    // classify that committed oldest entry as younger than cancel_owner.
+    wire [ROBLen-1:0] dest_offset = ioq_dest[e] - rob_head_prev_q;
+    assign ioq_rob_committed_now[e] = ioq_valid[e] && (dest_offset < rob_head_delta);
+    assign ioq_rob_committed[e] = ioq_rob_committed_q[e] || ioq_rob_committed_now[e];
+    assign ioq_younger[e] = ioq_valid[e] && !ioq_rob_committed[e] && `RAPT_ROB_YOUNGER(
+            ioq_dest[e], cancel_owner, cancel_head);
+  end
+  assign ioq_cancel_mask = cancel_valid ? ioq_younger : '0;
+  always_comb begin
+    ioq_cancel_any = 1'b0;
+    ioq_cancel_tail = ioq_tail_a;
+    ioq_cancel_count = '0;
+    if (cancel_valid) begin
+      for (int age = 0; age < IOQ_SIZE; age++) begin
+        automatic logic [IOQLen-1:0] idx;
+        idx = ioq_head + IOQLen'(age);
+        if (ioq_cancel_mask[idx]) begin
+          ioq_cancel_count += (IOQLen + 1)'(1);
+          if (!ioq_cancel_any) begin
+            ioq_cancel_any = 1'b1;
+            ioq_cancel_tail = idx;
+          end
+        end
+      end
+    end
+  end
+`ifdef RAPT_SVA_ACTIVE
+  logic ioq_cancel_is_suffix;
+  always_comb begin
+    automatic logic seen_cancel;
+    seen_cancel = 1'b0;
+    ioq_cancel_is_suffix = 1'b1;
+    for (int age = 0; age < IOQ_SIZE; age++) begin
+      automatic logic [IOQLen-1:0] idx;
+      idx = ioq_head + IOQLen'(age);
+      if (ioq_cancel_mask[idx]) seen_cancel = 1'b1;
+      else if (seen_cancel && ioq_valid[idx]) ioq_cancel_is_suffix = 1'b0;
+    end
+  end
+  `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, IOQ_CANCEL_SUFFIX, cancel_valid,
+                  ioq_cancel_is_suffix)
+  `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, IOQ_CANCEL_NO_ALLOC, cancel_valid,
+                  allocation_count == 0)
+`endif
 
   logic [IOQ_SIZE-1:0] ioq_wen;
   logic [IOQ_SIZE-1:0] ioq_mmu_en;
@@ -266,6 +334,7 @@ module rapt_lsu_ioq #(
     if (reset || cmu_bcast.flush_pipe) ioq_miss_wait <= '0;
     else begin
       if (exu_lsu.miss_wake) ioq_miss_wait <= '0;
+      else if (cancel_valid) ioq_miss_wait <= ioq_miss_wait & ~ioq_cancel_mask;
       if (exu_lsu.rvalid && exu_lsu.rmiss) ioq_miss_wait[active_idx] <= !exu_lsu.miss_wake;
     end
   end
@@ -284,7 +353,8 @@ module rapt_lsu_ioq #(
   wire [IOQLen-1:0] ioq_head_plus1 = ioq_head + IOQLen'(1);
   logic publish_second;
   wire ioq_pop_two = ioq_valid_found && IOQ_SIZE > 1
-      && ioq_valid[ioq_head_plus1] && (ioq_early_bcasted[ioq_head_plus1] || publish_second);
+      && ioq_valid[ioq_head_plus1] && !(cancel_pending && ioq_younger[ioq_head_plus1])
+      && (ioq_early_bcasted[ioq_head_plus1] || publish_second);
   wire [1:0] ioq_pop_count = ioq_pop_two ? 2'd2 : {1'b0, ioq_valid_found};
   wire [IOQ_SIZE-1:0] ioq_retiring_mask;
   for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_retiring
@@ -373,7 +443,9 @@ module rapt_lsu_ioq #(
   end
   always_ff @(posedge clock) begin
     if (reset || cmu_bcast.flush_pipe) ioq_free_q <= (IOQLen + 1)'(IOQ_SIZE);
-    else ioq_free_q <= ioq_free_q + (IOQLen + 1)'(ioq_pop_count) - (IOQLen + 1)'(allocation_count);
+    else
+      ioq_free_q <= ioq_free_q + (IOQLen + 1)'(ioq_pop_count) + ioq_cancel_count
+          - (IOQLen + 1)'(allocation_count);
   end
   always_comb begin
     allocation_count = 0;
@@ -456,7 +528,8 @@ module rapt_lsu_ioq #(
         always_ff @(posedge clock) begin
           if (ioq_addr_ready[e] || (wake_next_fold_valid && wake_next_idx == IOQLen'(e)))
             ioq_addr_prepared[e] <= 1'b1;
-          if (alloc_slot[e] >= 0 || reset || cmu_bcast.flush_pipe || ioq_retiring_mask[e])
+          if (alloc_slot[e] >= 0 || reset || cmu_bcast.flush_pipe || ioq_retiring_mask[e]
+              || ioq_cancel_mask[e])
             ioq_addr_prepared[e] <= 1'b0;
         end
       end else begin : g_combinational
@@ -589,7 +662,8 @@ module rapt_lsu_ioq #(
         for (int e = 0; e < IOQ_SIZE; e++) begin
           blocked_q[e] <= ioq_older_memory_blk_comb[e];
           // Reused slots and newly prepared addresses need a fresh sample.
-          ready_q[e]   <= ioq_valid[e] && ioq_addr_ready[e] && alloc_slot[e] < 0;
+          ready_q[e]   <= ioq_valid[e] && !ioq_cancel_mask[e]
+              && ioq_addr_ready[e] && alloc_slot[e] < 0;
         end
       end
     end
@@ -616,7 +690,9 @@ module rapt_lsu_ioq #(
     // invalid for an edge, clearing the previous owner's verdict.
     always_ff @(posedge clock) begin
       if (reset || cmu_bcast.flush_pipe) at_rob_head_q[e] <= 1'b0;
-      else at_rob_head_q[e] <= ioq_valid[e] && ioq_dest[e] == cmu_bcast.rob_head;
+      else
+        at_rob_head_q[e] <= ioq_valid[e] && !ioq_cancel_mask[e] && !ioq_rob_committed[e]
+            && ioq_dest[e] == cmu_bcast.rob_head;
     end
     `RAPT_SVA_IMPLY(clock, reset || cmu_bcast.flush_pipe, IOQ_ALLOCATE_INVALID_SLOT,
                     alloc_slot[e] >= 0, !ioq_valid[e])
@@ -631,6 +707,7 @@ module rapt_lsu_ioq #(
   always_comb begin
     for (int i = 0; i < IOQ_SIZE; i++) begin
       ioq_load_issue_vec[i] = ioq_addr_ready[i] && !ioq_miss_wait[i] && ioq_ren[i]
+          && !(cancel_pending && ioq_younger[i])
           && (ioq_base_ready[i])
           && !ioq_complete[i]
           && (ioq_data_ready[i])
@@ -773,7 +850,8 @@ module rapt_lsu_ioq #(
             wb_prd[p] == wake_source[e];
       end
       assign tag_eligible[e] = ioq_valid[e] && ioq_ren[e] && !ioq_wen[e] && !ioq_atom[e]
-          && !ioq_fp_valid[e] && !ioq_complete[e] && !ioq_trap[e] && !ioq_miss_wait[e]
+          && !(cancel_pending && ioq_younger[e])
+          && !ioq_complete[e] && !ioq_trap[e] && !ioq_miss_wait[e]
           && !ioq_needs_ordered[e]
           && (|source_match[e]) && ioq_data_ready[e]
           && !(load_req_valid_q && load_req_idx_q == IOQLen'(e))
@@ -821,11 +899,15 @@ module rapt_lsu_ioq #(
     wire [IOQ_SIZE-1:0] forward_overlap[1];
     wire [IOQ_SIZE-1:0] older_blocked;
     assign forward_addr[0] = wake_next_addr;
+    wire [3:0] forward_size_m1 = (ioq_fp_valid[request_idx]
+        && ioq_fp_op[request_idx] == `RAPT_FP_OP_FLD) ? 4'd7
+        : (ioq_fp_valid[request_idx] && ioq_fp_op[request_idx] == `RAPT_FP_OP_FLW) ? 4'd3
+        : (4'd1 << ioq_alu[request_idx][1:0]) - 4'd1;
     wire lane_mask_t forward_lanes = access_lanes(
-        wake_next_addr[WordOffBits-1:0], (4'd1 << ioq_alu[request_idx][1:0]) - 4'd1
+        wake_next_addr[WordOffBits-1:0], forward_size_m1
     );
-    assign forward_span[0] = 2'((4'(wake_next_addr[WordOffBits-1:0])
-        + ((4'd1 << ioq_alu[request_idx][1:0]) - 4'd1)) >> WordOffBits);
+    assign forward_span[0] = 2'((4'(wake_next_addr[WordOffBits-1:0]) + forward_size_m1)
+        >> WordOffBits);
     rapt_ioq_overlap #(
         .Xlen(XLEN),
         .Entries(1),
@@ -1309,6 +1391,7 @@ module rapt_lsu_ioq #(
     logic [3:0] pending_size_q, next_size;
     rapt_pkg::mem_context_t pending_context_q;
     wire head_owns = head_store_addr_valid_q && ioq_wen[ioq_head]
+        && !(cancel_pending && ioq_younger[ioq_head])
         && !head_store_check_valid_q && !ioq_mmu_en[ioq_head] && !ioq_context[ioq_head].mmu_en
         && !(pending_valid_q && pending_idx_q == ioq_head);
     assign request_idx = head_owns ? ioq_head : next_idx;
@@ -1322,6 +1405,7 @@ module rapt_lsu_ioq #(
           && (!LateOperands || late_stored_prepared[e]);
       wire bare = !ioq_context[e].mmu_en && !ioq_mmu_en[e] && ioq_cacheable[e];
       assign eligible[e] = ioq_valid[e] && ioq_wen[e] && !ioq_atom[e] && !ioq_trap[e]
+          && !(cancel_pending && ioq_younger[e])
           && ioq_addr_ready[e] && !store_prechecked[e] && (translated || bare)
           && ioq_alu[e][4:0] != `RAPT_CBO_ZERO_WALU && ioq_alu[e][4:0] !=
           `RAPT_CBO_MGMT_WALU
@@ -1346,7 +1430,7 @@ module rapt_lsu_ioq #(
       pending_cmo_q <= head_owns && head_is_cbo_mgmt;
       pending_context_q <= ioq_context[request_idx];
       pending_valid_q <= (head_owns || |eligible) && alloc_slot[request_idx] < 0
-          && !ioq_retiring_mask[request_idx];
+          && !ioq_retiring_mask[request_idx] && !ioq_cancel_mask[request_idx];
       if (reset || cmu_bcast.flush_pipe) pending_valid_q <= 1'b0;
     end
     assign store_check_idx = pending_idx_q;
@@ -1385,6 +1469,13 @@ module rapt_lsu_ioq #(
   // in flight. Hold translation for this one cycle to avoid an unowned response.
   assign store_utlb_pending_head = store_check_selected && pending_mmu_utlb_q
       && store_check_idx == ioq_head;
+  assign lsu_younger_busy =
+      (load_req_valid_q && ioq_younger[load_req_idx_q])
+      || (b_req_valid_q && ioq_younger[b_req_idx_q])
+      || (|(ioq_miss_wait & ioq_younger))
+      || (|(ioq_atom & ioq_younger))
+      || (ioq_wen[ioq_head] && ioq_younger[ioq_head])
+      || (store_check_selected && ioq_younger[store_check_idx]);
   wire [XLEN-1:0] translated_addr = XLEN'({pending_ppn_q, store_check_vaddr[11:0]});
   wire [XLEN-1:0] store_paddr_check = pending_mmu_utlb_q ? translated_addr
       : rapt_pkg::canonical_paddr(store_check_vaddr);
@@ -1431,7 +1522,8 @@ module rapt_lsu_ioq #(
     // block completion immediately and discard the sampled decision. Resample
     // after invalidations drain and the cluster atomic lock is granted.
     always_ff @(posedge clock) begin
-      if (completion_kill || ioq_valid_found || sc_reservation_blocked) begin
+      if (completion_kill || ioq_valid_found || sc_reservation_blocked
+          || ioq_cancel_mask[ioq_head]) begin
         valid_q <= 1'b0;
       end else begin
         valid_q <= address_ready;
@@ -1554,6 +1646,7 @@ module rapt_lsu_ioq #(
     wire follows_published_head = ioq_early_bcasted[ioq_head] && ioq_head_plus1 == IOQLen'(e);
     assign early_static[e] = ioq_head != IOQLen'(e) && (follows_published_head
         || (!early_order_block_q[e] && !older_fault && !early_bcast_memory_blk[e]))
+        && !(cancel_pending && ioq_younger[e])
         && ioq_valid[e] && !ioq_early_bcasted[e] && ioq_ren[e]
         && !ioq_wen[e] && !ioq_atom[e] && !ioq_trap[e] && !ioq_load_trap[e] && !ioq_load_skip[e];
   end
@@ -1653,7 +1746,8 @@ module rapt_lsu_ioq #(
     else begin
       if (early_bcast_issue && wb_accept) ioq_early_bcasted[early_bcast_idx] <= 1'b1;
       for (int i = 0; i < IOQ_SIZE; i++) begin
-        if (alloc_slot[i] >= 0 || ioq_retiring_mask[i]) ioq_early_bcasted[i] <= 1'b0;
+        if (alloc_slot[i] >= 0 || ioq_retiring_mask[i] || ioq_cancel_mask[i])
+          ioq_early_bcasted[i] <= 1'b0;
       end
     end
   end
@@ -1844,7 +1938,8 @@ module rapt_lsu_ioq #(
           && pending_mmu_utlb_q && store_utlb_pmp_ok && !utlb_invalidate && !completion_kill
           && alloc_slot[e] < 0 && !ioq_retiring_mask[e];
       always_ff @(posedge clock) begin
-        if (reset || cmu_bcast.flush_pipe || alloc_slot[e] >= 0 || ioq_retiring_mask[e]) begin
+        if (reset || cmu_bcast.flush_pipe || alloc_slot[e] >= 0 || ioq_retiring_mask[e]
+            || ioq_cancel_mask[e]) begin
           store_prechecked[e] <= 1'b0;
         end else if (utlb_accept[e]) begin
           store_prechecked[e] <= 1'b1;
@@ -1889,7 +1984,8 @@ module rapt_lsu_ioq #(
             : head_data_pma_fault ? head_data_pma_lo_offset
             : head_bare_fault ? store_bare_fault_offset : 4'd0;
       end
-      if (ioq_valid_found || reset || cmu_bcast.flush_pipe) legacy_check_valid <= 1'b0;
+      if (ioq_valid_found || ioq_cancel_mask[ioq_head] || reset || cmu_bcast.flush_pipe)
+        legacy_check_valid <= 1'b0;
     end
   end
   always_comb begin
@@ -1939,6 +2035,7 @@ module rapt_lsu_ioq #(
   // outlet still arbitrates one packet, while only the atomic branch sees
   // reservation state and the special AMO write-fault rule.
   wire head_common_ready = ioq_valid[ioq_head] && head_integer_ready
+      && !(cancel_pending && ioq_younger[ioq_head])
       && ioq_base_ready[ioq_head]
       && ioq_data_ready[ioq_head] && (!ioq_wen[ioq_head] || head_store_check_valid_q)
       && (!ioq_wen[ioq_head] || (ioq_mmu_en[ioq_head] == 0 && exu_lsu.stq_ready))
@@ -1964,6 +2061,7 @@ module rapt_lsu_ioq #(
   assign sq_handoff_valid = !completion_kill && sq_forward_pending
       && !(head_is_sc && sc_reservation_blocked);
   assign sq_forward_pending = ioq_valid[ioq_head]
+      && !(cancel_pending && ioq_younger[ioq_head])
       && ioq_wen[ioq_head]
       && head_fpr_ready && head_integer_ready
       && ioq_base_ready[ioq_head] && ioq_data_ready[ioq_head]
@@ -2192,6 +2290,7 @@ module rapt_lsu_ioq #(
         .clock,
         .reset,
         .flush(cmu_bcast.flush_pipe),
+        .cancel_mask(ioq_cancel_mask),
         .entry_valid(ioq_valid),
         .is_store(ioq_wen),
         .head(ioq_head),
@@ -2363,6 +2462,9 @@ module rapt_lsu_ioq #(
         ioq_needs_ordered[i] <= 1'b0;
         ioq_load_trap[i] <= 1'b0;
         ioq_load_skip[i] <= 1'b0;
+        ioq_rob_committed_q[i] <= 1'b0;
+      end else if (ioq_rob_committed_now[i]) begin
+        ioq_rob_committed_q[i] <= 1'b1;
       end
 
       if (utlb_accept[i]) ioq_mmu_en[i] <= 1'b0;
@@ -2382,13 +2484,14 @@ module rapt_lsu_ioq #(
         ioq_mmu_fault[i] <= exu_l1d.trap;
       end
 
-      if (ioq_retiring_mask[i]) begin
+      if (ioq_retiring_mask[i] || ioq_cancel_mask[i]) begin
         ioq_wen[i]    <= 1'b0;
         ioq_mmu_en[i] <= 1'b0;
         ioq_mmu_second[i] <= 1'b0;
         ioq_trap[i]   <= 1'b0;
         ioq_ren[i]    <= 1'b0;
         ioq_valid[i]  <= 1'b0;
+        ioq_rob_committed_q[i] <= 1'b0;
       end
 
       if (exu_lsu.rvalid && exu_lsu.rretry && i == int'(active_idx) && !ioq_retiring_mask[i]) begin
@@ -2415,14 +2518,17 @@ module rapt_lsu_ioq #(
         ioq_load_skip[i]  <= 1'b0;
       end
 `endif
-      if (ioq_retiring_mask[i]) begin
-        ioq_complete[i]  <= 1'b0;
-        ioq_load_trap[i] <= 1'b0;
-        ioq_load_skip[i] <= 1'b0;
+      if (ioq_retiring_mask[i] || ioq_cancel_mask[i]) begin
+        ioq_complete[i]      <= 1'b0;
+        ioq_load_trap[i]     <= 1'b0;
+        ioq_load_skip[i]     <= 1'b0;
+        ioq_needs_ordered[i] <= 1'b0;
+        ioq_mmu_fault[i]     <= 1'b0;
       end
 
     end
-    ioq_tail_a <= IOQLen'((int'(ioq_tail_a) + allocation_count) % IOQ_SIZE);
+    if (ioq_cancel_any) ioq_tail_a <= ioq_cancel_tail;
+    else ioq_tail_a <= IOQLen'((int'(ioq_tail_a) + allocation_count) % IOQ_SIZE);
 
     // ---- Head retire ----
     if (ioq_valid_found) begin
@@ -2434,6 +2540,7 @@ module rapt_lsu_ioq #(
       ioq_mmu_en             <= '0;
       ioq_mmu_second         <= '0;
       ioq_valid              <= '0;
+      ioq_rob_committed_q    <= '0;
       ioq_head               <= '0;
       ioq_tail_a             <= '0;
       ioq_complete           <= '0;

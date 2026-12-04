@@ -43,7 +43,7 @@ module prf_type_contract #(
   cmu_bcast_if bcast();
   rapt_prf #(.CompletionT(completion_t)) dut (
       .clock(1'b0), .reset(1'b0), .completion, .extra_address('{default: '0}), .prf_rd(reads),
-      .rou_cmu(commits), .cmu_bcast(bcast),
+      .rou_cmu(commits), .cmu_bcast(bcast), .reclaim_mask('0),
       .map_snapshot('{default:'0}), .rat_snapshot('{default:'0}),
       .rf(), .rf_map(), .dbg_we_i(1'b0), .dbg_addr_i('0), .dbg_wdata_i('0), .dbg_rdata_o()
   );

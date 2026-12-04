@@ -312,6 +312,37 @@ module rapt_l2tlb #(
     end
   end
 
+  function automatic logic superpage_vpn_match(
+      input logic [26:0] entry_vpn, input logic [26:0] query_vpn, input logic [1:0] entry_level);
+    if (XLEN == 64) begin
+      case (entry_level)
+        2'd3: return entry_vpn[26:4] == query_vpn[26:4];
+        2'd2: return entry_vpn[26:18] == query_vpn[26:18];
+        2'd1: return entry_vpn[26:9] == query_vpn[26:9];
+        default: return entry_vpn == query_vpn;
+      endcase
+    end else begin
+      return entry_level == 2'd1
+          ? (entry_vpn[19:10] == query_vpn[19:10])
+          : (entry_vpn[19:0] == query_vpn[19:0]);
+    end
+  endfunction
+
+  function automatic logic [PpnBits-1:0] superpage_ptag(input logic [PpnBits-1:0] base_ptag,
+                                                        input logic [17:0] query_vpn_low,
+                                                        input logic [1:0] entry_level);
+    if (XLEN == 64) begin
+      case (entry_level)
+        2'd3: return {base_ptag[PpnBits-1:4], query_vpn_low[3:0]};
+        2'd2: return {base_ptag[PpnBits-1:18], query_vpn_low[17:0]};
+        2'd1: return {base_ptag[PpnBits-1:9], query_vpn_low[8:0]};
+        default: return base_ptag;
+      endcase
+    end else begin
+      return entry_level == 2'd1 ? {base_ptag[PpnBits-1:10], query_vpn_low[9:0]} : base_ptag;
+    end
+  endfunction
+
   logic cam_hit_q;
   row_t cam_row_q;
   if (1'b1) begin : g_superpage_cam
@@ -321,12 +352,17 @@ module rapt_l2tlb #(
     row_t rows[Fragments], result;
     logic [3:0] rr, slot, slot_q;
     logic [Fragments-1:0] duplicates_q;
+    wire [26:0] query_vpn = 27'(selected.vtag[VAddrBits-1:12]);
     for (genvar i = 0; i < Fragments; i++) begin : g_fragment
       wire global_mapping = rows[i].pte.global_mapping;
-      assign match_vec[i] = valid[i] && vpn[i] == selected.vtag[VAddrBits-1:12]
+      wire ctx_match = valid[i]
           && rows[i].root == incoming.root && rows[i].pbmte == selected.pbmte
           && rows[i].sbe == selected.sbe && (global_mapping || rows[i].asid == selected.asid);
-      assign duplicates[i] = match_vec[i] && global_mapping == selected.pte.global_mapping;
+      wire vpn_hit = superpage_vpn_match(27'(vpn[i]), query_vpn, rows[i].level);
+      wire fill_overlap = superpage_vpn_match(27'(vpn[i]), query_vpn, selected.level);
+      assign match_vec[i] = ctx_match && vpn_hit;
+      assign duplicates[i] = ctx_match && (vpn_hit || fill_overlap)
+          && global_mapping == selected.pte.global_mapping;
       assign clear_mask[i] = rapt_pkg::tlb_sfence_match(
           27'(vpn[i]), rows[i].level, rows[i].asid, global_mapping, sfence_vpn, sfence_asid,
           sfence_all_vpn, sfence_all_asid, XLEN == 64
@@ -336,7 +372,10 @@ module rapt_l2tlb #(
       result = '0;
       slot = rr;
       for (int i = Fragments - 1; i >= 0; i--) begin
-        if (match_vec[i]) result = rows[i];
+        if (match_vec[i]) begin
+          result = rows[i];
+          result.ptag = superpage_ptag(rows[i].ptag, query_vpn[17:0], rows[i].level);
+        end
         if (!valid[i]) slot = 4'(i);
       end
       for (int i = 0; i < Fragments; i++) begin

@@ -442,6 +442,7 @@ interface cmu_bcast_if #(
   logic jen;
   logic jren;
   logic btaken;
+  logic bmispredict;
   logic atomic_retired;
   logic call;
   logic ret;
@@ -477,7 +478,7 @@ interface cmu_bcast_if #(
 
 
   modport in(
-      input rpc, cpc, ben, jen, jren, btaken, atomic_retired, call, ret, rvc,
+      input rpc, cpc, ben, jen, jren, btaken, bmispredict, atomic_retired, call, ret, rvc,
       input fence_time, fence_i, sfence_valid, sfence_all_vpn, sfence_all_asid, sfence_vpn,
       sfence_asid, cbo_inval, cbo_block, flush_pipe, flush_redirect,
       fetch_context_stable, time_trap, mem_context_invalidate,
@@ -485,7 +486,7 @@ interface cmu_bcast_if #(
       input rob_head
   );
   modport out(
-      output rpc, cpc, ben, jen, jren, btaken, atomic_retired, call, ret, rvc,
+      output rpc, cpc, ben, jen, jren, btaken, bmispredict, atomic_retired, call, ret, rvc,
       output fence_time, fence_i, sfence_valid, sfence_all_vpn, sfence_all_asid, sfence_vpn,
       sfence_asid, cbo_inval, cbo_block, flush_pipe, flush_redirect,
       fetch_context_stable, time_trap, mem_context_invalidate,

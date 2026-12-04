@@ -13,7 +13,7 @@ module rapt_ieu #(
     parameter type CompletionT = rapt_pkg::completion_t,
     parameter unsigned ALQ_SIZE = Cfg.iq_entries,
     parameter unsigned BRQ_SIZE = rapt_pkg::BranchQueueEntries,
-    parameter unsigned MDQ_SIZE = 4,
+    parameter unsigned MDQ_SIZE = rapt_pkg::MulDivQueueEntries,
     parameter unsigned ROB_SIZE = Cfg.rob_entries,
     parameter unsigned PLEN     = rapt_pkg::index_bits(Cfg.phys_regs),
     parameter unsigned RLEN     = rapt_pkg::index_bits(Cfg.arch_regs),

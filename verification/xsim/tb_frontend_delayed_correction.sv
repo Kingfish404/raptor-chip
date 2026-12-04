@@ -62,8 +62,10 @@ module tb_frontend_delayed_correction;
       .preserve_fetch(recovery.preserve_fetch),
       .execute_ghr('0),
       .execute_phr('0),
+      .execute_ras_ckpt('0),
       .snapshot_ghr(),
-      .snapshot_phr()
+      .snapshot_phr(),
+      .snapshot_ras_ckpt()
   );
   assign ifu_output.resteer = source.resteer;
   assign ifu_output.resteer_pc = source.resteer_pc;

@@ -108,6 +108,8 @@ module tb_predict_history_pipeline;
   rapt_bpu bpu (
       .decode_target_q('0),
       .preserve_fetch(1'b0),
+      .execute_ras_ckpt('0),
+      .snapshot_ras_ckpt(),
       .*
   );
   rapt_pkg::issue_packet_t iss;
@@ -181,6 +183,9 @@ module tb_predict_history_pipeline;
     ifu_bpu.history_valid = 0;
     ifu_bpu.history_taken = 0;
     ifu_bpu.history_pc_bit = 0;
+    ifu_bpu.ras_push = 0;
+    ifu_bpu.ras_pop = 0;
+    ifu_bpu.ras_push_addr = 0;
 `ifdef RAPT_FETCH_LOOKAHEAD
     ifu_bpu.aux_query = 0;
     ifu_bpu.aux_pc = 0;

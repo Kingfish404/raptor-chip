@@ -177,6 +177,97 @@ module tb_l2tlb #(
     flush = 0;
     transfer(0, 0, 7, 3, 0, 0);
     transfer(1, 0, 0, 0, 0, 0);
+    // Superpage coverage: one CAM entry must cover >16 distinct 4 KiB subpages
+    // and synthesize the exact subpage PPN for both RV64 (2M/1G/64K NAPOT) and RV32 (4M).
+    begin
+      localparam int SuperShift = XLEN == 64 ? 9 : 10;
+      localparam int SuperBaseVpn = 3 << SuperShift;
+      localparam int SuperBasePpn = 12 << SuperShift;
+      @(negedge clock);
+      req[0] = '0;
+      req[0].valid = 1;
+      req[0].fill = 1;
+      req[0].vtag = (XLEN - 12)'(SuperBaseVpn + 5);
+      req[0].asid = 9'd7;
+      req[0].root = 1;
+      req[0].ptag = (XLEN - 10)'(SuperBasePpn + 5);
+      req[0].pte = 7'b110_1111;
+      req[0].pbmt = 2'd1;
+      req[0].level = 2'd1;
+      tick();
+      @(negedge clock);
+      req[0] = '0;
+      tick();
+      for (int sub = 0; sub < 32; sub++) begin
+        @(negedge clock);
+        req[1] = '0;
+        req[1].valid = 1;
+        req[1].fill = 0;
+        req[1].vtag = (XLEN - 12)'(SuperBaseVpn + sub * 7);
+        req[1].asid = 9'd7;
+        req[1].root = 1;
+        tick();
+        check(rsp[1].valid && rsp[1].hit, "superpage subpage missed L2TLB CAM");
+        check(rsp[1].level == 2'd1, "superpage level mismatch");
+        check(rsp[1].ptag == (XLEN - 10)'(SuperBasePpn + sub * 7),
+              "superpage synthesized PPN mismatch");
+        @(negedge clock);
+        req[1] = '0;
+      end
+`ifdef RAPT_RV64
+      // 64 KiB Svnapot (level=3) and 1 GiB gigapage (level=2).
+      @(negedge clock);
+      req[0] = '0;
+      req[0].valid = 1;
+      req[0].fill = 1;
+      req[0].vtag = 52'h10023;
+      req[0].asid = 9'd7;
+      req[0].root = 1;
+      req[0].ptag = 54'h20023;
+      req[0].pte = 7'b110_1111;
+      req[0].level = 2'd3;
+      tick();
+      @(negedge clock);
+      req[0] = '0;
+      tick();
+      @(negedge clock);
+      req[1] = '0;
+      req[1].valid = 1;
+      req[1].vtag = 52'h1002d;
+      req[1].asid = 9'd7;
+      req[1].root = 1;
+      tick();
+      check(rsp[1].valid && rsp[1].hit && rsp[1].level == 2'd3 && rsp[1].ptag == 54'h2002d,
+            "Svnapot 64 KiB superpage lookup/PPN mismatch");
+      @(negedge clock);
+      req[1] = '0;
+      @(negedge clock);
+      req[0] = '0;
+      req[0].valid = 1;
+      req[0].fill = 1;
+      req[0].vtag = 52'h004_1234;
+      req[0].asid = 9'd7;
+      req[0].root = 1;
+      req[0].ptag = 54'h008_1234;
+      req[0].pte = 7'b110_1111;
+      req[0].level = 2'd2;
+      tick();
+      @(negedge clock);
+      req[0] = '0;
+      tick();
+      @(negedge clock);
+      req[1] = '0;
+      req[1].valid = 1;
+      req[1].vtag = 52'h004_3a5c;
+      req[1].asid = 9'd7;
+      req[1].root = 1;
+      tick();
+      check(rsp[1].valid && rsp[1].hit && rsp[1].level == 2'd2 && rsp[1].ptag == 54'h008_3a5c,
+            "1 GiB gigapage lookup/PPN mismatch");
+      @(negedge clock);
+      req[1] = '0;
+`endif
+    end
     $display("PASS: shared %0d-entry L2 TLB capacity, collisions, context, arbitration and flush",
              Entries);
     $finish;

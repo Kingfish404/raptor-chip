@@ -43,7 +43,7 @@ module rapt_fu_result_queue #(
   logic [68:0] results[PhysDepth];
   logic [OwnerBits-1:0] destinations[Depth];
   logic [Depth-1:0] killed;
-  logic push, capture, pop;
+  logic push, capture, bypass, pop;
 
   function automatic logic [PtrBits-1:0] advance(input logic [PtrBits-1:0] ptr);
     return ptr == PtrBits'(Depth - 1) ? '0 : ptr + 1'b1;
@@ -58,7 +58,12 @@ module rapt_fu_result_queue #(
   assign ready = !reset && !flush && credit_available;
   assign push = launch.valid && ready;
   assign capture = !reset && !flush && result_valid && count > completed;
-  assign pop = !reset && !flush && completed != '0 && (completion_ready || !completion.valid);
+  // When no older completed entry is buffered, fall through directly to the
+  // completion output without adding a registered result-queue cycle. If the
+  // output is backpressured, capture still stores the result for next cycle.
+  assign bypass = completed == '0 && capture;
+  assign pop = !reset && !flush && (completed != '0 || bypass)
+      && (completion_ready || !completion.valid);
   wire [PhysPtrBits-1:0] phys_head = PhysPtrBits'(head);
   wire [PhysPtrBits-1:0] phys_tail = PhysPtrBits'(tail);
   wire [PhysPtrBits-1:0] phys_result_head = PhysPtrBits'(result_head);
@@ -71,16 +76,16 @@ module rapt_fu_result_queue #(
     owner_input.fp_flags = '0;
     completion = owners[phys_head];
     completion.dest = destinations[head];
-    completion.result = WordBits'(results[phys_head][68:5]);
-    completion.fp_result = results[phys_head][68:5];
-    completion.fp_flags = results[phys_head][4:0];
+    completion.result = WordBits'(bypass ? result : results[phys_head][68:5]);
+    completion.fp_result = bypass ? result : results[phys_head][68:5];
+    completion.fp_flags = bypass ? flags : results[phys_head][4:0];
     // Same-cycle flush/cancellation remains the consumer's responsibility.
-    completion.valid = !reset && completed != '0 && !killed[head];
+    completion.valid = !reset && (completed != '0 || bypass) && !killed[head];
   end
 
   // Completed entries form a prefix of the owner FIFO. Result arrival writes
   // only the 69-bit side-band at the oldest still-pending owner; delivery reads
-  // the oldest completed owner. Neither boundary has a combinational bypass.
+  // the oldest completed owner or bypasses the registered unit output when empty.
   always_ff @(posedge clock) begin
     if (reset || flush) begin
       head <= '0;
@@ -120,4 +125,5 @@ module rapt_fu_result_queue #(
   `RAPT_SVA(clock, reset || flush, FU_CREDIT_MIRRORS_COUNT,
             credit_available == (int'(count) < Depth))
   `RAPT_SVA(clock, reset || flush, FU_RESULT_CREDITS, int'(count) <= Depth && completed <= count)
+  `RAPT_SVA_IMPLY(clock, reset || flush, FU_EMPTY_HEAD_MATCH, completed == '0, head == result_head)
 endmodule

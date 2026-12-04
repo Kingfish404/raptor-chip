@@ -39,6 +39,11 @@ rapt_lsu #(
       .operand_read_value(test_operand_value),
       .operand_read_valid(test_operand_valid),
       .wb_accept(1'b1),
+      .cancel_pending(1'b0),
+      .cancel_valid(1'b0),
+      .cancel_head('0),
+      .cancel_owner('0),
+      .lsu_younger_busy(),
       .*
   );
   rapt_l1d #(

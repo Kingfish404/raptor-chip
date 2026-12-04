@@ -72,9 +72,11 @@ module tb_backend_trace;
       .dbg_gpr_wdata_i('0),
       .snapshot_ghr('0),
       .snapshot_phr('0),
+      .snapshot_ras_ckpt('0),
       .history_restore,
       .restore_ghr,
-      .restore_phr
+      .restore_phr,
+      .restore_ras_ckpt()
 `ifdef RAPT_H_EXTENSION
       ,
       .ifetch_gpf_gpa_i('0),

@@ -25,6 +25,10 @@ module rapt_l1d_mshr #(
     // retain their ID through RLAST below.
     input logic invalidate_line,
     input logic [Xlen-1:0] invalidate_addr,
+    // External DMA writes invalidate only MSHRs overlapping [first, last].
+    input logic invalidate_range,
+    input logic [Xlen-1:OffsetBits] invalidate_first_line,
+    input logic [Xlen-1:OffsetBits] invalidate_last_line,
     output logic fill_valid,
     input logic fill_ready,
     output logic [Xlen-1:0] fill_addr,
@@ -85,7 +89,7 @@ module rapt_l1d_mshr #(
   logic [7:0] version[Entries];
   logic [Xlen-1:0] data[Entries][Words];
   logic [Words-1:0] errors[Entries], received[Entries], waiting[Entries];
-  logic [Entries-1:0] kill_line, kill_store, kill_now, store_hit;
+  logic [Entries-1:0] kill_line, kill_store, kill_ext_base, kill_ext, kill_now, store_hit;
   logic [Entries-1:0] store_dirty;
   logic [Xlen/8-1:0] store_mask[Entries][Words];
   logic [Xlen/8-1:0] data_write[Entries][Words];
@@ -106,6 +110,8 @@ module rapt_l1d_mshr #(
   logic fill_pending;
   logic [Entries-1:0] fill_candidate;
   wire any_inflight = |(valid & ~done);
+  // Purely state/address-driven lookup outputs: keep store_fire and fill_ready
+  // out of this block to avoid false comb dependencies.
   always_comb begin
     store_line_busy = 1'b0;
     store_match = 1'b0;
@@ -121,18 +127,12 @@ module rapt_l1d_mshr #(
       kill_line[i] = kill_store[i]
           || (invalidate_line && tag[i] == invalidate_addr[Xlen-1:OffsetBits]);
       store_hit[i] = StoreMerge && line_busy_hit;
+      kill_ext_base[i] = invalidate_range
+          && tag[i] >= invalidate_first_line && tag[i] <= invalidate_last_line
+          && !store_dirty[i];
       store_match |= store_hit[i];
       store_pending |= store_dirty[i];
       lookup_store_match |= store_dirty[i] && tag[i] == lookup_addr[Xlen-1:OffsetBits];
-      // A store joining in this cycle protects its entry like earlier bytes.
-      kill_now[i] = kill_line[i]
-          || (invalidate && !store_dirty[i] && !(store_fire && store_hit[i]));
-      // Look ahead through the last accepted beat. The owner becomes valid
-      // on the same edge as done/data, so quiescence never sees an empty
-      // cycle between the bus drain and a pending installation.
-      fill_candidate[i] = valid[i] && !killed[i] && !installed[i]
-          && (done[i] || (rsp_valid && rsp_last && sent[i] && rsp_id == 3'(i)))
-          && !kill_now[i] && !(fill_valid && fill_ready && fill_id == IdBits'(i));
     end
     fill_addr = {tag[fill_id], {OffsetBits{1'b0}}};
     // A failed beat leaves its word undefined unless stores wrote every byte.
@@ -147,7 +147,22 @@ module rapt_l1d_mshr #(
   end
   assign fill_owned = fill_pending;
   assign fill_valid = fill_pending && (!invalidate || store_dirty[fill_id])
+      && !kill_ext_base[fill_id]
       && (StallFillOnLineInvalidate ? !invalidate_line : !kill_line[fill_id]);
+  always_comb begin
+    for (int i = 0; i < Entries; i++) begin
+      kill_ext[i] = kill_ext_base[i] && !(store_fire && store_hit[i]);
+      // A store joining in this cycle protects its entry like earlier bytes.
+      kill_now[i] = kill_line[i] || kill_ext[i]
+          || (invalidate && !store_dirty[i] && !(store_fire && store_hit[i]));
+      // Look ahead through the last accepted beat. The owner becomes valid
+      // on the same edge as done/data, so quiescence never sees an empty
+      // cycle between the bus drain and a pending installation.
+      fill_candidate[i] = valid[i] && !killed[i] && !installed[i]
+          && (done[i] || (rsp_valid && rsp_last && sent[i] && rsp_id == 3'(i)))
+          && !kill_now[i] && !(fill_valid && fill_ready && fill_id == IdBits'(i));
+    end
+  end
   always_ff @(posedge clock) begin
     if (!fill_pending || (fill_valid && fill_ready) || kill_now[fill_id]) begin
       fill_pending <= 1'b0;
@@ -199,7 +214,7 @@ module rapt_l1d_mshr #(
     pf_match = 1'b0;
     for (int i = 0; i < Entries; i++) begin
       if (!valid[i] || (done[i] && installed[i])) free_slot_count = free_slot_count + 4'd1;
-      if (valid[i] && !killed[i] && !kill_line[i]
+      if (valid[i] && !killed[i] && !kill_line[i] && !kill_ext[i]
           && tag[i] == prefetch_addr[Xlen-1:OffsetBits]
           && (version[i] == prefetch_version || store_dirty[i]))
         pf_match = 1'b1;
@@ -216,30 +231,44 @@ module rapt_l1d_mshr #(
   assign store_free = free_found;
   // Every matching entry has the lookup line address. Check line kill once,
   // after the CAM, and keep invalidation off the buffered-word read address.
-  wire lookup_line_kill = invalidate_line
-      && lookup_addr[Xlen-1:OffsetBits] == invalidate_addr[Xlen-1:OffsetBits];
+  wire lookup_ext_kill = invalidate_range
+      && lookup_addr[Xlen-1:OffsetBits] >= invalidate_first_line
+      && lookup_addr[Xlen-1:OffsetBits] <= invalidate_last_line;
+  wire pf_ext_kill = invalidate_range
+      && prefetch_addr[Xlen-1:OffsetBits] >= invalidate_first_line
+      && prefetch_addr[Xlen-1:OffsetBits] <= invalidate_last_line;
+  wire req_ext_kill = invalidate_range
+      && tag[IdBits'(req_id)] >= invalidate_first_line
+      && tag[IdBits'(req_id)] <= invalidate_last_line;
+  wire lookup_line_kill = (invalidate_line
+      && lookup_addr[Xlen-1:OffsetBits] == invalidate_addr[Xlen-1:OffsetBits])
+      || lookup_ext_kill;
   wire match_found = lookup_match && !lookup_line_kill;
   assign lookup_buffered = lookup_match
       && received[IdBits'(match_id)][lookup_addr[OffsetBits-1:$clog2(
       Xlen/8
-  )]] && !invalidate && !invalidate_line;
+  )]] && !invalidate && !invalidate_line && !lookup_ext_kill;
   always_comb begin
     busy = any_inflight;
     lookup_ready = lookup_valid && !cache_hit && lookup_buffered;
     lookup_error = lookup_ready && errors[IdBits'(match_id)][lookup_addr[OffsetBits-1:$clog2(Xlen/8)]];
     lookup_data = data[IdBits'(match_id)][lookup_addr[OffsetBits-1:$clog2(Xlen/8)]];
-    allocate = lookup_valid && !cache_hit && !match_found && free_found && !invalidate && !invalidate_line;
+    allocate = lookup_valid && !cache_hit && !match_found && free_found && !invalidate
+        && !invalidate_line && !lookup_ext_kill;
     pf_allocate = prefetch_valid && !lookup_valid && !(store_fire && store_alloc)
-        && !invalidate && !invalidate_line && !pf_match && free_found && (free_slot_count >= 4'd2);
+        && !invalidate && !invalidate_line && !pf_ext_kill && !pf_match
+        && free_found && (free_slot_count >= 4'd2);
     prefetch_accept = prefetch_valid && !lookup_valid && !(store_fire && store_alloc)
-        && !invalidate && !invalidate_line && (pf_match || (free_found && free_slot_count >= 4'd2));
+        && !invalidate && !invalidate_line && !pf_ext_kill
+        && (pf_match || (free_found && free_slot_count >= 4'd2));
     // A full table also releases the requester; a completion will wake it.
-    lookup_wait = lookup_valid && !cache_hit && !lookup_ready && !invalidate && !invalidate_line;
-    req_valid = send_found && !invalidate && !invalidate_line;
+    lookup_wait = lookup_valid && !cache_hit && !lookup_ready && !invalidate
+        && !invalidate_line && !lookup_ext_kill;
+    req_valid = send_found && !invalidate && !invalidate_line && !req_ext_kill;
     req_addr = {tag[IdBits'(req_id)], {OffsetBits{1'b0}}};
     // Wake for a demanded beat, capacity becoming available, or invalidation.
     // Undemanded intermediate beats do not cause global replay storms.
-    wake = invalidate || invalidate_line || (fill_valid && fill_ready)
+    wake = invalidate || invalidate_line || (|kill_ext) || (fill_valid && fill_ready)
         || (rsp_valid && (rsp_last || waiting[IdBits'(rsp_id)][beat[IdBits'(rsp_id)]]))
         || ((lookup_ready || (lookup_valid && cache_hit && match_found))
             && !consumed[IdBits'(match_id)]);

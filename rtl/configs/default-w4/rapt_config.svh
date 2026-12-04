@@ -120,11 +120,14 @@
 `ifndef RAPT_BRQ_SIZE
 `define RAPT_BRQ_SIZE 12
 `endif
+`ifndef RAPT_MDQ_SIZE
+`define RAPT_MDQ_SIZE 8
+`endif
 `ifndef RAPT_IOQ_SIZE
 `define RAPT_IOQ_SIZE 16
 `endif
 `ifndef RAPT_BRANCH_CHECKPOINTS
-`define RAPT_BRANCH_CHECKPOINTS 24
+`define RAPT_BRANCH_CHECKPOINTS 12
 `endif
 
 // Unified SQ (Phase A): one queue holds a store from execute to drain

@@ -534,11 +534,18 @@ package rapt_pkg;
 `else
   localparam int unsigned BranchQueueEntries = `RAPT_BRQ_SIZE;
 `endif
+`ifndef RAPT_MDQ_SIZE
+  localparam int unsigned MulDivQueueEntries = 4;
+`else
+  localparam int unsigned MulDivQueueEntries = `RAPT_MDQ_SIZE;
+`endif
+  localparam int unsigned MaxScalarQueueEntries =
+      CoreConfig.iq_entries > CoreConfig.ioq_entries
+      ? CoreConfig.iq_entries : CoreConfig.ioq_entries;
+  localparam int unsigned MaxAuxQueueEntries =
+      BranchQueueEntries > MulDivQueueEntries ? BranchQueueEntries : MulDivQueueEntries;
   localparam int unsigned QueueIndexBits = index_bits(
-      (CoreConfig.iq_entries > CoreConfig.ioq_entries ? CoreConfig.iq_entries
-          : CoreConfig.ioq_entries) > BranchQueueEntries
-      ? (CoreConfig.iq_entries > CoreConfig.ioq_entries ? CoreConfig.iq_entries
-          : CoreConfig.ioq_entries) : BranchQueueEntries
+      MaxScalarQueueEntries > MaxAuxQueueEntries ? MaxScalarQueueEntries : MaxAuxQueueEntries
   );
   typedef logic [IntegerIssuePorts-1:0] integer_port_mask_t;
   function automatic integer_port_mask_t integer_system_port_mask();

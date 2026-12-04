@@ -28,6 +28,7 @@ module tb_mshr_fill_selection #(
 
   `define MSHR_TEST_PORTS(N) \
     .clock, .reset, .invalidate, .invalidate_line, .invalidate_addr, \
+    .invalidate_range(1'b0), .invalidate_first_line('0), .invalidate_last_line('0), \
     .fill_valid(fill_valid[N]), .fill_ready, .fill_addr(fill_addr[N]), \
     .fill_mask(fill_mask[N]), .fill_data(fill_data[N]), .lookup_valid, \
     .cache_hit, .lookup_addr, .lookup_version, .lookup_ready(lookup_ready[N]), \
@@ -40,7 +41,10 @@ module tb_mshr_fill_selection #(
     .store_addr('0), .store_data('0), .store_strobe('0), \
     .store_line_busy(), \
     .prefetch_valid(1'b0), .prefetch_addr('0), .prefetch_version('0), \
-    .prefetch_accept()
+    .prefetch_accept(), \
+    .probe_valid(1'b0), .probe_addr('0), .probe_capture(1'b0), \
+    .probe_wait(), .probe_dirty_valid(), .probe_store_lost(), \
+    .probe_dirty_mask(), .probe_dirty_data()
 
   rapt_l1d_mshr #(
       .Xlen(Xlen),

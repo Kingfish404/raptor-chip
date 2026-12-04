@@ -46,8 +46,10 @@ module rapt_bpu #(
     input logic [`RAPT_PC_BITS_OF(XLEN)-1:1] decode_target_q,
     input logic [GHR_LEN-1:0] execute_ghr,
     input logic [PHR_LEN-1:0] execute_phr,
+    input logic [15:0] execute_ras_ckpt,
     output logic [GHR_LEN-1:0] snapshot_ghr,
     output logic [PHR_LEN-1:0] snapshot_phr,
+    output logic [15:0] snapshot_ras_ckpt,
 
     input reset
 );
@@ -89,13 +91,14 @@ module rapt_bpu #(
   // Its target remains a static branch immediate in IFU.
   assign ifu_bpu.aux_index = '0;
   assign ifu_bpu.request_aux_taken = dirp_request_aux_taken;
-  // Keep the combinational 32-entry loop-table auxiliary lookup off the
-  // unregistered L1I-response -> IFU -> pc_ifu path on wide presets.
-  localparam bit EnableAuxLoopPred = (`RAPT_FETCH_RESPONSE_STAGE != 0)
+  // On wide presets without a response register, avoid indexing the 32-entry
+  // loop table from L1I-derived aux_position; match only the 4 registered
+  // ActiveLoops slots instead.
+  localparam bit FullAuxLoopPred = (`RAPT_FETCH_RESPONSE_STAGE != 0)
       || (rapt_pkg::DecodeWidth <= 1);
   logic lp_aux_override, lp_aux_pred_taken;
   assign ifu_bpu.aux_taken = ifu_bpu.aux_query
-      && ((EnableAuxLoopPred && lp_aux_override) ? lp_aux_pred_taken : dirp_aux_taken);
+      && (lp_aux_override ? lp_aux_pred_taken : dirp_aux_taken);
 `endif
 
   logic [PcW-1:0] rpc;
@@ -170,7 +173,7 @@ module rapt_bpu #(
       .snapshot_ghr(snapshot_ghr),
       .snapshot_phr(snapshot_phr)
   );
-  assign dirp_update_mispred = cmu_bcast.ben && cmu_bcast.flush_pipe;
+  assign dirp_update_mispred = cmu_bcast.ben && (cmu_bcast.flush_pipe || cmu_bcast.bmispredict);
   // All DIRP flavors share an identical parameter list (XLEN, GHR_LEN,
   // PHR_LEN, DEPTH) and port set (`RAPT_BPU_DIRP_PORTS`), so the only
   // thing the `ifdef` switches is the module name. Keeps the parameter
@@ -236,7 +239,7 @@ module rapt_bpu #(
   logic [          PcW-1:1] cmu_wd_full;
   logic [       BTB_LEN-1:0] cmu_waddr;
   logic [BtbEffTagLen-1:0] cmu_wd_tag;
-  assign cmu_wen_entry = cmu_bcast.flush_pipe
+  assign cmu_wen_entry = (cmu_bcast.flush_pipe || cmu_bcast.bmispredict)
       && (cmu_bcast.jen || cmu_bcast.jren || (cmu_bcast.ben && rbtaken));
   `RAPT_SVA_IMPLY(clock, reset, BPU_COMMIT_ENTRY_IS_CONTROL, cmu_wen_entry,
                   cmu_bcast.ben || cmu_bcast.jen || cmu_bcast.jren)
@@ -410,7 +413,8 @@ module rapt_bpu #(
       // A mispredicted jump is last in its commit group. On a correct
       // prediction younger instructions may retire too, so cpc is then the
       // group successor. Only advance a known stride when cpc confirms it.
-      if (cmu_bcast.jren && !cmu_bcast.ret && (cmu_bcast.flush_pipe || stride_repeated)) begin
+      if (cmu_bcast.jren && !cmu_bcast.ret
+          && (cmu_bcast.flush_pipe || cmu_bcast.bmispredict || stride_repeated)) begin
         stream_valid <= 1'b1;
         stream_repeated <= same_stream && stream_last == cpc[PcW-1:1];
         stream_pc <= rpc[PcW-1:1];
@@ -576,25 +580,66 @@ module rapt_bpu #(
   wire [LoopEffTagBits-1:0] lp_aux_tag = PcIsolation
       ? LoopEffTagBits'({ifu_bpu.aux_pc[PcW-1], lp_aux_tag_low})
       : LoopEffTagBits'(lp_aux_tag_low);
-  wire lp_aux_match = lp_valid[lp_aux_idx] && (lp_tag[lp_aux_idx] == lp_aux_tag);
-  logic lp_aux_act_hit;
-  logic [ActBits-1:0] lp_aux_act_slot;
   logic [LoopCntBits-1:0] lp_aux_cur_iter;
-  always_comb begin
-    lp_aux_act_hit = 1'b0;
-    lp_aux_act_slot = '0;
-    for (int a = 0; a < ActiveLoops; a++) begin
-      if (act_valid[a] && (act_idx[a] == lp_aux_idx)) begin
-        lp_aux_act_hit = 1'b1;
-        lp_aux_act_slot = ActBits'(a);
+  if (FullAuxLoopPred) begin : g_full_aux_loop
+    wire lp_aux_match = lp_valid[lp_aux_idx] && (lp_tag[lp_aux_idx] == lp_aux_tag);
+    logic lp_aux_act_hit;
+    logic [ActBits-1:0] lp_aux_act_slot;
+    always_comb begin
+      lp_aux_act_hit = 1'b0;
+      lp_aux_act_slot = '0;
+      for (int a = 0; a < ActiveLoops; a++) begin
+        if (act_valid[a] && (act_idx[a] == lp_aux_idx)) begin
+          lp_aux_act_hit = 1'b1;
+          lp_aux_act_slot = ActBits'(a);
+        end
+      end
+      if (lp_push_loop && lp_upd_idx == lp_aux_idx) lp_aux_cur_iter = lp_push_iter;
+      else
+        lp_aux_cur_iter = lp_aux_act_hit ? fetch_iter[lp_aux_act_slot] : lp_arch_iter[lp_aux_idx];
+    end
+    assign lp_aux_override = lp_aux_match
+        && (lp_conf[lp_aux_idx] == 2'd3) && (lp_trip[lp_aux_idx] >= MinLoopTrip);
+    assign lp_aux_pred_taken = (lp_aux_cur_iter != lp_trip[lp_aux_idx]);
+  end else begin : g_active_aux_loop
+    logic [ActiveLoops-1:0] act_aux_ready, act_aux_pred_taken;
+    logic [LoopEffTagBits-1:0] act_aux_tag[ActiveLoops];
+    logic [LoopCntBits-1:0] act_aux_iter[ActiveLoops];
+    for (genvar a = 0; a < ActiveLoops; a++) begin : g_slot
+      wire [LoopIdxBits-1:0] slot_idx = act_idx[a];
+      wire [LoopCntBits-1:0] slot_iter = (lp_push_loop && lp_upd_idx == slot_idx)
+          ? lp_push_iter : fetch_iter[a];
+      assign act_aux_ready[a] = act_valid[a] && lp_valid[slot_idx]
+          && (lp_conf[slot_idx] == 2'd3) && (lp_trip[slot_idx] >= MinLoopTrip);
+      assign act_aux_tag[a] = lp_tag[slot_idx];
+      assign act_aux_iter[a] = slot_iter;
+      assign act_aux_pred_taken[a] = (slot_iter != lp_trip[slot_idx]);
+    end
+    wire push_aux_ready = lp_push_loop && (lp_conf[lp_upd_idx] == 2'd3)
+        && (lp_trip[lp_upd_idx] >= MinLoopTrip);
+    wire push_aux_pred_taken = (lp_push_iter != lp_trip[lp_upd_idx]);
+    always_comb begin
+      lp_aux_override = 1'b0;
+      lp_aux_pred_taken = 1'b0;
+      lp_aux_cur_iter = '0;
+      for (int a = 0; a < ActiveLoops; a++) begin
+        if (act_valid[a] && (act_idx[a] == lp_aux_idx) && (act_aux_tag[a] == lp_aux_tag)) begin
+          lp_aux_cur_iter = act_aux_iter[a];
+          if (act_aux_ready[a]) begin
+            lp_aux_override = 1'b1;
+            lp_aux_pred_taken = act_aux_pred_taken[a];
+          end
+        end
+      end
+      if (lp_push_loop && (lp_upd_idx == lp_aux_idx) && (lp_upd_tag == lp_aux_tag)) begin
+        lp_aux_cur_iter = lp_push_iter;
+        if (push_aux_ready) begin
+          lp_aux_override = 1'b1;
+          lp_aux_pred_taken = push_aux_pred_taken;
+        end
       end
     end
-    if (lp_push_loop && lp_upd_idx == lp_aux_idx) lp_aux_cur_iter = lp_push_iter;
-    else lp_aux_cur_iter = lp_aux_act_hit ? fetch_iter[lp_aux_act_slot] : lp_arch_iter[lp_aux_idx];
   end
-  assign lp_aux_override = lp_aux_match
-      && (lp_conf[lp_aux_idx] == 2'd3) && (lp_trip[lp_aux_idx] >= MinLoopTrip);
-  assign lp_aux_pred_taken = (lp_aux_cur_iter != lp_trip[lp_aux_idx]);
 `endif
 
   // Next committed arch_iter value for lp_widx (used on flush restore)
@@ -805,13 +850,27 @@ module rapt_bpu #(
   assign btb_tag_match = btb_rd_tag_match;
   assign taken = repeat_hit_q || (btb_tag_match && ((btb_rd_type != COND) || cond_taken));
 
-  // Fetch and decode represent different instruction-stream positions. Never
-  // override a fetch target with the decode RAS's live top: a preceding return
-  // may already have popped it, or a call may not yet have reached decode.
-  // Fetch uses its request-aligned BTB result; IDU repairs/trains return targets
-  // with its own ordered RAS. A future fetch RAS needs checkpoints + rollback.
-  assign npc = repeat_hit_q ? {repeat_target_q, 1'b0}
-      : (btb_rd_type == INDR && itt_rd_hit) ? {itt_rd_target_q, 1'b0} : {btb_rd_target, 1'b0};
+  logic query_pc_msb_q;
+  always_ff @(posedge clock) begin
+    if (reset) query_pc_msb_q <= 1'b0;
+    else if (ifu_bpu.pc_update) query_pc_msb_q <= ifu_bpu.nextpc[PcW-1];
+  end
+
+  localparam int RasSpecDepth = 1 << $clog2(RSB_SIZE > 1 ? RSB_SIZE : 1);
+  localparam int RasSpecBits  = (RasSpecDepth > 1 ? $clog2(RasSpecDepth) : 1);
+  localparam int RasCountBits = $clog2(RSB_SIZE + 1);
+  localparam int RasCkptBits  = 1 + 2 * RasSpecBits + RasCountBits;
+  logic fetch_ras_valid;
+  logic [PcW-1:0] fetch_ras_addr;
+  logic [RasCkptBits-1:0] ras_snapshot_raw;
+  wire fetch_ras_domain_ok = fetch_ras_valid
+      && (!PcIsolation || (fetch_ras_addr[PcW-1] == query_pc_msb_q));
+
+  // Fetch uses its own fetch-ordered speculative RAS for RETU BTB hits
+  // (0-cycle polymorphic return target), falling back to BTB when empty.
+  assign npc = (btb_tag_match && btb_rd_type == RETU && fetch_ras_domain_ok) ? fetch_ras_addr
+      : (btb_tag_match && btb_rd_type == INDR && itt_rd_hit) ? {itt_rd_target_q, 1'b0}
+      : repeat_hit_q ? {repeat_target_q, 1'b0} : {btb_rd_target, 1'b0};
 
   // Commit-path index computation
   assign rbtb_idx = rpc[BTB_LEN-1+1:1] ^ rpc[2*BTB_LEN-1+1:BTB_LEN+1];
@@ -819,6 +878,10 @@ module rapt_bpu #(
 
   assign ifu_bpu.taken = taken;
   assign ifu_bpu.npc = npc;
+  assign ifu_bpu.ras_valid = fetch_ras_valid;
+  assign ifu_bpu.ras_addr = fetch_ras_addr;
+  assign idu_bpu.ras_restore_hit = execute_recover;
+  assign snapshot_ras_ckpt = 16'(ras_snapshot_raw);
 
   assign rpc = cmu_bcast.rpc;
   assign rbtaken = cmu_bcast.btaken;
@@ -828,22 +891,31 @@ module rapt_bpu #(
   // a wrong-path push that overwrote a still-live committed return address.
   logic [PcW-1:0] rsb_push_addr;
   assign rsb_push_addr = rpc + (cmu_bcast.rvc ? PcW'(2) : PcW'(4));
-  rapt_ras #(
+  rapt_ras_spec #(
       .Depth(RSB_SIZE),
       .Xlen (PcW)
   ) u_ras (
       .clock(clock),
       .reset(reset),
       .clear((`RAPT_SFENCE_KEEP_STATE < 3 && cmu_bcast.fence_time)),
-      .flush(cmu_bcast.flush_pipe),
+      .flush(cmu_bcast.flush_pipe && !preserve_fetch),
+      .decode_recover(idu_bpu.history_recover),
+      .execute_recover(execute_recover),
+      .execute_ckpt(execute_ras_ckpt[RasCkptBits-1:0]),
+      .fetch_push(ifu_bpu.ras_push),
+      .fetch_pop(ifu_bpu.ras_pop),
+      .fetch_addr(ifu_bpu.ras_push_addr),
       .spec_push(idu_bpu.push_en),
       .spec_pop(idu_bpu.pop_en),
       .spec_addr(idu_bpu.push_addr),
       .commit_push(cmu_bcast.call),
       .commit_pop(cmu_bcast.ret),
       .commit_addr(rsb_push_addr),
+      .fetch_top_valid(fetch_ras_valid),
+      .fetch_top_addr(fetch_ras_addr),
       .top_valid(idu_bpu.ras_valid),
-      .top_addr(idu_bpu.ras_addr)
+      .top_addr(idu_bpu.ras_addr),
+      .snapshot_ckpt(ras_snapshot_raw)
   );
 
 endmodule

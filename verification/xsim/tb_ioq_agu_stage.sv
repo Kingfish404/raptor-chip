@@ -32,6 +32,7 @@ module tb_ioq_agu_stage;
       .clock,
       .reset,
       .flush,
+      .cancel_mask('0),
       .entry_valid(valid),
       .is_store,
       .head,

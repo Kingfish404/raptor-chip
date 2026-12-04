@@ -43,7 +43,14 @@ module tb_rename_random;
       .rat_snapshot
   ,
       .snapshot_ghr('0),
-      .snapshot_phr('0)
+      .snapshot_phr('0),
+      .snapshot_ras_ckpt('0),
+      .history_restore(),
+      .restore_ghr(),
+      .restore_phr(),
+      .restore_ras_ckpt(),
+      .checkpoint_restored(),
+      .prf_reclaim_mask()
   );
   decoded_slot_t accepted[$], decoded;
   renamed_record_t output_model[$], pending_commit[$], expected, retired;

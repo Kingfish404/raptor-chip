@@ -20,9 +20,11 @@ module rapt_frontend #(
     output logic empty_o,
     output logic [63:0] snapshot_ghr,
     output logic [7:0] snapshot_phr,
+    output logic [15:0] snapshot_ras_ckpt,
     input logic history_restore,
     input logic [63:0] restore_ghr,
-    input logic [7:0] restore_phr
+    input logic [7:0] restore_phr,
+    input logic [15:0] restore_ras_ckpt
 );
   ifu_idu_if ifu_fqu ();
   ifu_idu_if fqu_idu ();
@@ -42,8 +44,10 @@ module rapt_frontend #(
       .preserve_fetch(recovery.preserve_fetch),
       .execute_ghr(restore_ghr),
       .execute_phr(restore_phr),
+      .execute_ras_ckpt(restore_ras_ckpt),
       .snapshot_ghr(snapshot_ghr),
       .snapshot_phr(snapshot_phr),
+      .snapshot_ras_ckpt(snapshot_ras_ckpt),
 
       .reset(reset)
   );

@@ -1036,8 +1036,21 @@ module tb_lsu_lr_sq_forward;
     exu_lsu.raddr_b = TestAddr;
     exu_lsu.ralu_b = `RAPT_ALU_LW__;
     #1;
+    check(exu_lsu.rready_b && exu_lsu.rdata_b == StoreData && !lsu_l1d.rvalid_b,
+          "same-context translated B load must forward from SQ");
+    exu_lsu.raddr_b = TestAddr + 32'h1000;
+    #1;
     check(exu_lsu.rretry_b && !exu_lsu.rready_b && !lsu_l1d.rvalid_b,
-          "translated B load must retry an SQ conflict");
+          "translated B 4K-alias load must retry an SQ conflict");
+    exu_lsu.raddr_b = TestAddr;
+    pmp_state.pmp_mode_off[0] = 1'b0;
+    pmp_state.pmp_cfg_w[0] = 1'b1;
+    pmp_state.pmp_cfg_r[0] = 1'b0;
+    #1;
+    check(exu_lsu.rretry_b && !exu_lsu.rready_b && !lsu_l1d.rvalid_b,
+          "translated B load must retry when a write-only PMP region exists");
+    pmp_state.pmp_mode_off[0] = 1'b1;
+    pmp_state.pmp_cfg_w[0] = 1'b0;
     exu_lsu.rvalid = 1;
     #1;
     check(exu_lsu.rready && exu_lsu.rdata == StoreData && !lsu_l1d.rvalid,
@@ -1478,10 +1491,10 @@ module tb_lsu_sq_random;
         end
       end
       // Aligned stores in this model cover one word. The shared handoff hint
-      // checks the word offsets of both query ports, including the idle B port.
+      // checks the page-offset word indices of active query ports.
       allocation_conflict = exu_ioq_bcast.valid && exu_ioq_bcast.wen
           && (exu_ioq_bcast.tval[11:2] == probe_addr[11:2]
-              || exu_ioq_bcast.tval[11:2] == exu_lsu.raddr_b[11:2]);
+              || (exu_lsu.rvalid_b && exu_ioq_bcast.tval[11:2] == exu_lsu.raddr_b[11:2]));
       if (allocation_conflict || (match >= 0 &&
           (store_epoch[match] != context_epoch || model_vaddr[match][31:2] != probe_addr[31:2]))) begin
         check(!exu_lsu.rready && !lsu_l1d.rvalid, "unresolved address identity bypassed SQ");
@@ -1774,6 +1787,11 @@ rapt_lsu #(
       .operand_read_value(test_operand_value),
       .operand_read_valid(test_operand_valid),
       .wb_accept(1'b1),
+      .cancel_pending(1'b0),
+      .cancel_valid(1'b0),
+      .cancel_head('0),
+      .cancel_owner('0),
+      .lsu_younger_busy(),
       .*
   );
   rapt_l1d #(
@@ -2055,6 +2073,11 @@ rapt_lsu #(
       .operand_read_value(test_operand_value),
       .operand_read_valid(test_operand_valid),
       .wb_accept(1'b1),
+      .cancel_pending(1'b0),
+      .cancel_valid(1'b0),
+      .cancel_head('0),
+      .cancel_owner('0),
+      .lsu_younger_busy(),
       .*
   );
   rapt_l1d #(

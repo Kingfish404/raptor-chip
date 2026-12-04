@@ -28,6 +28,9 @@
   ) dut (
       .clock,
       .cmu_bcast,
+      .cancel_valid(1'b0),
+      .cancel_head('0),
+      .cancel_owner('0),
       .lsu_l1d,
       .exu_lsu,
       .exu_ioq_bcast,

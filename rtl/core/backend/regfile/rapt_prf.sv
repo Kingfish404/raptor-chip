@@ -42,6 +42,7 @@ module rapt_prf #(
     // Commit / dealloc / flush
     rou_cmu_if.in   rou_cmu,
     cmu_bcast_if.in cmu_bcast,
+    input logic [PNUM-1:0] reclaim_mask,
 
     // Rename map snapshots (from RNU, for debug register view)
     input [PLEN-1:0] map_snapshot[RNUM],
@@ -184,9 +185,11 @@ module rapt_prf #(
         prf_valid[i]     <= (i < RNUM);
         prf_transient[i] <= 1'b0;
       end else begin
-        // Free stale mappings; a younger WAW deallocation wins over an older settlement
-        if (dealloc_prs_oh[i]) begin
+        // Free stale mappings; a younger WAW deallocation or fast-rewind
+        // reclaim wins over an older settlement or same-cycle wrong-path WB.
+        if (dealloc_prs_oh[i] || reclaim_mask[i]) begin
           prf_valid[i] <= 1'b0;
+          if (reclaim_mask[i]) prf_transient[i] <= 1'b0;
           // Settle committed register (prd): no longer transient
         end else if (settle_prd_oh[i]) begin
           prf_transient[i] <= 1'b0;

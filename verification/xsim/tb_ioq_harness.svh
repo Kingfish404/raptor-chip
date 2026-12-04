@@ -62,6 +62,11 @@ rapt_lsu_ioq #(
     .cmu_bcast(cmu_bcast),
     .csr_bcast(csr_bcast),
     .pmp_state(pmp_state),
+    .cancel_pending(1'b0),
+    .cancel_valid(1'b0),
+    .cancel_head('0),
+    .cancel_owner('0),
+    .lsu_younger_busy(),
     .dispatch(dispatch),
     .disp(disp),
 

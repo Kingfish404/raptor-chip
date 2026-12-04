@@ -14,6 +14,7 @@ module rapt_l2_evict_ctrl #(
     input  logic aw_fire_i,
     input  logic read_ready_i,
     input  logic w_fire_i,
+    input  logic w_stream_ready_i,
     input  logic b_fire_i,
     output logic done_valid_o,
     input  logic done_ready_i,
@@ -82,7 +83,7 @@ module rapt_l2_evict_ctrl #(
           if (word_q == LINE_LEN'((1 << LINE_LEN) - 1)) phase_q <= B;
           else begin
             word_q <= word_q + 1'b1;
-            phase_q <= READ;
+            phase_q <= w_stream_ready_i ? W : READ;
           end
         end
         B: if (done_valid_o && done_ready_i) begin

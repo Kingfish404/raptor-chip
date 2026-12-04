@@ -15,6 +15,7 @@ module rapt_ioq_operands #(
     input logic clock,
     input logic reset,
     input logic flush,
+    input logic [Entries-1:0] cancel_mask,
     input logic [Entries-1:0] entry_valid,
     input logic [Entries-1:0] is_store,
     input logic [IndexBits-1:0] head,
@@ -54,7 +55,8 @@ module rapt_ioq_operands #(
   localparam int CacheBits = StoreValues > 1 ? $clog2(StoreValues) : 1;
   wire [IndexBits-1:0] head_plus1 = head == IndexBits'(Entries - 1) ? '0 : head + 1'b1;
   function automatic logic retiring(input logic [IndexBits-1:0] index);
-    return (retire && index == head) || (retire_second && index == head_plus1);
+    return (retire && index == head) || (retire_second && index == head_plus1)
+        || cancel_mask[index];
   endfunction
 
   logic [StoreValues-1:0] cache_valid;

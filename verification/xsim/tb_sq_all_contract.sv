@@ -248,8 +248,9 @@ module tb_sq_context;
   endtask
   task automatic probe(input logic [XLEN-1:0] addr, input int expected);
     // expected: 0 = blocked, 1 = SQ forwarding, 2 = request to L1D.
-    // B retries a translated VA match because its SQ port cannot authorize the read.
-    bit b_forward = expected == 1 && !exu_lsu.rcontext_b.mmu_en;
+    // B forwards same-context translated matches unless a write-only PMP entry exists.
+    bit pmp_wo = |((~pmp_state.pmp_mode_off) & pmp_state.pmp_cfg_w & (~pmp_state.pmp_cfg_r));
+    bit b_forward = expected == 1 && (!exu_lsu.rcontext_b.mmu_en || !pmp_wo);
     exu_lsu.rvalid = 1;
     exu_lsu.raddr = addr;
     #1;

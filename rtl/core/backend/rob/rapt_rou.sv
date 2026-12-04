@@ -62,7 +62,13 @@ module rapt_rou #(
     parameter bit DirectRenameInput = 1'b0,
     // Eliminate the intermediate ROB_DP dispatch window and operand spill
     // table: admit rename lanes directly into ROB_EX and execution queues.
-    parameter bit DirectDispatch = 1'b0
+    parameter bit DirectDispatch = 1'b0,
+    // Feed the validated live branch-pipe completion directly into
+    // recovery_pending so redirect_valid pulses one cycle earlier.
+    parameter bit EarlyBranchRecovery = 1'b0,
+    // Rewind rob_tail and squash younger ROB/LSU entries immediately once
+    // rename checkpoints are restored and LSU has no younger in-flight ops.
+    parameter bit FastBranchRewind = 1'b0
 ) (
 `ifdef RAPT_V_EXTENSION
     input logic [4:0] fp_scalar_rs1_addr,
@@ -81,6 +87,11 @@ module rapt_rou #(
     output logic [Cfg.rob_generation_bits-1:0] fp_retire_generation[CommitWidth],
     input CompletionT completion[NumCompletions],
     input CompletionT operand_wake[NumCompletions],
+    /* verilator lint_off UNUSEDSIGNAL */
+    input CompletionT early_branch,
+    input logic checkpoint_restore_hit_i,
+    input logic lsu_younger_busy_i,
+    /* verilator lint_on UNUSEDSIGNAL */
     rob_completion_owner_if.owner completion_owner,
     input clock,
     input logic writeback_done,
@@ -433,11 +444,15 @@ module rapt_rou #(
   logic [GenerationBits-1:0] rob_owner_generation[ROB_SIZE];
   logic rob_checkpoint_valid[ROB_SIZE];
   logic [CheckpointBits-1:0] rob_checkpoint[ROB_SIZE];
+  logic [ROB_SIZE-1:0] rob_bpu_mispredict;
+  logic [ROB_SIZE-1:0] rob_younger, rob_younger_fp;
+  logic fast_rewind_fire;
   // A checkpoint is live only until its control-flow instruction resolves.
   // Keep predicted targets in this small shared file instead of the UOQ and
   // execution-domain queues. The ROB entry carries only the checkpoint ID.
   typedef logic [PcW-1:0] prediction_t;
-  localparam int PredictionReads = NumCompletions + NumSlots;
+  localparam int BranchPortIdx   = rapt_pkg::completion_branch_port(Cfg);
+  localparam int PredictionReads = NumCompletions + NumSlots + int'(EarlyBranchRecovery);
   logic [CheckpointBits-1:0] prediction_index[PredictionReads];
   prediction_t prediction[PredictionReads];
   logic completion_mispredict[NumCompletions];
@@ -450,6 +465,8 @@ module rapt_rou #(
   logic recovery_pending;
   logic [RBits-1:0] recovery_owner;
   logic [PcW-1:0] recovery_target;
+  logic recovery_taken;
+  logic [PcW:0] recovery_payload;
   logic [GenerationBits-1:0] recovery_generation;
   logic recovery_owner_current;
   logic recovery_announced;
@@ -458,7 +475,8 @@ module rapt_rou #(
   logic [GenerationBits-1:0] recovery_announced_generation;
   logic recovery_candidate_valid[NumCompletions];
   logic [RBits-1:0] recovery_candidate_index[NumCompletions];
-  logic [PcW-1:0] recovery_candidate_target[NumCompletions];
+  logic [GenerationBits-1:0] recovery_candidate_generation[NumCompletions];
+  logic [PcW:0] recovery_candidate_payload[NumCompletions];
   logic pmu_enqueue_ready;
   assign pmu_enqueue_ready = rnu_rou.ready[0];
   logic [RBits-1:0] youngest_commit, store_commit, branch_commit;
@@ -857,13 +875,33 @@ module rapt_rou #(
               || (rob_conditional[owner]
                   && completion[p].btaken != prediction[p][0]))
           : completion[p].mispredict;
-      assign recovery_candidate_valid[p] = completion_valid[p]
-          && completion[p].updates.control_flow
-          && completion_mispredict[p] && !completion[p].trap
-          && !rob_trap[owner] && rob_control_flow[owner];
-      // Only valid publishes this payload; the verdict need not gate target data.
-      assign recovery_candidate_index[p] = owner;
-      assign recovery_candidate_target[p] = completion[p].npc;
+      if (EarlyBranchRecovery && p == BranchPortIdx) begin : g_early_branch_recovery
+        wire [RBits-1:0] eb_owner = early_branch.dest;
+        wire [CheckpointBits-1:0] eb_checkpoint = rob_checkpoint[eb_owner];
+        wire eb_has_target = int'(eb_owner) < ROB_SIZE && rob_checkpoint_valid[eb_owner]
+            && int'(eb_checkpoint) < CheckpointEntries;
+        wire eb_mispredict = eb_has_target
+            ? (early_branch.npc[PcW-1:1] != prediction[NumCompletions+NumSlots][PcW-1:1]
+                || (rob_conditional[eb_owner]
+                    && early_branch.btaken != prediction[NumCompletions+NumSlots][0]))
+            : early_branch.mispredict;
+        assign prediction_index[NumCompletions+NumSlots] = eb_checkpoint;
+        assign recovery_candidate_valid[p] = early_branch.valid
+            && early_branch.updates.control_flow && eb_mispredict && !early_branch.trap
+            && !rob_trap[eb_owner] && rob_control_flow[eb_owner];
+        assign recovery_candidate_index[p] = eb_owner;
+        assign recovery_candidate_generation[p] = early_branch.generation;
+        assign recovery_candidate_payload[p] = {early_branch.npc, early_branch.btaken};
+      end else begin : g_registered_branch_recovery
+        assign recovery_candidate_valid[p] = completion_valid[p]
+            && completion[p].updates.control_flow
+            && completion_mispredict[p] && !completion[p].trap
+            && !rob_trap[owner] && rob_control_flow[owner];
+        // Only valid publishes this payload; the verdict need not gate target data.
+        assign recovery_candidate_index[p] = owner;
+        assign recovery_candidate_generation[p] = completion_generation[p];
+        assign recovery_candidate_payload[p] = {completion[p].npc, completion[p].btaken};
+      end
       assign checkpoint_release.valid[p] = completion_valid[p]
           && completion[p].updates.control_flow && !completion_mispredict[p] && !completion[p].trap
           && int'(owner) < ROB_SIZE && rob_checkpoint_valid[owner] && rob_control_flow[owner];
@@ -873,7 +911,8 @@ module rapt_rou #(
       assign completion_mispredict[p] = 1'b0;
       assign recovery_candidate_valid[p] = 1'b0;
       assign recovery_candidate_index[p] = '0;
-      assign recovery_candidate_target[p] = '0;
+      assign recovery_candidate_generation[p] = '0;
+      assign recovery_candidate_payload[p] = '0;
       assign checkpoint_release.valid[p] = 1'b0;
       assign checkpoint_release.checkpoint[p] = '0;
       `RAPT_SVA_IMPLY(clock, reset, ROU_CONTROL_FLOW_PORT, completion[p].valid,
@@ -885,24 +924,25 @@ module rapt_rou #(
       .Ports(NumCompletions),
       .PortMask(ControlFlowPorts),
       .CandidatesValidated(1'b1),
-      .Xlen(PcW),
+      .Xlen(PcW + 1),
       .GenerationBits(GenerationBits)
   ) recovery_request (
       .clock(clock),
       .reset(reset),
-      .flush(flush_pipe),
+      .flush(flush_pipe || fast_rewind_fire),
       .live(rob_entry_busy),
       .head(rob_head),
       .owner_generation(rob_owner_generation),
-      .candidate_generation(completion_generation),
+      .candidate_generation(recovery_candidate_generation),
       .candidate_valid(recovery_candidate_valid),
       .candidate_index(recovery_candidate_index),
-      .candidate_target(recovery_candidate_target),
+      .candidate_target(recovery_candidate_payload),
       .pending(recovery_pending),
       .owner(recovery_owner),
-      .target(recovery_target),
+      .target(recovery_payload),
       .generation(recovery_generation)
   );
+  assign {recovery_target, recovery_taken} = recovery_payload;
   assign recovery_owner_current = int'(recovery_owner) < ROB_SIZE
       && rob_entry_busy[recovery_owner]
       && rob_owner_generation[recovery_owner] == recovery_generation;
@@ -920,7 +960,7 @@ module rapt_rou #(
       && !serialize_in_flight && !rob_atomic[h0]
       && recovery_pending && recovery_owner_current && recovery_announced
       && !recovery.redirect_valid && branch_commit == recovery_owner;
-  assign recovery.taken = rob_entry[recovery_owner].btaken;
+  assign recovery.taken = recovery_taken;
   assign recovery.owner = recovery_owner;
   assign recovery.head = rob_head;
   assign recovery.generation = recovery_generation;
@@ -928,12 +968,47 @@ module rapt_rou #(
   assign recovery.checkpoint_valid = recovery_pending && recovery_owner_current
       && rob_checkpoint_valid[recovery_owner];
   assign recovery.checkpoint = rob_checkpoint[recovery_owner];
+  logic [ROB_SIZE-1:0] rob_older_mask;
+  rapt_rob_age_mask #(
+      .Entries  (ROB_SIZE),
+      .IndexBits(RBits)
+  ) recovery_younger_mask (
+      .pending(rob_entry_busy),
+      .fence(1'b1),
+      .head(rob_head),
+      .owner(recovery_owner),
+      .eligible(rob_older_mask)
+  );
+  for (genvar e = 0; e < ROB_SIZE; e++) begin : g_rob_younger
+    assign rob_younger[e] = rob_entry_busy[e] && !rob_older_mask[e]
+        && RBits'(e) != recovery_owner;
+    assign rob_younger_fp[e] = rob_younger[e] && rob_fp_valid[e];
+  end
+  logic any_recovery_candidate;
+  always_comb begin
+    any_recovery_candidate = 1'b0;
+    for (int p = 0; p < NumCompletions; p++) any_recovery_candidate |= recovery_candidate_valid[p];
+  end
+  wire recovery_owner_wb_or_completing =
+      (rob_entry[recovery_owner].state == rapt_pkg::ROB_WB)
+      || (EarlyBranchRecovery && completion_valid[BranchPortIdx]
+          && completion[BranchPortIdx].dest == recovery_owner
+          && completion[BranchPortIdx].updates.control_flow);
+  assign fast_rewind_fire = DirectDispatch && DirectRenameInput && FastBranchRewind
+      && recovery_pending && recovery_owner_current && recovery_owner_wb_or_completing
+      && !debug_resume_flush && !debug_halt && !debug.step && !recieved_trap
+      && !flush_pipe && !reset && !any_recovery_candidate && !serialize_in_flight
+      && !(|rob_younger_fp) && !lsu_younger_busy_i
+      && (recovery.redirect_valid
+          ? (recovery.checkpoint_valid && checkpoint_restore_hit_i)
+          : (recovery_announced && checkpoint_restore_hit_i));
+  assign recovery.fast_rewind = fast_rewind_fire;
   // Host-observable pulse for quantifying how often completion-time recovery
   // can overlap target-side I-cache work with the later precise ROB cleanup.
   logic pmu_recovery_redirect  /* verilator public_flat_rd */;
   assign pmu_recovery_redirect = recovery.redirect_valid;
   always_ff @(posedge clock) begin
-    if (reset || flush_pipe || !recovery_pending) begin
+    if (reset || flush_pipe || fast_rewind_fire || !recovery_pending) begin
       recovery_announced <= 1'b0;
       // Metadata comparisons are ignored while !recovery_announced. Every
       // new announcement captures the complete identity/target together.
@@ -1750,7 +1825,8 @@ module rapt_rou #(
 `endif
   logic [NumCompletions:0] exc_cand_win;
   always_comb begin
-    exc_cand_valid[0] = oldest_exception_valid;
+    exc_cand_valid[0] = oldest_exception_valid
+        && !(fast_rewind_fire && rob_younger[oldest_exception_owner]);
     exc_cand_owner[0] = oldest_exception_owner;
     exc_cand_cause[0] = oldest_exception_cause;
     exc_cand_tval[0]  = oldest_exception_tval;
@@ -1761,7 +1837,8 @@ module rapt_rou #(
 `endif
     for (int p = 0; p < NumCompletions; p++) begin
       exc_cand_valid[p+1] = completion_valid[p] && completion[p].updates.exception
-          && completion[p].trap;
+          && completion[p].trap
+          && !(fast_rewind_fire && rob_younger[completion[p].dest]);
       exc_cand_owner[p+1] = completion[p].dest;
       exc_cand_cause[p+1] = completion[p].cause;
       exc_cand_tval[p+1]  = completion[p].tval;
@@ -2052,6 +2129,13 @@ module rapt_rou #(
           next_head[c].wen = 1'b0;
         end
       end
+      if (fast_rewind_fire && next_index == recovery_owner) next_head[c].mispredict = 1'b0;
+      if (fast_rewind_fire && rob_younger[next_index]) begin
+        next_head[c].state = rapt_pkg::ROB_CM;
+        next_head[c].trap = 1'b0;
+        next_head[c].wen = 1'b0;
+        next_head[c].mispredict = 1'b0;
+      end
       if (reset || flush_pipe) next_head[c].state = rapt_pkg::ROB_CM;
     end
 `ifdef SYNTHESIS
@@ -2323,7 +2407,8 @@ module rapt_rou #(
       rob_full_r <= 1'b0;
       pmu_rob_full <= 1'b0;
     end else begin
-      rob_tail <= RBits'((int'(rob_tail) + dispatch_count) % ROB_SIZE);
+      if (fast_rewind_fire) rob_tail <= RBits'((int'(recovery_owner) + 1) % ROB_SIZE);
+      else rob_tail <= RBits'((int'(rob_tail) + dispatch_count) % ROB_SIZE);
       rob_head <= rob_head_next;
       pmu_rob_full <= (&rob_entry_busy) && !rob_full_r;
       rob_full_r <= &rob_entry_busy;
@@ -2449,6 +2534,13 @@ module rapt_rou #(
         next_flags.trap = 1'b0;
         next_flags.wen = 1'b0;
       end
+      if (fast_rewind_fire && entry == int'(recovery_owner)) next_flags.mispredict = 1'b0;
+      if (fast_rewind_fire && rob_younger[entry]) begin
+        next_flags.state = rapt_pkg::ROB_CM;
+        next_flags.trap = 1'b0;
+        next_flags.wen = 1'b0;
+        next_flags.mispredict = 1'b0;
+      end
       if (reset || flush_pipe) next_flags.state = rapt_pkg::ROB_CM;
 `ifndef SYNTHESIS
       if (complete_hit) next_flags.difftest_skip = wb.skip;
@@ -2490,6 +2582,7 @@ module rapt_rou #(
         ) || allocation_vector_writes_fpr[allocate_lane];
         rob_entry[entry].rd <= allocation[allocate_lane].uop.rd;
         rob_entry[entry].btaken <= 1'b0;
+        rob_bpu_mispredict[entry] <= 1'b0;
         rob_checkpoint_valid[entry] <= uoq_checkpoint_valid[deq_index[allocate_lane]];
         rob_checkpoint[entry] <= uoq_checkpoint[deq_index[allocate_lane]];
         rob_entry[entry].fp_flags_valid <= 1'b0;
@@ -2516,7 +2609,10 @@ module rapt_rou #(
 `endif
         rob_entry[entry].difftest_skip <= wb.skip;
       end
-      if (wb.updates.control_flow) rob_entry[entry].btaken <= wb.btaken;
+      if (wb.updates.control_flow) begin
+        rob_entry[entry].btaken <= wb.btaken;
+        rob_bpu_mispredict[entry] <= wb.mispredict;
+      end
       if (wb.updates.system_state) begin
         rob_entry[entry].csr_wen <= wb.csr_wen;
         rob_entry[entry].fp_flags_valid <= wb.fp_flags_valid;
@@ -2551,9 +2647,17 @@ module rapt_rou #(
         rob_entry[entry].csr_wen <= 1'b0;
         rob_entry[entry].fp_flags_valid <= 1'b0;
         rob_checkpoint_valid[entry] <= 1'b0;
+        rob_bpu_mispredict[entry] <= 1'b0;
+      end
+      if (fast_rewind_fire && (rob_younger[entry] || entry == int'(recovery_owner))) begin
+        rob_checkpoint_valid[entry] <= 1'b0;
+      end
+      if (fast_rewind_fire && rob_younger[entry]) begin
+        rob_bpu_mispredict[entry] <= 1'b0;
       end
       if (reset || flush_pipe) begin
         rob_checkpoint_valid[entry] <= 1'b0;
+        rob_bpu_mispredict[entry] <= 1'b0;
       end
     end
   end
@@ -2583,7 +2687,7 @@ module rapt_rou #(
       rou_cmu.slot[c].ben = commit_uop[c].execute.branch.conditional;
       rou_cmu.slot[c].jen = commit_uop[c].execute.branch.jump;
       rou_cmu.slot[c].jren = commit_uop[c].execute.branch.indirect;
-      rou_cmu.slot[c].branch_mispredict = rob_entry[commit_index[c]].mispredict;
+      rou_cmu.slot[c].branch_mispredict = rob_bpu_mispredict[commit_index[c]];
       rou_cmu.slot[c].btaken = rob_entry[commit_index[c]].btaken;
 `ifdef RAPT_RVFI
       rou_cmu.slot[c].rvfi_trap = rob_entry[commit_index[c]].trap;
@@ -2965,7 +3069,12 @@ module rapt_rou #(
   `RAPT_SVA_IMPLY(clock, reset || flush_pipe, ROB_RECOVERY_STOPS_YOUNGER_DISPATCH,
                   recovery_pending, dispatch_count == 0)
 `ifdef RAPT_SVA_ACTIVE
-  wire recovery_owner_live = rob_entry_busy[recovery_owner] && rob_entry[recovery_owner].mispredict;
+  wire recovery_owner_early_completing = EarlyBranchRecovery
+      && completion_valid[BranchPortIdx]
+      && completion[BranchPortIdx].dest == recovery_owner
+      && completion_mispredict[BranchPortIdx];
+  wire recovery_owner_live = rob_entry_busy[recovery_owner]
+      && (rob_entry[recovery_owner].mispredict || recovery_owner_early_completing);
 `endif
   `RAPT_SVA_IMPLY(clock, reset || flush_pipe, ROB_RECOVERY_OWNER_IS_LIVE, recovery_pending,
                   recovery_owner_live)

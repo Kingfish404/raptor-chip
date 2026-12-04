@@ -13,9 +13,9 @@
 `define RAPT_V_EXTENSION
 `endif
 `endif
-// 512 KiB inclusive-L2 preset. Core widths/queues and L1 geometry match `default`;
-// predictor differs: RAS 4 vs 16, TAGE base/tagged index bits 8/7 vs 10/10;
-// the L1D uses write-back and the unified L2 uses an eight-way, four-bank layout.
+// 512 KiB inclusive-L2 preset. Core widths/queues, predictor, TLBs and L1
+// geometry match `default`; the L1D uses write-back and the unified L2 uses an
+// eight-way, four-bank layout.
 /**
  * Architecture (arch) Parameters
  * @param RAPT_XLEN: Width of an integer register in bits
@@ -70,9 +70,9 @@
 
 // Branch predictor
 `define RAPT_PHT_SIZE 256
-`define RAPT_BTB_SIZE 128
-`define RAPT_BTB_WAYS 2
-`define RAPT_RSB_SIZE 4
+`define RAPT_BTB_SIZE 512
+`define RAPT_BTB_WAYS 4
+`define RAPT_RSB_SIZE 16
 
 // Direction-predictor (DIRP). The default is TAGE for the best IPC;
 // alternatives are kept for ablation / low-area builds.
@@ -81,6 +81,8 @@
 //   RAPT_BPU_DIRP_BIMODAL  — PC-only 2-bit counters
 //   RAPT_BPU_DIRP_STATIC   — always-not-taken (control reference)
 `define RAPT_BPU_DIRP_TAGE
+`define RAPT_TAGE_BIM_BITS 10
+`define RAPT_TAGE_INDEX_BITS 10
 
 // Shared RV32/RV64 OoO window sizing for simulation and FPGA.
 // ROB is the primary in-flight window. With RAPT_FETCH_LOOKAHEAD, ROB_SIZE must
@@ -175,7 +177,8 @@
 `define RAPT_DTLB_ENTRIES 64
 `define RAPT_DTLB_WAYS 2
 // Shared instruction/data second-level translation cache; zero bypasses it.
-`define RAPT_L2TLB_ENTRIES 256
+`define RAPT_L2TLB_ENTRIES 512
+`define RAPT_L2TLB_WAYS 4
 
 // L2 unified cache (between rapt_bus and io_master).
 // Medium BOOM WithInclusiveCache(): 512 KiB = 1024 sets x 8 ways x 64 bytes.

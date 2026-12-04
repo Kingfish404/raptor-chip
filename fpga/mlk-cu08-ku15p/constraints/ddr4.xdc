@@ -240,3 +240,13 @@ set ddr_ref [get_clocks -quiet -of_objects [get_ports clk100_ddr_p]]
 set_clock_groups -asynchronous -group [get_clocks -include_generated_clocks clk100] -group [get_clocks -include_generated_clocks $ddr_ref]
 # Device reset has pulse-duration requirements, not a synchronous data capture.
 set_false_path -to [get_ports ddram_reset_n]
+
+# Keep the 333 MHz DDR4 AXI width/clock converter adjacent to the MIG clock
+# regions (X2Y4..X2Y6) so high-utilization presets do not push bridge logic
+# into distant corners and violate the 3 ns mmcm_clkout0 domain.
+set ddr_bridge [get_cells -quiet ddr_subsystem/bridge]
+if {[llength $ddr_bridge] > 0} {
+    create_pblock pblock_ddr_bridge
+    resize_pblock pblock_ddr_bridge -add {CLOCKREGION_X1Y4:CLOCKREGION_X3Y7}
+    add_cells_to_pblock pblock_ddr_bridge $ddr_bridge
+}

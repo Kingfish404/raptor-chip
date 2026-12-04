@@ -697,8 +697,10 @@ MUTATIONS = {
                             'prf_arr[map_snapshot[r]]', 1)],
     'late-bypass': [('extra_value[r] = completion[w].result;',
                      'extra_value[r] = extra_stored[r];', 1)],
-    'reclaim-priority': [('if (dealloc_prs_oh[i]) begin',
-                         'if (dealloc_prs_oh[i] && !settle_prd_oh[i]) begin', 1)],
+    'reclaim-priority': [
+        ('if (dealloc_prs_oh[i] || reclaim_mask[i]) begin',
+         'if ((dealloc_prs_oh[i] || reclaim_mask[i]) && !settle_prd_oh[i]) begin', 1)
+    ],
     'flush-data': [('if (!cmu_bcast.flush_pipe && wr_any_oh[i]) begin\n'
                     '            prf_arr[i] <= wr_mux_data[i];',
                     'if (wr_any_oh[i]) begin\n            prf_arr[i] <= wr_mux_data[i];', 1)],

@@ -13,10 +13,13 @@ module formal_rename_checkpoint #(
     preserve_ahead,
     input logic [Entries-1:0] ahead_mask,
     input logic [3:0] allocate_map[RenameWidth],
+    input logic [3:0] allocate_free[RenameWidth],
+    input logic [3:0] commit_free_mask,
     input logic allocate_valid[RenameWidth],
     input logic [CheckpointBits-1:0] allocate_id[RenameWidth],
     input logic [63:0] allocate_ghr[RenameWidth],
     input logic [7:0] allocate_phr[RenameWidth],
+    input logic [3:0] allocate_ras[RenameWidth],
     input logic allocate_conditional[RenameWidth],
     input logic release_valid[ResolvePorts],
     input logic [CheckpointBits-1:0] release_id[ResolvePorts],
@@ -26,13 +29,15 @@ module formal_rename_checkpoint #(
 );
   logic [Entries-1:0] available, live;
   logic restore_hit;
-  logic [3:0] restore_map;
+  logic [3:0] restore_map, restore_free, restore_ras;
   logic [63:0] restore_ghr;
   logic [7:0] restore_phr;
   logic restore_conditional;
   rapt_rename_checkpoint #(
       .Entries(Entries),
       .MapBits(4),
+      .FreeBits(4),
+      .RasBits(4),
       .RenameWidth(RenameWidth),
       .ResolvePorts(ResolvePorts),
       .CheckpointBits(CheckpointBits)
@@ -43,6 +48,8 @@ module formal_rename_checkpoint #(
   logic [Entries-1:0] ref_valid, next_valid;
   logic [Entries-1:0] ref_older[Entries], next_older[Entries];
   logic [3:0] ref_map[Entries], next_map[Entries];
+  logic [3:0] ref_free[Entries], next_free[Entries];
+  logic [3:0] ref_ras[Entries], next_ras[Entries];
   logic [63:0] ref_ghr[Entries], next_ghr[Entries];
   logic [7:0] ref_phr[Entries], next_phr[Entries];
   logic ref_conditional[Entries], next_conditional[Entries];
@@ -52,6 +59,8 @@ module formal_rename_checkpoint #(
     for (int e = 0; e < Entries; e++) begin
       next_older[e] = ref_older[e];
       next_map[e] = ref_map[e];
+      next_free[e] = ref_free[e] | commit_free_mask;
+      next_ras[e] = ref_ras[e];
       next_ghr[e] = ref_ghr[e];
       next_phr[e] = ref_phr[e];
       next_conditional[e] = ref_conditional[e];
@@ -76,6 +85,8 @@ module formal_rename_checkpoint #(
       for (int prior = 0; prior < s; prior++)
       if (allocate_valid[prior]) next_older[allocate_id[s]][allocate_id[prior]] = 1;
       next_map[allocate_id[s]] = allocate_map[s];
+      next_free[allocate_id[s]] = allocate_free[s];
+      next_ras[allocate_id[s]] = allocate_ras[s];
       next_ghr[allocate_id[s]] = allocate_ghr[s];
       next_phr[allocate_id[s]] = allocate_phr[s];
       next_conditional[allocate_id[s]] = allocate_conditional[s];
@@ -91,6 +102,8 @@ module formal_rename_checkpoint #(
     for (int e = 0; e < Entries; e++) begin
       ref_older[e] <= next_older[e];
       ref_map[e] <= next_map[e];
+      ref_free[e] <= next_free[e];
+      ref_ras[e] <= next_ras[e];
       ref_ghr[e] <= next_ghr[e];
       ref_phr[e] <= next_phr[e];
       ref_conditional[e] <= next_conditional[e];
@@ -113,6 +126,8 @@ module formal_rename_checkpoint #(
       end
       if (ref_valid[e]) begin
         correct &= dut.snapshot_q[e].map == ref_map[e];
+        correct &= dut.free_q[e] == ref_free[e];
+        correct &= dut.snapshot_q[e].ras == ref_ras[e];
         correct &= dut.snapshot_q[e].ghr == ref_ghr[e];
         correct &= dut.snapshot_q[e].phr == ref_phr[e];
         correct &= dut.snapshot_q[e].conditional == ref_conditional[e];
@@ -121,11 +136,13 @@ module formal_rename_checkpoint #(
     correct &= restore_hit == (restore_valid && ref_valid[restore_id]);
     if (restore_valid && ref_valid[restore_id]) begin
       correct &= restore_map == ref_map[restore_id];
+      correct &= restore_free == (ref_free[restore_id] | commit_free_mask);
+      correct &= restore_ras == ref_ras[restore_id];
       correct &= restore_ghr == ref_ghr[restore_id];
       correct &= restore_phr == ref_phr[restore_id];
       correct &= restore_conditional == ref_conditional[restore_id];
     end else begin
-      correct &= restore_ghr == '0 && restore_phr == '0 && !restore_conditional;
+      correct &= restore_ghr == '0 && restore_phr == '0 && restore_ras == '0 && !restore_conditional;
     end
   end
 

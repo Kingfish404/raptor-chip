@@ -505,7 +505,15 @@ void perf_sample_per_cycle()
       ++recovery_head.waiting[domain];
     }
   }
-  recovery_metrics.sample(VERILOG_ROU(pmu_cf_events), VERILOG_BACKEND(cmu__DOT__flush_pipe_r));
+  const unsigned rob_head = VERILOG_ROU(rob_head);
+  const unsigned rob_tail = VERILOG_ROU(rob_tail);
+  const bool rob_empty = VERILOG_ROU(rob_empty) != 0;
+  recovery_metrics.sample(VERILOG_ROU(pmu_cf_events), VERILOG_BACKEND(cmu__DOT__flush_pipe_r),
+                          [&](std::size_t i) {
+                            if (rob_empty) return false;
+                            if (rob_head < rob_tail) return i >= rob_head && i < rob_tail;
+                            return i >= rob_head || i < rob_tail;
+                          });
   const unsigned dispatch_count = VERILOG_ROU(pmu_dispatch_count);
   const unsigned dispatch_reason = VERILOG_ROU(pmu_dispatch_reason);
   assert(dispatch_count <= RtlConfig::DispatchWidth && dispatch_reason < RtlConfig::DispatchStopCount);

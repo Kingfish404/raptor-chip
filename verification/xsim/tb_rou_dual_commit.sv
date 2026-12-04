@@ -193,6 +193,9 @@ module tb_rou_dual_commit #(
       .fp_retire_value(n1_commit_value),
       .fp_retire_owner(n1_commit_owner),
       .fp_retire_generation(n1_commit_generation),
+      .early_branch('0),
+      .checkpoint_restore_hit_i(1'b0),
+      .lsu_younger_busy_i(1'b0),
       // end JOB N
       .writeback_done(tb_writeback_done),
       .writeback_drain(tb_writeback_drain),

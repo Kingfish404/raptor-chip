@@ -12,7 +12,7 @@ module rapt_ieu_syn_top #(
     parameter int unsigned NumCompletions = rapt_pkg::CoreConfig.completion_ports,
     parameter int unsigned ALQ_SIZE = rapt_pkg::CoreConfig.iq_entries,
     parameter int unsigned BRQ_SIZE = 4,
-    parameter int unsigned MDQ_SIZE = 4
+    parameter int unsigned MDQ_SIZE = rapt_pkg::MulDivQueueEntries
 ) (
     input logic [1:0][rapt_pkg::PLENPkg-1:0] int_source_regs[NumSlots],
     output logic [rapt_pkg::PLENPkg-1:0] operand_read_address[2],

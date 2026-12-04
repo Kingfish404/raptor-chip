@@ -23,7 +23,14 @@
       .map_snapshot,
       .rat_snapshot,
       .snapshot_ghr('0),
-      .snapshot_phr('0)
+      .snapshot_phr('0),
+      .snapshot_ras_ckpt('0),
+      .history_restore(),
+      .restore_ghr(),
+      .restore_phr(),
+      .restore_ras_ckpt(),
+      .checkpoint_restored(),
+      .prf_reclaim_mask()
   );
   rapt_rou #(
       .Cfg(Cfg),
@@ -51,6 +58,9 @@
       .selected_valid(dispatch_valid),
       .selected_candidate(dispatch_selected_candidate),
       .completion,
+      .early_branch('0),
+      .checkpoint_restore_hit_i(1'b0),
+      .lsu_younger_busy_i(1'b0),
       .completion_owner(completion_owner),
       .csr_bcast,
       .clint_timer_trap(1'b0),
@@ -89,6 +99,7 @@
       .completion,
       .rou_cmu,
       .cmu_bcast,
+      .reclaim_mask('0),
       .map_snapshot,
       .rat_snapshot,
       .rf,

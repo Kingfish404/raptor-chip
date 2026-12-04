@@ -20,6 +20,7 @@ interface rapt_recovery_if #(
 
   logic pending;
   logic redirect_valid;
+  logic fast_rewind;
   logic preserve_fetch;
   logic taken;
   logic [RobBits-1:0] owner;
@@ -32,11 +33,11 @@ interface rapt_recovery_if #(
   logic checkpoint_valid;
   logic [CheckpointBits-1:0] checkpoint;
   modport source(
-      output pending, redirect_valid, preserve_fetch, taken,
+      output pending, redirect_valid, fast_rewind, preserve_fetch, taken,
       output owner, head, generation, target, checkpoint_valid, checkpoint
   );
   modport sink(
-      input pending, redirect_valid, preserve_fetch, taken,
+      input pending, redirect_valid, fast_rewind, preserve_fetch, taken,
       input owner, head, generation, target, checkpoint_valid, checkpoint
   );
 endinterface

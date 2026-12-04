@@ -31,9 +31,11 @@ module tb_frontend_trace;
       .empty_o(empty),
       .snapshot_ghr,
       .snapshot_phr,
+      .snapshot_ras_ckpt(),
       .history_restore(1'b0),
       .restore_ghr('0),
-      .restore_phr('0)
+      .restore_phr('0),
+      .restore_ras_ckpt('0)
   );
 
   byte unsigned image[MaxImage];

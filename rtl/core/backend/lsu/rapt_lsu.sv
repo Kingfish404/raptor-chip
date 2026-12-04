@@ -26,6 +26,11 @@ module rapt_lsu #(
     input clock,
     input reset,
     cmu_bcast_if.in cmu_bcast,
+    input logic cancel_pending,
+    input logic cancel_valid,
+    input logic [$clog2(ROB_SIZE)-1:0] cancel_head,
+    input logic [$clog2(ROB_SIZE)-1:0] cancel_owner,
+    output logic lsu_younger_busy,
     lsu_l1d_if.master lsu_l1d,
     lsu_l1d_mmu_if.master exu_l1d,
     input SlotT dispatch[NumSlots],
@@ -97,6 +102,11 @@ module rapt_lsu #(
       .cmu_bcast    (cmu_bcast),
       .csr_bcast    (csr_bcast),
       .pmp_state    (pmp_state),
+      .cancel_pending(cancel_pending),
+      .cancel_valid (cancel_valid),
+      .cancel_head  (cancel_head),
+      .cancel_owner (cancel_owner),
+      .lsu_younger_busy(lsu_younger_busy),
       .dispatch(dispatch),
       .disp         (disp_ioq),
 
@@ -120,10 +130,14 @@ module rapt_lsu #(
   rapt_lsu_sq #(
       .CompletionT(CompletionT),
       .SQ_SIZE(SQ_SIZE),
+      .ROB_SIZE(ROB_SIZE),
       .XLEN   (XLEN)
   ) u_sq (
       .clock        (clock),
       .cmu_bcast    (cmu_bcast),
+      .cancel_valid (cancel_valid),
+      .cancel_head  (cancel_head),
+      .cancel_owner (cancel_owner),
       .lsu_l1d      (lsu_l1d),
       .exu_lsu      (exu_lsu),
       .exu_ioq_bcast(sq_store_payload),

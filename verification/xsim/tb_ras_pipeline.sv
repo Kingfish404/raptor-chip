@@ -25,8 +25,10 @@ module tb_ras_pipeline;
       .execute_recover(1'b0),
       .execute_ghr('0),
       .execute_phr('0),
+      .execute_ras_ckpt('0),
       .snapshot_ghr(),
       .snapshot_phr(),
+      .snapshot_ras_ckpt(),
       .*
   );
   `include "tb_common.svh"
@@ -106,6 +108,9 @@ module tb_ras_pipeline;
     ifu_bpu.history_valid = 0;
     ifu_bpu.history_taken = 0;
     ifu_bpu.history_pc_bit = 0;
+    ifu_bpu.ras_push = 0;
+    ifu_bpu.ras_pop = 0;
+    ifu_bpu.ras_push_addr = 0;
 `ifdef RAPT_FETCH_LOOKAHEAD
     ifu_bpu.aux_query = 0;
     ifu_bpu.aux_pc = 0;

@@ -290,6 +290,9 @@
 `ifndef RAPT_BRQ_SIZE
 `define RAPT_BRQ_SIZE 8
 `endif
+`ifndef RAPT_MDQ_SIZE
+`define RAPT_MDQ_SIZE 4
+`endif
 
 // Conventional cache data-SRAM subarray width in bits. The diagonal L1D
 // uses fixed 64-bit chunks; other arrays retain this width limit.

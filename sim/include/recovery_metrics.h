@@ -75,6 +75,11 @@ public:
 
   template <typename Events>
   void sample(const Events &events, bool flush) {
+    sample(events, flush, [](std::size_t) { return true; });
+  }
+
+  template <typename Events, typename LiveFn>
+  void sample(const Events &events, bool flush, LiveFn is_live) {
     ++cycle;
     // Charge the interval that just elapsed, before processing this edge.
     const uint64_t pending = pending_wrong();
@@ -113,6 +118,16 @@ public:
         else if (e.wrong) wrong_killed.add(cycle - e.resolved_at);
         else ++killed_correct;
         e = {};
+      }
+    } else {
+      for (std::size_t i = 0; i < entries.size(); ++i) {
+        auto &e = entries[i];
+        if (e.live && !is_live(i)) {
+          if (!e.resolved) ++killed_unresolved;
+          else if (e.wrong) wrong_killed.add(cycle - e.resolved_at);
+          else ++killed_correct;
+          e = {};
+        }
       }
     }
     assert(conserved());

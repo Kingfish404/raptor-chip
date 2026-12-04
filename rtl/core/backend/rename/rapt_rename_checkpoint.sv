@@ -12,7 +12,9 @@ module rapt_rename_checkpoint #(
     parameter int unsigned CheckpointBits = rapt_pkg::index_bits(Entries),
     parameter int unsigned GhrBits = 64,
     parameter int unsigned PhrBits = 8,
-    parameter int unsigned MapBits = (rapt_pkg::RNUMPkg - 1) * rapt_pkg::PLENPkg
+    parameter int unsigned RasBits = 16,
+    parameter int unsigned MapBits = (rapt_pkg::RNUMPkg - 1) * rapt_pkg::PLENPkg,
+    parameter int unsigned FreeBits = rapt_pkg::PNUMPkg
 ) (
     input logic clock,
     input logic reset,
@@ -26,8 +28,11 @@ module rapt_rename_checkpoint #(
     input logic [CheckpointBits-1:0] allocate_id[RenameWidth],
     input logic [GhrBits-1:0] allocate_ghr[RenameWidth],
     input logic [PhrBits-1:0] allocate_phr[RenameWidth],
+    input logic [RasBits-1:0] allocate_ras[RenameWidth],
     input logic [MapBits-1:0] allocate_map[RenameWidth],
+    input logic [FreeBits-1:0] allocate_free[RenameWidth],
     input logic allocate_conditional[RenameWidth],
+    input logic [FreeBits-1:0] commit_free_mask,
 
     input logic release_valid[ResolvePorts],
     input logic [CheckpointBits-1:0] release_id[ResolvePorts],
@@ -36,7 +41,9 @@ module rapt_rename_checkpoint #(
     output logic restore_hit,
     output logic [GhrBits-1:0] restore_ghr,
     output logic [PhrBits-1:0] restore_phr,
+    output logic [RasBits-1:0] restore_ras,
     output logic [MapBits-1:0] restore_map,
+    output logic [FreeBits-1:0] restore_free,
     output logic restore_conditional,
     output logic [Entries-1:0] live
 );
@@ -46,13 +53,15 @@ module rapt_rename_checkpoint #(
     logic [MapBits-1:0] map;
     logic [GhrBits-1:0] ghr;
     logic [PhrBits-1:0] phr;
+    logic [RasBits-1:0] ras;
     logic conditional;
   } snapshot_t;
   snapshot_t allocate_snapshot[RenameWidth], selected_snapshot;
   snapshot_t snapshot_q[Entries];
+  logic [FreeBits-1:0] free_q[Entries];
   logic [Entries-1:0] release_mask;
 
-  if (!(Entries > 0 && RenameWidth > 0 && ResolvePorts > 0)) begin : g_invalid_config_0
+  if (!(Entries > 0 && RenameWidth > 0 && ResolvePorts > 0 && FreeBits > 0)) begin : g_invalid_config_0
     $error("Invalid rapt_rename_checkpoint configuration");
   end
   if (CheckpointBits < rapt_pkg::index_bits(Entries)) begin : g_invalid_index_width
@@ -74,7 +83,7 @@ module rapt_rename_checkpoint #(
   end
   for (genvar s = 0; s < RenameWidth; s++) begin : g_allocate_decode
     assign allocate_snapshot[s] = {
-      allocate_map[s], allocate_ghr[s], allocate_phr[s], allocate_conditional[s]
+      allocate_map[s], allocate_ghr[s], allocate_phr[s], allocate_ras[s], allocate_conditional[s]
     };
     always_comb begin
       allocate_target[s] = '0;
@@ -83,10 +92,16 @@ module rapt_rename_checkpoint #(
     end
   end
 
-  // The map is consumed only on a restore hit.
+  // The map and free bitmap are consumed only on a restore hit.
   assign restore_map = selected_snapshot.map;
-  assign {restore_ghr, restore_phr, restore_conditional} = restore_hit ?
-      {selected_snapshot.ghr, selected_snapshot.phr, selected_snapshot.conditional} : '0;
+  assign restore_free = free_q[restore_id] | commit_free_mask;
+  assign {restore_ghr, restore_phr, restore_ras, restore_conditional} = restore_hit ?
+      {
+        selected_snapshot.ghr,
+        selected_snapshot.phr,
+        selected_snapshot.ras,
+        selected_snapshot.conditional
+      } : '0;
 
   if (`RAPT_FPGA_LUTRAM && Entries > 1) begin : g_snapshot_ram
     // One write address per RAM. The owner table selects the last lane that
@@ -123,6 +138,24 @@ module rapt_rename_checkpoint #(
       end
     end
     assign selected_snapshot = snapshot_q[restore_id];
+  end
+
+  // Per-checkpoint free bitmap stays in flops so older commits can reclaim
+  // registers into every live snapshot in one cycle without extra RAM ports.
+  for (genvar e = 0; e < Entries; e++) begin : g_free_word
+    always_ff @(posedge clock) begin
+      automatic logic allocated;
+      automatic logic [FreeBits-1:0] next_free;
+      allocated = 1'b0;
+      next_free = free_q[e] | commit_free_mask;
+      for (int s = 0; s < RenameWidth; s++) begin
+        if (allocate_target[s][e]) begin
+          allocated = 1'b1;
+          next_free = allocate_free[s];
+        end
+      end
+      if (allocated || (|commit_free_mask)) free_q[e] <= next_free;
+    end
   end
 
   // Decode releases once. Invalidation also hides the released age pairs.

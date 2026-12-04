@@ -56,16 +56,18 @@ module rapt_backend_syn_top #(
     input logic [XLEN-1:0] dbg_gpr_wdata_i,
     input logic [63:0] snapshot_ghr,
     input logic [7:0] snapshot_phr,
+    input logic [15:0] snapshot_ras_ckpt,
     output logic history_restore,
     output logic [63:0] restore_ghr,
-    output logic [7:0] restore_phr
+    output logic [7:0] restore_phr,
+    output logic [15:0] restore_ras_ckpt
 );
   cmu_bcast_if cmu_internal ();
   csr_bcast_if csr_internal ();
   rapt_recovery_if recovery_internal ();
   pmp_update_if pmp_internal ();
   assign {cmu_bcast.rpc, cmu_bcast.cpc, cmu_bcast.ben, cmu_bcast.jen,
-      cmu_bcast.jren, cmu_bcast.btaken, cmu_bcast.atomic_retired,
+      cmu_bcast.jren, cmu_bcast.btaken, cmu_bcast.bmispredict, cmu_bcast.atomic_retired,
       cmu_bcast.call, cmu_bcast.ret, cmu_bcast.rvc, cmu_bcast.fence_time,
       cmu_bcast.fence_i, cmu_bcast.cbo_inval, cmu_bcast.cbo_block,
       cmu_bcast.flush_pipe, cmu_bcast.flush_redirect, cmu_bcast.fetch_context_stable,
@@ -77,6 +79,7 @@ module rapt_backend_syn_top #(
     cmu_internal.jen,
     cmu_internal.jren,
     cmu_internal.btaken,
+    cmu_internal.bmispredict,
     cmu_internal.atomic_retired,
     cmu_internal.call,
     cmu_internal.ret,
@@ -178,13 +181,14 @@ module rapt_backend_syn_top #(
     csr_internal.eff_data_guest,
     csr_internal.hgatp_flush
   };
-  assign {recovery.pending, recovery.redirect_valid, recovery.preserve_fetch, recovery.taken,
-      recovery.owner, recovery.head,
+  assign {recovery.pending, recovery.redirect_valid, recovery.preserve_fetch, recovery.fast_rewind,
+      recovery.taken, recovery.owner, recovery.head,
       recovery.generation, recovery.target, recovery.checkpoint_valid, recovery.checkpoint} =
      {
     recovery_internal.pending,
     recovery_internal.redirect_valid,
     recovery_internal.preserve_fetch,
+    recovery_internal.fast_rewind,
     recovery_internal.taken,
     recovery_internal.owner,
     recovery_internal.head,

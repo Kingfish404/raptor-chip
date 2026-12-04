@@ -82,8 +82,11 @@ module tb_frontend_recovery;
     ifu_bpu.npc = '0;
     ifu_bpu.taken = 1'b0;
     ifu_bpu.aux_taken = 1'b0;
+    ifu_bpu.ras_valid = 1'b0;
+    ifu_bpu.ras_addr = '0;
     idu_bpu.ras_valid = 1'b0;
     idu_bpu.ras_addr = '0;
+    idu_bpu.ras_restore_hit = 1'b0;
 
     // Four C.NOPs per response make occupancy visible at every front-end
     // boundary.  Backpressure at RNU lets IDU retain the oldest group.

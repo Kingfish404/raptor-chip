@@ -50,6 +50,7 @@ module tb_ioq_operand_reads #(
       .StoreValues(2),
       .IndexBits(IndexBits)
   ) dut (
+      .cancel_mask('0),
       .*
   );
 

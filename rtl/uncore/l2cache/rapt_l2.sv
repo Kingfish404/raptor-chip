@@ -2126,16 +2126,24 @@ module rapt_l2 #(
       r_lookup_killed <= 1'b1;
   end
   // Issue the next SRAM word while delivering the previous one. Restrict
-  // chaining to an uncontended INCR burst within this resident line. A
-  // competing client, blocked bank, or line crossing uses the normal lookup.
+  // chaining to an uncontended INCR burst within this resident line. Unrelated
+  // active MSHRs may run in parallel as long as SinkD does not hit the next
+  // beat's SRAM bank; a bank collision or line crossing uses the normal lookup.
   wire stream_next_word = r_len != 0 && r_burst == 2'b01 && r_size == 3'(ByteOffsetBits)
       && r_word != L2_LINE_LEN'(LineSize - 1);
   wire stream_client_ready = !d_client_read_id(r_id) || dir_lookup_clients || r_client_marked;
+  wire [2:0] stream_next_chunk = 3'((int'(r_word) + 1) / (64 / XLEN));
+  wire [2:0] bank_sinkd_chunk = 3'(int'(bank_sinkd_word) / (64 / XLEN));
+  wire stream_sinkd_conflict = bank_sinkd_valid
+      && bank_sinkd_chunk[1:0] == stream_next_chunk[1:0];
   wire stream_hit = BoomBankedStore && rs == R_HIT_DATA && r_selected_resident
       && (!rs_rvalid || axi_s.rready) && stream_next_word && stream_client_ready
-      && !any_write_in_flight && !axi_s.awvalid && !ms_busy && !ms_source_active
+      && !any_write_in_flight && !axi_s.awvalid && !stream_sinkd_conflict && !ms_source_active
       && !cache_install && !boom_bank_line_busy && !release_pending && release_state == REL_IDLE
       && cbo_state == C_IDLE && !cbo_busy;
+  wire evict_next_read = BoomBankedStore && rs == R_EVICT_W && axi_m.wvalid && axi_m.wready
+      && evict_word != L2_LINE_LEN'(LineSize - 1);
+  wire [L2_LINE_LEN-1:0] evict_read_word = evict_next_read ? (evict_word + 1'b1) : evict_word;
   // BOOM banks permit separate-bank read/write; legacy banks serialize.
   // A 1RW write on the prior or current cycle stalls R_HIT to refresh rdata.
   assign l2_sram_wblock = BoomBankedStore
@@ -2226,11 +2234,11 @@ module rapt_l2 #(
                          / (64 / XLEN))),
           .read_result_valid(boom_bank_read_result_valid),
           .read_line_data,
-          .source_c_read_valid(rs == R_EVICT_READ),
+          .source_c_read_valid(rs == R_EVICT_READ || evict_next_read),
           .source_c_read_ready(boom_bank_sourcec_ready),
           .source_c_read_set(r_idx_q),
           .source_c_read_way(victim_way_q),
-          .source_c_read_chunk(3'(int'(evict_word) / (64 / XLEN))),
+          .source_c_read_chunk(3'(int'(evict_read_word) / (64 / XLEN))),
           .source_c_result_valid(unused_source_c_result_valid),
           .source_c_read_data(source_c_data),
           .sink_d_write_valid(bank_sinkd_valid),
@@ -2857,6 +2865,7 @@ module rapt_l2 #(
       .aw_fire_i(axi_m.awvalid && axi_m.awready),
       .read_ready_i(!l2_sram_wblock),
       .w_fire_i(axi_m.wvalid && axi_m.wready),
+      .w_stream_ready_i(evict_next_read && boom_bank_sourcec_ready),
       .b_fire_i(axi_m.bvalid && axi_m.bready),
       .done_valid_o(evict_done_valid),
       .done_ready_i(1'b1),

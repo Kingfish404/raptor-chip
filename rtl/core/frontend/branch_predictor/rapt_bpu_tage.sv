@@ -704,6 +704,7 @@ module rapt_bpu_tage #(
   assign t2_valid_up = t2_valid_read[ValidReads-1];
   assign t2_u_up = t2_u_read[ValidReads-1];
   wire train_u3 = up_provider == 2'd3 && up_provider_taken != up_alt_taken;
+  wire clear_u3 = alloc_t3 || (no_allocation && up_provider < 2'd3);
   logic t3_valid_read[ValidReads];
   logic [IDX_LEN-1:0] t3_read_index[ValidReads];
   assign t3_read_index[0] = rd_t3_idx;
@@ -732,9 +733,9 @@ module rapt_bpu_tage #(
       .clear(reset || init || (update_en && u_clear_pulse)),
       .read_index(t3_read_index),
       .read_bit(t3_u_read),
-      .write_valid(update_en && (train_u3 || alloc_t3)),
+      .write_valid(update_en && (train_u3 || clear_u3)),
       .write_index(up_t3_idx),
-      .write_bit(!alloc_t3 && up_provider_taken == update_taken)
+      .write_bit(!clear_u3 && up_provider_taken == update_taken)
   );
   assign t3_valid_rd = t3_valid_read[0];
   assign t3_valid_up = t3_valid_read[ValidReads-1];

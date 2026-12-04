@@ -21,6 +21,9 @@ interface ifu_bpu_if #(
   // Accepted conditional (primary or auxiliary), never a raw predictor query.
   logic history_valid, history_taken, history_pc_bit;
   logic [15:1] history_pc;
+  // Fetch-stage speculative RAS actions (accepted packet) and top read.
+  logic ras_push, ras_pop, ras_valid;
+  logic [PcBits-1:0] ras_push_addr, ras_addr;
 `ifdef RAPT_FETCH_LOOKAHEAD
   // Auxiliary conditional prediction uses a small independent combinational
   // direction table. Its target is derived statically by IFU.
@@ -40,24 +43,32 @@ interface ifu_bpu_if #(
   modport out(
       output nextpc, pc_update,
       output history_valid, history_taken, history_pc_bit, history_pc,
+      output ras_push, ras_pop, ras_push_addr,
       output aux_query, aux_pc, aux_position, request_aux_position,
       input aux_taken, aux_index, request_aux_taken,
+      input ras_valid, ras_addr,
       input npc, taken
   );
   modport in(
       input nextpc, pc_update,
       input history_valid, history_taken, history_pc_bit, history_pc,
+      input ras_push, ras_pop, ras_push_addr,
       input aux_query, aux_pc, aux_position, request_aux_position,
       output aux_taken, aux_index, request_aux_taken,
+      output ras_valid, ras_addr,
       output npc, taken
   );
 `else
   modport out(
       output nextpc, pc_update, history_valid, history_taken, history_pc_bit, history_pc,
+      output ras_push, ras_pop, ras_push_addr,
+      input ras_valid, ras_addr,
       input npc, taken
   );
   modport in(
       input nextpc, pc_update, history_valid, history_taken, history_pc_bit, history_pc,
+      input ras_push, ras_pop, ras_push_addr,
+      output ras_valid, ras_addr,
       output npc, taken
   );
 `endif
@@ -92,7 +103,7 @@ interface idu_bpu_if #(
 
   // One accepted decode-order RAS action; both enables mean pop then push.
   // Queries have no side effects. IDU uses the pre-action top for return repair.
-  logic push_en, pop_en, ras_valid;
+  logic push_en, pop_en, ras_valid, ras_restore_hit;
   logic [PcBits-1:0] push_addr;
   logic [PcBits-1:0] ras_addr;
   logic history_valid, history_taken, history_pc_bit, history_recover;
@@ -101,13 +112,13 @@ interface idu_bpu_if #(
       output train_en, invalidate_en, train_pc, train_target, train_type,
       output push_en, pop_en, push_addr,
       output history_valid, history_taken, history_pc_bit, history_recover,
-      input ras_valid, ras_addr
+      input ras_valid, ras_addr, ras_restore_hit
   );
   modport in(
       input train_en, invalidate_en, train_pc, train_target, train_type,
       input push_en, pop_en, push_addr,
       input history_valid, history_taken, history_pc_bit, history_recover,
-      output ras_valid, ras_addr
+      output ras_valid, ras_addr, ras_restore_hit
   );
 endinterface
 

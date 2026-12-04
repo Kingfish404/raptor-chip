@@ -185,7 +185,7 @@ module rapt_l1d #(
   assign legacy_rvalid = l1d_bus.rvalid && !l1d_bus.r_mshr;
   assign legacy_rready = l1d_bus.rready && !l1d_bus.ar_mshr;
   assign mshr_invalidate = mshr_clear_all || cmu_bcast.sfence_valid || cmu_bcast.fence_time
-      || cmu_bcast.mem_context_invalidate || pmp_flush || external_write_valid_i;
+      || cmu_bcast.mem_context_invalidate || pmp_flush;
   assign mshr_rsp_valid = l1d_bus.rvalid && l1d_bus.r_mshr;
   assign store_inv_defer = !MergeStores && store_inv_pending_q && !store_rsp_valid_q;
   assign mshr_invalidate_line = (!MergeStores
@@ -233,6 +233,9 @@ module rapt_l1d #(
         .invalidate(mshr_invalidate),
         .invalidate_line(mshr_invalidate_line),
         .invalidate_addr(mshr_inv_addr),
+        .invalidate_range(external_write_valid_i),
+        .invalidate_first_line(external_write_first_i[XLEN-1:L1dLineOffset]),
+        .invalidate_last_line(external_write_last_i[XLEN-1:L1dLineOffset]),
         .fill_valid(mshr_fill_valid),
         .fill_ready(mshr_fill_ready),
         .fill_addr(mshr_fill_addr),
@@ -288,9 +291,13 @@ module rapt_l1d #(
           && mshr_track_line[i] == mshr_fill_addr[XLEN-1:L1dLineOffset];
       wire track_inv_hit = mshr_invalidate_line
           && mshr_track_line[i] == mshr_inv_addr[XLEN-1:L1dLineOffset];
+      wire track_ext_hit = external_write_valid_i
+          && mshr_track_line[i] >= external_write_first_i[XLEN-1:L1dLineOffset]
+          && mshr_track_line[i] <= external_write_last_i[XLEN-1:L1dLineOffset];
       assign store_line_match[i] = mshr_track_line[i] == lsu_l1d.waddr[XLEN-1:L1dLineOffset];
       wire track_store_hit = !MergeStores && !mshr_busy && lsu_l1d.wvalid && store_line_match[i];
-      assign mshr_track_clear[i] = track_fill_hit || track_inv_hit || track_store_hit;
+      assign mshr_track_clear[i] = track_fill_hit || track_inv_hit || track_ext_hit
+          || track_store_hit;
     end
     always_ff @(posedge clock) begin
       if (reset || mshr_invalidate || (!mshr_busy && !mshr_fill_owned)) begin
@@ -780,9 +787,14 @@ module rapt_l1d #(
   assign target_dirty_request = target_request && !probe_valid_i && |probe_dirty_way;
   // Dirty ownership moves to the queue at capture; external observers must
   // still wait for B. Clean invalidations cannot race an array installation.
+  // Under MergeStores, a completed MSHR fill holds tag_probe_fill and blocks
+  // bus_store_offer until it installs; defer target_clear until that fill
+  // completes so a targeted store (e.g. CBO.ZERO / NC RAM store) cannot
+  // deadlock against mshr_fill_owned.
   assign target_clear = target_request && target_invalidate && !probe_valid_i
       && !(|probe_dirty_way) && wb_state == WB_IDLE && !wb_busy
-      && !writeback_error && !l1d_update && !store_mshr_pending && !store_inv_pending_q;
+      && !writeback_error && !l1d_update && !store_mshr_pending && !store_inv_pending_q
+      && !(MergeStores && mshr_fill_owned);
   assign writeback_cbo_done = !WriteBack || (!TargetedCoherence ? writeback_idle : cbo_done_q);
   always_ff @(posedge clock) begin
     if (reset || !writeback_cbo) begin
@@ -1586,7 +1598,8 @@ module rapt_l1d #(
   // offer of a cold word, request the next line within its checked RAM page.
   // Demand traffic and the existing load predictor keep their priority.
   logic bus_store_offer;
-  wire store_pf_train = StorePrefetch && l1d_state == IDLE && bus_store_offer
+  wire store_pf_train = StorePrefetch && l1d_state == IDLE
+      && (bus_store_offer || (store_mshr_fire && store_to_mshr && !store_mshr_match))
       && !lsu_bus_write_pending_q && !hit_w && cacheable_w && !lsu_l1d.wzero
       && !vector_write_precise && fill_verdict[VUniform] && fill_verdict[VRefill]
       && (fill_verdict[VRead] || (csr_bcast.priv == `RAPT_PRIV_M && (&pmp_state.pmp_mode_off)))
@@ -1639,7 +1652,7 @@ module rapt_l1d #(
 `endif
   assign pf_probe_en = pf_probe_addr_en && !cmu_bcast.flush_pipe && !mshr_invalidate
       && !fence_clear_busy && !external_write_valid_i && !l1d_update && !mshr_fill_valid
-      && !wb_busy;
+      && !wb_busy && !(lsu_l1d.rvalid && lsu_l1d.atomic_lock);
   assign pf_tag_hit = |tag_probe_line_hit;
   assign pf_drop = pf_probe_en && pf_tag_hit;
   assign mshr_pf_valid = pf_probe_en && !pf_tag_hit;
@@ -1729,7 +1742,7 @@ module rapt_l1d #(
   // accepted load address; refill/flush arbitration cannot enter that
   // same-cycle fast-load path, and no third full-set tag mux is needed.
   assign mshr_fill_ready = mshr_fill_valid && !mshr_invalidate
-      && !mshr_invalidate_line && tag_probe_fill && !l1d_update
+      && !mshr_invalidate_line && !external_write_valid_i && tag_probe_fill && !l1d_update
       && !wb_hold && !probe_valid_i && !line_clearing
       && (l1d_state == IDLE || l1d_state == LD_CHECK || store_fill_window);
   assign mshr_fill_idx = mshr_fill_addr[L1dLineOffset+:L1D_LEN];
@@ -2073,7 +2086,8 @@ module rapt_l1d #(
       && !load_mshr_store_match
       && (!line_read_request || !lsu_l1d.wvalid || local_store || !lsu_bus_write_allowed));
   assign mshr_select = !legacy_arvalid && mshr_req_valid && !cmu_bcast.flush_pipe
-      && !(WriteBack && (wb_miss_match || writeback_error));
+      && !(WriteBack && (wb_miss_match || writeback_error))
+      && !(L2Inclusive && (wb_fill_victim || load_victim_request || wb_store_victim));
   assign l1d_bus.arvalid = legacy_arvalid || mshr_select;
   assign l1d_bus.ar_mshr = mshr_select;
   assign l1d_bus.ar_mshr_id = mshr_req_id;
@@ -2787,6 +2801,8 @@ module rapt_l1d #(
                  l1d_update && l1d_valid_u)
   `RAPT_SVA_NEXT(clock, reset, L1D_WB_CAPTURE_LINE_VALID,
                  WriteBack && wb_state == WB_CAPTURE && !wb_line_valid, wb_state == WB_CAPTURE)
+  `RAPT_SVA(clock, reset, L1D_TARGET_CLEAR_NO_FILL_DEADLOCK,
+            !(target_clear && MergeStores && mshr_fill_owned))
   logic sva_data_we, sva_tag_we;
   assign sva_data_we = l1d_update && l1d_valid_u && !data_write_blocked;
   assign sva_tag_we  = l1d_update && l1d_valid_u && !wb_blocked

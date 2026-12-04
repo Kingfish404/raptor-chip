@@ -26,6 +26,7 @@ module rapt_idu #(
   logic accept[Width];
   logic redirect, prefix;
   logic redirect_q;
+  logic ras_restored_q;
   logic [PcW-1:0] redirect_pc_q;
   logic [PcW-1:0] redirect_pc;
   localparam int SlotBits = Width > 1 ? $clog2(Width) : 1;
@@ -113,8 +114,8 @@ module rapt_idu #(
           || decoded[s].uop.execute.branch.jump || decoded[s].uop.execute.branch.indirect;
       direct_jump = decoded[s].uop.execute.branch.jump && !decoded[s].uop.execute.branch.indirect;
       ras_actions[s] = decoded[s].uop.execute.branch.ras;
-      // Hold RAS mutating/consuming ops until the commit flush restores u_ras.
-      ras_hold = recovery.pending && !decoded[s].uop.trap
+      // Hold RAS mutating/consuming ops only when no RAS checkpoint restored u_ras.
+      ras_hold = recovery.pending && !ras_restored_q && !decoded[s].uop.trap
           && (ras_actions[s].push || ras_actions[s].pop);
       sequential = slots[s].pc + (decoded[s].uop.c ? PcW'(2) : PcW'(4));
       corrected = direct_jump ? slots[s].pc + PcW'($signed(decoded[s].uop.imm)) : slots[s].pnpc;
@@ -176,6 +177,10 @@ module rapt_idu #(
     redirect_q <= redirect;
     if (redirect) redirect_pc_q <= redirect_pc;
     if (reset || idu_flush) redirect_q <= 1'b0;
+  end
+  always_ff @(posedge clock) begin
+    if (reset || cmu_bcast.flush_pipe || !recovery.pending) ras_restored_q <= 1'b0;
+    else if (recovery.redirect_valid) ras_restored_q <= idu_bpu.ras_restore_hit;
   end
   assign idu_bpu.train_en = redirect && (decoded[redirect_slot].uop.execute.branch.conditional
       || (decoded[redirect_slot].uop.execute.branch.jump
