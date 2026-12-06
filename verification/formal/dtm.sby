@@ -6,10 +6,10 @@ cover
 prove: mode prove
 prove: depth 4
 cover: mode cover
-cover: depth 70
+cover: depth 122
 
 [engines]
-smtbmc
+smtbmc bitwuzla
 
 [script]
 plugin -i slang

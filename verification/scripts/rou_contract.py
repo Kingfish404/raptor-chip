@@ -197,6 +197,10 @@ KEEP_PREFIX = (
     "known", "from_memory_port", "past_valid", "expected_address[", "expected_physical[",
     "expected_result[", "expected_write[", "dut_rou.rvfi_mem_addr[", "dut_rou.rvfi_mem_data[",
     "dut_rou.rvfi_mem_result[",
+    # Retirement grants and store ownership refer to the same registered window.
+    # Preserve the head, flags and prefix reductions across that edge.
+    "dut_rou.rob_head", "dut_rou.registered_flags", "dut_rou.head_wen_q",
+    "dut_rou.prefix_ready_q", "dut_rou.prefix_store_q", "dut_rou.prefix_drain_q",
 )
 
 COMPOSED_MUTATIONS = {
@@ -381,10 +385,8 @@ def composed_main():
             original = ROOT / "rtl/core/backend/rob/rapt_rou.sv"
             old, new = COMPOSED_MUTATIONS[mutation]
             text = original.read_text()
-            if text.count(old) != 1:
-                raise ValueError("Missing ROU mutation anchor: " + mutation)
             source = directory / "mutant.sv"
-            source.write_text(text.replace(old, new))
+            source.write_text(replace_token_sequence(text, old, new))
             files[files.index(original)] = source
         define = "-DRAPT_RV64 " if xlen == 64 else ""
         script = ("read_slang --threads 1 --single-unit --allow-toplevel-iface-ports "

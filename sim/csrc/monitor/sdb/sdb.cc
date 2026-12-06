@@ -17,7 +17,7 @@ long long int max_inst = -1;
 long long int max_timeout = -1; // wall-clock timeout in seconds, -1 = disabled
 
 void difftest_skip_ref();
-void difftest_should_diff_mem();
+void difftest_record_store(unsigned prefix);
 
 VerilatedContext *contextp = NULL;
 TOP_NAME *top = NULL;
@@ -98,15 +98,15 @@ extern "C" void npc_difftest_skip_ref()
 extern "C" int mmio_addr_skip_difftest(paddr_t addr);
 
 #ifdef CONFIG_ISA64
-extern "C" void npc_difftest_mem_diff(long long waddr, long long wdata, char wstrb)
+extern "C" void npc_difftest_mem_diff(long long waddr, long long wdata, char wstrb, unsigned prefix)
 #else
-extern "C" void npc_difftest_mem_diff(int waddr, int wdata, char wstrb)
+extern "C" void npc_difftest_mem_diff(int waddr, int wdata, char wstrb, unsigned prefix)
 #endif
 {
   npc.vwaddr = (word_t)waddr;
   npc.pwaddr = (word_t)waddr;
   npc.wdata = (word_t)wdata;
-  npc.wstrb = (word_t)wstrb;
+  npc.wstrb = (uint8_t)wstrb;
   // Commit-time MMIO-store skip: REF (NEMU) does not model device MMIO,
   // so executing the store on REF would either error out or write into an
   // unmapped region. Skip the REF step for this committing instruction.
@@ -117,7 +117,7 @@ extern "C" void npc_difftest_mem_diff(int waddr, int wdata, char wstrb)
     difftest_skip_ref();
     return;
   }
-  difftest_should_diff_mem();
+  difftest_record_store(prefix);
 }
 
 extern "C" void npc_illegal_inst()

@@ -7,6 +7,9 @@ from pathlib import Path
 import shutil
 import socket
 import struct
+import subprocess
+import sys
+import time
 import tempfile
 import threading
 import unittest
@@ -41,6 +44,7 @@ class SimulatedFpgaClient:
         self.ram = bytearray(ram_bytes)
         self.seq = 1
         self.irq_mask = 0
+        self.before_dma_write = None
 
     def ram_write(self, pa: int, data: bytes) -> None:
         off = pa - RAM_BASE
@@ -78,6 +82,8 @@ class SimulatedFpgaClient:
                 self.tp.send_msg(hdr + data)
             elif mtype == MSG_DMA_WRITE_REQ:
                 _, _, _, dseq, dlen, daddr = struct.unpack("<2sBBHHQ", pkt[:16])
+                if self.before_dma_write:
+                    self.before_dma_write(daddr, dlen)
                 self.ram_write(daddr, pkt[16:16 + dlen])
                 hdr = struct.pack(
                     "<2sBBHHB3x", MAGIC, PROTO_VER, MSG_DMA_WRITE_RESP, dseq, dlen, 0
@@ -89,6 +95,60 @@ class SimulatedFpgaClient:
                     raise RuntimeError(f"MMIO bus error at 0x{addr:x}")
                 self.irq_mask = irq
                 return (rdata >> (lane_off * 8)) & ((1 << (nbytes * 8)) - 1)
+
+
+class BlockQueue:
+    """A guest block queue driven only through MMIO and the simulated FPGA RAM."""
+
+    def __init__(self, fpga, base, ring):
+        self.fpga, self.base, self.ring = fpga, base, ring
+        self.avail, self.used = ring + 0x1000, ring + 0x2000
+        self.data, self.status = ring + 0x3000, ring + 0x4000
+        self.idx = 0
+        self.write(0x070, 0)
+        self.write(0x070, 3)
+        self.write(0x014, 0)
+        self.read_only = bool(self.read(0x010) & (1 << 5))
+        self.write(0x024, 0)
+        self.write(0x020, int(self.read_only) << 5)
+        self.write(0x024, 1)
+        self.write(0x020, 3)  # VERSION_1 | ACCESS_PLATFORM
+        self.write(0x070, 11)
+        if self.read(0x070) != 11:
+            raise AssertionError("block device rejected mainline feature negotiation")
+        self.write(0x030, 0)
+        self.write(0x038, 8)
+        for reg, addr in ((0x080, ring), (0x090, self.avail), (0x0a0, self.used)):
+            self.write(reg, addr & 0xffffffff)
+            self.write(reg + 4, addr >> 32)
+        self.write(0x044, 1)
+        self.write(0x070, 15)
+
+    def read(self, reg):
+        return self.fpga.mmio(self.base + reg, 2, False)
+
+    def write(self, reg, val):
+        self.fpga.mmio(self.base + reg, 2, True, val)
+
+    def post(self, op, payload):
+        header = self.status + 16
+        self.fpga.ram_write(header, struct.pack("<IIQ", op, 0, 1))
+        self.fpga.ram_write(self.status, b"\xff")
+        self.fpga.ram_write(self.data, payload)
+        desc = (struct.pack("<QIHH", header, 16, 1, 1) +
+                struct.pack("<QIHH", self.data, len(payload), 3 if op == 0 else 1, 2) +
+                struct.pack("<QIHH", self.status, 1, 2, 0))
+        self.fpga.ram_write(self.ring, desc)
+        self.fpga.ram_write(self.avail + 4 + 2 * (self.idx % 8), struct.pack("<H", 0))
+        self.idx += 1
+        self.fpga.ram_write(self.avail, struct.pack("<HH", 0, self.idx))
+
+    def notify(self):
+        self.write(0x050, 0)
+
+    def completion(self):
+        used_idx, = struct.unpack("<H", self.fpga.ram_read(self.used + 2, 2))
+        return used_idx, self.fpga.ram_read(self.status, 1)[0]
 
 
 class TestQemuIoBridge(unittest.TestCase):
@@ -450,6 +510,158 @@ class TestQemuIoBridge(unittest.TestCase):
                 fpga.tp.close()
                 s_host.close()
                 backend.close()
+
+    def exercise_dual_disk_cli(self, backend_name, seed_option, *extra):
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td)
+            sock_path = directory / "rqio.sock"
+            root, seed = directory / "root.raw", directory / "ci,data.img"
+            root.write_bytes(b"R" * 8192)
+            seed.write_bytes(b"S" * 4096)
+            protected = seed_option == "--cidata" or "--blk1-ro" in extra
+            command = [sys.executable, str(Path(__file__).with_name("raptor_qemu_bridge.py")),
+                       "--socket", str(sock_path), "--backend", backend_name, "--ram-mb", "32",
+                       "--disk", str(root), seed_option, str(seed), *extra]
+            proc = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock.settimeout(10)
+            try:
+                deadline = time.monotonic() + 15
+                while True:
+                    try:
+                        sock.connect(str(sock_path))
+                        break
+                    except (FileNotFoundError, ConnectionRefusedError):
+                        if proc.poll() is not None:
+                            self.fail(proc.stderr.read())
+                        if time.monotonic() >= deadline:
+                            self.fail("bridge did not open its socket")
+                        time.sleep(0.01)
+                fpga = SimulatedFpgaClient(sock)
+                disk0 = BlockQueue(fpga, 0x10001000, RAM_BASE + 0x10000)
+                disk1 = BlockQueue(fpga, 0x10004000, RAM_BASE + 0x20000)
+                self.assertEqual([disk0.read(8), disk1.read(8)], [2, 2])
+                self.assertEqual([disk0.read(0x100), disk1.read(0x100)], [16, 8])
+                self.assertEqual([disk0.read_only, disk1.read_only], [False, protected])
+                # Both rings have outstanding writes to the very same sector.
+                disk0.post(1, b"A" * 512)
+                disk1.post(1, b"B" * 512)
+                disk1.notify()
+                self.assertEqual(disk0.completion(), (0, 0xff))
+                self.assertEqual(fpga.irq_mask, 1 << 7)
+                disk0.notify()
+                self.assertEqual(fpga.irq_mask, (1 << 3) | (1 << 7))
+                self.assertEqual(disk0.completion(), (1, 0))
+                self.assertEqual(disk1.completion(), (1, int(protected)))
+                disk1.write(0x064, 1)
+                self.assertEqual(fpga.irq_mask, 1 << 3)
+                disk0.write(0x064, 1)
+                self.assertEqual(fpga.irq_mask, 0)
+                disk0.post(0, bytes(512))
+                disk1.post(0, bytes(512))
+                # Linux can enable callbacks while a request is in flight.
+                fpga.ram_write(disk0.avail, struct.pack("<H", 1))
+
+                def poll_root_queue(addr, length):
+                    if addr == disk0.status:
+                        fpga.ram_write(disk0.avail, struct.pack("<H", 0))
+                    if addr <= disk0.used + 2 < addr + length:
+                        elem = fpga.ram_read(disk0.used + 4 + 8, 8)
+                        self.assertEqual(struct.unpack("<II", elem), (0, 513))
+                        self.assertEqual(fpga.ram_read(disk0.status, 1), b"\x00")
+
+                fpga.before_dma_write = poll_root_queue
+                disk0.notify()
+                fpga.before_dma_write = None
+                self.assertEqual(fpga.irq_mask, 1 << 3)
+                disk1.notify()
+                self.assertEqual(disk0.completion(), (2, 0))
+                self.assertEqual(disk1.completion(), (2, 0))
+                self.assertEqual(fpga.ram_read(disk0.data, 512), b"A" * 512)
+                self.assertEqual(fpga.ram_read(disk1.data, 512), (b"S" if protected else b"B") * 512)
+                disk0.write(0x070, 0)
+                self.assertEqual(fpga.irq_mask, 1 << 7)
+                self.assertEqual(disk1.read(0x044), 1)
+                disk1.write(0x064, 1)
+                disk1.post(0, bytes(512))
+                fpga.ram_write(disk1.avail, struct.pack("<H", 1))
+                disk1.notify()
+                self.assertEqual(disk1.completion(), (3, 0))
+                self.assertEqual(fpga.irq_mask, 0)
+            finally:
+                sock.close()
+                try:
+                    _, stderr = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+                    raise
+            self.assertEqual(proc.returncode, 0, stderr)
+            snapshot = "--snapshot" in extra
+            self.assertEqual(root.read_bytes()[512:1024], (b"R" if snapshot else b"A") * 512)
+            self.assertEqual(seed.read_bytes()[512:1024], (b"S" if protected or snapshot else b"B") * 512)
+
+    def test_builtin_dual_disks_over_rqio(self):
+        for options in (("--blk1",), ("--cidata",), ("--blk1", "--blk1-ro"), ("--blk1", "--snapshot")):
+            with self.subTest(options=options):
+                self.exercise_dual_disk_cli("builtin", *options)
+
+    @unittest.skipUnless(shutil.which("qemu-system-riscv64"), "qemu-system-riscv64 not installed")
+    def test_live_qemu_dual_disks_over_rqio(self):
+        for options in (("--blk1",), ("--cidata",), ("--cidata", "--snapshot")):
+            with self.subTest(options=options):
+                self.exercise_dual_disk_cli("qemu", *options)
+
+    @unittest.skipUnless(shutil.which("qemu-system-riscv64"), "qemu-system-riscv64 not installed")
+    def test_qemu_seed_only_uses_fourth_mmio_bus(self):
+        with tempfile.TemporaryDirectory() as td:
+            seed = Path(td) / "seed.img"
+            seed.write_bytes(bytes(4096))
+            backend = QemuQtestBackend(blk1_path=seed, blk1_ro=True, ram_mb=32)
+            try:
+                self.assertTrue(any("bus=virtio-mmio-bus.3" in arg for arg in backend.proc.args))
+                self.assertTrue(any("id=hd1,readonly=on" in arg for arg in backend.proc.args))
+                self.assertEqual(backend.mmio_access(0x10001008, 2, False, 0, 0, None), (0, 0))
+                self.assertEqual(backend.mmio_access(0x10004008, 2, False, 0, 0, None), (0, 2))
+            finally:
+                backend.close()
+
+    @unittest.skipUnless(
+        shutil.which("dtc") and shutil.which("fdtget"),
+        "dtc/fdtget not installed",
+    )
+    def test_runtime_dtb_moves_old_rtc_off_seed_disk(self):
+        from os_image_boot import prepare_runtime_dtb
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            dts = out / "old.dts"
+            dts.write_text("""/dts-v1/;
+/ {
+    #address-cells = <2>; #size-cells = <2>;
+    chosen {};
+    aliases { rtc0 = &old_rtc; };
+    soc {
+        #address-cells = <2>; #size-cells = <2>; ranges;
+        plic: interrupt-controller { interrupt-controller; #interrupt-cells = <1>; #address-cells = <0>; };
+        old_rtc: rtc@10004000 { compatible = "google,goldfish-rtc"; reg = <0 0x10004000 0 0x1000>;
+                                interrupt-parent = <&plic>; interrupts = <11>; };
+        virtio_mmio@10001000 { compatible = "virtio,mmio"; reg = <0 0x10001000 0 0x1000>;
+                               interrupt-parent = <&plic>; interrupts = <1>; dma-coherent; };
+    };
+};
+""")
+            base = out / "base.dtb"
+            subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", base, dts], check=True)
+            runtime = prepare_runtime_dtb(base, out / "runtime.dtb", ram_mb=0, blk1=True)
+            def get(node, prop, kind):
+                return subprocess.check_output(["fdtget", "-t", kind, runtime, node, prop], text=True).strip()
+            self.assertEqual(get("/aliases", "rtc0", "s"), "/soc/rtc@10009000")
+            self.assertEqual(get("/soc/rtc@10009000", "reg", "x"), "0 10009000 0 1000")
+            self.assertEqual(get("/soc/rtc@10009000", "interrupts", "i"), "6")
+            self.assertEqual(get("/soc/virtio_mmio@10001000", "interrupts", "i"), "3")
+            self.assertEqual(get("/soc/virtio_mmio@10004000", "reg", "x"), "0 10004000 0 1000")
+            self.assertEqual(get("/soc/virtio_mmio@10004000", "interrupts", "i"), "7")
+            self.assertEqual(get("/soc/virtio_mmio@10004000", "dma-coherent", "s"), "")
 
     def test_udp_transport_blk_qsel_mmap_snapshot_and_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -1,3 +1,4 @@
+# DEPRECATED. Only the legacy KU15P CPU PIO port needs this patch.
 --- a/drivers/net/ethernet/litex/litex_liteeth.c
 +++ b/drivers/net/ethernet/litex/litex_liteeth.c
 @@ -12,6 +12,7 @@

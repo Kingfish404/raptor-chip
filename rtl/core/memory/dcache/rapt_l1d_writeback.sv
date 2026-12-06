@@ -6,7 +6,8 @@ module rapt_l1d_writeback #(
     parameter int WordBits = $clog2(LineWords),
     parameter int Entries = 1,
     parameter bit Pipelined = 1'b0,
-    parameter bit AllowRetry = 1'b0
+    parameter bit AllowRetry = 1'b0,
+    localparam int LineBits = WordBits + $clog2(Xlen / 8)
 ) (
     input logic clock,
     input logic reset,
@@ -27,11 +28,16 @@ module rapt_l1d_writeback #(
     // Physical line hazards: never read old memory behind a pending writeback.
     input logic [Xlen-1:0] read_addr,
     input logic [Xlen-1:0] miss_addr,
+    input logic [Xlen-1:LineBits] store_line,
+    fill_line,
+    target_line,
+    output logic store_match,
+    fill_match,
+    target_match,
     output logic read_match,
     output logic miss_match
 );
   localparam int ByteBits = $clog2(Xlen / 8);
-  localparam int LineBits = WordBits + ByteBits;
   localparam int PtrBits  = Entries > 1 ? $clog2(Entries) : 1;
   logic [PtrBits-1:0] head, tail;
   logic [$clog2(Entries+1)-1:0] count;
@@ -83,13 +89,19 @@ module rapt_l1d_writeback #(
       issue_entry = head;
       word_index = retire_word;
     end
-    read_match = 0;
-    miss_match = 0;
-    for (int i = 0; i < Entries; i++) begin
-      read_match |= (|dirty[i]) && line_addr_q[i] == read_addr[Xlen-1:LineBits];
-      miss_match |= (|dirty[i]) && line_addr_q[i] == miss_addr[Xlen-1:LineBits];
-    end
   end
+
+  function automatic logic pending_line(input logic [Xlen-1:LineBits] line);
+    logic match_line;
+    match_line = 0;
+    for (int i = 0; i < Entries; i++) match_line |= (|dirty[i]) && line_addr_q[i] == line;
+    return match_line;
+  endfunction
+  assign read_match = pending_line(read_addr[Xlen-1:LineBits]);
+  assign miss_match = pending_line(miss_addr[Xlen-1:LineBits]);
+  assign store_match = pending_line(store_line);
+  assign fill_match = pending_line(fill_line);
+  assign target_match = pending_line(target_line);
 
   assign busy = count != 0;
   assign capture_ready = int'(count) < Entries && !error;

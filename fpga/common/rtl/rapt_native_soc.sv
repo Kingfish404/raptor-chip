@@ -6,7 +6,8 @@ module rapt_native_soc #(
     parameter bit WithPeripheral = 0,
     parameter int RamBytes = 131072,
     parameter int ClockHz = 50_000_000,
-    parameter string RomFile = "boot.hex"
+    parameter string RomFile = "boot.hex",
+    parameter bit WithJtagDebug = 0
 ) (
     input logic clk,
     input logic reset,
@@ -28,6 +29,12 @@ module rapt_native_soc #(
 `endif
 `ifdef RAPT_SAMPLING
     axi4_if.slave replay,
+`endif
+`ifdef NATIVE_WITH_JTAG_PINS
+    input logic jtag_tck,
+    input logic jtag_tms,
+    input logic jtag_tdi,
+    output logic jtag_tdo,
 `endif
     axi4_if.master ddr
 );
@@ -74,9 +81,31 @@ module rapt_native_soc #(
     end
   end
 `endif
+  logic jtag_reset_n, jtag_tick, dtm_tms, dtm_tdi, dtm_tdo;
+  rapt_fpga_jtag_mux #(
+      .WithJtagDebug(WithJtagDebug)
+  ) jtag_mux (
+      .clk,
+      .reset,
+`ifdef NATIVE_WITH_JTAG_PINS
+      .jtag_tck,
+      .jtag_tms,
+      .jtag_tdi,
+      .jtag_tdo,
+`endif
+      .trst_n(jtag_reset_n),
+      .tck_en(jtag_tick),
+      .tms(dtm_tms),
+      .tdi(dtm_tdi),
+      .tdo(dtm_tdo)
+  );
   rapt #(
       .XLEN(XLEN)
   ) core (
+      .io_dma_i('0),
+      .io_dma_o(),
+      .io_mmio_i('0),
+      .io_mmio_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock(clk),
       .reset(core_reset),
@@ -98,10 +127,10 @@ module rapt_native_soc #(
 `endif
       .io_interrupt(1'b0),
       .ext_irq_i(core_irq),
-      .jtag_trst_n(1'b0),
-      .jtag_tms(1'b1),
-      .jtag_tdi(1'b0),
-      .jtag_tdo(),
+      .jtag_trst_n(jtag_reset_n),
+      .jtag_tms(dtm_tms),
+      .jtag_tdi(dtm_tdi),
+      .jtag_tdo(dtm_tdo),
       .io_master_arcache(cpu.arcache),
       .io_master_arburst(cpu.arburst),
       .io_master_arsize(cpu.arsize),
@@ -132,9 +161,8 @@ module rapt_native_soc #(
       .io_master_bid(cpu.bid),
       .io_master_bresp(cpu.bresp),
       .io_master_bvalid(cpu.bvalid),
-      .io_master_bready(cpu.bready)
-  ,
-      .jtag_tck_en(1'b1)
+      .io_master_bready(cpu.bready),
+      .jtag_tck_en(jtag_tick)
   );
   rapt_native_bus #(
       .XLEN(XLEN),

@@ -19,6 +19,9 @@ module formal_dm_debug #(
     input logic [2:0] halt_cause,
     input logic [1:0] halt_prv,
     input logic resume_ack,
+    input logic cached_ready,
+    input logic cached_error,
+    input logic [XLEN-1:0] cached_data,
     input logic hart_reset,
     input logic unavailable,
     input logic arready,
@@ -36,6 +39,12 @@ module formal_dm_debug #(
   assign debug.resume_ack = resume_ack;
   assign debug.cause = halt_cause;
   assign debug.prv = halt_prv;
+  assign debug.csr_supported = 1'b0;
+  assign debug.csr_rdata = '0;
+  assign debug.fpr_rdata = '0;
+  assign debug.mem_ready = cached_ready;
+  assign debug.mem_error = cached_error;
+  assign debug.mem_rdata = cached_data;
   assign debug.fetch_block = 1'b0;
   logic past_valid = 0;
   always_ff @(posedge clock) begin
@@ -52,7 +61,8 @@ module formal_dm_debug #(
 
   rapt_dm #(
       .XLEN(XLEN),
-      .PAddrBits(PAddrBits)
+      .PAddrBits(PAddrBits),
+      .HartMemory(1'b1)
   ) dut (
       .clock,
       .reset,
@@ -112,13 +122,14 @@ module formal_dm_debug #(
   end
   wire entering = debug.enable && halted && !halted_prev && !unavailable;
   wire writing_dpc = dut.cmd_accept && dut.cmd_transfer && dut.cmd_write && dut.cmd_is_dpc;
+  wire writing_dcsr = dut.cmd_accept && dut.cmd_transfer && dut.cmd_write && dut.cmd_is_dcsr;
   wire stopped = reset || !debug.enable || unavailable || hart_reset;
 
   `RAPT_SVA_NEXT(clock, stopped, DM_PRECISE_DPC, entering && !writing_dpc, dut.dpc_q == $past
                  (halt_pc[XLEN-1:1]))
   `RAPT_SVA_NEXT(clock, stopped, DM_HALT_PRIVILEGE, entering, dut.dcsr_q[1:0] == $past(halt_prv))
-  `RAPT_SVA_NEXT(clock, stopped, DM_PRIVILEGE_READ_ONLY, !entering, dut.dcsr_q[1:0] == $past
-                 (dut.dcsr_q[1:0]))
+  `RAPT_SVA_NEXT(clock, stopped, DM_PRIVILEGE_STABLE, !entering && !writing_dcsr,
+                 dut.dcsr_q[1:0] == $past(dut.dcsr_q[1:0]))
   `RAPT_SVA(clock, reset, DM_VERSION_READ_ONLY, dut.dcsr_q[31:28] == 4)
   `RAPT_SVA_IMPLY(clock, reset, DM_HALT_DURING_STEP, debug.enable && dut.haltreq_q, haltreq)
   `RAPT_SVA_NEXT(clock, stopped, DM_RESUME_WAITS_FOR_HART, debug.resume_valid && !resume_ack,
@@ -133,22 +144,23 @@ module formal_dm_debug #(
   wire write_done = dut.sb_axi_bready && bvalid;
   wire bad_size = dut.sbaccess_q > ByteBits;
   wire bad_align = (dut.sb_start_addr & ((PAddrBits'(1) << dut.sbaccess_q) - 1)) != 0;
-  wire starting = !dut.sb_busy && dut.sb_enabled && dut.sb_start;
-  wire busy_access = dut.dmactive_q && dut.sb_busy
+  wire finishing_sba = !dut.mem_owner_q && !dut.deactivate && !dut.deactivate_q;
+  wire starting = !dut.mem_start && !dut.sb_busy && dut.sb_enabled && dut.sb_start;
+  wire busy_access = dut.dmactive_q && dut.sb_busy && !(dut.sb_complete && !finishing_sba)
       && (dut.sb_address_write || dut.sb_data_access);
-  wire read_error = read_done && rresp != 0 && dut.sberror_q == 0;
-  wire write_error = write_done && bresp != 0 && dut.sberror_q == 0;
+  wire read_error = finishing_sba && read_done && rresp != 0 && dut.sberror_q == 0;
+  wire write_error = finishing_sba && write_done && bresp != 0 && dut.sberror_q == 0;
   wire incomplete = dut.sb_busy && !dut.sb_complete;
-  wire increment = dut.sb_complete && dut.sb_success && dut.sbautoincrement_q;
-  wire failed = dut.sb_complete && !dut.sb_success;
-  wire rejected = !dut.sb_busy && dut.dmactive_q
+  wire increment = finishing_sba && dut.sb_complete && dut.sb_success && dut.sbautoincrement_q;
+  wire failed = finishing_sba && dut.sb_complete && !dut.sb_success;
+  wire rejected = !dut.mem_start && !dut.sb_busy && dut.dmactive_q
       && (dut.sbbusyerror_q || dut.sberror_q != 0);
   wire [XLEN-1:0] read_value = rdata >> (dut.sbaddress_q[ByteBits-1:0] * 8);
-  wire successful_read = read_done && dut.sb_success;
+  wire successful_read = finishing_sba && read_done && dut.sb_success;
   wire [PAddrBits-1:0] next_address = dut.sbaddress_q + (PAddrBits'(1) << dut.sbaccess_q);
   for (genvar b = 0; b < XLEN / 8; b++) begin : g_strobe
-    wire selected_byte = b >= dut.sbaddress_q[ByteBits-1:0]
-        && b < int'(dut.sbaddress_q[ByteBits-1:0]) + (1 << dut.sbaccess_q);
+    wire selected_byte = b >= dut.bus_addr[ByteBits-1:0]
+        && b < int'(dut.bus_addr[ByteBits-1:0]) + (1 << dut.bus_size);
     `RAPT_SVA_IMPLY(clock, reset, DM_SBA_BYTE_LANE, dut.sb_axi_wvalid,
                     dut.sb_axi_wstrb[b] == selected_byte)
   end
@@ -166,8 +178,8 @@ module formal_dm_debug #(
                  == 3 ? 2 : 7))
   `RAPT_SVA_NEXT(clock, reset, DM_SBA_WRITE_ERROR, write_error, dut.sberror_q == ($past(bresp)
                  == 3 ? 2 : 7))
-  `RAPT_SVA_NEXT(clock, reset, DM_SBA_MALFORMED, dut.sb_axi_rready && rvalid && !rlast,
-                 dut.sberror_q == 7)
+  `RAPT_SVA_NEXT(clock, reset, DM_SBA_MALFORMED,
+                 !dut.mem_owner_q && dut.sb_axi_rready && rvalid && !rlast, dut.sberror_q == 7)
   `RAPT_SVA_NEXT(clock, reset, DM_SBA_INCREMENT, increment, dut.sbaddress_q == $past(next_address))
   `RAPT_SVA_NEXT(clock, reset, DM_SBA_ERROR_ADDRESS, failed, $stable(dut.sbaddress_q))
   `RAPT_SVA_NEXT(clock, reset, DM_SBA_UNSUPPORTED_SIZE, starting && bad_size,
@@ -190,6 +202,26 @@ module formal_dm_debug #(
                    dut.sbdata_q == $past(read_value))
   end
 
+  wire mem_error = dut.mem_return && !dut.sb_success && dut.cmderr_q == 0
+      && !dut.data_access && !dut.command_write && !(dmi_req && dmi_wr);
+  `RAPT_SVA_NEXT(clock, reset, DM_MEM_LAUNCH, dut.mem_start, dut.mem_owner_q && dut.sb_busy)
+  `RAPT_SVA_IMPLY(clock, reset, DM_MEM_EXCLUSIVE, dut.mem_owner_q, dut.abstract_busy && dut.sb_busy)
+  `RAPT_SVA_NEXT(clock, reset, DM_MEM_BUS_ERROR, mem_error, dut.cmderr_q == 5)
+  wire [2*XLEN+6:0] cache_descriptor = {
+    debug.mem_addr, debug.mem_wdata, debug.mem_size, debug.mem_write, debug.hartsel
+  };
+  wire using_axi = dut.sb_axi_arvalid || dut.sb_axi_awvalid || dut.sb_axi_wvalid
+      || dut.sb_axi_rready || dut.sb_axi_bready;
+  `RAPT_SVA_IMPLY(clock, reset, DM_CACHE_EXCLUSIVE, debug.mem_valid,
+                  haltreq && dut.abstract_busy && !using_axi)
+  `RAPT_SVA_NEXT(clock, reset, DM_CACHE_DESCRIPTOR, debug.mem_valid && !cached_ready,
+                 debug.mem_valid && $stable(cache_descriptor))
+  `RAPT_COVER(clock, reset, DM_COVER_CACHE_READ,
+              debug.mem_valid && !debug.mem_write && cached_ready)
+  `RAPT_COVER(clock, reset, DM_COVER_CACHE_WRITE,
+              debug.mem_valid && debug.mem_write && cached_ready)
+  `RAPT_COVER(clock, reset, DM_COVER_ABSTRACT_READ, dut.mem_return && read_done && dut.sb_success)
+  `RAPT_COVER(clock, reset, DM_COVER_ABSTRACT_ERROR, mem_error)
   `RAPT_COVER(clock, reset, DM_COVER_READ, successful_read)
   `RAPT_COVER(clock, reset, DM_COVER_WRITE, write_done && dut.sb_success)
   `RAPT_COVER(clock, reset, DM_COVER_DECERR, read_error && rresp == 3)

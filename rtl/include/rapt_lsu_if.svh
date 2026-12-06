@@ -34,7 +34,7 @@ interface lsu_pipe_if #(
   logic rretry;
   logic rmiss, miss_wake;
   logic stq_ready;
-  logic sq_busy;
+  logic sq_busy, sq_drain;
   logic rvalid_b;
   logic [XLEN-1:0] raddr_b;
   rapt_pkg::mem_context_t rcontext_b;
@@ -48,14 +48,14 @@ interface lsu_pipe_if #(
       output rvalid, raddr, rcontext, ralu, atomic_lock, atomic_release, ordered, pc,
       output fp_rdata64_req,
       input gpaddr, gptw, rdata, fp_rdata64, fp_rdata64_valid, trap, cause, tval,
-      input difftest_skip, rready, rretry, rmiss, miss_wake, stq_ready, sq_busy,
+      input difftest_skip, rready, rretry, rmiss, miss_wake, stq_ready, sq_busy, sq_drain,
       output rvalid_b, raddr_b, rcontext_b, ralu_b,
       input rdata_b, rready_b, rretry_b
   );
   modport slave(
       input rvalid, raddr, rcontext, ralu, atomic_lock, atomic_release, ordered, pc,
       output gpaddr, gptw, rdata, fp_rdata64, fp_rdata64_valid, trap, cause, tval,
-      output difftest_skip, rready, rretry, rmiss, miss_wake, stq_ready, sq_busy,
+      output difftest_skip, rready, rretry, rmiss, miss_wake, stq_ready, sq_busy, sq_drain,
       input fp_rdata64_req,
       input rvalid_b, raddr_b, rcontext_b, ralu_b,
       output rdata_b, rready_b, rretry_b
@@ -65,14 +65,14 @@ interface lsu_pipe_if #(
       output rvalid, raddr, rcontext, ralu, atomic_lock, atomic_release, ordered, pc,
       output fp_rdata64_req,
       input rdata, fp_rdata64, fp_rdata64_valid, trap, cause, tval,
-      input difftest_skip, rready, rretry, rmiss, miss_wake, stq_ready, sq_busy,
+      input difftest_skip, rready, rretry, rmiss, miss_wake, stq_ready, sq_busy, sq_drain,
       output rvalid_b, raddr_b, rcontext_b, ralu_b,
       input rdata_b, rready_b, rretry_b
   );
   modport slave(
       input rvalid, raddr, rcontext, ralu, atomic_lock, atomic_release, ordered, pc,
       output rdata, fp_rdata64, fp_rdata64_valid, trap, cause, tval,
-      output difftest_skip, rready, rretry, rmiss, miss_wake, stq_ready, sq_busy,
+      output difftest_skip, rready, rretry, rmiss, miss_wake, stq_ready, sq_busy, sq_drain,
       input fp_rdata64_req,
       input rvalid_b, raddr_b, rcontext_b, ralu_b,
       output rdata_b, rready_b, rretry_b

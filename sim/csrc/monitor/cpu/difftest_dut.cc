@@ -93,7 +93,14 @@ static void sync_vector_reference()
 }
 
 static bool is_skip_ref = false;
-static bool should_diff_mem = false;
+struct StoreObservation {
+  unsigned prefix;
+  word_t address;
+  word_t data;
+  word_t mask;
+};
+static StoreObservation stores[2];
+static unsigned store_count = 0;
 static int skip_dut_nr_inst = 0;
 static uint32_t difftest_batch_size = 1;
 static uint32_t difftest_batch_pending = 0;
@@ -167,15 +174,23 @@ void difftest_checkpoint_resync()
   // must not be applied again as an additional failure.
   store_error_queued = false;
   is_skip_ref = false;
-  should_diff_mem = false;
+  store_count = 0;
   skip_dut_nr_inst = 0;
   difftest_batch_pending = 0;
   Log("checkpoint: resynchronized difftest REF from restored DUT state");
 }
 
-void difftest_should_diff_mem()
+void difftest_record_store(unsigned prefix)
 {
-  should_diff_mem = true;
+  if (!difftest_enabled) return;
+  // CBO.ZERO reports each beat at the same retirement position. NEMU exposes
+  // its final write, as it does for the two words of RV32 FSD.
+  if (store_count == 0 || stores[store_count - 1].prefix != prefix)
+  {
+    assert(store_count < 2 && (store_count == 0 || stores[store_count - 1].prefix < prefix));
+    ++store_count;
+  }
+  stores[store_count - 1] = {prefix, npc.pwaddr, npc.wdata, npc.wstrb};
 }
 
 void difftest_skip_ref()
@@ -762,10 +777,36 @@ void difftest_flush_batch(vaddr_t pc)
   }
 }
 
+static void check_store(const StoreObservation &store, const NPCState &ref, vaddr_t pc)
+{
+  // Raptor uses five strobe bits for SD. CBO.ZERO may supply a full bus mask.
+  unsigned len = 0;
+  switch (store.mask)
+  {
+    case 0x01: len = 1; break;
+    case 0x03: len = 2; break;
+    case 0x0f: len = 4; break;
+    case 0x1f:
+    case 0xff: len = 8; break;
+  }
+  const bool valid_len = len > 0 && len <= sizeof(word_t);
+  const word_t mask = valid_len ? ~(word_t)0 >> (8 * (sizeof(word_t) - len)) : 0;
+  if (valid_len && store.address == ref.pwaddr && len == (unsigned)ref.len &&
+      ((store.data ^ ref.wdata) & mask) == 0) return;
+  printf(FMT_RED("[STORE DIFF]") " slot %u pc=" FMT_WORD_NO_PREFIX
+         " dut: addr=" FMT_WORD_NO_PREFIX " data=" FMT_WORD_NO_PREFIX " len=%u"
+         " ref: addr=" FMT_WORD_NO_PREFIX " data=" FMT_WORD_NO_PREFIX " len=%d\n",
+         store.prefix - 1, pc, store.address, store.data, len, ref.pwaddr, ref.wdata, (int)ref.len);
+  reg_display(32);
+  npc.state = NPC_ABORT;
+}
+
 void difftest_step(vaddr_t pc, uint32_t retire_count, bool commit_trap)
 {
   if (!difftest_enabled)
     return;
+  const unsigned writes = store_count;
+  store_count = 0;
   NPCState ref_r;
 
   // TEST-ONLY: deterministic fault injection to validate the LightSSS
@@ -800,7 +841,6 @@ void difftest_step(vaddr_t pc, uint32_t retire_count, bool commit_trap)
     if (difftest_batch_pending > 0)
       difftest_flush_batch(pc);
     skip_dut_nr_inst--;
-    should_diff_mem = false;
     return;
   }
 
@@ -811,7 +851,6 @@ void difftest_step(vaddr_t pc, uint32_t retire_count, bool commit_trap)
     sync_vector_reference();
     sync_hypervisor_reference();
     is_skip_ref = false;
-    should_diff_mem = false;
     return;
   }
 
@@ -838,7 +877,6 @@ void difftest_step(vaddr_t pc, uint32_t retire_count, bool commit_trap)
       ref_difftest_regcpy(&npc, DIFFTEST_TO_REF);
       sync_vector_reference();
       sync_hypervisor_reference();
-      should_diff_mem = false;
       return;
     }
   }
@@ -848,7 +886,8 @@ void difftest_step(vaddr_t pc, uint32_t retire_count, bool commit_trap)
   const bool ip_resync = sync_pre_exec_ip_read(retire_count, commit_trap);
   // Batch mode (--difftest-batch=K): defer full register copy/comparison for
   // ordinary non-trapping, non-store-diff commits until K instructions accrue.
-  if (difftest_batch_size > 1 && !commit_trap && !ip_resync && !should_diff_mem
+  const uint32_t preceding = difftest_batch_pending;
+  if (difftest_batch_size > 1 && !commit_trap && !ip_resync && writes == 0
       && !store_error_queued && (dut_inst & 0x7f) != 0x73)
   {
     difftest_batch_pending += retire_count;
@@ -861,6 +900,17 @@ void difftest_step(vaddr_t pc, uint32_t retire_count, bool commit_trap)
   {
     retire_count += difftest_batch_pending;
     difftest_batch_pending = 0;
+  }
+  // The reference records one most recent write. Stop immediately after the
+  // older owner before the next store can overwrite its address and data.
+  if (writes == 2)
+  {
+    const uint32_t first = preceding + stores[0].prefix;
+    assert(first < retire_count && preceding + stores[1].prefix <= retire_count);
+    ref_difftest_exec(first);
+    ref_difftest_regcpy(&ref_r, DIFFTEST_TO_DUT);
+    if (!ref_r.skip) check_store(stores[0], ref_r, pc);
+    retire_count -= first;
   }
   ref_difftest_exec(retire_count);
   if (ip_resync)
@@ -876,49 +926,10 @@ void difftest_step(vaddr_t pc, uint32_t retire_count, bool commit_trap)
     ref_difftest_regcpy(&npc, DIFFTEST_TO_REF);
     sync_vector_reference();
     sync_hypervisor_reference();
-    should_diff_mem = false;
   }
   else
   {
-    // Store address/data difftest: compare on non-skipped store commits
-    if (should_diff_mem)
-    {
-      int len = ref_r.len;
-      word_t npc_wdata = npc.wdata;
-      word_t ref_wdata = ref_r.wdata;
-      switch (len)
-      {
-      case 1:
-        npc_wdata = (uint8_t)(npc_wdata);
-        ref_wdata = (uint8_t)(ref_wdata);
-        break;
-      case 2:
-        npc_wdata = (uint16_t)(npc_wdata);
-        ref_wdata = (uint16_t)(ref_wdata);
-        break;
-      case 4:
-        npc_wdata = (uint32_t)(npc_wdata);
-        ref_wdata = (uint32_t)(ref_wdata);
-        break;
-      default:
-        npc_wdata = (uint64_t)(npc_wdata);
-        ref_wdata = (uint64_t)(ref_wdata);
-        break;
-      }
-      if ((npc.pwaddr != ref_r.pwaddr) || (npc_wdata != ref_wdata))
-      {
-        printf(FMT_RED("[STORE DIFF]") " npc: paddr=" FMT_WORD_NO_PREFIX ", wdata=" FMT_WORD_NO_PREFIX
-                                       ", raw=" FMT_WORD_NO_PREFIX ", wstrb=" FMT_WORD_NO_PREFIX ", pc=" FMT_WORD_NO_PREFIX "\n",
-               (word_t)npc.pwaddr, npc_wdata, (word_t)npc.wdata,
-               (word_t)npc.wstrb, pc);
-        printf(FMT_RED("[STORE DIFF]") " ref: paddr=" FMT_WORD_NO_PREFIX ", wdata=" FMT_WORD_NO_PREFIX
-                                       ", len=%d, pc=" FMT_WORD_NO_PREFIX "\n",
-               (word_t)(ref_r.pwaddr), ref_wdata, (int)(ref_r.len), (word_t)(*ref_r.rpc));
-        reg_display(32);
-        npc.state = NPC_ABORT;
-      }
-      should_diff_mem = false;
-    }
+    if (writes != 0) check_store(stores[writes - 1], ref_r, pc);
     checkregs(&ref_r, *npc.rpc);
   }
 }

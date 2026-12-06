@@ -11,7 +11,8 @@ module rapt_native_io_bus #(
     parameter logic [31:0] PeripheralBase = 32'h1800_0000,
     parameter int RamBytes = 131072,
     parameter int ClockHz = 50_000_000,
-    parameter string RomFile = "boot.hex"
+    parameter string RomFile = "boot.hex",
+    parameter bit CoherentDma = 0
 ) (
     input logic clk,
     input logic reset,
@@ -53,6 +54,8 @@ module rapt_native_io_bus #(
     output logic [XLEN-1:0] external_write_first_o,
     output logic [XLEN-1:0] external_write_last_o,
     output logic idle_o,
+    input rapt_pkg::io_mmio_req_t io_mmio_i,
+    output rapt_pkg::io_mmio_rsp_t io_mmio_o,
     axi4_if.slave cpu,
     axi4_if.slave dma,
     axi4_if.master ddr
@@ -274,7 +277,7 @@ module rapt_native_io_bus #(
   assign ddr.bready  = (dma_owns_ddr_b && dma_w_valid_t_q) ? 1'b1 : (ws_q == WDdrB);
 
   // DMA slave interface responses
-  assign dma.arready = !reset && (dma_rs_q == DmaRIdle)
+  assign dma.arready = !CoherentDma && !reset && (dma_rs_q == DmaRIdle)
                     && (cpu_ddr_rd_cnt_q == 0)
                     && !((rs_q == RIssue) && (rt_q == Ddr));
   assign dma.rid     = (WithDdr && dma_r_valid_t_q) ? ddr.rid : dma_rid_q;
@@ -284,7 +287,7 @@ module rapt_native_io_bus #(
   assign dma.rvalid  = (dma_rs_q == DmaRRamReply)
                     || (dma_rs_q == DmaRDdrR && (!dma_r_valid_t_q || ddr.rvalid));
 
-  assign dma.awready = !reset && (dma_ws_q == DmaWIdle)
+  assign dma.awready = !CoherentDma && !reset && (dma_ws_q == DmaWIdle)
                     && (ws_q != WReply) && (cpu_b_cooldown_q == 3'd0)
                     && !(ws_q == WAddr && wt_q == Ddr)
                     && !(ws_q == WData && wt_q == Ddr)
@@ -297,8 +300,8 @@ module rapt_native_io_bus #(
 
   // Report external DMA writes to rapt core so matching L1D LR reservations and
   // write-through clean cache lines clear without colliding with CPU B responses.
-  assign external_write_valid_o   = ext_wr_valid_q;
-  assign external_write_pending_o = (dma_ws_q != DmaWIdle);
+  assign external_write_valid_o   = !CoherentDma && ext_wr_valid_q;
+  assign external_write_pending_o = !CoherentDma && dma_ws_q != DmaWIdle;
   assign external_write_first_o   = ext_wr_first_q;
   assign external_write_last_o    = ext_wr_last_q;
 
@@ -399,12 +402,34 @@ module rapt_native_io_bus #(
                        && (rt_q == IoBridge);
   wire bridge_wr_active = ((ws_q == WIoIssue) || (ws_q == WIoWait && !io_req_pulsed_q))
                        && (wt_q == IoBridge);
-  assign bridge_req_valid_o = !reset && (bridge_rd_active || bridge_wr_active);
-  assign bridge_req_write_o = (ws_q == WIoIssue || ws_q == WIoWait) && (wt_q == IoBridge);
-  assign bridge_req_addr_o  = bridge_req_write_o ? wa_q[31:0] : ra_q[31:0];
-  assign bridge_req_size_o  = bridge_req_write_o ? wsize_q[1:0] : rsize_q[1:0];
-  assign bridge_req_wdata_o = wdata64_aligned;
-  assign bridge_req_wstrb_o = wstrb8_aligned;
+  // A host MMIO handler can synchronously request DMA. Park its CPU request
+  // outside the cache/memory path. SBA can still use the ordinary bus window.
+  wire bus_bridge_req = bridge_rd_active || bridge_wr_active;
+  logic bridge_busy_q, bridge_parked_q;
+  wire parked = CoherentDma && (bridge_busy_q ? bridge_parked_q : io_mmio_i.valid);
+  wire bus_bridge_done = bridge_resp_valid_i && !parked;
+  assign io_mmio_o.select_read = CoherentDma && decode(io_mmio_i.read_addr) == IoBridge;
+  assign io_mmio_o.select_write = CoherentDma && decode(io_mmio_i.write_addr) == IoBridge;
+  assign io_mmio_o.done = parked && bridge_resp_valid_i;
+  assign io_mmio_o.error = bridge_resp_err_i;
+  assign io_mmio_o.data = (XLEN == 32 && io_mmio_i.addr[2])
+      ? XLEN'(bridge_resp_rdata_i[63:32]) : XLEN'(bridge_resp_rdata_i);
+  assign bridge_req_valid_o = !reset && (parked || bus_bridge_req);
+  assign bridge_req_write_o = parked ? io_mmio_i.write : bridge_wr_active;
+  assign bridge_req_addr_o = parked ? io_mmio_i.addr[31:0]
+      : bridge_wr_active ? wa_q[31:0] : ra_q[31:0];
+  assign bridge_req_size_o = parked ? io_mmio_i.size[1:0]
+      : bridge_wr_active ? wsize_q[1:0] : rsize_q[1:0];
+  assign bridge_req_wdata_o = parked ? 64'(io_mmio_i.data) << (8 * io_mmio_i.addr[2:0])
+      : wdata64_aligned;
+  assign bridge_req_wstrb_o = parked ? 8'(io_mmio_i.strb) << io_mmio_i.addr[2:0] : wstrb8_aligned;
+  always_ff @(posedge clk) begin
+    if (reset || bridge_resp_valid_i) bridge_busy_q <= 1'b0;
+    else if (bridge_req_valid_o) begin
+      bridge_busy_q <= 1'b1;
+      bridge_parked_q <= parked;
+    end
+  end
 
   always_comb begin
     case (rt_q)
@@ -550,7 +575,7 @@ module rapt_native_io_bus #(
                                    : XLEN'(vnet_resp_rdata_i[31:0]));
             rresp_q <= vnet_resp_err_i ? 2'b10 : 2'b00;
             rs_q <= RReply;
-          end else if (rt_q == IoBridge && bridge_resp_valid_i) begin
+          end else if (rt_q == IoBridge && bus_bridge_done) begin
             io_rdata_q <= (XLEN == 64) ? XLEN'(bridge_resp_rdata_i)
                         : (ra_q[2] ? XLEN'(bridge_resp_rdata_i[63:32])
                                    : XLEN'(bridge_resp_rdata_i[31:0]));
@@ -622,7 +647,7 @@ module rapt_native_io_bus #(
           if (wt_q == VirtioNet && vnet_resp_valid_i) begin
             bresp_q <= vnet_resp_err_i ? 2'b10 : 2'b00;
             ws_q <= WReply;
-          end else if (wt_q == IoBridge && bridge_resp_valid_i) begin
+          end else if (wt_q == IoBridge && bus_bridge_done) begin
             bresp_q <= bridge_resp_err_i ? 2'b10 : 2'b00;
             io_req_pulsed_q <= 1'b1;
             ws_q <= WReply;

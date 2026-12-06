@@ -153,6 +153,10 @@ module rapt_chip #(
       .XLEN(XLEN),
       .MemoryReadCredits(1)
   ) u_cluster (
+      .io_dma_i('0),
+      .io_dma_o(),
+      .io_mmio_i('0),
+      .io_mmio_o(),
       .sram_ctrl_i(sram_ctrl),
       .clock(clk_i),
       .reset(reset),

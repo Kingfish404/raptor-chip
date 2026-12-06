@@ -167,7 +167,7 @@ def matrices(args):
         else:
             top, parameters, inputs = 'rapt_predict_history', '', paths[:1]
             name = 'synth-64-8'
-            row = dict(ghr_bits=64, phr_bits=8, state_bits=216,
+            row = dict(ghr_bits=64, phr_bits=8, fold_bits=14, state_bits=3 * (64 + 8 + 14),
                        mapping='abc -g simple; no technology library or physical timing')
         temporal = kind in ('ras', 'predict-history')
         command = read_design(kind, top, inputs, parameters, synthesis=not temporal)
@@ -207,8 +207,11 @@ def main():
         return {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
     result.update(source_sha256=hashes(), yosys_version=subprocess.check_output(['yosys', '-V'], text=True).strip())
     if args.check in ('ras', 'predict-history'):
-        result['proof_kind'] = ('two-state temporal induction of live-entry relation, reset at step 1'
-                                if args.check == 'ras' else 'two-state temporal induction from reset, arbitrary boundary events')
+        result['proof_kind'] = (
+            'two-state temporal induction of live-entry relation, reset at step 1'
+            if args.check == 'ras'
+            else 'two-state temporal induction from reset, arbitrary boundary events'
+        )
     elif args.check != 'dispatch-admit':
         result['mapping'] = MAPPING
     if args.check == 'issue-select':

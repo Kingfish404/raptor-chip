@@ -1,68 +1,15 @@
 `include "rapt.svh"
 `include "rapt_debug_if.svh"
 
-// rapt_dm: single-hart RISC-V Debug Module with independent AXI4 SBA.
-//
-// SBA (Debug Specification 1.0): sbcs (0x38), sbaddress0 (0x39),
-// sbaddress1 (0x3a, PA > 32), sbdata0 (0x3c), sbdata1 (0x3d, RV64).
-// Supports naturally aligned 8/16/32-bit and RV64 64-bit physical accesses,
-// one transaction at a time, including while the hart is held in ndmreset.
-// Sticky busy/error flags suppress new transactions until explicitly cleared.
-// AXI errors become sberror=2 (DECERR) or 7 (other); no bus timeout is imposed.
-// Deactivating the DM drains an issued SBA transaction before clearing its state.
-// SBA bypasses all caches. Halt cleans L1D and resume invalidates L1I; L2 and
-// cached data writes still need firmware cache maintenance. See docs/chip.md.
-//
-// ndmreset resets the non-debug domain through the cluster's drain controller.
-// hart_reset_i records actual reset; hart_unavailable_i covers drain and reset.
-// havereset is sticky until ackhavereset. haltreq and setresethaltreq support
-// reset halt; DTM/DM and the SBA bus path stay in the external-reset domain.
-//
-// Register file (DTM-side compliance probe):
-//   - dmcontrol  (RW: dmactive, ndmreset, haltreq, resumereq)
-//   - dmstatus   (RO: version=3, authenticated=1, {any,all}{halted,running,resumeack})
-//   - hartinfo   (RO: 0)
-//   - abstractcs (R: progbufsize=0, datacount=XLEN/32, cmderr; W1C cmderr)
-//   - command    (W:  abstract `access_register` for GPR + selected CSRs)
-//   - data0/1    (RW: abstract transfer buffer; data1 exists on RV64)
-//
-// Halt path: `haltreq_o` is consumed by rapt_core/ROU which gates
-// dispatch; `halted_i` (= ROB drained while haltreq) is reflected in
-// dmstatus. A sticky DM halt state retains the request until resume;
-// `{any,all}resumeack` latches when the hart applies the resume redirect.
-// The hart owns precise single-instruction admission and debug entry. Resume
-// holds halt until the hart acknowledges applying the DPC redirect.
-//
-// Abstract `access_register`: aarsize=2 (32-bit), plus 3 (64-bit) on RV64:
-//   - regno 0x1000..0x101F : GPR x0..x31 via the cluster debug GPR bus
-//                            (`dbg_gpr_rdata_i` / `dbg_gpr_we_o`)
-//   - regno 0x07B0         : dcsr      (DM-internal storage)
-//   - regno 0x07B1         : dpc       (DM-internal storage)
-//   - regno 0x07B2         : dscratch0 (DM-internal storage)
-//   - regno 0x07B3         : dscratch1 (DM-internal storage)
-//   - regno 0x0301         : MISA      (read-only constant `RAPT_MISA`)
-//   - regno 0x07A0..0x07A5 : tselect/tdata1-3/tinfo/tcontrol -- RAZ/WI so
-//                            OpenOCD's trigger probe concludes "no triggers"
-//                            without disabling abstract-command CSR access
-//                            (needed for the dcsr.step write before `si`).
-//   - regno 0x07A8 / 0x5A8 : mcontext / scontext            -- RAZ/WI
-//   - any other regno      : cmderr=2 (not supported)
-// Command preconditions: cmderr is 0 on entry (sticky-clear required first),
-// halted_i==1 (else cmderr=4), cmdtype==0, supported aarsize, no aarpostincrement,
-// no postexec; otherwise cmderr=2.
-//
-// NOT IMPLEMENTED (TODO):
-//   - abstract access_memory (use SBA instead)
-//   - progbuf execution (progbufsize=0)
-//   - real Debug Mode FSM (fetch redirect to dm_haltaddr, dret)
-//
-// The DMI bus is a single-clock 0-busy variant: dmi_rdata is combinational
-// (on dmi_addr) and writes commit on the rising edge while dmi_req is high.
-// dmi_resp is hardwired to OK.
+// External debug module. Per-hart control and debug CSRs survive hart selection.
+// SBA and halted physical Access Memory share one single-beat AXI master. The
+// non-debug reset controller drains the fabric, so outstanding AXI offers must
+// survive ndmreset. Reset cancels abstract results, never an accepted bus beat.
 module rapt_dm #(
     parameter int XLEN = `RAPT_XLEN,
     parameter int PAddrBits = `RAPT_PADDR_BITS,
-    parameter int NHARTS = 1
+    parameter int NHARTS = 1,
+    parameter bit HartMemory = 1'b0
 ) (
     input logic clock,
     input logic reset,
@@ -83,7 +30,7 @@ module rapt_dm #(
     // Resume PC at the halt boundary (= npc of the youngest committed
     // instruction). Captured into dpc on the halted_i rising edge.
     /* verilator lint_off UNUSEDSIGNAL */
-    input logic            [XLEN-1:0] halt_pc_i,                  // bit 0 is hardwired zero in dpc
+    input logic [NHARTS-1:0][XLEN-1:0] halt_pc_i,                  // bit 0 is hardwired zero in dpc
     /* verilator lint_on UNUSEDSIGNAL */
     rapt_debug_if.dm            debug,
 
@@ -134,7 +81,10 @@ module rapt_dm #(
 
   localparam logic [6:0] AddrData0 = 7'h04;
   localparam logic [6:0] AddrData1 = 7'h05;
-  localparam logic [3:0] AbstractDataCount = XLEN == 64 ? 4'd2 : 4'd1;
+  localparam logic [6:0] AddrData2 = 7'h06;
+  localparam logic [6:0] AddrData3 = 7'h07;
+  localparam logic [6:0] AddrAbstractauto = 7'h18;
+  localparam int DataCount = 2 * XLEN / 32;
   localparam logic [6:0] AddrDmcontrol = 7'h10;
   localparam logic [6:0] AddrDmstatus = 7'h11;
   localparam logic [6:0] AddrHartinfo = 7'h12;
@@ -157,7 +107,6 @@ module rapt_dm #(
   wire [3:0] hartsel_eff = (NHARTS > 1) ? hartsel_q : 4'd0;
   wire hartsel_valid = (int'(hartsel_eff) < NHARTS);
   wire [HartIdxW-1:0] hartsel_idx = hartsel_valid ? hartsel_eff[HartIdxW-1:0] : '0;
-  wire halted_sel = hartsel_valid && halted_i[hartsel_idx];
 
   logic [NHARTS-1:0] haltreq_vec_q;
   logic [NHARTS-1:0] dm_halt_vec_q;
@@ -169,290 +118,232 @@ module rapt_dm #(
   logic [NHARTS-1:0] resethaltreq_vec_q;
   logic [NHARTS-1:0] reset_halt_vec_q;
 
-  logic havereset_q;
-  logic reset_halt_q;
-  logic dmactive_q;
-  logic ndmreset_q;
-  logic haltreq_q;
-  // Sticky acknowledgement of the hart's applied resume redirect.
-  logic resumeack_q;
-  logic halted_prev_q;
-  logic resume_pending_q;
-
-  // Bind single-hart aliases to the currently selected hart so existing
-  // single-hart logic and SVA remain clean and concise.
-  assign havereset_q      = hartsel_valid ? havereset_vec_q[hartsel_idx] : 1'b0;
-  assign reset_halt_q     = hartsel_valid ? reset_halt_vec_q[hartsel_idx] : 1'b0;
-  assign haltreq_q        = hartsel_valid ? haltreq_vec_q[hartsel_idx] : 1'b0;
-  assign resumeack_q      = hartsel_valid ? resumeack_vec_q[hartsel_idx] : 1'b0;
-  assign halted_prev_q    = hartsel_valid ? halted_prev_vec_q[hartsel_idx] : 1'b0;
-  assign resume_pending_q = hartsel_valid ? resume_pending_vec_q[hartsel_idx] : 1'b0;
-  logic [31:0] data0_q, data1_q;
-  logic [XLEN-1:0] abstract_wdata;
-  logic            cmd_size_supported;
-  logic [     2:0] cmderr_q;
-
-  // Debug-only CSR storage (RV-Debug 1.0 Sec.4). Only written via abstract
-  // access_register; the running core never sees these via csrr/csrw
-  // (no architectural Debug Mode entry implemented yet).
-  logic [    31:0] dcsr_q;  // dcsr is fixed 32-bit per spec
-  logic [XLEN-1:1] dpc_q;
-  wire  [XLEN-1:0] dpc_value = {dpc_q, 1'b0};
+  logic dmactive_q, ndmreset_q;
+  wire havereset_q = hartsel_valid && havereset_vec_q[hartsel_idx];
+  wire resumeack_q = hartsel_valid && resumeack_vec_q[hartsel_idx];
+  wire haltreq_q = hartsel_valid && haltreq_vec_q[hartsel_idx];
+  wire [NHARTS-1:0] halted_eff_vec = halted_i & ~resume_pending_vec_q
+      & {NHARTS{!hart_unavailable_i}};
+  wire halted_eff = hartsel_valid && halted_eff_vec[hartsel_idx];
+  wire control_write = dmi_req && dmi_wr && dmi_addr == AddrDmcontrol;
+  wire [3:0] next_sel = NHARTS == 1 ? '0 : 4'(HartIdxW'(dmi_wdata[19:16]));
   localparam int PcBits = `RAPT_PC_BITS_OF(XLEN);
-  wire  [PcBits-1:0] dpc_write_pc = `RAPT_PC_LEGALIZE(XLEN, PcBits, abstract_wdata);
-  wire  [  XLEN-1:0] dpc_write_value = `RAPT_PC_SEXT(XLEN, dpc_write_pc);
-  logic [  XLEN-1:0] dscratch0_q;
-  logic [  XLEN-1:0] dscratch1_q;
 
-  // The hart owns instruction admission and trap/retirement entry. Keep step
-  // asserted from resume acknowledgement until the actual halt boundary.
-  logic              step_pending_q;
+  logic [31:0] hart_dcsr[NHARTS];
+  logic [XLEN-1:1] hart_dpc[NHARTS];
+  logic [XLEN-1:0] dscratch0[NHARTS], dscratch1[NHARTS];
+  wire [31:0] dcsr_q = hart_dcsr[hartsel_idx];
+  wire [XLEN-1:1] dpc_q = hart_dpc[hartsel_idx];
 
-  // ----------------------------------------------------------
-  // Abstract command decode (combinational on the in-flight DMI write)
-  // ----------------------------------------------------------
-  // Field layout from `command` per Debug Spec 1.0 Sec.3.6:
-  //   [31:24] cmdtype, [22:20] aarsize, [19] aarpostincrement,
-  //   [18] postexec, [17] transfer, [16] write, [15:0] regno.
-  logic [       7:0] cmd_cmdtype;
-  logic [       2:0] cmd_aarsize;
-  logic              cmd_aarpostinc;
-  logic              cmd_postexec;
-  logic              cmd_transfer;
-  logic              cmd_write;
-  logic [      15:0] cmd_regno;
-  assign cmd_cmdtype        = dmi_wdata[31:24];
-  assign cmd_aarsize        = dmi_wdata[22:20];
-  assign cmd_aarpostinc     = dmi_wdata[19];
-  assign cmd_postexec       = dmi_wdata[18];
-  assign cmd_transfer       = dmi_wdata[17];
-  assign cmd_write          = dmi_wdata[16];
-  assign cmd_regno          = dmi_wdata[15:0];
-
-  assign abstract_wdata     = cmd_aarsize == 3'd3 ? XLEN'({data1_q, data0_q}) : XLEN'(data0_q);
-  assign cmd_size_supported = cmd_aarsize == 3'd2 || (XLEN == 64 && cmd_aarsize == 3'd3);
-
-  logic cmd_is_gpr, cmd_is_misa, cmd_is_dcsr, cmd_is_dpc;
-  logic cmd_is_dscr0, cmd_is_dscr1;
-  // Trigger CSRs: read as zero, writes ignored. This advertises "no
-  // triggers" to OpenOCD without it disabling abstract-command CSR access
-  // (which would block the dcsr.step write needed for `stepi`).
-  logic       cmd_is_trig_raz;
-  logic [4:0] cmd_gpr_idx;
-  assign cmd_is_gpr = (cmd_regno >= 16'h1000) && (cmd_regno < 16'h1020);
-  assign cmd_gpr_idx = cmd_regno[4:0];
-  assign cmd_is_misa = (cmd_regno == 16'h0301);
-  assign cmd_is_dcsr = (cmd_regno == 16'h07B0);
-  assign cmd_is_dpc = (cmd_regno == 16'h07B1);
-  assign cmd_is_dscr0 = (cmd_regno == 16'h07B2);
-  assign cmd_is_dscr1 = (cmd_regno == 16'h07B3);
-  // tselect (7A0), tdata1/2/3 (7A1/2/3), tinfo (7A4), tcontrol (7A5),
-  // mcontext (7A8), scontext (5A8) -- all reported as zero.
-  assign cmd_is_trig_raz = (cmd_regno == 16'h07A0)
-                        || (cmd_regno == 16'h07A1)
-                        || (cmd_regno == 16'h07A2)
-                        || (cmd_regno == 16'h07A3)
-                        || (cmd_regno == 16'h07A4)
-                        || (cmd_regno == 16'h07A5)
-                        || (cmd_regno == 16'h07A8)
-                        || (cmd_regno == 16'h05A8);
-  logic cmd_reg_supported;
-  assign cmd_reg_supported = cmd_is_gpr || cmd_is_misa
-                           || cmd_is_dcsr || cmd_is_dpc
-                           || cmd_is_dscr0 || cmd_is_dscr1
-                           || cmd_is_trig_raz;
-
-  // Read mux (XLEN-wide; data0/data1 carry the selected transfer).
-  /* verilator lint_off UNUSEDSIGNAL */
-  logic [XLEN-1:0] reg_rdata;
-  /* verilator lint_on UNUSEDSIGNAL */
+  logic [31:0] data_q[DataCount];
+  logic [31:0] command_q;
+  logic [DataCount-1:0] autoexec_q;
+  logic auto_pending_q;
+  logic [2:0] cmderr_q;
+  logic mem_owner_q, mem_cancel_q, bus_bad_beat_q, deactivate_q, sb_cancel_q;
+  logic sb_busy, sb_complete, sb_success;
+  logic [XLEN-1:0] bus_read_data;
+  wire abstract_busy = mem_owner_q || auto_pending_q;
+  wire data_access = dmi_req && dmi_addr >= AddrData0 && dmi_addr < AddrData0 + 7'(DataCount);
+  wire [$clog2(DataCount)-1:0] data_idx = $clog2(DataCount)'(dmi_addr);
+  wire command_write = dmi_req && dmi_wr && dmi_addr == AddrCommand;
+  wire cmd_issue = dmactive_q && cmderr_q == 0 && !mem_owner_q
+      && !(control_write && (!dmi_wdata[0] || dmi_wdata[1]))
+      && (auto_pending_q || command_write);
+  wire [31:0] cmd = auto_pending_q ? command_q : dmi_wdata;
+  wire [2:0] cmd_size = cmd[22:20];
+  wire cmd_transfer = cmd[17];
+  wire cmd_write = cmd[16];
+  wire [15:0] cmd_regno = cmd[15:0];
+  wire cmd_is_gpr = cmd_regno[15:5] == 11'h080;
+  wire cmd_is_fpr = cmd_regno[15:5] == 11'h081;
+  wire cmd_is_dcsr = cmd_regno == 16'h7b0;
+  wire cmd_is_dpc = cmd_regno == 16'h7b1;
+  wire cmd_is_dscr0 = cmd_regno == 16'h7b2;
+  wire cmd_is_dscr1 = cmd_regno == 16'h7b3;
+  wire cmd_is_debug = cmd_regno[15:2] == 14'h1ec;
+  wire cmd_is_misa = cmd_regno == 16'h301;
+  wire cmd_is_vlenb = rapt_pkg::VectorEnable && cmd_regno == 16'hc22;
+  wire cmd_is_csr = cmd_regno[15:12] == 0 && !cmd_is_debug && !cmd_is_misa;
+  wire reg_size_ok = cmd_size == 2 || (cmd_size == 3 && (XLEN == 64 || cmd_is_fpr));
+  wire reg_supported = cmd_is_gpr || cmd_is_debug || cmd_is_misa || cmd_is_vlenb
+      || (cmd_is_fpr && rapt_pkg::FpuEnable)
+      || (cmd_is_csr && debug.csr_supported && rapt_pkg::csr_addr_valid(cmd_regno[11:0], XLEN));
+  wire reg_command = cmd_issue && cmd[31:24] == 0 && halted_eff;
+  wire readonly_write = cmd_transfer && cmd_write && cmd_is_csr && cmd_regno[11:10] == 3;
+  wire cmd_accept = reg_command && !cmd[23] && !cmd[18]
+      && !readonly_write && (!cmd_transfer || (reg_size_ok && reg_supported));
+  wire [63:0] arg0 = {data_q[1], data_q[0]};
+  wire [XLEN-1:0] abstract_wdata = cmd_size == 3 ? XLEN'(arg0) : XLEN'(data_q[0]);
+  wire [PcBits-1:0] dpc_write_pc = `RAPT_PC_LEGALIZE(XLEN, PcBits, abstract_wdata);
+  wire [XLEN-1:0] dpc_write_value = `RAPT_PC_SEXT(XLEN, dpc_write_pc);
+  logic [63:0] reg_rdata;
   always_comb begin
-    reg_rdata = '0;
-    if (cmd_is_gpr) reg_rdata = dbg_gpr_rdata_i;
-    else if (cmd_is_misa) reg_rdata = XLEN'(rapt_pkg::Misa);
-    else if (cmd_is_dcsr) reg_rdata = XLEN'(dcsr_q);
-    else if (cmd_is_dpc) reg_rdata = dpc_value;
-    else if (cmd_is_dscr0) reg_rdata = dscratch0_q;
-    else if (cmd_is_dscr1) reg_rdata = dscratch1_q;
-    // cmd_is_trig_raz: zero (default).
+    if (cmd_is_gpr) reg_rdata = 64'(dbg_gpr_rdata_i);
+    else if (cmd_is_fpr) reg_rdata = debug.fpr_rdata;
+    else if (cmd_is_dcsr) reg_rdata = 64'(dcsr_q);
+    else if (cmd_is_dpc) reg_rdata = 64'({dpc_q, 1'b0});
+    else if (cmd_is_dscr0) reg_rdata = 64'(dscratch0[hartsel_idx]);
+    else if (cmd_is_dscr1) reg_rdata = 64'(dscratch1[hartsel_idx]);
+    else if (cmd_is_misa) reg_rdata = 64'(rapt_pkg::Misa);
+    else if (cmd_is_vlenb) reg_rdata = 64'(rapt_pkg::VectorLength / 8);
+    else reg_rdata = 64'(debug.csr_rdata);
   end
+  assign debug.reg_addr = cmd_regno[11:0];
+  assign debug.reg_wdata = cmd_size == 3 ? arg0 : { {32{cmd_is_fpr}}, data_q[0]};
+  assign debug.csr_sel = reg_command && cmd_transfer && cmd_is_csr;
+  assign debug.csr_we = cmd_accept && debug.csr_sel && cmd_write;
+  assign debug.fpr_sel = reg_command && cmd_is_fpr && cmd_transfer && rapt_pkg::FpuEnable;
+  assign debug.fpr_we = cmd_accept && debug.fpr_sel && cmd_write;
 
-  // Validity gates for issuing the command this cycle.
-  logic cmd_write_now;  // DMI write to AddrCommand on this rising edge
-  logic cmd_accept;  // command passes all preconditions -> execute
-  logic cmd_unsupported;  // accept but unsupported reg/aarsize -> cmderr=2
-  logic cmd_halt_err;  // not halted -> cmderr=4
-  // Abstract transfers require the actual drained hart, with no redirect in
-  // flight. A sticky request alone does not make architectural state accessible.
-  logic [NHARTS-1:0] halted_eff_vec;
-  for (genvar h = 0; h < NHARTS; h++) begin : g_halted_eff
-    assign halted_eff_vec[h] = halted_i[h] && !hart_unavailable_i && !resume_pending_vec_q[h];
+  wire [XLEN-1:0] mem_addr;
+  if (XLEN == 64) begin : g_mem_addr64
+    assign mem_addr = {data_q[3], data_q[2]};
+  end else begin : g_mem_addr32
+    assign mem_addr = data_q[1];
   end
-  logic halted_eff;
-  assign halted_eff = hartsel_valid && halted_eff_vec[hartsel_idx];
+  wire deactivate = !dmactive_q || (control_write && !dmi_wdata[0]);
+  wire reset_start = control_write && dmi_wdata[1] && !ndmreset_q;
+  wire mem_command = cmd_issue && cmd[31:24] == 2 && halted_eff;
+  wire mem_supported = !cmd[23] && cmd[18:17] == 0 && cmd[15:0] == 0
+      && cmd_size <= 3'($clog2(XLEN/8));
+  wire mem_addr_ok = (mem_addr & ((XLEN'(1) << cmd_size) - 1)) == 0
+      && (mem_addr >> PAddrBits) == 0;
+  wire mem_start = mem_command && mem_supported && mem_addr_ok && !sb_busy;
+  wire mem_cancel = deactivate || !halted_eff || ndmreset_q || (control_write && dmi_wdata[1]);
+  wire mem_return = mem_owner_q && sb_complete && !mem_cancel && !mem_cancel_q;
+  wire [XLEN-1:0] next_mem_addr = mem_addr + (XLEN'(1) << command_q[22:20]);
 
-  assign cmd_write_now   = dmactive_q && dmi_req && dmi_wr
-                         && (dmi_addr == AddrCommand)
-                         && (cmderr_q == 3'd0);
-  assign cmd_halt_err = cmd_write_now && !halted_eff;
-  assign cmd_unsupported = cmd_write_now && halted_eff
-                         && ((cmd_cmdtype != 8'd0)
-                             || !cmd_size_supported
-                             || cmd_aarpostinc || cmd_postexec
-                             || (cmd_transfer && !cmd_reg_supported));
-  assign cmd_accept      = cmd_write_now && halted_eff
-                         && (cmd_cmdtype == 8'd0)
-                         && cmd_size_supported
-                         && !cmd_aarpostinc && !cmd_postexec
-                         && (!cmd_transfer || cmd_reg_supported);
-
-  // ----------------------------------------------------------
-  // Sequential
-  // ----------------------------------------------------------
   always_ff @(posedge clock) begin
-    if (reset) begin
-      dmactive_q           <= 1'b0;
-      hartsel_q            <= '0;
-      resethaltreq_vec_q   <= '0;
-      reset_halt_vec_q     <= '0;
-      ndmreset_q           <= 1'b0;
-      haltreq_vec_q        <= '0;
-      resumereq_vec_q      <= '0;
-      resumeack_vec_q      <= '0;
-      dm_halt_vec_q        <= '0;
-      halted_prev_vec_q    <= '0;
-      resume_pending_vec_q <= '0;
-      data0_q              <= '0;
-      data1_q              <= '0;
-      cmderr_q             <= 3'd0;
-      dcsr_q               <= 32'h4000_0000;  // xdebugver=4, all else 0
-      dpc_q                <= '0;
-      dscratch0_q          <= '0;
-      dscratch1_q          <= '0;
-      step_pending_q       <= 1'b0;
-    end else if (!dmactive_q) begin
-      // dmactive=0 holds DM in reset except for dmactive itself.
-      hartsel_q            <= '0;
-      resethaltreq_vec_q   <= '0;
-      reset_halt_vec_q     <= '0;
-      ndmreset_q           <= 1'b0;
-      haltreq_vec_q        <= '0;
-      resumereq_vec_q      <= '0;
-      resumeack_vec_q      <= '0;
-      dm_halt_vec_q        <= '0;
-      halted_prev_vec_q    <= '0;
-      resume_pending_vec_q <= '0;
-      data0_q              <= '0;
-      data1_q              <= '0;
-      cmderr_q             <= 3'd0;
-      step_pending_q       <= 1'b0;
-      // dcsr/dpc/dscratch are NOT cleared by dmactive=0 per spec; only by
-      // hard reset.
-      if (dmi_req && dmi_wr && dmi_addr == AddrDmcontrol) begin
-        dmactive_q <= dmi_wdata[0];
+    if (reset) dmactive_q <= 1'b0;
+    else if (control_write) dmactive_q <= dmi_wdata[0];
+    if (reset || !dmactive_q) begin
+      ndmreset_q <= 1'b0;
+      if (reset || !debug.mem_valid) hartsel_q <= '0;
+    end else if (control_write) begin
+      ndmreset_q <= dmi_wdata[1];
+      if (!abstract_busy) hartsel_q <= next_sel;
+    end
+  end
+
+  for (genvar h = 0; h < NHARTS; h++) begin : g_hart_state
+    wire selected = hartsel_eff == h;
+    wire target_control = control_write && next_sel == h && !abstract_busy;
+    wire reg_write = selected && cmd_accept && cmd_transfer && cmd_write;
+    wire entering = halted_i[h] && !halted_prev_vec_q[h] && !hart_unavailable_i;
+    logic step_q;
+    always_ff @(posedge clock) begin
+      if (reset || hart_reset_i) havereset_vec_q[h] <= 1'b1;
+      else if (dmactive_q && target_control && dmi_wdata[28]) havereset_vec_q[h] <= 1'b0;
+      if (reset || !dmactive_q) begin
+        haltreq_vec_q[h] <= 1'b0;
+        resethaltreq_vec_q[h] <= 1'b0;
+        resumereq_vec_q[h] <= 1'b0;
+      end else if (target_control) begin
+        haltreq_vec_q[h] <= dmi_wdata[31];
+        resumereq_vec_q[h] <= dmi_wdata[30];
+        if (dmi_wdata[2]) resethaltreq_vec_q[h] <= 1'b0;
+        if (dmi_wdata[3]) resethaltreq_vec_q[h] <= 1'b1;
       end
-    end else begin
-      for (int h = 0; h < NHARTS; h++) begin
+      if (reset || !dmactive_q || hart_reset_i) begin
+        reset_halt_vec_q[h] <= !reset && dmactive_q && resethaltreq_vec_q[h];
+        dm_halt_vec_q[h] <= 1'b0;
+        halted_prev_vec_q[h] <= 1'b0;
+        resumeack_vec_q[h] <= 1'b0;
+        resume_pending_vec_q[h] <= 1'b0;
+        step_q <= 1'b0;
+      end else begin
         halted_prev_vec_q[h] <= halted_i[h] && !hart_unavailable_i;
-      end
-      // Per-DMI-write side-effects.
-      if (dmi_req && dmi_wr) begin
-        unique case (dmi_addr)
-          AddrDmcontrol: begin
-            automatic logic [3:0] next_sel = (NHARTS > 1)
-                ? (4'(dmi_wdata[19:16]) & ((4'd1 << HartIdxW) - 4'd1)) : 4'd0;
-            automatic logic next_sel_valid = (int'(next_sel) < NHARTS);
-            automatic logic [HartIdxW-1:0] target_h = next_sel_valid
-                ? next_sel[HartIdxW-1:0] : '0;
-            dmactive_q <= dmi_wdata[0];
-            ndmreset_q <= dmi_wdata[1];
-            if (!(|resume_pending_vec_q)) hartsel_q <= next_sel;
-            if (next_sel_valid) begin
-              resumereq_vec_q[target_h] <= dmi_wdata[30];
-              haltreq_vec_q[target_h]   <= dmi_wdata[31];
-              if (dmi_wdata[2]) resethaltreq_vec_q[target_h] <= 1'b0;
-              if (dmi_wdata[3]) resethaltreq_vec_q[target_h] <= 1'b1;
-              if (dmi_wdata[31]) begin
-                resumeack_vec_q[target_h] <= 1'b0;
-                step_pending_q <= 1'b0;
-              end
-              if (dmi_wdata[30] && !dmi_wdata[31]) resumeack_vec_q[target_h] <= 1'b0;
-            end
-          end
-          AddrData0: data0_q <= dmi_wdata;
-          AddrData1: if (XLEN == 64) data1_q <= dmi_wdata;
-          AddrAbstractcs: begin
-            // cmderr is W1C (write 1s to clear)
-            cmderr_q <= cmderr_q & ~dmi_wdata[10:8];
-          end
-          AddrCommand: begin
-            // See cmd_accept/cmd_halt_err/cmd_unsupported logic below.
-            if (cmd_halt_err) cmderr_q <= 3'd4;  // halt/resume error
-            else if (cmd_unsupported) cmderr_q <= 3'd2;
-          end
-          default:   ;
-        endcase
-      end
-
-      // Apply an accepted abstract command. transfer=0 with a write to
-      // AddrCommand is a no-op (regno-only update; we don't track regno).
-      if (cmd_accept && cmd_transfer) begin
-        if (cmd_write) begin
-          // data0 -> register. GPR writes are sourced via dbg_gpr_we_o
-          // below; CSR-class targets latch here.
-          if (cmd_is_dcsr) begin
-            // Only implemented controls are writable. cause/xdebugver and
-            // the observed privilege remain read-only.
-            dcsr_q <= (dcsr_q & ~32'h0000_b804) | (data0_q & 32'h0000_b804);
-          end else if (cmd_is_dpc) dpc_q <= dpc_write_value[XLEN-1:1];
-          else if (cmd_is_dscr0) dscratch0_q <= abstract_wdata;
-          else if (cmd_is_dscr1) dscratch1_q <= abstract_wdata;
-          // cmd_is_misa: read-only, silently dropped (spec allows either).
-        end else begin
-          // register -> abstract data, high word for a 64-bit transfer.
-          data0_q <= reg_rdata[31:0];
-          if (XLEN == 64 && cmd_aarsize == 3'd3) data1_q <= 32'(reg_rdata >> 32);
-        end
-      end
-
-      // Latch resume-ack only after the selected hart applies the requested redirect.
-      if (hartsel_valid && resume_pending_vec_q[hartsel_idx] && debug.resume_ack) begin
-        resumeack_vec_q[hartsel_idx]      <= 1'b1;
-        resume_pending_vec_q[hartsel_idx] <= 1'b0;
-        dm_halt_vec_q[hartsel_idx]        <= 1'b0;
-        reset_halt_vec_q[hartsel_idx]     <= 1'b0;
-        step_pending_q                    <= dcsr_q[2];
-      end
-
-      // Sticky DM halt state per hart.
-      for (int h = 0; h < NHARTS; h++) begin
-        if (halted_i[h] && !halted_prev_vec_q[h] && !hart_unavailable_i) begin
-          dm_halt_vec_q[h]    <= 1'b1;
+        if (target_control && (dmi_wdata[30] || dmi_wdata[31])) resumeack_vec_q[h] <= 1'b0;
+        if (target_control && dmi_wdata[31]) step_q <= 1'b0;
+        if (target_control && dmi_wdata[30] && !dmi_wdata[31] && halted_eff_vec[h])
+          resume_pending_vec_q[h] <= 1'b1;
+        if (entering) begin
+          dm_halt_vec_q[h] <= 1'b1;
           reset_halt_vec_q[h] <= 1'b0;
+          step_q <= 1'b0;
+        end
+        if (resume_pending_vec_q[h] && debug.resume_ack[h]) begin
+          resumeack_vec_q[h] <= 1'b1;
+          resume_pending_vec_q[h] <= 1'b0;
+          dm_halt_vec_q[h] <= 1'b0;
+          reset_halt_vec_q[h] <= 1'b0;
+          step_q <= hart_dcsr[h][2];
         end
       end
-      // Capture resume PC into dpc on the selected hart's halt entry.
-      if (halted_sel && !halted_prev_q && !hart_unavailable_i && !resume_pending_q) begin
-        if (!(cmd_accept && cmd_transfer && cmd_write && cmd_is_dpc)) dpc_q <= halt_pc_i[XLEN-1:1];
-        dcsr_q[8:6] <= reset_halt_q && !haltreq_q ? 3'd5 : debug.cause;
-        dcsr_q[1:0] <= debug.prv;
-        step_pending_q <= 1'b0;
-      end
-      if (dmi_req && dmi_wr && dmi_addr == AddrDmcontrol && dmi_wdata[30] && !dmi_wdata[31]) begin
-        automatic
-        logic [3:0]
-        next_sel = (NHARTS > 1) ? (4'(dmi_wdata[19:16]) & ((4'd1 << HartIdxW) - 4'd1)) : 4'd0;
-        if (int'(next_sel) < NHARTS && halted_eff_vec[next_sel[HartIdxW-1:0]]) begin
-          resume_pending_vec_q[next_sel[HartIdxW-1:0]] <= 1'b1;
+      if (reset) begin
+        hart_dcsr[h] <= 32'h4000_0003;
+        hart_dpc[h] <= '0;
+        dscratch0[h] <= '0;
+        dscratch1[h] <= '0;
+      end else begin
+        if (reg_write && cmd_is_dcsr) begin
+          hart_dcsr[h][15:9] <= data_q[0][15:9] & 7'b1011111;
+          hart_dcsr[h][2] <= data_q[0][2];
+          hart_dcsr[h][1:0] <= data_q[0][1:0] == 2'd2 ? 2'd3 : data_q[0][1:0];
         end
+        if (reg_write && cmd_is_dpc) hart_dpc[h] <= dpc_write_value[XLEN-1:1];
+        else if (dmactive_q && entering) hart_dpc[h] <= halt_pc_i[h][XLEN-1:1];
+        if (dmactive_q && entering) begin
+          hart_dcsr[h][8:6] <= reset_halt_vec_q[h] && !haltreq_vec_q[h]
+              ? 3'd5 : debug.cause[h*3+:3];
+          hart_dcsr[h][1:0] <= debug.prv[h*2+:2];
+        end
+        if (reg_write && cmd_is_dscr0) dscratch0[h] <= abstract_wdata;
+        if (reg_write && cmd_is_dscr1) dscratch1[h] <= abstract_wdata;
       end
-      if (hart_reset_i) begin
-        dm_halt_vec_q        <= '0;
-        resumeack_vec_q      <= '0;
-        step_pending_q       <= 1'b0;
-        halted_prev_vec_q    <= '0;
-        resume_pending_vec_q <= '0;
-        reset_halt_vec_q     <= resethaltreq_vec_q;
+    end
+    assign debug.step[h] = dmactive_q && step_q;
+    assign debug.stepie[h] = hart_dcsr[h][11];
+    assign debug.stopcount[h] = dmactive_q && halted_i[h] && hart_dcsr[h][10];
+    assign debug.stoptime[h] = dmactive_q && halted_i[h] && hart_dcsr[h][9];
+    assign debug.ebreak[h*3+:3] = dmactive_q ? {hart_dcsr[h][15], hart_dcsr[h][13:12]} : '0;
+    assign debug.resume_valid[h] = dmactive_q && !hart_unavailable_i && resume_pending_vec_q[h];
+    assign debug.resume_pc[h*PcBits+:PcBits] = PcBits'({hart_dpc[h], 1'b0});
+    assign debug.resume_prv[h*2+:2] = hart_dcsr[h][1:0];
+    `RAPT_SVA_NEXT(clock, reset || !dmactive_q || hart_unavailable_i, DM_RESUME_STABLE,
+                   debug.resume_valid[h] && !debug.resume_ack[h], debug.resume_valid[h] && $stable(
+                   debug.resume_pc[h*PcBits+:PcBits]))
+  end
+
+  always_ff @(posedge clock) begin
+    if (reset || !dmactive_q) begin
+      command_q <= '0;
+      autoexec_q <= '0;
+      auto_pending_q <= 1'b0;
+      cmderr_q <= '0;
+    end else begin
+      auto_pending_q <= data_access && autoexec_q[data_idx] && !abstract_busy && cmderr_q == 0;
+      if (command_write && !abstract_busy && cmderr_q == 0) command_q <= dmi_wdata;
+      if (dmi_req && dmi_wr && dmi_addr == AddrAbstractauto && !abstract_busy)
+        autoexec_q <= DataCount'(dmi_wdata);
+      if (cmd_accept && cmd_transfer && cmd[19]) command_q[15:0] <= cmd_regno + 1'b1;
+      if (cmderr_q == 0 && abstract_busy && (command_write || data_access
+          || (dmi_req && dmi_wr && dmi_addr inside {AddrAbstractauto, AddrAbstractcs})))
+        cmderr_q <= 3'd1;
+      else if (cmd_issue && !halted_eff) cmderr_q <= 3'd4;
+      else if (reg_command && readonly_write && reg_supported) cmderr_q <= 3'd3;
+      else if (cmd_issue && !cmd_accept && !(mem_command && mem_supported)) cmderr_q <= 3'd2;
+      else if (mem_command && !mem_addr_ok) cmderr_q <= 3'd5;
+      else if (mem_command && sb_busy) cmderr_q <= 3'd1;
+      else if (mem_owner_q && mem_cancel && !deactivate_q && cmderr_q == 0) cmderr_q <= 3'd4;
+      else if (mem_return && !sb_success && cmderr_q == 0) cmderr_q <= 3'd5;
+      else if (dmi_req && dmi_wr && dmi_addr == AddrAbstractcs && !abstract_busy)
+        cmderr_q <= cmderr_q & ~dmi_wdata[10:8];
+    end
+  end
+
+  for (genvar d = 0; d < DataCount; d++) begin : g_arg
+    localparam int Words = XLEN / 32;
+    always_ff @(posedge clock) begin
+      if (reset || (!dmactive_q && !mem_owner_q) || (deactivate_q && sb_complete)) data_q[d] <= '0;
+      else if (data_access && dmi_wr && !abstract_busy && dmactive_q && data_idx == d)
+        data_q[d] <= dmi_wdata;
+      else if (d < 2 && cmd_accept && cmd_transfer && !cmd_write && (d == 0 || cmd_size == 3))
+        data_q[d] <= 32'(reg_rdata >> (32 * d));
+      else if (mem_return && sb_success) begin
+        if (d < Words && !command_q[16]) data_q[d] <= 32'(bus_read_data >> (32 * d));
+        if (d >= Words && command_q[19]) data_q[d] <= 32'(next_mem_addr >> (32 * (d % Words)));
       end
     end
   end
@@ -472,8 +363,8 @@ module rapt_dm #(
   logic [2:0] sbaccess_q, sberror_q;
   logic sbreadonaddr_q, sbreadondata_q, sbautoincrement_q, sbbusyerror_q;
   logic sb_aw_pending_q, sb_w_pending_q;
-  logic sb_busy, sb_address_write, sb_data_access, sb_start, sb_start_write;
-  logic sb_enabled, sb_complete, sb_success;
+  logic sb_address_write, sb_data_access, sb_start, sb_start_write;
+  logic sb_enabled;
   logic [31:0] sbcs_rd;
   logic [XLEN/8-1:0] sb_byte_mask;
   logic [XLEN-1:0] sb_read_value;
@@ -506,35 +397,81 @@ module rapt_dm #(
     sbcs_rd[3:0] = {XLEN == 64, 3'b111};
   end
 
-  assign sb_axi_araddr = XLEN'(sbaddress_q);
+  // Abstract arguments stay locked until the final response, even on DM deactivation.
+  logic [2:0] mem_size_q;
+  // A cacheable abstract access borrows the selected halted hart's L1D until
+  // its precise completion. Device accesses and SBA use the external AXI port.
+  wire cached_start = HartMemory && rapt_pkg::addr_cacheable(mem_addr);
+  logic hart_mem_q;
+  assign debug.mem_valid = HartMemory && hart_mem_q;
+  assign debug.mem_write = sb_state_q == SbWrite;
+  assign debug.mem_size = mem_size_q[1:0];
+  assign debug.mem_addr = mem_addr;
+  assign debug.mem_wdata = XLEN'(arg0);
+  wire [2:0] bus_size = mem_owner_q ? mem_size_q : sbaccess_q;
+  wire [XLEN-1:0] bus_addr = mem_owner_q ? mem_addr : XLEN'(sbaddress_q);
+  wire [XLEN-1:0] bus_wdata = mem_owner_q ? XLEN'(arg0) : sbdata_q;
+  wire [ByteOffBits-1:0] lane = bus_addr[ByteOffBits-1:0];
+  always_ff @(posedge clock) begin
+    if (reset || sb_complete) begin
+      mem_owner_q <= 1'b0;
+      hart_mem_q <= 1'b0;
+      mem_cancel_q <= 1'b0;
+      bus_bad_beat_q <= 1'b0;
+      deactivate_q <= 1'b0;
+      sb_cancel_q <= 1'b0;
+    end else begin
+      if (sb_busy && deactivate) deactivate_q <= 1'b1;
+      if (sb_busy && reset_start) sb_cancel_q <= 1'b1;
+      if (mem_start) begin
+        mem_owner_q <= 1'b1;
+        hart_mem_q <= cached_start;
+      end
+      if (mem_owner_q && (mem_cancel || !dmactive_q)) mem_cancel_q <= 1'b1;
+      if (sb_axi_rvalid && sb_axi_rready && !sb_axi_rlast) bus_bad_beat_q <= 1'b1;
+    end
+    if (mem_start) mem_size_q <= cmd_size;
+  end
+  assign sb_axi_araddr = bus_addr;
   assign sb_axi_arid = 4'hf;
   assign sb_axi_arlen = '0;
-  assign sb_axi_arsize = sbaccess_q;
+  assign sb_axi_arsize = bus_size;
   assign sb_axi_arburst = 2'b01;
   assign sb_axi_arcache = '0;
   assign sb_axi_arvalid = sb_state_q == SbReadAddr;
-  assign sb_axi_rready = sb_state_q == SbReadData;
-  assign sb_axi_awaddr = XLEN'(sbaddress_q);
+  assign sb_axi_rready = sb_state_q == SbReadData && !debug.mem_valid;
+  assign sb_axi_awaddr = bus_addr;
   assign sb_axi_awid = 4'hf;
   assign sb_axi_awlen = '0;
-  assign sb_axi_awsize = sbaccess_q;
+  assign sb_axi_awsize = bus_size;
   assign sb_axi_awburst = 2'b01;
   assign sb_axi_awcache = '0;
   assign sb_axi_awvalid = sb_state_q == SbWrite && sb_aw_pending_q;
-  assign sb_byte_mask = (XLEN / 8)'('1) >> ((XLEN / 8) - (1 << sbaccess_q));
-  assign sb_axi_wdata = sbdata_q << (sbaddress_q[ByteOffBits-1:0] * 8);
-  assign sb_axi_wstrb = sb_byte_mask << sbaddress_q[ByteOffBits-1:0];
+  assign sb_byte_mask = (XLEN / 8)'('1) >> ((XLEN / 8) - (1 << bus_size));
+  assign sb_axi_wdata = bus_wdata << (lane * 8);
+  assign sb_axi_wstrb = sb_byte_mask << lane;
   assign sb_axi_wlast = 1'b1;
   assign sb_axi_wvalid = sb_state_q == SbWrite && sb_w_pending_q;
-  assign sb_axi_bready = sb_state_q == SbWrite && !sb_aw_pending_q && !sb_w_pending_q;
-  assign sb_read_value = sb_axi_rdata >> (sbaddress_q[ByteOffBits-1:0] * 8);
+  wire write_pending = sb_aw_pending_q || sb_w_pending_q;
+  assign sb_axi_bready = sb_state_q == SbWrite && !debug.mem_valid && !write_pending;
+  assign sb_read_value = (debug.mem_valid ? debug.mem_rdata : sb_axi_rdata) >> (lane * 8);
   assign sb_complete = (sb_axi_rready && sb_axi_rvalid && sb_axi_rlast)
-      || (sb_axi_bready && sb_axi_bvalid);
-  assign sb_success = sberror_q == 0
-      && (sb_state_q == SbReadData ? sb_axi_rresp == 0 : sb_axi_bresp == 0);
+      || (sb_axi_bready && sb_axi_bvalid) || (debug.mem_valid && debug.mem_ready);
+  always_comb begin
+    case (bus_size)
+      0: bus_read_data = XLEN'(sb_read_value[7:0]);
+      1: bus_read_data = XLEN'(sb_read_value[15:0]);
+      2: bus_read_data = XLEN'(sb_read_value[31:0]);
+      default: bus_read_data = sb_read_value;
+    endcase
+  end
+  wire [1:0] bus_resp = sb_state_q == SbReadData ? sb_axi_rresp : sb_axi_bresp;
+  assign sb_success = (debug.mem_valid ? !debug.mem_error : bus_resp == 0)
+      && !sb_cancel_q && !reset_start && !bus_bad_beat_q
+      && (mem_owner_q || sberror_q == 0);
 
   always_ff @(posedge clock) begin
-    if (reset || (!dmactive_q && !sb_busy)) begin
+    if (reset || (!dmactive_q && !sb_busy) || (sb_complete && (deactivate_q || deactivate))) begin
       sb_state_q <= SbIdle;
       sbaddress_q <= '0;
       sbdata_q <= '0;
@@ -551,23 +488,24 @@ module rapt_dm #(
       if (sb_axi_awvalid && sb_axi_awready) sb_aw_pending_q <= 1'b0;
       if (sb_axi_wvalid && sb_axi_wready) sb_w_pending_q <= 1'b0;
       // A malformed multi-beat response is drained, then reported as other.
-      if (sb_axi_rvalid && sb_axi_rready && !sb_axi_rlast) sberror_q <= 3'd7;
+      if (!mem_owner_q && sb_axi_rvalid && sb_axi_rready && !sb_axi_rlast) sberror_q <= 3'd7;
       if (sb_complete) begin
         sb_state_q <= SbIdle;
-        if (!sb_success) begin
-          if (sberror_q == 0)
-            sberror_q <= (sb_state_q == SbReadData ? sb_axi_rresp : sb_axi_bresp)
-                == 2'b11 ? 3'd2 : 3'd7;
-        end else begin
+        if (!mem_owner_q && !sb_success) begin
+          if (sberror_q == 0) sberror_q <= bus_resp == 2'b11 ? 3'd2 : 3'd7;
+        end else if (!mem_owner_q) begin
           if (sb_state_q == SbReadData) begin
-            case (sbaccess_q)
-              3'd0: sbdata_q <= XLEN'(sb_read_value[7:0]);
-              3'd1: sbdata_q <= XLEN'(sb_read_value[15:0]);
-              default: sbdata_q <= sb_read_value;
-            endcase
+            sbdata_q <= bus_read_data;
           end
           if (sbautoincrement_q) sbaddress_q <= sbaddress_q + (PAddrBits'(1) << sbaccess_q);
         end
+      end
+      if (mem_start) begin
+        if (cmd_write) begin
+          sb_state_q <= SbWrite;
+          sb_aw_pending_q <= !cached_start;
+          sb_w_pending_q <= !cached_start;
+        end else sb_state_q <= cached_start ? SbReadData : SbReadAddr;
       end
       if (dmactive_q) begin
         if (dmi_req && dmi_wr && dmi_addr == AddrSbcs && !sb_busy) begin
@@ -578,14 +516,14 @@ module rapt_dm #(
           sbautoincrement_q <= dmi_wdata[16];
           sbreadondata_q <= dmi_wdata[15];
         end
-        if (sb_busy && (sb_address_write || sb_data_access)) sbbusyerror_q <= 1'b1;
-        if (!sb_busy && sb_address_write) begin
+        if ((sb_busy || mem_start) && (sb_address_write || sb_data_access)) sbbusyerror_q <= 1'b1;
+        if (!sb_busy && !mem_start && sb_address_write) begin
           if (dmi_addr == AddrSbaddress0) sbaddress_q <= sb_start_addr;
           else
             sbaddress_q <= (sbaddress_q & PAddrBits'(32'hffff_ffff))
               | (PAddrBits'(dmi_wdata) << 32);
         end
-        if (!sb_busy && sb_enabled) begin
+        if (!sb_busy && !mem_start && sb_enabled) begin
           if (sb_data_access && dmi_wr) begin
             if (dmi_addr == AddrSbdata0)
               sbdata_q <= (sbdata_q & ~(XLEN'(32'hffff_ffff))) | XLEN'(dmi_wdata);
@@ -646,16 +584,6 @@ module rapt_dm #(
     dmstatus_val[24] = ndmreset_q || hart_unavailable_i;
   end
 
-  always_ff @(posedge clock) begin
-    if (reset || hart_reset_i) havereset_vec_q <= '1;
-    else if (dmactive_q && dmi_req && dmi_wr && dmi_addr == AddrDmcontrol && dmi_wdata[28]) begin
-      automatic
-      logic [3:0]
-      next_sel = (NHARTS > 1) ? (4'(dmi_wdata[19:16]) & ((4'd1 << HartIdxW) - 4'd1)) : 4'd0;
-      if (int'(next_sel) < NHARTS) havereset_vec_q[next_sel[HartIdxW-1:0]] <= 1'b0;
-    end
-  end
-
   logic [31:0] dmcontrol_rd;
   // haltreq is WARZ and resumereq is W1 (Debug Spec 1.0 Sec.3.14.2): both read
   // as zero, so a debugger read-modify-write cannot re-assert a stale request.
@@ -674,14 +602,16 @@ module rapt_dm #(
   assign haltsum0_rd = {{(32 - NHARTS) {1'b0}}, halted_eff_vec};
 
   logic [31:0] abstractcs_rd;
-  // [3:0] datacount=XLEN/32, [10:8] cmderr, [12] busy=0, [28:24] progbufsize=0
-  assign abstractcs_rd = {3'b0, 5'd0, 10'b0, 1'b0, 1'b0, 1'b0, cmderr_q, 4'b0, AbstractDataCount};
+  // Physical abstract accesses use the debug bus master's PMP-independent view.
+  assign abstractcs_rd = (32'(abstract_busy) << 12) | 32'h800 | (32'(cmderr_q) << 8)
+      | 32'(DataCount);
 
   always_comb begin
     dmi_rdata = '0;
     unique case (dmi_addr)
-      AddrData0:      dmi_rdata = data0_q;
-      AddrData1:      dmi_rdata = XLEN == 64 ? data1_q : '0;
+      AddrData0, AddrData1, AddrData2, AddrData3:
+        if (dmi_addr < AddrData0 + 7'(DataCount)) dmi_rdata = data_q[data_idx];
+      AddrAbstractauto: dmi_rdata = 32'(autoexec_q);
       AddrDmcontrol:  dmi_rdata = dmcontrol_rd;
       AddrDmstatus:   dmi_rdata = dmstatus_val;
       AddrHartinfo:   dmi_rdata = '0;
@@ -701,22 +631,15 @@ module rapt_dm #(
   // A pending step never suppresses an explicit halt request. Release halt
   // only after the resume redirect has been acknowledged by the hart.
   for (genvar h = 0; h < NHARTS; h++) begin : g_hart_req_out
-    assign haltreq_o[h] = (haltreq_vec_q[h] | dm_halt_vec_q[h]
-        | reset_halt_vec_q[h] | resume_pending_vec_q[h]) & dmactive_q;
+    assign haltreq_o[h] = ((haltreq_vec_q[h] | dm_halt_vec_q[h]
+        | reset_halt_vec_q[h] | resume_pending_vec_q[h]) & dmactive_q)
+        || (debug.mem_valid && int'(hartsel_eff) == h);
     assign resumereq_o[h] = resumereq_vec_q[h] & dmactive_q;
   end
   assign ndmreset_o = ndmreset_q & dmactive_q;
   assign debug.enable = dmactive_q;
-  assign debug.step = step_pending_q && dmactive_q;
-  assign debug.stepie = dcsr_q[11];
-  assign debug.ebreak = dmactive_q ? {dcsr_q[15], dcsr_q[13:12]} : '0;
-  assign debug.resume_valid = resume_pending_q && dmactive_q && !hart_unavailable_i;
-  assign debug.resume_pc = PcBits'(dpc_value);
   assign debug.hartsel = hartsel_eff;
 
-  `RAPT_SVA_NEXT(clock, reset || !dmactive_q || hart_unavailable_i, DM_RESUME_STABLE,
-                 debug.resume_valid && !debug.resume_ack, debug.resume_valid && $stable
-                 (debug.resume_pc))
   `RAPT_SVA_IMPLY(clock, reset, DM_GPR_WRITE_HALTED, dbg_gpr_we_o, halted_eff)
 
   // Drive the debug-GPR write port for one cycle when an accepted abstract
@@ -724,7 +647,7 @@ module rapt_dm #(
   // on the same rising edge that latches the new dcsr_q / dpc_q above, so
   // the architectural and DM views stay in sync.
   assign dbg_gpr_we_o = cmd_accept && cmd_transfer && cmd_write && cmd_is_gpr;
-  assign dbg_gpr_addr_o = cmd_gpr_idx;
+  assign dbg_gpr_addr_o = cmd_regno[4:0];
   assign dbg_gpr_wdata_o = abstract_wdata;
 
 endmodule

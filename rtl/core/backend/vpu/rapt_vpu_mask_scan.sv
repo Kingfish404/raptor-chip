@@ -134,3 +134,48 @@ module rapt_vpu_mask_scan #(
   `RAPT_SVA_IMPLY(clock, reset, VPU_SCAN_REQUEST_RANGE, vr_valid,
                   !done_trap && byte_index_q <= last_index_q[$clog2(VLEN)-1:3])
 endmodule
+
+// The two-bank VRF supplies the complete architectural mask in one row.
+// Decode VL by byte and combine adjacent subtrees at each level.
+/* verilator lint_off DECLFILENAME */
+module rapt_vpu_mask_scan_row (
+    input logic [127:0] source,
+    predicate,
+    input logic [7:0] vl,
+    input logic first,
+    output logic [7:0] value,
+    output logic missing
+);
+  /* verilator lint_on DECLFILENAME */
+  for (genvar level = 0; level <= 4; level++) begin : g_level
+    for (genvar n = 0; n < (16 >> level); n++) begin : g_node
+      logic [level+3:0] count;
+      logic [level+2:0] position;
+      logic found;
+      if (level == 0) begin : g_byte
+        logic [7:0] active;
+        for (genvar b = 0; b < 8; b++) begin : g_bit
+          wire in_range = 8 * n + b < int'(vl);
+          assign active[b] = in_range && source[8*n+b] && predicate[8*n+b];
+        end
+        assign count = 4'($countones(active));
+        assign found = |active;
+        always_comb begin
+          position = 3'd7;
+          for (int b = 6; b >= 0; b--) begin
+            if (active[b]) position = 3'(b);
+          end
+        end
+      end else begin : g_pair
+        wire left = g_level[level-1].g_node[2*n].found;
+        assign found = left || g_level[level-1].g_node[2*n+1].found;
+        assign position = {!left, left ? g_level[level-1].g_node[2*n].position
+                                       : g_level[level-1].g_node[2*n+1].position};
+        assign count = {1'b0, g_level[level-1].g_node[2*n].count}
+            + {1'b0, g_level[level-1].g_node[2*n+1].count};
+      end
+    end
+  end
+  assign value = first ? {1'b0, g_level[4].g_node[0].position} : g_level[4].g_node[0].count;
+  assign missing = first && !g_level[4].g_node[0].found;
+endmodule

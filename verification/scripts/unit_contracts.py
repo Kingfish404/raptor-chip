@@ -166,11 +166,11 @@ def nru(parser, args):
 RECOVERY_RTL = ROOT / "rtl/core/backend/rob/rapt_recovery_pending.sv"
 RECOVERY_HARNESS = FORMAL / "formal_recovery_pending.sv"
 RECOVERY_MUTATIONS = {
-    "port-mask": ("localparam int Port = active_port(leaf - 1);",
-                  "localparam int Port = leaf - 1;"),
-    "held-tie": ("tree_order[2*node] <= tree_order[2*node+1]",
-                 "tree_order[2*node] < tree_order[2*node+1]"),
-    "owner-generation": ("owner_generation[owner_q] == generation_q", "1'b1"),
+    "port-mask": ("localparam int Port = active_port(leaf);",
+                  "localparam int Port = leaf;"),
+    "held-tie": ("tree_order[TreeLeaves+leaf] < order_key(owner)",
+                 "tree_order[TreeLeaves+leaf] <= order_key(owner)"),
+    "owner-generation": ("owner_generation[owner] == generation", "1'b1"),
 }
 INDUCTION = "Induction step proven: SUCCESS!"
 MODEL = "SAT solving finished - model found:"
@@ -302,9 +302,9 @@ def stream_queue(parser, args):
     save = evidence_writer(output, result)
 
     def run(case):
-        depth, incoming, outgoing, width, reclaim, bram, mutation = case
+        depth, incoming, outgoing, width, reclaim, bram, fall_through, mutation = case
         name = ("negative-" + mutation if mutation else
-                f"d{depth}-i{incoming}-o{outgoing}-w{width}-r{reclaim}-b{bram}")
+                f"d{depth}-i{incoming}-o{outgoing}-w{width}-r{reclaim}-b{bram}-f{fall_through}")
         directory = output / name
         directory.mkdir()
         source = QUEUE_RTL
@@ -315,6 +315,7 @@ def stream_queue(parser, args):
         read = ("read_slang --threads 1 --single-unit --top formal_stream_queue "
                 f"-DRAPT_FPGA_STREAM_BRAM={bram} -GDepth={depth} -GInWidth={incoming} "
                 f"-GOutWidth={outgoing} -GItemBits={width} -GReclaimSameCycle={reclaim} "
+                f"-GFallThrough={fall_through} "
                 f"-I{ROOT}/rtl/configs/formal -I{ROOT}/rtl/include "
                 f"{ROOT}/rtl/rapt_pkg.sv {source} {QUEUE_SHADOW} {QUEUE_HARNESS}\n")
         tasks = "[tasks]\nprove\n" + ("" if mutation else "cover\n")
@@ -332,7 +333,8 @@ def stream_queue(parser, args):
         log = directory / "run.log"
         check, traces = run_sby(directory, args.timeout, negative=bool(mutation))
         row = dict(depth=depth, incoming=incoming, outgoing=outgoing, item_bits=width,
-                   reclaim_same_cycle=reclaim, block_ram=bram, solver=args.solver,
+                   reclaim_same_cycle=reclaim, block_ram=bram, fall_through=fall_through,
+                   solver=args.solver,
                    log=str(log.relative_to(output)), log_sha256=sha(log), **check)
         if mutation:
             row["name"] = mutation
@@ -347,15 +349,18 @@ def stream_queue(parser, args):
 
     geometries = [(1, 1, 1), (3, 1, 2), (3, 3, 3), (6, 3, 3), (7, 3, 4),
                   (8, 1, 4), (8, 4, 1), (8, 3, 3), (8, 4, 4), (16, 4, 4), (16, 8, 8)]
-    cases = [(d, i, o, 8, r, b, None) for d, i, o in geometries for r in (0, 1)
+    cases = [(d, i, o, 8, r, b, 0, None) for d, i, o in geometries for r in (0, 1)
              for b in ((0, 1) if i == o and i >= 4 and r == 0 else (0,))]
-    cases += [(8, 4, 4, 97, 0, b, None) for b in (0, 1)]
-    cases += [(16, 8, 8, 97, 0, 1, None)]
+    cases += [(8, 4, 4, 97, 0, b, 0, None) for b in (0, 1)]
+    cases += [(16, 8, 8, 97, 0, 1, 0, None)]
+    bypass_shapes = [(2, 2, 2), (4, 4, 4), (6, 3, 2), (4, 2, 2), (8, 4, 4)]
+    cases += [(d, i, o, 8, 0, 0, 1, None) for d, i, o in bypass_shapes]
+    cases += [(8, 3, 4, 8, 1, 0, 1, None), (16, 4, 4, 8, 0, 1, 1, None)]
     save()
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         passed = list(pool.map(run, cases))
-        controls = [(16, 4, 4, 8, 0, 1, "collision-forward"),
-                    (8, 3, 3, 8, 0, 0, "bank-write-row"), (8, 4, 4, 8, 0, 1, "flush")]
+        controls = [(16, 4, 4, 8, 0, 1, 0, "collision-forward"),
+                    (8, 3, 3, 8, 0, 0, 0, "bank-write-row"), (8, 4, 4, 8, 0, 1, 0, "flush")]
         passed += list(pool.map(run, controls))
     if fingerprints != fingerprint(sources):
         raise RuntimeError("Stream queue proof sources changed during execution")

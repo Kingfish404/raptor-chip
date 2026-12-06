@@ -30,10 +30,30 @@ module rapt_coherence_hub #(
     parameter int ID_W = 4,
     parameter int PerHartReadCredits = 8,
     parameter int CboFifoDepth = 8,
-    parameter int L2LineOffset = rapt_pkg::L2LinkConfig.line_offset
+    parameter int L2LineOffset = rapt_pkg::L2LinkConfig.line_offset,
+    parameter bit WithIoDma = 0,
+    parameter bit L1dWriteBack = 0,
+    parameter logic [63:0] DmaRamBase = 64'h8000_0000,
+    parameter logic [63:0] DmaRamBytes = rapt_pkg::PmemBytes
 ) (
     input logic clock,
     input logic reset,
+
+    input rapt_pkg::io_dma_req_t io_dma_i,
+    output rapt_pkg::io_dma_rsp_t io_dma_o,
+    output rapt_pkg::io_mmio_req_t io_mmio_o,
+    input rapt_pkg::io_mmio_rsp_t io_mmio_i,
+    input logic dma_block_i,
+    output logic dma_idle_o,
+    output logic dma_hold_o,
+    input logic dma_busy_i,
+    output logic dma_probe_o,
+    input logic dma_release_valid_i,
+    input logic [XLEN-1:0] dma_release_addr_i,
+    input logic [XLEN-1:0] dma_release_data_i,
+    output logic dma_release_ready_o,
+    output logic dma_writeback_error_o,
+    input logic l2_probe_window_i,
 
     // Per-hart read requests
     input  logic [NHARTS-1:0] rd_req_valid_i,
@@ -97,6 +117,9 @@ module rapt_coherence_hub #(
     mem_link_if.master out_mem,
     output logic       out_rd_req_cacheable_o
 );
+  if (WithIoDma && L1dWriteBack && NHARTS != 1) begin : g_invalid_writeback
+    $error("rapt_coherence_hub: multi-hart L1Ds must use write-through");
+  end
   if (NHARTS < 1 || NHARTS > (1 << ID_W)) begin : g_invalid_nharts
     $error("rapt_coherence_hub: NHARTS=%0d exceeds ID_W=%0d space", NHARTS, ID_W);
   end
@@ -104,6 +127,9 @@ module rapt_coherence_hub #(
     $error("rapt_coherence_hub: CboFifoDepth=%0d must be a power of 2", CboFifoDepth);
   end
 
+  // A single hart already orders independent local IDs and posted writes.
+  // Keep its ordinary ready/valid path transparent until DMA needs ownership.
+  localparam bit DirectHart = WithIoDma && NHARTS == 1;
   localparam int HartW      = (NHARTS <= 1) ? 1 : $clog2(NHARTS);
   localparam int RdPtrW     = (PerHartReadCredits <= 1) ? 1 : $clog2(PerHartReadCredits);
   localparam int RdCntW     = $clog2(PerHartReadCredits + 1);
@@ -117,6 +143,21 @@ module rapt_coherence_hub #(
   localparam int L2SubLineW = (L2SubLines <= 1) ? 1 : $clog2(L2SubLines);
 
   // ------------------------------------------------------------------
+  // The CPU-side ID FIFOs and arbiters retain their outstanding transactions
+  // while the optional DMA port drains them and takes the shared memory link.
+  mem_link_if #(
+      .XLEN(XLEN),
+      .ID_W(ID_W)
+  ) cpu_mem ();
+  logic cpu_rd_cacheable;
+  logic dma_waiting, dma_turn_q;
+  logic dma_block_harts, dma_owns_link, dma_draining;
+  logic [NHARTS-1:0] dma_probe_valid;
+  logic [XLEN-1:0] dma_probe_addr;
+  logic mmio_read_live, mmio_write_live, mmio_select_read, mmio_select_write;
+  wire device_request = (cpu_mem.rd_req_valid && mmio_select_read)
+      || (cpu_mem.wr_req_valid && mmio_select_write);
+
   // Downstream L2 Probe FSM state (services l2_probe_valid_i across all harts)
   // ------------------------------------------------------------------
   typedef enum logic [1:0] {
@@ -182,20 +223,23 @@ module rapt_coherence_hub #(
   logic [   HartW-1:0]   amo_owner_q;
   logic [   HartW-1:0]   amo_rr_q;
 
+  logic amo_next_valid;
   always_comb begin
     atomic_lock_grant_o = '0;
+    if (DirectHart && amo_next_valid) atomic_lock_grant_o[0] = 1'b1;
     if (amo_owner_valid_q && atomic_lock_req_i[amo_owner_q]) begin
       atomic_lock_grant_o[amo_owner_q] = 1'b1;
     end
   end
 
   // Next atomic lock winner (only when wr_state_q == WR_IDLE and no current owner)
-  logic                  amo_next_valid;
-  logic [   HartW-1:0]   amo_next_hart;
+  logic [HartW-1:0] amo_next_hart;
   always_comb begin
     amo_next_valid = 1'b0;
     amo_next_hart  = '0;
-    if (!amo_owner_valid_q && (wr_state_q == WR_IDLE)) begin
+    if (!dma_hold_o && !mmio_read_live && !mmio_write_live && !device_request
+        && !(dma_waiting && dma_turn_q)
+        && !amo_owner_valid_q && wr_state_q == WR_IDLE) begin
       for (int i = 0; i < NHARTS; i++) begin
         automatic int idx = (int'(amo_rr_q) + i) % NHARTS;
         if (!amo_next_valid && atomic_lock_req_i[idx]) begin
@@ -265,7 +309,7 @@ module rapt_coherence_hub #(
         || rd_cbo_hazard[h]
         || rd_l2_probe_hazard[h];
     // Downstream router can return on-chip MMIO (CLINT/PLIC) reads ahead of
-    // AXI DRAM reads even under the same out_mem.rd_req_id. Serialize uncached
+    // AXI DRAM reads even under the same cpu_mem.rd_req_id. Serialize uncached
     // reads per hart so the local-ID FIFO can never swap responses.
     assign rd_order_hazard[h] = (rd_fifo_cnt[h] != '0)
         && (!rd_req_cacheable_i[h] || rd_fifo_uncached_q[h]);
@@ -281,7 +325,14 @@ module rapt_coherence_hub #(
   logic [ HartW-1:0] rd_grant_hart;
   logic [NHARTS-1:0] rd_elig;
 
-  assign rd_elig = rd_req_valid_i & ~rd_fifo_full & ~rd_line_hazard & ~rd_order_hazard;
+  // An unrelated hart must not park a remote MMIO read while the atomic
+  // owner still needs the read channel to finish its read/modify/write.
+  for (genvar h = 0; h < NHARTS; h++) begin : g_read_admit
+    wire owner = !WithIoDma || !amo_owner_valid_q || amo_owner_q == HartW'(h);
+    assign rd_elig[h] = !dma_block_harts && !mmio_read_live && owner
+        && rd_req_valid_i[h] && !rd_fifo_full[h]
+        && (DirectHart || !(rd_line_hazard[h] || rd_order_hazard[h]));
+  end
 
   always_comb begin
     rd_grant_valid = 1'b0;
@@ -300,42 +351,45 @@ module rapt_coherence_hub #(
     end
   end
 
-  assign out_mem.rd_req_valid      = rd_grant_valid;
-  assign out_mem.rd_req_id         = ID_W'(rd_grant_hart);
-  assign out_mem.rd_req_addr       = rd_req_addr_i[rd_grant_hart];
-  assign out_mem.rd_req_size       = rd_req_size_i[rd_grant_hart];
-  assign out_mem.rd_req_len        = rd_req_len_i[rd_grant_hart];
-  assign out_mem.rd_req_burst      = rd_req_burst_i[rd_grant_hart];
-  assign out_mem.rd_req_pbmt       = rd_req_pbmt_i[rd_grant_hart];
-  assign out_mem.rd_req_noallocate = rd_req_noallocate_i[rd_grant_hart];
-  assign out_rd_req_cacheable_o    = rd_req_cacheable_i[rd_grant_hart];
+  assign cpu_mem.rd_req_valid      = rd_grant_valid;
+  assign cpu_mem.rd_req_id         = DirectHart ? rd_req_id_i[0] : ID_W'(rd_grant_hart);
+  assign cpu_mem.rd_req_addr       = rd_req_addr_i[rd_grant_hart];
+  assign cpu_mem.rd_req_size       = rd_req_size_i[rd_grant_hart];
+  assign cpu_mem.rd_req_len        = rd_req_len_i[rd_grant_hart];
+  assign cpu_mem.rd_req_burst      = rd_req_burst_i[rd_grant_hart];
+  assign cpu_mem.rd_req_pbmt       = rd_req_pbmt_i[rd_grant_hart];
+  assign cpu_mem.rd_req_noallocate = rd_req_noallocate_i[rd_grant_hart];
+  assign cpu_rd_cacheable          = rd_req_cacheable_i[rd_grant_hart];
 
   always_comb begin
     rd_req_ready_o = '0;
-    if (rd_grant_valid && out_mem.rd_req_ready) begin
+    if (DirectHart) begin
+      rd_req_ready_o[0] = (!dma_block_harts || rd_lock_q) && !mmio_read_live
+          && !rd_fifo_full[0] && cpu_mem.rd_req_ready;
+    end else if (rd_grant_valid && cpu_mem.rd_req_ready) begin
       rd_req_ready_o[rd_grant_hart] = 1'b1;
     end
   end
 
   // Read response demux
   logic [HartW-1:0] rd_rsp_hart;
-  assign rd_rsp_hart = out_mem.rd_rsp_id[HartW-1:0];
+  assign rd_rsp_hart = DirectHart ? '0 : cpu_mem.rd_rsp_id[HartW-1:0];
 
   always_comb begin
     rd_rsp_valid_o = '0;
     rd_rsp_last_o  = '0;
     rd_rsp_error_o = '0;
     for (int h = 0; h < NHARTS; h++) begin
-      rd_rsp_id_o[h]   = rd_fifo_id[h][rd_fifo_head[h]];
-      rd_rsp_data_o[h] = out_mem.rd_rsp_data;
+      rd_rsp_id_o[h]   = DirectHart ? cpu_mem.rd_rsp_id : rd_fifo_id[h][rd_fifo_head[h]];
+      rd_rsp_data_o[h] = cpu_mem.rd_rsp_data;
     end
-    if (out_mem.rd_rsp_valid && (int'(out_mem.rd_rsp_id) < NHARTS)) begin
+    if (cpu_mem.rd_rsp_valid && (DirectHart || int'(cpu_mem.rd_rsp_id) < NHARTS)) begin
       rd_rsp_valid_o[rd_rsp_hart] = 1'b1;
-      rd_rsp_last_o[rd_rsp_hart]  = out_mem.rd_rsp_last;
-      rd_rsp_error_o[rd_rsp_hart] = out_mem.rd_rsp_error;
+      rd_rsp_last_o[rd_rsp_hart]  = cpu_mem.rd_rsp_last;
+      rd_rsp_error_o[rd_rsp_hart] = cpu_mem.rd_rsp_error;
     end
   end
-  assign out_mem.rd_rsp_ready = (int'(out_mem.rd_rsp_id) < NHARTS)
+  assign cpu_mem.rd_rsp_ready = (DirectHart || int'(cpu_mem.rd_rsp_id) < NHARTS)
       ? rd_rsp_ready_i[rd_rsp_hart] : 1'b1;
 
   // ------------------------------------------------------------------
@@ -349,7 +403,7 @@ module rapt_coherence_hub #(
 
   // While a hart holds the cluster atomic lock, only that hart may start writes.
   // Also defer new writes/CBOs when an atomic lock grant is about to activate,
-  // or when out_mem.rd_req already presents a conflicting read (from a sibling
+  // or when cpu_mem.rd_req already presents a conflicting read (from a sibling
   // hart or an earlier stalled rd_lock_q read from the same hart), preserving
   // both AXI ARVALID stability and strict read-vs-write hazard exclusion.
   logic [XLEN-1:0] rd_grant_addr;
@@ -370,7 +424,7 @@ module rapt_coherence_hub #(
 
   always_comb begin
     wr_elig = '0;
-    if (wr_state_q == WR_IDLE) begin
+    if (!DirectHart && !dma_block_harts && wr_state_q == WR_IDLE) begin
       if (amo_owner_valid_q) begin
         wr_elig[amo_owner_q] = wr_req_valid_i[amo_owner_q] && !wr_rd_lock_hazard[amo_owner_q];
       end else if (!amo_next_valid) begin
@@ -380,8 +434,8 @@ module rapt_coherence_hub #(
   end
 
   logic [NHARTS-1:0] cbo_elig;
-  assign cbo_elig = (wr_state_q == WR_IDLE && !l2_probe_busy
-      && !amo_owner_valid_q && !amo_next_valid)
+  assign cbo_elig = (!DirectHart && wr_state_q == WR_IDLE && !l2_probe_busy
+      && !dma_block_harts && !amo_owner_valid_q && !amo_next_valid)
       ? (cbo_pending & ~cbo_rd_lock_hazard) : '0;
 
   always_comb begin
@@ -416,36 +470,86 @@ module rapt_coherence_hub #(
   assign wr_pick_cacheable = rapt_pkg::addr_cacheable(wr_pick_addr)
       || wr_req_zero_i[wr_pick_hart];
 
-  always_comb begin
-    wr_req_ready_o = '0;
-    if (wr_state_q == WR_IDLE && wr_pick_valid) begin
-      wr_req_ready_o[wr_pick_hart] = 1'b1;
+  logic writes_drained, may_park_write;
+  if (DirectHart) begin : g_direct_write
+    localparam int Credits = rapt_pkg::L2LinkConfig.posted_writes > 0
+        ? rapt_pkg::L2LinkConfig.posted_writes : 1;
+    localparam int CountBits = $clog2(Credits + 1);
+    logic [CountBits-1:0] count_q;
+    logic stalled_q;
+    wire admit = (!dma_block_harts || stalled_q) && !mmio_write_live
+        && count_q < CountBits'(Credits);
+    assign cpu_mem.wr_req_valid = admit && wr_req_valid_i[0];
+    assign cpu_mem.wr_req_zero = wr_req_zero_i[0];
+    assign cpu_mem.wr_req_id = wr_req_id_i[0];
+    assign cpu_mem.wr_req_addr = wr_req_addr_i[0];
+    assign cpu_mem.wr_req_size = wr_req_size_i[0];
+    assign cpu_mem.wr_req_pbmt = wr_req_pbmt_i[0];
+    assign cpu_mem.wr_req_data = wr_req_data_i[0];
+    assign cpu_mem.wr_req_strb = wr_req_strb_i[0];
+    assign wr_req_ready_o[0] = admit && cpu_mem.wr_req_ready;
+    assign wr_rsp_valid_o[0] = cpu_mem.wr_rsp_valid;
+    assign wr_rsp_error_o[0] = cpu_mem.wr_rsp_error;
+    assign wr_rsp_id_o[0] = cpu_mem.wr_rsp_id;
+    assign cpu_mem.wr_rsp_ready = wr_rsp_ready_i[0];
+    assign out_cbo_inval_o = cbo_inval_i[0];
+    assign out_cbo_block_o = cbo_block_i[0];
+    assign may_park_write = count_q == '0;
+    assign writes_drained = (may_park_write || mmio_write_live)
+        && (!stalled_q || mmio_select_write);
+    wire push = cpu_mem.wr_req_valid && cpu_mem.wr_req_ready;
+    wire pop = cpu_mem.wr_rsp_valid && cpu_mem.wr_rsp_ready;
+    always_ff @(posedge clock) begin
+      if (reset) begin
+        count_q <= '0;
+        stalled_q <= 1'b0;
+      end else begin
+        stalled_q <= cpu_mem.wr_req_valid && !cpu_mem.wr_req_ready;
+        case ({
+          push, pop
+        })
+          2'b10: count_q <= count_q + 1'b1;
+          2'b01: count_q <= count_q - 1'b1;
+          default: ;
+        endcase
+      end
     end
-  end
-
-  // Downstream write channel
-  assign out_mem.wr_req_valid = (wr_state_q == WR_ISSUE);
-  assign out_mem.wr_req_zero  = wr_zero_q;
-  assign out_mem.wr_req_id    = ID_W'(wr_hart_q);
-  assign out_mem.wr_req_addr  = wr_addr_q;
-  assign out_mem.wr_req_size  = wr_size_q;
-  assign out_mem.wr_req_pbmt  = wr_pbmt_q;
-  assign out_mem.wr_req_data  = wr_data_q;
-  assign out_mem.wr_req_strb  = wr_strb_q;
-  assign out_mem.wr_rsp_ready = (wr_state_q == WR_WAIT_B) && !l2_probe_busy;
-  assign out_cbo_inval_o      = (wr_state_q == WR_IDLE) && cbo_pick_valid;
-  assign out_cbo_block_o      = cbo_fifo_block[cbo_pick_hart][cbo_fifo_head[cbo_pick_hart]];
-
-  // Per-hart write responses
-  always_comb begin
-    wr_rsp_valid_o = '0;
-    wr_rsp_error_o = '0;
-    for (int h = 0; h < NHARTS; h++) begin
-      wr_rsp_id_o[h] = wr_id_q;
+  end else begin : g_shared_write
+    assign may_park_write = 1'b1;
+    assign writes_drained = wr_state_q == WR_IDLE || wr_state_q == WR_RSP
+        || (wr_state_q == WR_WAIT_B && mmio_write_live)
+        || (wr_state_q == WR_ISSUE && mmio_select_write);
+    always_comb begin
+      wr_req_ready_o = '0;
+      if (wr_state_q == WR_IDLE && wr_pick_valid) begin
+        wr_req_ready_o[wr_pick_hart] = 1'b1;
+      end
     end
-    if (wr_state_q == WR_RSP) begin
-      wr_rsp_valid_o[wr_hart_q] = 1'b1;
-      wr_rsp_error_o[wr_hart_q] = wr_error_q;
+
+    // Downstream write channel
+    assign cpu_mem.wr_req_valid = (wr_state_q == WR_ISSUE);
+    assign cpu_mem.wr_req_zero  = wr_zero_q;
+    assign cpu_mem.wr_req_id    = ID_W'(wr_hart_q);
+    assign cpu_mem.wr_req_addr  = wr_addr_q;
+    assign cpu_mem.wr_req_size  = wr_size_q;
+    assign cpu_mem.wr_req_pbmt  = wr_pbmt_q;
+    assign cpu_mem.wr_req_data  = wr_data_q;
+    assign cpu_mem.wr_req_strb  = wr_strb_q;
+    assign cpu_mem.wr_rsp_ready = (wr_state_q == WR_WAIT_B) && !l2_probe_busy;
+    assign out_cbo_inval_o      = (wr_state_q == WR_IDLE) && cbo_pick_valid;
+    assign out_cbo_block_o      = cbo_fifo_block[cbo_pick_hart][cbo_fifo_head[cbo_pick_hart]];
+
+    // Per-hart write responses
+    always_comb begin
+      wr_rsp_valid_o = '0;
+      wr_rsp_error_o = '0;
+      for (int h = 0; h < NHARTS; h++) begin
+        wr_rsp_id_o[h] = wr_id_q;
+      end
+      if (wr_state_q == WR_RSP) begin
+        wr_rsp_valid_o[wr_hart_q] = 1'b1;
+        wr_rsp_error_o[wr_hart_q] = wr_error_q;
+      end
     end
   end
 
@@ -473,10 +577,180 @@ module rapt_coherence_hub #(
     wire h_probe_active = (l2p_state_q == L2P_PROBE)
         ? l2p_pending_q[h]
         : ((wr_state_q == WR_PROBE) && probe_pending_q[h]);
-    assign probe_valid_o[h]  = h_probe_active;
-    assign probe_addr_o[h]   = probe_line_addr;
-    assign probe_window_o[h] = h_probe_active;
+    assign probe_valid_o[h]  = h_probe_active || dma_probe_valid[h];
+    assign probe_addr_o[h]   = dma_probe_o ? dma_probe_addr : probe_line_addr;
+    assign probe_window_o[h] = h_probe_active || dma_probe_valid[h];
   end
+
+  assign dma_probe_o = |dma_probe_valid;
+  assign dma_block_harts = dma_owns_link || (dma_draining && !dma_busy_i);
+
+  mem_link_if #(
+      .XLEN(XLEN),
+      .ID_W(ID_W)
+  ) dma_mem ();
+  logic dma_rd_cacheable;
+  logic mmio_capture_rd, mmio_capture_wr, mmio_rd_rsp, mmio_wr_rsp;
+  logic [ID_W-1:0] mmio_id;
+  logic [XLEN-1:0] mmio_rdata;
+  logic mmio_error;
+  if (WithIoDma) begin : g_io_dma
+    // The host may make DMA completion a prerequisite for its MMIO response.
+    // Park that one scalar access before L2. Other requests to RAM still
+    // drain through the ordinary A/R/B channels before exclusive DMA access.
+    logic mmio_valid_q, mmio_rsp_q, mmio_write_q, dma_idle;
+    assign mmio_select_read = io_mmio_i.select_read && !cpu_rd_cacheable
+        && cpu_mem.rd_req_len == 0;
+    assign mmio_select_write = io_mmio_i.select_write && !cpu_mem.wr_req_zero
+        && (DirectHart ? !rapt_pkg::addr_cacheable(cpu_mem.wr_req_addr) : !wr_is_cacheable_q);
+    wire mmio_free = !mmio_valid_q && !mmio_rsp_q;
+    assign mmio_capture_wr = mmio_free && may_park_write && mmio_select_write
+        && cpu_mem.wr_req_valid;
+    assign mmio_capture_rd = mmio_free && mmio_select_read && cpu_mem.rd_req_valid
+        && rd_fifo_cnt == '0 && !mmio_capture_wr;
+    assign io_mmio_o.read_addr = cpu_mem.rd_req_addr;
+    assign io_mmio_o.write_addr = cpu_mem.wr_req_addr;
+    assign io_mmio_o.valid = mmio_valid_q;
+    assign io_mmio_o.write = mmio_write_q;
+    assign mmio_read_live = !mmio_free && !mmio_write_q;
+    assign mmio_write_live = !mmio_free && mmio_write_q;
+    assign mmio_rd_rsp = mmio_rsp_q && !mmio_write_q;
+    assign mmio_wr_rsp = mmio_rsp_q && mmio_write_q;
+    always_ff @(posedge clock) begin
+      if (reset) begin
+        mmio_valid_q <= 1'b0;
+        mmio_rsp_q <= 1'b0;
+      end else if (mmio_capture_rd || mmio_capture_wr) begin
+        mmio_valid_q <= 1'b1;
+        mmio_write_q <= mmio_capture_wr;
+        io_mmio_o.addr <= mmio_capture_wr ? cpu_mem.wr_req_addr : cpu_mem.rd_req_addr;
+        io_mmio_o.size <= mmio_capture_wr ? cpu_mem.wr_req_size : cpu_mem.rd_req_size;
+        io_mmio_o.data <= cpu_mem.wr_req_data;
+        io_mmio_o.strb <= cpu_mem.wr_req_strb;
+        mmio_id <= mmio_capture_wr ? cpu_mem.wr_req_id : cpu_mem.rd_req_id;
+      end else if (mmio_valid_q && io_mmio_i.done) begin
+        mmio_valid_q <= 1'b0;
+        mmio_rsp_q <= 1'b1;
+        mmio_rdata <= io_mmio_i.data;
+        mmio_error <= io_mmio_i.error;
+      end else if ((mmio_rd_rsp && cpu_mem.rd_rsp_ready) || (mmio_wr_rsp && cpu_mem.wr_rsp_ready))
+        mmio_rsp_q <= 1'b0;
+    end
+
+    // Alternate a waiting DMA beat with successive atomic lock owners.
+    always_ff @(posedge clock) begin
+      if (reset || dma_hold_o) dma_turn_q <= 1'b0;
+      else if (amo_next_valid) dma_turn_q <= 1'b1;
+    end
+    wire drained = !dma_busy_i && writes_drained && (rd_fifo_cnt == '0 || mmio_read_live)
+        && (!rd_lock_q || mmio_select_read) && !l2_probe_busy && !l2_probe_window_i;
+    assign dma_idle_o = dma_idle && mmio_free;
+    rapt_io_coherent_dma #(
+        .XLEN(XLEN),
+        .NHARTS(NHARTS),
+        .WriteBack(L1dWriteBack),
+        .RamBase(DmaRamBase),
+        .RamBytes(DmaRamBytes)
+    ) requester (
+        .clock,
+        .reset,
+        .dma_i(io_dma_i),
+        .dma_o(io_dma_o),
+        .block_i(dma_block_i && mmio_free),
+        .idle_o(dma_idle),
+        .waiting_o(dma_waiting),
+        .start_allowed_i(!amo_owner_valid_q && !amo_next_valid),
+        .hold_o(dma_hold_o),
+        .draining_o(dma_draining),
+        .drained_i(drained),
+        .owns_link_o(dma_owns_link),
+        .probe_valid_o(dma_probe_valid),
+        .probe_ready_i(probe_ready_i),
+        .probe_addr_o(dma_probe_addr),
+        .release_valid_i(dma_release_valid_i),
+        .release_addr_i(dma_release_addr_i),
+        .release_data_i(dma_release_data_i),
+        .release_ready_o(dma_release_ready_o),
+        .writeback_error_o(dma_writeback_error_o),
+        .rd_cacheable_o(dma_rd_cacheable),
+        .mem(dma_mem)
+    );
+  end else begin : g_no_dma
+    assign io_dma_o = '0;
+    assign io_mmio_o = '0;
+    assign dma_idle_o = 1'b1;
+    assign dma_waiting = 1'b0;
+    assign dma_turn_q = 1'b0;
+    assign dma_hold_o = 1'b0;
+    assign dma_draining = 1'b0;
+    assign dma_owns_link = 1'b0;
+    assign dma_probe_valid = '0;
+    assign dma_probe_addr = '0;
+    assign dma_release_ready_o = 1'b0;
+    assign dma_writeback_error_o = 1'b0;
+    assign dma_rd_cacheable = 1'b0;
+    assign mmio_select_read = 1'b0;
+    assign mmio_select_write = 1'b0;
+    assign mmio_read_live = 1'b0;
+    assign mmio_write_live = 1'b0;
+    assign mmio_capture_rd = 1'b0;
+    assign mmio_capture_wr = 1'b0;
+    assign mmio_rd_rsp = 1'b0;
+    assign mmio_wr_rsp = 1'b0;
+    assign mmio_id = '0;
+    assign mmio_rdata = '0;
+    assign mmio_error = 1'b0;
+  end
+
+  assign out_mem.rd_req_valid = dma_owns_link ? dma_mem.rd_req_valid
+      : cpu_mem.rd_req_valid && !mmio_select_read;
+  assign cpu_mem.rd_req_ready = mmio_select_read ? mmio_capture_rd
+      : !dma_owns_link && out_mem.rd_req_ready;
+  assign dma_mem.rd_req_ready = dma_owns_link && out_mem.rd_req_ready;
+  assign out_mem.rd_req_id = dma_owns_link ? dma_mem.rd_req_id : cpu_mem.rd_req_id;
+  assign out_mem.rd_req_addr = dma_owns_link ? dma_mem.rd_req_addr : cpu_mem.rd_req_addr;
+  assign out_mem.rd_req_size = dma_owns_link ? dma_mem.rd_req_size : cpu_mem.rd_req_size;
+  assign out_mem.rd_req_len = dma_owns_link ? dma_mem.rd_req_len : cpu_mem.rd_req_len;
+  assign out_mem.rd_req_burst = dma_owns_link ? dma_mem.rd_req_burst : cpu_mem.rd_req_burst;
+  assign out_mem.rd_req_pbmt = dma_owns_link ? dma_mem.rd_req_pbmt : cpu_mem.rd_req_pbmt;
+  assign out_mem.rd_req_noallocate = dma_owns_link ? dma_mem.rd_req_noallocate
+      : cpu_mem.rd_req_noallocate;
+  assign out_mem.rd_rsp_ready = dma_owns_link ? dma_mem.rd_rsp_ready
+      : !mmio_read_live && cpu_mem.rd_rsp_ready;
+  assign dma_mem.rd_rsp_valid = dma_owns_link && out_mem.rd_rsp_valid;
+  assign cpu_mem.rd_rsp_valid = mmio_read_live ? mmio_rd_rsp
+      : !dma_owns_link && out_mem.rd_rsp_valid;
+  assign cpu_mem.rd_rsp_id = mmio_read_live ? mmio_id : out_mem.rd_rsp_id;
+  assign dma_mem.rd_rsp_id = out_mem.rd_rsp_id;
+  assign cpu_mem.rd_rsp_data = mmio_read_live ? mmio_rdata : out_mem.rd_rsp_data;
+  assign dma_mem.rd_rsp_data = out_mem.rd_rsp_data;
+  assign cpu_mem.rd_rsp_last = mmio_read_live ? 1'b1 : out_mem.rd_rsp_last;
+  assign dma_mem.rd_rsp_last = out_mem.rd_rsp_last;
+  assign cpu_mem.rd_rsp_error = mmio_read_live ? mmio_error : out_mem.rd_rsp_error;
+  assign dma_mem.rd_rsp_error = out_mem.rd_rsp_error;
+
+  assign out_mem.wr_req_valid = dma_owns_link ? dma_mem.wr_req_valid
+      : cpu_mem.wr_req_valid && !mmio_select_write;
+  assign cpu_mem.wr_req_ready = mmio_select_write ? mmio_capture_wr
+      : !dma_owns_link && out_mem.wr_req_ready;
+  assign dma_mem.wr_req_ready = dma_owns_link && out_mem.wr_req_ready;
+  assign out_mem.wr_req_zero = dma_owns_link ? dma_mem.wr_req_zero : cpu_mem.wr_req_zero;
+  assign out_mem.wr_req_id = dma_owns_link ? dma_mem.wr_req_id : cpu_mem.wr_req_id;
+  assign out_mem.wr_req_addr = dma_owns_link ? dma_mem.wr_req_addr : cpu_mem.wr_req_addr;
+  assign out_mem.wr_req_size = dma_owns_link ? dma_mem.wr_req_size : cpu_mem.wr_req_size;
+  assign out_mem.wr_req_pbmt = dma_owns_link ? dma_mem.wr_req_pbmt : cpu_mem.wr_req_pbmt;
+  assign out_mem.wr_req_data = dma_owns_link ? dma_mem.wr_req_data : cpu_mem.wr_req_data;
+  assign out_mem.wr_req_strb = dma_owns_link ? dma_mem.wr_req_strb : cpu_mem.wr_req_strb;
+  assign out_mem.wr_rsp_ready = dma_owns_link ? dma_mem.wr_rsp_ready
+      : !mmio_write_live && cpu_mem.wr_rsp_ready;
+  assign dma_mem.wr_rsp_valid = dma_owns_link && out_mem.wr_rsp_valid;
+  assign cpu_mem.wr_rsp_valid = mmio_write_live ? mmio_wr_rsp
+      : !dma_owns_link && out_mem.wr_rsp_valid;
+  assign cpu_mem.wr_rsp_id = mmio_write_live ? mmio_id : out_mem.wr_rsp_id;
+  assign dma_mem.wr_rsp_id = out_mem.wr_rsp_id;
+  assign cpu_mem.wr_rsp_error = mmio_write_live ? mmio_error : out_mem.wr_rsp_error;
+  assign dma_mem.wr_rsp_error = out_mem.wr_rsp_error;
+  assign out_rd_req_cacheable_o = dma_owns_link ? dma_rd_cacheable : cpu_rd_cacheable;
 
   // ------------------------------------------------------------------
   // Sequential state updates
@@ -557,7 +831,7 @@ module rapt_coherence_hub #(
 
       // Read arbiter lock / round-robin advance
       if (rd_grant_valid) begin
-        if (out_mem.rd_req_ready) begin
+        if (cpu_mem.rd_req_ready) begin
           rd_lock_q <= 1'b0;
           rd_rr_q   <= (int'(rd_grant_hart) == NHARTS - 1) ? '0 : rd_grant_hart + HartW'(1);
         end else begin
@@ -599,7 +873,8 @@ module rapt_coherence_hub #(
       // Downstream L2 Probe FSM
       unique case (l2p_state_q)
         L2P_IDLE: begin
-          if (l2_probe_valid_i && (wr_state_q != WR_PROBE) && (wr_state_q != WR_PROBE_NEXT)) begin
+          if (l2_probe_valid_i && !dma_probe_o && wr_state_q != WR_PROBE
+              && wr_state_q != WR_PROBE_NEXT) begin
             l2p_addr_q    <= l2_probe_addr_i;
             l2p_pending_q <= '1;
             l2p_sub_q     <= '0;
@@ -658,13 +933,13 @@ module rapt_coherence_hub #(
           end
         end
         WR_ISSUE: begin
-          if (out_mem.wr_req_ready) begin
+          if (cpu_mem.wr_req_ready) begin
             wr_state_q <= WR_WAIT_B;
           end
         end
         WR_WAIT_B: begin
-          if (out_mem.wr_rsp_valid && out_mem.wr_rsp_ready) begin
-            wr_error_q <= out_mem.wr_rsp_error;
+          if (cpu_mem.wr_rsp_valid && cpu_mem.wr_rsp_ready) begin
+            wr_error_q <= cpu_mem.wr_rsp_error;
             if (wr_is_cacheable_q && (NHARTS > 1)) begin
               probe_pending_q <= ~(NHARTS'(1) << wr_hart_q);
               probe_sub_q     <= '0;

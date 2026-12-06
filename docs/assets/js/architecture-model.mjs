@@ -100,16 +100,16 @@ export function buildArchitecture(data) {
           ['Physical registers', value('phys_regs')], ['Architectural mappings', value('arch_regs')]
         ]),
       block(
-        'fpr', 'Floating-point state', 'ROB-backed results · 32 × 64-bit FPRs', 48, 864, 252, 64,
+        'fpr', 'Floating-point state', '64 × 64-bit physical registers', 48, 864, 252, 64,
         'fp', ['rapt_fp_registers'],
-        'FP renaming uses ROB-backed speculative result versions. The 32-entry architectural ' +
-        'FPR bank changes only at retirement; it is not an integer-style physical register file.'),
+        'Speculative and committed maps name 64 physical FPRs. A branch checkpoint restores ' +
+        'the FP map and freelist cursor. Retirement releases the previous physical name.'),
       block(
         'checkpoints', 'Branch checkpoints',
         `${value('branch_checkpoints')} entries · history & ancestry`, 372, 412, 302, 64, 'backend',
         ['rapt_rename_checkpoint'],
-        'Checkpoints retain predictor history and branch ancestry, not MAP/free-list ' +
-        'snapshots. A precise flush rebuilds rename state from committed mappings.'),
+        'Each checkpoint ID identifies branch ancestry, predictor history and the integer and FP ' +
+        'rename state. A precise flush restores the committed mappings.'),
       block(
         'dispatch', 'Reorder & dispatch',
         `UOQ ${value('uoq_entries')} · ROB ${value('rob_entries')} · ` +

@@ -12,11 +12,13 @@ module formal_debug_reset #(
     input logic clock,
     input logic reset,
     input logic request,
+    input logic cache_transfer,
     axi4_if.slave core_axi,
     axi4_if.slave sb_axi,
     axi4_if.master merged_axi
 );
-  logic core_block, core_reset, core_bus_idle;
+  logic core_block, core_reset, core_bus_idle, core_axi_idle;
+  assign core_bus_idle = core_axi_idle && !cache_transfer;
   debug_reset_cone control (
       .clock,
       .reset,
@@ -31,8 +33,8 @@ module formal_debug_reset #(
   ) arbiter (
       .clock,
       .reset,
-      .core_block,
-      .idle(core_bus_idle),
+      .core_block(core_block && !cache_transfer),
+      .idle(core_axi_idle),
       .core_axi,
       .sb_axi,
       .merged_axi
@@ -59,6 +61,7 @@ module formal_debug_reset #(
           RESET_PENDING_COMPLETES : assert (core_reset);
         end
       end
+      RESET_COVER_CACHE : cover (waiting && cache_transfer && !core_reset);
       RESET_COVER_DRAIN : cover (waiting && !core_bus_idle && !core_reset);
       RESET_COVER_ACTIVE : cover (core_reset);
       RESET_COVER_SHORT_PULSE : cover (waiting && !request && core_reset);

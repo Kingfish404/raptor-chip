@@ -127,6 +127,31 @@ module formal_ioq_owner (
   // Independent allocation history. The reference chooses its own physical
   // indices from the accepted prefix, never the DUT's allocation decoder.
   logic past_valid = 0;
+  if (`RAPT_FPGA_LUTRAM) begin : g_fp_payload_ownership
+    localparam int Rows = E + 2;
+    always_ff @(posedge clock) begin
+      if (past_valid) begin
+        fp_write_row_in_range : assert (int'(dut.g_fp_ram.write_row_q) < Rows);
+      end
+    end
+    for (genvar e = 0; e < E; e++) begin : g_entry
+      always_ff @(posedge clock) begin
+        if (past_valid && dut.ioq_valid[e]) begin
+          fp_live_row_in_range : assert (int'(dut.g_fp_ram.row[e]) < Rows);
+          fp_write_row_free : assert (dut.g_fp_ram.row[e] != dut.g_fp_ram.write_row_q);
+          fp_source_in_range :
+          assert (int'(dut.g_fp_ram.source[e]) <= dut.LoadA
+              || (X == 64 && int'(dut.g_fp_ram.source[e]) == dut.LoadB));
+          if (dut.ioq_complete[e] && dut.ioq_fp_valid[e] && dut.ioq_fp_op[e] == `RAPT_FP_OP_FLD)
+            fp_response_source :
+            assert (int'(dut.g_fp_ram.source[e]) == dut.LoadA
+                || (X == 64 && int'(dut.g_fp_ram.source[e]) == dut.LoadB));
+          if (dut.ioq_fp_op[e] != `RAPT_FP_OP_FLD)
+            fp_operand_source : assert (int'(dut.g_fp_ram.source[e]) < dut.LoadA);
+        end
+      end
+    end
+  end
   logic [E-1:0] live, completed;
   logic [I-1:0] head, tail;
   logic [C-1:0] count;
@@ -266,6 +291,17 @@ module formal_ioq_owner (
     end
   end
   for (genvar e = 0; e < E; e++) begin : g_source_owner
+    // A later privilege mode can select any stored PMA option. Check the
+    // complete vector even while a same-cycle address bypass hides this row.
+    always_ff @(posedge clock) begin
+      if (past_valid && dut.late_stored_prepared[e]) begin
+        stored_source_cacheability :
+        assert (dut.g_late_operands.operands.entry_cacheable_q[e]
+            == dut.g_late_operands.operands.pma_options(
+            dut.late_addr_storage[e]
+        ));
+      end
+    end
     wire [X-1:0] expected_source_address = read_source_value[e][0] + X'($signed(source_offset[e]));
     always_ff @(posedge clock) begin
       if (past_valid && live[e]) begin
@@ -301,18 +337,28 @@ module formal_ioq_owner (
       end
     end
   end
+  // Read the physical copy named by each directory slot. Compare its value
+  // with the independently tracked source, including slots other than head.
+  localparam int CacheSlots = 8;
+  wire [X-1:0] cached_word[CacheSlots];
+  for (genvar c = 0; c < CacheSlots; c++) begin : g_cached_word
+    wire [X-1:0] words[`RAPT_FORMAL_IOQ_READ_PORTS];
+    wire [I-1:0] index = dut.g_late_operands.operands.cache_owner[c];
+    for (genvar p = 0; p < `RAPT_FORMAL_IOQ_READ_PORTS; p++)
+      assign words[p] = dut.g_late_operands.operands.g_store_data[p].values[index];
+    assign cached_word[c] = words[dut.g_late_operands.operands.cache_port[c]];
+  end
   logic all_cached_live, all_cached_ready, all_cached_match;
   always_comb begin
     all_cached_live  = 1'b1;
     all_cached_ready = 1'b1;
     all_cached_match = 1'b1;
-    for (int c = 0; c < 8; c++) begin
+    for (int c = 0; c < CacheSlots; c++) begin
       if (dut.g_late_operands.operands.cache_valid[c]) begin
         automatic logic [I-1:0] owner_idx = dut.g_late_operands.operands.cache_owner[c];
         all_cached_live &= live[owner_idx] && dut.integer_data_required[owner_idx];
         all_cached_ready &= (read_source_tag[owner_idx][1] == '0);
-        all_cached_match &=
-            (dut.g_late_operands.operands.cache_data[c] == read_source_value[owner_idx][1]);
+        all_cached_match &= (cached_word[c] == read_source_value[owner_idx][1]);
       end
     end
   end
@@ -672,7 +718,7 @@ module formal_ioq_store (
   function automatic logic fp_match(input logic [Ftag-1:0] tag,
                                     input rapt_pkg::completion_t packet);
     return tag != 0 && packet.valid && packet.fp_wen && !packet.trap
-        && tag == Ftag'(packet.dest) + Ftag'(1);
+        && tag == rapt_pkg::fp_wait_tag(packet.fp_prd);
   endfunction
 
   always_ff @(posedge clock) begin
@@ -875,7 +921,7 @@ module formal_ioq_store (
           sc_decision_present : assert (sc_valid && sc_head == head && !sc_blocked);
           sc_result : assert (base.result.result == (sc_match ? X'(0) : X'(1)));
           sc_write_enable : assert (base.result.wen == sc_match);
-          sc_clear : assert (exu_l1d.reservation_clear);
+          sc_clear : assert (exu_l1d.reservation_clear == wb_accept);
         end else if (base.is_load[head]) begin
           amo_old_value : assert (base.result.result == base.response_data[head]);
         end

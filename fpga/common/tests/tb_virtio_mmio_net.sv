@@ -23,6 +23,7 @@ module tb_virtio_mmio_net;
 
   logic [7:0] rx_tdata, tx_tdata;
   logic rx_tvalid, rx_tlast, rx_tready;
+  logic link_up = 1'b1;
   logic tx_tvalid, tx_tlast, tx_tready;
 
   logic ext_wr_valid, ext_wr_pending;
@@ -38,7 +39,7 @@ module tb_virtio_mmio_net;
   ) u_vnet (
       .clk(clk),
       .reset(reset),
-      .link_up_i(1'b1),
+      .link_up_i(link_up),
       .req_valid_i(vnet_req_valid),
       .req_write_i(vnet_req_write),
       .req_addr_i(vnet_req_addr),
@@ -100,6 +101,8 @@ module tb_virtio_mmio_net;
       .bridge_resp_valid_i(1'b1),
       .bridge_resp_rdata_i(64'd0),
       .bridge_resp_err_i(1'b0),
+      .io_mmio_i('0),
+      .io_mmio_o(),
       .external_write_valid_o(ext_wr_valid),
       .external_write_pending_o(ext_wr_pending),
       .external_write_first_o(ext_wr_first),
@@ -201,6 +204,51 @@ module tb_virtio_mmio_net;
     axi_write(dbase + X'(12), 3'd2, {32'd0, next_idx, flags});
   endtask
 
+  task automatic init_queue(input int queue, input logic [X-1:0] desc, avail, used_ring);
+    logic [63:0] v;
+    axi_write(VnetBase + X'('h030), 3'd2, 64'(queue));
+    axi_read(VnetBase + X'('h034), 3'd2, v);
+    if (v[31:0] != 256) $fatal(1, "QueueNumMax %h", v);
+    axi_read(VnetBase + X'('h044), 3'd2, v);
+    if (v[31:0] != 0) $fatal(1, "queue was already ready");
+    axi_write(VnetBase + X'('h038), 3'd2, 64'd8);
+    axi_write(VnetBase + X'('h080), 3'd2, 64'(desc));
+    axi_write(VnetBase + X'('h084), 3'd2, 64'd0);
+    axi_write(VnetBase + X'('h090), 3'd2, 64'(avail));
+    axi_write(VnetBase + X'('h094), 3'd2, 64'd0);
+    axi_write(VnetBase + X'('h0a0), 3'd2, 64'(used_ring));
+    axi_write(VnetBase + X'('h0a4), 3'd2, 64'd0);
+    axi_write(VnetBase + X'('h044), 3'd2, 64'd1);
+    axi_read(VnetBase + X'('h044), 3'd2, v);
+    if (v[31:0] != 1) $fatal(1, "QueueReady failed");
+  endtask
+
+  task automatic receive_frame(input int length, input int first_byte);
+    for (int i = 0; i < length; i++) begin
+      @(negedge clk);
+      rx_tdata = 8'(first_byte + i);
+      rx_tvalid = 1'b1;
+      rx_tlast = i == length - 1;
+      do @(posedge clk); while (!rx_tready);
+    end
+    @(negedge clk);
+    rx_tvalid = 1'b0;
+    rx_tlast = 1'b0;
+  endtask
+
+  task automatic negotiate(input bit access_platform, input logic [31:0] net_features = 32'h10028);
+    logic [63:0] v;
+    axi_write(VnetBase + X'('h070), 3'd2, 64'd1);
+    axi_write(VnetBase + X'('h070), 3'd2, 64'd3);
+    axi_write(VnetBase + X'('h024), 3'd2, 64'd0);
+    axi_write(VnetBase + X'('h020), 3'd2, 64'(net_features));
+    axi_write(VnetBase + X'('h024), 3'd2, 64'd1);
+    axi_write(VnetBase + X'('h020), 3'd2, access_platform ? 64'd3 : 64'd1);
+    axi_write(VnetBase + X'('h070), 3'd2, 64'd11);
+    axi_read(VnetBase + X'('h070), 3'd2, v);
+    if (v[7:0] != 11) $fatal(1, "feature handshake failed %h", v);
+  endtask
+
   logic [7:0] captured_tx[0:255];
   int captured_tx_len = 0;
   logic captured_tx_done = 0;
@@ -220,6 +268,7 @@ module tb_virtio_mmio_net;
 
   initial begin
     logic [63:0] v;
+    localparam logic [47:0] Mac = 48'h0105_5041_5202;
     logic [X-1:0] rx_desc, rx_avail, rx_used, rx_buf;
     logic [X-1:0] tx_desc, tx_avail, tx_used, tx_hdr_buf, tx_pay_buf;
 
@@ -247,56 +296,67 @@ module tb_virtio_mmio_net;
 
     axi_write(VnetBase + X'('h014), 3'd2, 64'd0);
     axi_read(VnetBase + X'('h010), 3'd2, v);
-    if (v[31:0] != ((32'd1 << 5) | (32'd1 << 16))) $fatal(1, "bad feat0 %h", v[31:0]);
+    if (v[31:0] != 32'h0001_0028) $fatal(1, "bad feat0 %h", v[31:0]);
 
     axi_write(VnetBase + X'('h014), 3'd2, 64'd1);
     axi_read(VnetBase + X'('h010), 3'd2, v);
     if (v[31:0] != 32'h0000_0003) $fatal(1, "missing VERSION_1 | ACCESS_PLATFORM: %h", v[31:0]);
 
-    axi_read(VnetBase + X'('h100), 3'd0, v);
-    if (v[7:0] != 8'h02) $fatal(1, "bad MAC[0] %h", v[7:0]);
-    axi_read(VnetBase + X'('h106), 3'd1, v);
-    if (v[15:0] != 16'h0001) $fatal(1, "expected LINK_UP=1, got %h", v[15:0]);
+    for (int i = 0; i < 6; i++) begin
+      axi_read(VnetBase + X'('h100 + i), 3'd0, v);
+      if (v[7:0] != Mac[i*8+:8]) $fatal(1, "MAC byte %0d = %h", i, v);
+    end
+    for (int i = 0; i < 3; i++) begin
+      axi_read(VnetBase + X'('h100 + i * 2), 3'd1, v);
+      if (v[15:0] != Mac[i*16+:16]) $fatal(1, "MAC halfword %0d = %h", i, v);
+    end
+    axi_read(VnetBase + X'('h100), 3'd2, v);
+    if (v[31:0] != Mac[31:0]) $fatal(1, "MAC word 0 = %h", v);
+    axi_read(VnetBase + X'('h104), 3'd2, v);
+    if (v[31:0] != {16'd1, Mac[47:32]}) $fatal(1, "MAC/link word = %h", v);
+    axi_read(VnetBase + X'('h10a), 3'd1, v);
+    if (v[15:0] != 1500) $fatal(1, "MTU = %h", v);
+    axi_write(VnetBase + X'('h030), 3'd2, 64'd2);
+    axi_read(VnetBase + X'('h034), 3'd2, v);
+    if (v[31:0] != 0) $fatal(1, "unexpected control queue");
+    axi_write(VnetBase + X'('h070), 3'd2, 64'd11);
+    axi_read(VnetBase + X'('h070), 3'd2, v);
+    if (v[3]) $fatal(1, "accepted missing VERSION_1");
+    axi_write(VnetBase + X'('h070), 3'd2, 64'd0);
+    // Upstream U-Boot requests MAC and preserves both modern transport bits.
+    negotiate(1, 32'h20);
+    axi_write(VnetBase + X'('h070), 3'd2, 64'd15);
+    @(negedge clk);
+    link_up = 0;
+    axi_read(VnetBase + X'('h060), 3'd2, v);
+    if (v[31:0] != 0) $fatal(1, "unnegotiated link status raised IRQ");
+    @(negedge clk);
+    link_up = 1;
+    axi_write(VnetBase + X'('h070), 3'd2, 64'd0);
+    negotiate(0);
 
     // 2. Configure RX (queue 0) and TX (queue 1) Split Virtqueues in RAM
     rx_desc  = RamStart + X'('h1000);
-    rx_avail = RamStart + X'('h1400);
+    rx_avail = RamStart + X'('h1406);
     rx_used  = RamStart + X'('h1800);
     rx_buf   = RamStart + X'('h2002);  // Intentionally 2-byte aligned (Linux NET_IP_ALIGN=2)
 
     tx_desc    = RamStart + X'('h3000);
-    tx_avail   = RamStart + X'('h3400);
+    tx_avail   = RamStart + X'('h3402);
     tx_used    = RamStart + X'('h3800);
     tx_hdr_buf = RamStart + X'('h4000);
     tx_pay_buf = RamStart + X'('h4102);  // Odd halfword alignment + chained descriptor!
 
     // Zero avail/used headers
-    axi_write(rx_avail, 3'd2, 64'd0);
+    axi_write(rx_avail, 3'd1, 64'd1);  // Initially suppressed, like Linux NAPI
+    axi_write(rx_avail + X'(2), 3'd1, 64'd0);
     axi_write(rx_used, 3'd2, 64'd0);
-    axi_write(tx_avail, 3'd2, 64'd0);
+    axi_write(tx_avail, 3'd1, 64'd1);  // U-Boot sets NO_INTERRUPT
+    axi_write(tx_avail + X'(2), 3'd1, 64'd0);
     axi_write(tx_used, 3'd2, 64'd0);
 
-    // Program queue 0 (RX)
-    axi_write(VnetBase + X'('h030), 3'd2, 64'd0);
-    axi_write(VnetBase + X'('h038), 3'd2, 64'd8);
-    axi_write(VnetBase + X'('h080), 3'd2, {32'd0, 32'(rx_desc)});
-    axi_write(VnetBase + X'('h084), 3'd2, 64'd0);
-    axi_write(VnetBase + X'('h090), 3'd2, {32'd0, 32'(rx_avail)});
-    axi_write(VnetBase + X'('h094), 3'd2, 64'd0);
-    axi_write(VnetBase + X'('h0a0), 3'd2, {32'd0, 32'(rx_used)});
-    axi_write(VnetBase + X'('h0a4), 3'd2, 64'd0);
-    axi_write(VnetBase + X'('h044), 3'd2, 64'd1);
-
-    // Program queue 1 (TX)
-    axi_write(VnetBase + X'('h030), 3'd2, 64'd1);
-    axi_write(VnetBase + X'('h038), 3'd2, 64'd8);
-    axi_write(VnetBase + X'('h080), 3'd2, {32'd0, 32'(tx_desc)});
-    axi_write(VnetBase + X'('h084), 3'd2, 64'd0);
-    axi_write(VnetBase + X'('h090), 3'd2, {32'd0, 32'(tx_avail)});
-    axi_write(VnetBase + X'('h094), 3'd2, 64'd0);
-    axi_write(VnetBase + X'('h0a0), 3'd2, {32'd0, 32'(tx_used)});
-    axi_write(VnetBase + X'('h0a4), 3'd2, 64'd0);
-    axi_write(VnetBase + X'('h044), 3'd2, 64'd1);
+    init_queue(0, rx_desc, rx_avail, rx_used);
+    init_queue(1, tx_desc, tx_avail, tx_used);
 
     // Set STATUS = ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK (0x0f)
     axi_write(VnetBase + X'('h070), 3'd2, 64'h0f);
@@ -310,14 +370,9 @@ module tb_virtio_mmio_net;
     axi_write(tx_avail + X'(2), 3'd1, 64'd1);  // avail.idx = 1
     axi_write(VnetBase + X'('h050), 3'd2, 64'd1);  // QUEUE_NOTIFY(1)
 
-    begin
-      int guard = 0;
-      while (!vnet_irq && guard < 2000) begin
-        @(posedge clk);
-        guard++;
-      end
-      if (!vnet_irq || !captured_tx_done) $fatal(1, "TX DMA timeout irq=%0d", vnet_irq);
-    end
+    do axi_read(tx_used + X'(2), 3'd1, v); while (v[15:0] == 0);
+    wait (captured_tx_done);
+    if (vnet_irq) $fatal(1, "polling TX raised IRQ");
     if (captured_tx_len != 18) $fatal(1, "TX len mismatch: %0d", captured_tx_len);
     for (int i = 0; i < 18; i++) begin
       if (captured_tx[i] != 8'(8'ha0 + i))
@@ -334,28 +389,15 @@ module tb_virtio_mmio_net;
     axi_write(rx_avail + X'(4), 3'd1, 64'd0);  // avail.ring[0] = 0
     axi_write(rx_avail + X'(2), 3'd1, 64'd1);  // avail.idx = 1
 
-    for (int i = 0; i < 20; i++) begin
-      @(negedge clk);
-      rx_tdata  = 8'(8'h40 + i);
-      rx_tvalid = 1'b1;
-      rx_tlast  = (i == 19);
-      while (1) begin
-        @(posedge clk);
-        if (rx_tvalid && rx_tready) break;
-      end
-    end
-    @(negedge clk);
-    rx_tvalid = 1'b0;
-    rx_tlast  = 1'b0;
+    receive_frame(20, 'h40);
 
-    begin
-      int guard = 0;
-      while (!vnet_irq && guard < 2000) begin
-        @(posedge clk);
-        guard++;
-      end
-      if (!vnet_irq) $fatal(1, "RX DMA timeout");
-    end
+    // Re-enable callbacks while DMA is copying the frame. Linux checks used.idx
+    // after changing avail.flags and needs an interrupt if completion follows.
+    wait (dma.awvalid && dma.awaddr == rx_buf);
+    axi_write(rx_avail, 3'd1, 64'd0);
+    wait (vnet_irq);
+    axi_read(VnetBase + X'('h060), 3'd2, v);
+    if (v[31:0] != 1) $fatal(1, "RX InterruptStatus = %h", v);
 
     // Verify num_buffers=1 at header[10..11], first 4 frame bytes in desc 0, rest in desc 1
     axi_read(rx_buf + X'(10), 3'd1, v);
@@ -373,6 +415,104 @@ module tb_virtio_mmio_net;
     axi_read(rx_used + X'(8), 3'd2, v);
     if (v[31:0] != 32'd32) $fatal(1, "RX used.len=%0d expected 32", v[31:0]);
     if (ext_wr_events == 0) $fatal(1, "DMA writes did not assert external_write_valid_o");
+
+    for (int i = 0; i < 10; i++) begin
+      axi_read(rx_buf + X'(i), 3'd0, v);
+      if (v[7:0] != 0) $fatal(1, "RX header byte %0d = %h", i, v);
+    end
+
+    @(negedge clk);
+    link_up = 0;
+    axi_read(VnetBase + X'('h0fc), 3'd2, v);
+    if (v[31:0] != 1) $fatal(1, "link ConfigGeneration = %h", v);
+    axi_read(VnetBase + X'('h060), 3'd2, v);
+    if (v[31:0] != 3) $fatal(1, "link and RX IRQ = %h", v);
+    axi_write(VnetBase + X'('h064), 3'd2, 64'd1);
+    axi_read(VnetBase + X'('h060), 3'd2, v);
+    if (v[31:0] != 2) $fatal(1, "ACK cleared unrelated config IRQ");
+    axi_read(VnetBase + X'('h106), 3'd1, v);
+    if (v[15:0] != 0) $fatal(1, "link did not go down");
+
+    // Reset during a second RX transfer and leave its old used ring in memory.
+    axi_write(rx_avail + X'(6), 3'd1, 64'd0);
+    axi_write(rx_avail + X'(2), 3'd1, 64'd2);
+    receive_frame(96, 0);
+    wait (dma.awvalid && dma.awaddr == rx_buf);
+    axi_write(VnetBase + X'('h070), 3'd2, 64'd0);
+    axi_read(VnetBase + X'('h070), 3'd2, v);
+    if (v[31:0] != 0 || vnet_irq) $fatal(1, "incomplete device reset");
+    axi_read(VnetBase + X'('h060), 3'd2, v);
+    if (v[31:0] != 0) $fatal(1, "stale IRQ after reset");
+    repeat (20) begin
+      @(posedge clk);
+      if (dma.arvalid || dma.awvalid || dma.wvalid) $fatal(1, "DMA after reset returned");
+    end
+    axi_read(rx_used + X'(2), 3'd1, v);
+    if (v[15:0] != 1) $fatal(1, "reset completed an old RX chain");
+
+    negotiate(1);
+    // Both queues start at index zero in fresh rings on the Linux handoff.
+    rx_avail += X'('h100);
+    tx_avail += X'('h100);
+    rx_used += X'('h100);
+    tx_used += X'('h100);
+    init_queue(0, rx_desc, rx_avail, rx_used);
+    init_queue(1, tx_desc, tx_avail, tx_used);
+    axi_write(VnetBase + X'('h070), 3'd2, 64'd15);
+    // Split the modern header across descriptors and use a non-zero head.
+    write_desc(tx_desc, 4, 64'(tx_hdr_buf), 32'd10, 16'h0001, 16'd5);
+    write_desc(tx_desc, 5, 64'(tx_hdr_buf + X'(10)), 32'd2, 16'h0001, 16'd1);
+    axi_write(tx_avail + X'(4), 3'd1, 64'd4);
+    axi_write(tx_avail + X'(2), 3'd1, 64'd1);
+    axi_write(VnetBase + X'('h050), 3'd2, 64'd1);
+    wait (vnet_irq && captured_tx_len == 36);
+    for (int i = 0; i < 18; i++) begin
+      if (captured_tx[i+18] != 8'(8'ha0 + i)) $fatal(1, "TX handoff byte %0d", i);
+    end
+    axi_read(tx_used + X'(2), 3'd1, v);
+    if (v[15:0] != 1) $fatal(1, "TX index after handoff = %h", v);
+    axi_read(tx_used + X'(4), 3'd2, v);
+    if (v[31:0] != 4) $fatal(1, "TX used ID after handoff = %h", v);
+    axi_write(VnetBase + X'('h064), 3'd2, 64'd1);
+    if (vnet_irq) $fatal(1, "IRQ remained asserted after ACK");
+
+    // A single posted buffer can be too short for a VLAN frame in U-Boot.
+    // Drop it without returning a partial header. Reuse the head for a frame that fits.
+    write_desc(rx_desc, 3, 64'(rx_buf), 32'd28, 16'h0002, 16'd0);
+    axi_write(rx_avail + X'(4), 3'd1, 64'd3);
+    axi_write(rx_avail + X'(2), 3'd1, 64'd1);
+    receive_frame(24, 'hf0);
+    wait (rx_tready);
+    axi_read(rx_used + X'(2), 3'd1, v);
+    if (v[15:0] != 0 || vnet_irq) $fatal(1, "short RX buffer was returned to driver");
+    receive_frame(16, 'h20);
+    wait (vnet_irq);
+    axi_read(rx_used + X'(2), 3'd1, v);
+    if (v[15:0] != 1) $fatal(1, "RX index after handoff = %h", v);
+    axi_read(rx_used + X'(4), 3'd2, v);
+    if (v[31:0] != 3) $fatal(1, "RX used ID after handoff = %h", v);
+    axi_read(rx_used + X'(8), 3'd2, v);
+    if (v[31:0] != 28) $fatal(1, "RX used length after handoff = %h", v);
+    axi_read(rx_buf + X'(12), 3'd0, v);
+    if (v[7:0] != 'h20) $fatal(1, "RX returned prefix of dropped frame");
+
+    // The wire may be backpressured during the firmware/OS handoff. A reset
+    // must release guest memory while the MAC finishes its buffered frame.
+    @(negedge clk);
+    tx_tready = 1'b0;
+    axi_write(tx_avail + X'(6), 3'd1, 64'd4);
+    axi_write(tx_avail + X'(2), 3'd1, 64'd2);
+    axi_write(VnetBase + X'('h050), 3'd2, 64'd1);
+    wait (tx_tvalid);
+    axi_write(VnetBase + X'('h070), 3'd2, 64'd0);
+    axi_read(VnetBase + X'('h070), 3'd2, v);
+    if (v[31:0] != 0 || vnet_irq) $fatal(1, "MAC backpressure blocked reset");
+    @(negedge clk);
+    tx_tready = 1'b1;
+    wait (captured_tx_len == 54);
+    for (int i = 0; i < 18; i++) begin
+      if (captured_tx[i+36] != 8'(8'ha0 + i)) $fatal(1, "buffered TX byte %0d", i);
+    end
 
     $display("PASS: tb_virtio_mmio_net (XLEN=%0d, ext_wr_events=%0d)", X, ext_wr_events);
     $finish;

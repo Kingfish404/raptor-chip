@@ -37,12 +37,12 @@ The RTL and OpenRAM models share the same port contract: writes occur on the ris
 The standalone `rapt_fpr` leaf uses a separate
 [two-port synchronous wrapper](../../rtl/sram/rapt_sram_2rw.sv) and two 32 × 64
 replicas. Its historical Vivado 2025.2 RV64/100 MHz OOC result inferred four
-RAMB36E2 and no LUTRAM. The integrated core instead instantiates
-`rapt_fp_registers`: ROB-backed speculative results, source renaming and a
-committed 32 × 64 architectural bank, with a separate FPGA LUTRAM path.
-Do not apply the leaf's BRAM result to the integrated FP register subsystem.
-`RAPT_USE_SRAM_MACRO` replaces 1RW arrays; ASIC mapping of the 2RW wrapper
-requires a matching macro and timing model.
+RAMB36E2 and no LUTRAM. The integrated core uses `rapt_fp_registers`, a
+64 × 64 physical register file with speculative and committed maps. On FPGA, loads and scalar
+arithmetic write separate LUTRAM banks. Serialized vector-to-FPR moves share the arithmetic
+bank. A last-writer table selects the bank for each physical name.
+`RAPT_USE_SRAM_MACRO` replaces 1RW arrays. ASIC mapping of the 2RW wrapper requires a matching
+macro and timing model.
 
 Each shape becomes one OpenRAM-compiled macro under `build/<PLATFORM>/macro/<openram_name>/` with the standard OpenRAM artefacts:
 

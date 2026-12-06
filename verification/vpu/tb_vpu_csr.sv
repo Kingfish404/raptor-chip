@@ -20,6 +20,8 @@ module tb_vpu_csr #(
       .VLEN(VLEN),
       .ELEN(ELEN)
   ) dut (
+      .retire_cfg_valid(1'b0),
+      .retire_cfg('0),
       .*
   );
 

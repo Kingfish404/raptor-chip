@@ -4,6 +4,7 @@
 // guarantee. Tags pack generation above slot. Neither memory ordering nor the
 // scalar ROB/CSR update implementation is hidden inside this wrapper.
 module rapt_vpu_core #(
+    parameter bit ScalarFpAtHead = 0,
     parameter int RobBits = 6,
     parameter int GenerationBits = 4,
     parameter int MetadataBits = 64,
@@ -31,6 +32,9 @@ module rapt_vpu_core #(
     output logic authorized,
     response_dropped,
     input logic vector_enabled,
+    input logic retire_cfg_valid,
+    input logic [$clog2(VLEN)+9:0] retire_cfg,
+    output logic [$clog2(VLEN)+9:0] arch_cfg,
     input logic cmd_valid,
     output logic cmd_ready,
     input logic [TagBits-1:0] cmd_tag,
@@ -176,6 +180,7 @@ module rapt_vpu_core #(
       .TagBits(TagBits),
       .BankBits(BankBits),
       .Banks(Banks),
+      .ScalarFpAtHead(ScalarFpAtHead),
       .OptimizeOperandReads(OptimizeOperandReads),
       .CachePredicate(CachePredicate),
       .ShareIntFpConverters(ShareIntFpConverters),
@@ -189,6 +194,9 @@ module rapt_vpu_core #(
       .clock(clock),
       .reset(reset),
       .vector_enabled(vector_enabled),
+      .retire_cfg_valid,
+      .retire_cfg,
+      .arch_cfg,
       .cmd_valid(vpu_cmd_valid),
       .cmd_ready(vpu_cmd_ready),
       .cmd_tag(vpu_cmd_tag),

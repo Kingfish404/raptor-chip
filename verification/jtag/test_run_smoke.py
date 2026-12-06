@@ -28,13 +28,14 @@ assert 'set RAPT_GDB_PORT disabled' in sys.argv
 print('Examined RISC-V core misa=0x4014112f')
 print('t0 (/32): 0xcafef00d')
 print('t0 (/32): 0x12345678')
+print('mscratch (/32): 0xcafef00d')
 sys.exit(int(os.environ.get('FAKE_RC', '0')))
 ''')
             for path in (npc, ocd):
                 path.chmod(0o755)
             command = [sys.executable, '-B', str(ROOT / 'verification/jtag/run_smoke.py'),
                        'halt', '--npc', str(npc), '--openocd', str(ocd),
-                       '--config', str(ROOT / 'rtl/configs/default/rapt_config.svh'),
+                       '--config', str(ROOT / 'rtl/configs/middle/rapt_config.svh'),
                        '--openocd-config', str(ROOT / 'verification/jtag/openocd.cfg'),
                        '--port', '19824', '--log-root', str(base / 'logs')]
             for rc in (0, 7):
@@ -54,7 +55,7 @@ sys.exit(int(os.environ.get('FAKE_RC', '0')))
             result = subprocess.run([
                 'make', '-s', '-C', str(ROOT / 'verification/jtag'), 'openocd-halt-reg',
                 f'NSIM_HOME={sim}', 'BUILD_PROFILE=isolated',
-                f'OPENOCD={ocd}', 'JTAG_PORT=19824',
+                'RAPT_CONFIG=middle', f'OPENOCD={ocd}', 'JTAG_PORT=19824',
                 f'BUILD_DIR={base / "make-logs"}', f'PYTHON={sys.executable} -B'],
                 capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -69,7 +70,7 @@ sys.exit(int(os.environ.get('FAKE_RC', '0')))
             result = subprocess.run([
                 sys.executable, '-B', str(ROOT / 'verification/jtag/run_smoke.py'), 'scan',
                 '--npc', str(npc), '--openocd', '/must-not-run',
-                '--config', str(ROOT / 'rtl/configs/default/rapt_config.svh'),
+                '--config', str(ROOT / 'rtl/configs/middle/rapt_config.svh'),
                 '--openocd-config', str(ROOT / 'verification/jtag/openocd.cfg'),
                 '--log-root', str(base / 'logs')], capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 1)

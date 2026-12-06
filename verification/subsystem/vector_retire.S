@@ -1,4 +1,6 @@
-// Exercise dependencies across serialized vector retirement and an interrupt
+#include "../../app/lib/raptor_platform.h"
+
+// Exercise dependencies across vector retirement and an interrupt
 // inside an uninterrupted run of non-idempotent vector register updates.
 .option norvc
 .option norelax
@@ -134,6 +136,92 @@ updates_end:
     exercise 16
     exercise 32
     exercise 64
+
+    // A nonzero vstart preserves the prefix; a completed saturating op
+    // alone accrues vxsat. Both results are visible to a following CSR read.
+    vsetivli zero, 4, e8, m1, tu, mu
+    vmv.v.i v8, 3
+    csrwi vstart, 2
+    vadd.vi v8, v8, 1
+    csrr t0, vstart
+    bnez t0, fail
+    vmv.x.s t0, v8
+    li t1, 3
+    bne t0, t1, fail
+    vslidedown.vi v9, v8, 2
+    vmv.x.s t0, v9
+    li t1, 4
+    bne t0, t1, fail
+    li t0, 127
+    vmv.v.x v8, t0
+    csrwi vxsat, 0
+    vsadd.vi v8, v8, 1
+    csrr t0, vxsat
+    li t1, 1
+    bne t0, t1, fail
+    // A concurrently executing younger FP writer must not change .vf's source.
+    vsetivli zero, 4, e32, m1, tu, mu
+    li t0, 0x3f800000
+    vmv.v.x v8, t0
+    fmv.w.x ft1, t0
+    vfadd.vf v8, v8, ft1
+    fmv.w.x ft1, zero
+    vmv.x.s t0, v8
+    li t1, 0x40000000
+    bne t0, t1, fail
+
+    // Each rd sees its own configuration. Only the youngest retiring vset
+    // publishes the CSR state, including when two x0 writes retire together.
+    csrwi vxrm, 2
+    csrwi vxsat, 1
+    csrwi vstart, 3
+    vsetivli t0, 5, e8, m1, tu, mu
+    vsetivli t1, 9, e8, m1, ta, ma
+    vsetivli zero, 2, e16, m1, tu, mu
+    vsetivli zero, 7, e8, m1, tu, mu
+    add t0, t0, t1
+    li t1, 14
+    bne t0, t1, fail
+    csrr t0, vl
+    li t1, 7
+    bne t0, t1, fail
+    csrr t0, vstart
+    bnez t0, fail
+    csrr t0, vcsr
+    li t1, 5
+    bne t0, t1, fail
+    // A register AVL and a keep cross separate issue paths. A dependent
+    // forward branch leaves speculative vset operations on its fallthrough.
+    li t0, 11
+    vsetvli t1, t0, e8, m1, tu, mu
+    vsetvli zero, zero, e8, m1, ta, ma
+    divu t2, t1, t0
+    bnez t2, kept
+    vsetivli zero, 1, e32, m1, tu, mu
+    vsetivli zero, 2, e16, m1, tu, mu
+kept:
+    vsetvli zero, zero, e8, m1, tu, mu
+    csrr t1, vl
+    bne t0, t1, fail
+    li t1, -1
+    vsetvli t2, t1, e8, m8, tu, mu
+    li t3, 128
+    bne t2, t3, fail
+    vsetvl t2, t0, zero
+    bne t2, t0, fail
+    // A full-width vtype from a register can set vill. The following
+    // compute must trap with the original instruction and leave VL zero.
+    vsetvl zero, t0, t1
+    csrr t1, vtype
+    li t2, (1 << (__riscv_xlen - 1))
+    bne t1, t2, fail
+    csrr t1, vl
+    bnez t1, fail
+vill_op:
+    vadd.vv v8, v8, v8
+    li t1, 3
+    bne s0, t1, fail
+    vsetivli zero, 4, e32, m1, tu, mu
     li a0, 0
     ebreak
 
@@ -141,11 +229,22 @@ updates_end:
 handler:
     csrr t3, mcause
     csrr t4, mepc
-    bnez s0, timer
+    beqz s0, check_disabled
+    li t5, 2
+    bne s0, t5, timer
+    bne t3, t5, fail
+    la t5, vill_op
+    bne t4, t5, fail
+    csrr t6, mtval
+    lw t5, 0(t4)
+    bne t5, t6, fail
+    j resume_illegal
+check_disabled:
     li t5, 2
     bne t3, t5, fail
     la t5, disabled
     bne t4, t5, fail
+resume_illegal:
     addi t4, t4, 4
     csrw mepc, t4
     addi s0, s0, 1
@@ -166,8 +265,11 @@ timer:
     mret
 
 fail:
-    li a0, 1
-    ebreak
+    // NPC accepts EBREAK as success. Use the platform failure device here.
+    li t0, RAPTOR_FINISHER_BASE
+    li t1, 0x13333
+    sw t1, 0(t0)
+1:  j 1b
 
 .balign 4096
     .zero 4090

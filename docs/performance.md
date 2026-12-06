@@ -350,6 +350,20 @@ both FPGA platforms (`50 MHz` core, `1` hart):
   `7 -> 9`, **`1.77x / 1.71x`**), `AES-XTS` `745.6 KB/s -> 1.06 MB/s` (**`1.19x / 1.60x`**),
   and `Clang` `28.8 -> 30.4 lines/s` (score `4`, **`1.66x / 1.29x`**).
 
+### 4.6 Rich-OS Linux Benchmarks (`byte-unixbench` v6.0.1 & `sysio`, KU15P @ 50 MHz)
+
+To evaluate full operating-system efficiency beyond compute loops (VFS, page cache, TCP/UDP networking, memory bandwidth/latency, pipes, syscalls, and virtual-memory faults), [`app/benchmarks/unixbench/`](../app/benchmarks/unixbench/README.md) integrates pinned upstream `kdlucas/byte-unixbench` v6.0.1 and [`app/benchmarks/sysio/`](../app/benchmarks/sysio/README.md) provides a zero-dependency POSIX memory, storage, networking, and kernel IPC suite. All throughput and index metrics are normalized per GHz and per core cycle so the 50 MHz KU15P FPGA (`default-w4-l2`, 16 KiB L1I/L1D + 512 KiB L2, Ubuntu 26.10 RVA23, Linux 7.3.5) can be compared directly against idle single-core measurements on commercial ASIC peers (full tables and 12-sub-test breakdowns are maintained in [`app/benchmarks/README.md`](../app/benchmarks/README.md)):
+
+| Platform (Single Idle Core) | ISA / Clock | UnixBench Raw | **UnixBench / GHz** | **SysIO / GHz** (`mem / io / net / os`) | L1D / L2 / 16M (`cyc`) | `getpid` (`cyc`) | STREAM Triad (`MiB/s/GHz`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Raptor `default-w4-l2` (KU15P FPGA)** | RV64GCV @ 0.050 GHz | **8.6** | **172.0** *(233.7 ex-Shell-NFS)* | **57.5** (`102.7 / 69.1 / 45.4 / 33.9`) | **4.18 / 13.38 / 65.5** | **328.2** | 983.0 *(1.03 B/cyc)* |
+| **SpacemiT X100** (K3 big core, measured) | RV64GCVH @ 2.400 GHz | 627.7 | 261.5 *(292.4 ex-Shell)* | 119.7 (`184.6 / 158.8 / 119.4 / 58.6`) | 4.01 / 23.53 / 356.8 | 563.8 | 3,892.1 *(4.08 B/cyc)* |
+| **ARM Cortex-X925** (big core, measured) | ARMv9.2 @ 3.900 GHz | 2,449.7 | 628.1 *(600.3 ex-Shell)* | 316.0 (`757.1 / 382.8 / 312.2 / 110.2`) | 4.02 / 5.01 / 20.3 | 401.6 | 17,384.3 *(18.2 B/cyc)* |
+| **AMD EPYC 9255** (Zen 5, measured) | x86_64 @ 4.317 GHz | 3,150.0 | 729.7 *(733.9 ex-Shell)* | 329.8 (`588.4 / 488.3 / 286.7 / 143.6`) | 5.00 / 14.98 / 60.2 | 214.5 | 21,100.9 *(22.1 B/cyc)* |
+
+- **Per-GHz highlights on KU15P `default-w4-l2`**: Raptor achieves **`286.0 / GHz`** on UnixBench System Call Overhead (`+46.4%` over SpacemiT X100 `195.3 / GHz` and `92%` of Cortex-X925 `310.3 / GHz`), **`324.0 / GHz`** on Pipe Throughput (`+26.8%` over X100), **`422.0 / GHz`** on File Copy 256B (`+16.3%` over X100), **`186.0 / GHz`** on Execl Throughput (`99.2%` of X100), **`4.18 / 13.38`-cycle** L1D/L2 pointer-chase latency, and **`328.2`-cycle** `getpid()` latency (faster per cycle than both SpacemiT X100 `563.8` and Cortex-X925 `401.6`). Excluding the two NFSv3-rootfs-bound `Shell Scripts` sub-tests, Raptor's 10-test UnixBench geomean reaches **`233.7 Index / GHz`** (`79.9%` of SpacemiT X100's `292.4 / GHz`).
+- **Physical board I/O (`50 MHz`)**: Over physical 1GbE (`eth0`), `sysio` measures **`30.30 Mbps`** board RX (`606.0 Mbps/GHz`, `13.20 cyc/B`), **`25.92 Mbps`** board TX (`518.4 Mbps/GHz`, `15.43 cyc/B`), **`773.4 trans/s`** 64B TCP RR (`1.29 ms` RTT), and **`8,933 pps`** 1400B UDP (`100 Mbps` wire rate). Over `NFSv3 --fsync`, sequential 64 KiB read/write reach `22.75 / 1.55 MiB/s` and random 4 KiB read/write reach `5,507 / 2,421 IOPS`.
+
 ---
 
 ## 5. `riscv100.top` Leaderboard Scorecard & Commercial Positioning

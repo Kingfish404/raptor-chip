@@ -5,12 +5,13 @@
 // The cache owns cross-word/page assembly of the first instruction. Its fixed
 // lookahead window is an input bandwidth limit, NOT a decode/rename slot count.
 // This stage walks complete 16/32-bit instructions and holds any unconsumed
-// suffix. A control instruction terminates the fetched prefix.
+// suffix. The first predicted-taken instruction terminates the fetched prefix.
 module rapt_ifu #(
     parameter int XLEN  = `RAPT_XLEN,
     parameter int Width = rapt_pkg::DecodeWidth,
     parameter bit ResponseStage = `RAPT_FETCH_RESPONSE_STAGE,
-    parameter bit PcIsolation = (`RAPT_BPU_PC_ISOLATION != 0)
+    parameter bit PcIsolation = (`RAPT_BPU_PC_ISOLATION != 0),
+    parameter bit WholePacket = 1'b0
 ) (
     input logic clock,
     cmu_bcast_if.in cmu_bcast,
@@ -22,11 +23,14 @@ module rapt_ifu #(
     output logic response_pending_o,
     input logic reset
 );
+  localparam bit DualBranch = Width >= 4 && `RAPT_FETCH_DUAL_BRANCH != 0;
+  localparam bit ExactAux = DualBranch && rapt_pkg::DualConditionalFetch;
   localparam int PcW = `RAPT_PC_BITS_OF(XLEN);
   (* max_fanout = 32 *) logic [PcW-1:1] pc_ifu_q;
   wire [PcW-1:0] pc_ifu = {pc_ifu_q, 1'b0};
   logic [PcW-1:0] nextpc, redirect_pc;
   logic prediction_ready, prediction_taken;
+  rapt_pkg::tage_meta_t prediction_meta, saved_meta_q;
   logic [PcW-1:0] prediction_npc;
   rapt_pkg::fetch_slot_t held[Width], fetched[Width];
 `ifdef RAPT_FETCH_WIDE
@@ -67,6 +71,7 @@ module rapt_ifu #(
     logic trap;
     logic [XLEN-1:0] cause, tval;
     logic predicted_taken;
+    rapt_pkg::tage_meta_t tage_meta;
     logic [PcW-1:0] predicted_npc;
     logic [PcW-1:0] request_npc;
 `ifdef RAPT_FETCH_LOOKAHEAD
@@ -101,6 +106,7 @@ module rapt_ifu #(
     live_response.cause = ifu_l1i.cause;
     live_response.tval = ifu_l1i.tval;
     live_response.predicted_taken = prediction_taken;
+    live_response.tage_meta = prediction_meta;
     live_response.predicted_npc = prediction_npc;
   end
   assign response_q = response_fifo[response_read_q];
@@ -210,7 +216,7 @@ module rapt_ifu #(
     wire split_before_control = request_offset[s] != 0
         && request_offset[s] < OffsetBits'(RequestHalfwords)
         && (request_indirect(request_halfword[WindowIndexBits'(request_offset[s])])
-            || (request_control_seen[s] && request_is_control));
+            || (request_control_seen[s] && request_is_control && (!DualBranch || request_is_conditional)));
     assign request_offset[s+1] = !request_stopped[s]
         && request_offset[s] < OffsetBits'(RequestHalfwords)
         && !split_before_control
@@ -324,35 +330,52 @@ module rapt_ifu #(
     return inst[31:20] == 12'h004 && inst[14:12] == 3'b010
         && inst[11:7] == 5'd0 && inst[6:0] == `RAPT_OP_FENCE_;
   endfunction
-  assign halfword[0]   = response.inst_n0[15:0];
-  assign halfword[1]   = response.inst_n0[31:16];
+  // Predictor read addresses depend only on the packet PC and instruction bytes.
+  // Keep them independent of the direction/metadata carried by the same response.
+  wire [PcW-1:0] packet_pc = ResponseStage ? response_q.pc : pc_ifu;
+  wire [31:0] packet_word0 = ResponseStage ? response_q.inst_n0 : ifu_l1i.inst_n0;
+`ifdef RAPT_FETCH_LOOKAHEAD
+  wire [31:0] packet_word1 = ResponseStage ? response_q.inst_n1 : ifu_l1i.inst_n1;
+  wire [31:0] packet_word2 = ResponseStage ? response_q.inst_n2 : ifu_l1i.inst_n2;
+`ifdef RAPT_FETCH_WIDE
+  wire [31:0] packet_word3 = ResponseStage ? response_q.inst_n3 : ifu_l1i.inst_n3;
+  wire [15:0] packet_half4 = ResponseStage ? response_q.inst_n4[15:0] : ifu_l1i.inst_n4[15:0];
+`endif
+`endif
+  // The indexed reads above own the instruction payload of both response paths.
+  wire unused_response_words = ^{response.inst_n0, response.inst_n1, response.inst_n2};
+`ifdef RAPT_FETCH_WIDE
+  wire unused_wide_response_words = ^{response.inst_n3, response.inst_n4};
+`endif
+  assign halfword[0]   = packet_word0[15:0];
+  assign halfword[1]   = packet_word0[31:16];
   assign half_valid[0] = response_valid;
 `ifdef RAPT_FETCH_LOOKAHEAD
-  assign halfword[2]   = response.pc[1] ? response.inst_n1[31:16] : response.inst_n1[15:0];
-  assign halfword[3]   = response.pc[1] ? response.inst_n2[15:0] : response.inst_n1[31:16];
-  assign halfword[4]   = response.pc[1] ? response.inst_n2[31:16] : response.inst_n2[15:0];
+  assign halfword[2]   = packet_pc[1] ? packet_word1[31:16] : packet_word1[15:0];
+  assign halfword[3]   = packet_pc[1] ? packet_word2[15:0] : packet_word1[31:16];
+  assign halfword[4]   = packet_pc[1] ? packet_word2[31:16] : packet_word2[15:0];
 `ifdef RAPT_FETCH_WIDE
-  assign halfword[5]   = response.pc[1] ? response.inst_n3[15:0] : response.inst_n2[31:16];
-  assign halfword[6]   = response.pc[1] ? response.inst_n3[31:16] : response.inst_n3[15:0];
-  assign halfword[7]   = response.pc[1] ? response.inst_n4[15:0] : response.inst_n3[31:16];
+  assign halfword[5]   = packet_pc[1] ? packet_word3[15:0] : packet_word2[31:16];
+  assign halfword[6]   = packet_pc[1] ? packet_word3[31:16] : packet_word3[15:0];
+  assign halfword[7]   = packet_pc[1] ? packet_half4 : packet_word3[31:16];
 `else
-  assign halfword[5] = response.inst_n2[31:16];
+  assign halfword[5] = packet_word2[31:16];
 `endif
-  assign half_valid[1] = response_valid && (!response.pc[1] || response.inst_n1_valid);
+  assign half_valid[1] = response_valid && (!packet_pc[1] || response.inst_n1_valid);
   assign half_valid[2] = response.inst_n1_valid;
-  assign half_valid[3] = response.pc[1] ? response.inst_n2_valid : response.inst_n1_valid;
+  assign half_valid[3] = packet_pc[1] ? response.inst_n2_valid : response.inst_n1_valid;
   assign half_valid[4] = response.inst_n2_valid;
 `ifdef RAPT_FETCH_WIDE
-  assign half_valid[5] = response.pc[1] ? response.inst_n3_valid : response.inst_n2_valid;
+  assign half_valid[5] = packet_pc[1] ? response.inst_n3_valid : response.inst_n2_valid;
   assign half_valid[6] = response.inst_n3_valid;
-  assign half_valid[7] = response.pc[1] ? response.inst_n4_valid : response.inst_n3_valid;
+  assign half_valid[7] = packet_pc[1] ? response.inst_n4_valid : response.inst_n3_valid;
 `else
-  assign half_valid[5] = !response.pc[1] && response.inst_n2_valid;
+  assign half_valid[5] = !packet_pc[1] && response.inst_n2_valid;
 `endif
 `else
   // L1I.valid covers only the first instruction: a compressed first halfword at
   // pc[1]=1 does not wait for the following word that supplies halfword 1.
-  assign half_valid[1] = response_valid && !response.pc[1];
+  assign half_valid[1] = response_valid && !packet_pc[1];
   for (genvar h = 2; h < WindowHalfwords; h++) begin : g_halfword_fill
     assign halfword[h]   = '0;
     assign half_valid[h] = 1'b0;
@@ -361,17 +384,40 @@ module rapt_ifu #(
   // All upper sums depend only on the response PC. Instruction boundaries
   // and immediates select an upper sum once the low carry/borrow is known.
   localparam int OffsetLow = Width <= 7 ? 5 : $clog2(4 * Width + 1);
-  wire [PcW-1:OffsetLow] offset_hi = response.pc[PcW-1:OffsetLow];
+  wire [PcW-1:OffsetLow] offset_hi = packet_pc[PcW-1:OffsetLow];
   wire [PcW-1:OffsetLow] offset_inc = offset_hi + 1'b1;
-  wire [PcW-1:14] branch_hi = response.pc[PcW-1:14];
+  wire [PcW-1:14] branch_hi = packet_pc[PcW-1:14];
   wire [PcW-1:14] branch_inc = branch_hi + 1'b1;
   wire [PcW-1:14] branch_dec = branch_hi - 1'b1;
-  wire [PcW-1:22] jal_hi = response.pc[PcW-1:22];
+  wire [PcW-1:22] jal_hi = packet_pc[PcW-1:22];
   wire [PcW-1:22] jal_inc = jal_hi + 1'b1;
   wire [PcW-1:22] jal_dec = jal_hi - 1'b1;
   logic [PcW-1:0] boundary_pc[Width+1];
+  function automatic logic serial_word(input logic [31:0] inst);
+    return (inst[6:0] == `RAPT_OP_SYSTEM && !is_zimop(inst) && !is_inval_order(inst) &&
+            !csr_continues_fetch(inst)) || (inst[6:0] == `RAPT_OP_FENCE_ && inst[14:12] != 3'b000 &&
+                                            !is_cbo_zero(inst)) || inst[6:0] == `RAPT_OP_AMO___;
+  endfunction
+  // Classify every potential first halfword while the slot boundaries settle.
+  logic [WindowHalfwords-1:0] short_half, cond_half, control_half, serial_half;
+  for (genvar h = 0; h < WindowHalfwords; h++) begin : g_predecode
+    wire [15:0] first = halfword[h];
+    wire [31:0] full;
+    if (h + 1 < WindowHalfwords) begin : g_full_word
+      assign full = {halfword[h+1], first};
+    end else begin : g_last_half
+      assign full = '0;
+    end
+    wire complete = short_half[h] || h+1 < WindowHalfwords;
+    // C.JR x0 is reserved and C.EBREAK serializes instead of redirecting.
+    wire jr_zero = first[1:0] == 2'b10 && first[15:13] == 3'b100 && first[11:7] == 0;
+    assign short_half[h] = first[1:0] != 2'b11;
+    assign cond_half[h] = complete && request_conditional(first);
+    assign control_half[h] = complete && request_control(first) && !jr_zero;
+    assign serial_half[h] = short_half[h] ? first == 16'h9002 : serial_word(full);
+  end
   for (genvar b = 0; b <= Width; b++) begin : g_boundary_pc
-    wire [OffsetLow:0] low = {1'b0, response.pc[OffsetLow-1:0]} + (OffsetLow + 1)'(2 * offset[b]);
+    wire [OffsetLow:0] low = {1'b0, packet_pc[OffsetLow-1:0]} + (OffsetLow + 1)'(2 * offset[b]);
     assign boundary_pc[b] = {low[OffsetLow] ? offset_inc : offset_hi, low[OffsetLow-1:0]};
   end
   assign offset[0] = 0;
@@ -396,16 +442,9 @@ module rapt_ifu #(
           && (compressed || half_valid[offset[s]+1]);
     assign candidate_pc[s] = boundary_pc[s];
     assign sequential[s] = boundary_pc[s+1];
-    assign is_cond[s] = expanded[s][6:0] == `RAPT_OP_B_TYPE_;
-    assign is_control[s] = is_cond[s] || expanded[s][6:0] ==
-        `RAPT_OP_JAL___
-        || expanded[s][6:0] == `RAPT_OP_JALR__;
-    assign is_serial[s] = (expanded[s][6:0] == `RAPT_OP_SYSTEM && !is_zimop(
-        expanded[s]
-    ) && !is_inval_order(expanded[s]) && !csr_continues_fetch(expanded[s]))
-        || (expanded[s][6:0] == `RAPT_OP_FENCE_ && expanded[s][14:12] != 3'b000
-            && !is_cbo_zero(expanded[s]))
-        || expanded[s][6:0] == `RAPT_OP_AMO___;
+    assign is_cond[s] = offset[s] < WindowHalfwords && cond_half[offset[s]];
+    assign is_control[s] = offset[s] < WindowHalfwords && control_half[offset[s]];
+    assign is_serial[s] = offset[s] < WindowHalfwords && serial_half[offset[s]];
     wire [12:0] branch_imm = {
       expanded[s][31], expanded[s][7], expanded[s][30:25], expanded[s][11:8], 1'b0
     };
@@ -416,8 +455,8 @@ module rapt_ifu #(
     assign branch_delta[s] = byte_offset + 16'($signed(branch_imm));
     wire [21:0] jal_delta_full = 22'(byte_offset) + 22'($signed(jal_imm[s]));
     assign jal_delta[s] = jal_delta_full;
-    wire [14:0] branch_low = {1'b0, response.pc[13:0]} + {1'b0, branch_delta[s][13:0]};
-    wire [22:0] jal_low = {1'b0, response.pc[21:0]} + {1'b0, jal_delta_full};
+    wire [14:0] branch_low = {1'b0, packet_pc[13:0]} + {1'b0, branch_delta[s][13:0]};
+    wire [22:0] jal_low = {1'b0, packet_pc[21:0]} + {1'b0, jal_delta_full};
     assign cond_target[s] = {
       branch_delta[s][15] ? (branch_low[14] ? branch_hi : branch_dec)
                           : (branch_low[14] ? branch_inc : branch_hi), branch_low[13:0]
@@ -427,8 +466,8 @@ module rapt_ifu #(
                          : (jal_low[22] ? jal_inc : jal_hi), jal_low[21:0]
     };
 `ifdef RAPT_SVA_ACTIVE
-    wire [PcW-1:0] ref_pc = response.pc + PcW'(2 * offset[s]);
-    wire [PcW-1:0] ref_seq = response.pc + PcW'(2 * offset[s+1]);
+    wire [PcW-1:0] ref_pc = packet_pc + PcW'(2 * offset[s]);
+    wire [PcW-1:0] ref_seq = packet_pc + PcW'(2 * offset[s+1]);
     wire [PcW-1:0] ref_branch = ref_pc + PcW'($signed(branch_imm));
     wire [PcW-1:0] ref_jal = ref_pc + PcW'($signed(jal_imm[s]));
     wire check_pc = available[s] && !response.trap;
@@ -441,33 +480,26 @@ module rapt_ifu #(
   end
 `ifdef RAPT_SVA_ACTIVE
   for (genvar s = 0; s < Width; s++) begin : g_hint_delta_check
-    wire branch_matches = branch_delta[s] == 16'(cond_target[s] - response.pc);
-    wire jal_matches = jal_delta[s] == 22'(fetched[s].pnpc - response.pc);
+    wire branch_matches = branch_delta[s] == 16'(cond_target[s] - packet_pc);
+    wire jal_matches = jal_delta[s] == 22'(fetched[s].pnpc - packet_pc);
     wire direct_jal = (s > 0 || (!response_primary_taken && !response.trap))
         && expanded[s][6:0] == `RAPT_OP_JAL___;
     `RAPT_SVA_IMPLY(clock, reset, IFU_BRANCH_HINT_DELTA, available[s], branch_matches)
     `RAPT_SVA_IMPLY(clock, reset, IFU_JAL_HINT_DELTA, available[s] && direct_jal, jal_matches)
   end
 `endif
-  // Existing predictor provides a primary query and one auxiliary conditional
-  // query. It is sufficient because the fetched group ends at its first CFU.
+  // Locate the first conditional after a non-control prefix from bytes alone.
   always_comb begin
-    secondary_query = 1'b0;
+    automatic logic prefix = !is_control[0] && !is_serial[0];
     secondary_index = 0;
     for (int s = 1; s < Width; s++) begin
-      automatic logic before_control;
-      // Choose the address from instruction boundaries alone. Availability,
-      // cancellation and prediction validity gate its use, not the TAGE read
-      // address; otherwise a late cancel traverses the entire auxiliary table.
-      before_control = 1'b1;
-      for (int older = 0; older < s; older++)
-      before_control &= !is_control[older] && !is_serial[older];
-      if (before_control && is_cond[s]) begin
-        secondary_index = SlotBits'(s);
-        secondary_query = available[s] && !response.predicted_taken && !response.trap;
-        for (int older = 0; older < s; older++) secondary_query &= available[older];
-      end
+      if (prefix && is_cond[s]) secondary_index = SlotBits'(s);
+      prefix &= !is_control[s] && !is_serial[s];
     end
+  end
+  always_comb begin
+    secondary_query = secondary_index != 0 && !response.predicted_taken && !response.trap;
+    for (int s = 0; s < Width; s++) if (s <= int'(secondary_index)) secondary_query &= available[s];
   end
 `ifdef RAPT_FETCH_LOOKAHEAD
 `ifdef RAPT_BPU_DIRP_TAGE
@@ -475,29 +507,57 @@ module rapt_ifu #(
   // only with registered FIFO occupancy, not combinational packet decisions.
   // Otherwise synthesis can share mutually masked decode/cancel terms through
   // the returned direction and form a combinational loop across IFU and BPU.
-  // Packing still selects at most one conditional and gates history on accept.
+  // History is gated by packet acceptance.
   assign ifu_bpu.aux_query = ResponseStage ? response_valid_q : 1'b1;
 `else
   assign ifu_bpu.aux_query = secondary_query;
 `endif
-  // Without a response register, the auxiliary branch can only sit at
-  // halfword 1..2*(Width-1) of the fetch block. Send the registered block PC
-  // and the decoded position; the predictor looks up every position and the
-  // position selects the direction, so L1I data never reaches an address.
+  // Positional and loop tables use the registered block PC and the halfword
+  // offset. The wide TAGE tables also receive the precomputed branch PC below.
   if (!ResponseStage && Width > 1) begin : g_positional_aux
-    assign ifu_bpu.aux_pc = response.pc;
-    assign ifu_bpu.aux_position = 4'(offset[CountBits'(secondary_index)] - 1);
+    assign ifu_bpu.aux_pc = pc_ifu;
+    assign ifu_bpu.aux_position = ExactAux && secondary_index == 0
+        ? ifu_bpu.request_aux_position : 4'(offset[CountBits'(secondary_index)] - 1);
   end else begin : g_exact_aux
     assign ifu_bpu.aux_pc = ResponseStage ? aux_pc_q : candidate_pc[secondary_index];
     assign ifu_bpu.aux_position = '0;
   end
+`else
+  // A later conditional still trains from its own row when lookahead is disabled.
+  assign ifu_bpu.aux_pc = candidate_pc[secondary_index];
+`endif
+`ifdef RAPT_FETCH_LOOKAHEAD
+  wire [PcW-1:0] hinted_aux_pc = pc_ifu + PcW'({ifu_bpu.request_aux_position, 1'b0}) + PcW'(2);
+  if (ExactAux && !ResponseStage && Width > 1) begin : g_aux_fallthrough
+    // Only the first conditional after a non-control, non-serial prefix can
+    // own this TAGE read. Compute its byte position directly from the packet.
+    wire [WindowHalfwords-1:0] open_half = ~(control_half | serial_half);
+    wire [WindowHalfwords-1:0] reach[Width];
+    assign reach[0] = WindowHalfwords'(1);
+    for (genvar s = 1; s < Width; s++) begin : g_prefix
+      wire [WindowHalfwords-1:0] pass = reach[s-1] & open_half;
+      assign reach[s] = ((pass & short_half) << 1) | ((pass & ~short_half) << 2);
+    end
+    logic [WindowHalfwords-1:0] first_cond;
+    logic [PcW-1:0] branch_pc;
+    always_comb begin
+      first_cond = '0;
+      for (int s = 1; s < Width; s++) first_cond |= reach[s] & cond_half;
+      branch_pc = '0;
+      for (int h = 1; h < WindowHalfwords; h++)
+      branch_pc |= first_cond[h] ? pc_ifu + PcW'(2 * h) : '0;
+    end
+    assign ifu_bpu.aux_exact_pc = (|first_cond) ? branch_pc : hinted_aux_pc;
+  end else begin : g_aux_packet_pc
+    assign ifu_bpu.aux_exact_pc = ResponseStage ? aux_pc_q
+        : secondary_index != 0 ? candidate_pc[secondary_index] : hinted_aux_pc;
+  end
 `endif
   rapt_pkg::ras_action_t ras_act[Width];
+  logic packet_push, may_push;
   logic [Width-1:0] is_pure_ret, split_indirect;
   wire response_ras_ok = ifu_bpu.ras_valid
       && (!PcIsolation || (ifu_bpu.ras_addr[PcW-1] == response.pc[PcW-1]));
-  wire request_ras_ok = ifu_bpu.ras_valid
-      && (!PcIsolation || (ifu_bpu.ras_addr[PcW-1] == pc_ifu[PcW-1]));
   for (genvar s = 0; s < Width; s++) begin : g_ras_predecode
     assign ras_act[s] = rapt_pkg::ras_action(expanded[s]);
     assign is_pure_ret[s] = expanded[s][6:0] == `RAPT_OP_JALR__
@@ -505,18 +565,60 @@ module rapt_ifu #(
     assign split_indirect[s] = s != 0 && expanded[s][6:0] == `RAPT_OP_JALR__
         && !(is_pure_ret[s] && response_ras_ok);
   end
+  // A full fetch RAS waits for an earlier pushed link to reach decode. In
+  // four-wide packets, test for a reachable link on the fallthrough prefix
+  // without putting a TAGE read on the cache's response-accept path.
+  always_comb begin
+    automatic logic prefix = !response.trap;
+    may_push = 1'b0;
+    for (int s = 0; s < Width; s++) begin
+      may_push |= prefix && available[s] && ras_act[s].push && !split_indirect[s];
+      prefix &= available[s] && !is_serial[s] && (!is_control[s] || is_cond[s]);
+    end
+  end
+  `RAPT_SVA_IMPLY(clock, reset, IFU_WIDE_RAS_RESERVATION, ExactAux && packet_push, may_push)
+  logic split_control[Width], pair_slot[Width];
+  logic [SlotBits-1:0] first_cond_index, pair_index;
+  logic packed_pair;
+  // Decode the query addresses before looking at either answer. Only a
+  // fallthrough past a legal first conditional can consume the second read.
+  always_comb begin
+    automatic logic first_seen, prefix;
+    first_seen = 1'b0;
+    prefix = 1'b1;
+    first_cond_index = '0;
+    pair_index = '0;
+    for (int s = 0; s < Width; s++) begin
+      automatic logic legal_cond = is_cond[s] && !(expanded[s][14:12] inside {3'b010, 3'b011});
+      pair_slot[s] = ExactAux && prefix && first_seen && legal_cond;
+      if (pair_slot[s]) pair_index = SlotBits'(s);
+      if (prefix && !first_seen && legal_cond) first_cond_index = SlotBits'(s);
+      prefix &= !is_serial[s] && (!is_control[s] || (legal_cond && !first_seen));
+      first_seen |= legal_cond;
+    end
+  end
+  assign ifu_bpu.first_pc = candidate_pc[first_cond_index][15:1];
+  assign ifu_bpu.pair_pc = candidate_pc[pair_index];
+  for (genvar s = 0; s < Width; s++) begin : g_control_budget
+    assign split_control[s] = is_control[s] && (!DualBranch
+        || (is_cond[s] && !(pair_slot[s] && ifu_bpu.pair_ok)));
+  end
   always_comb begin
     automatic logic control_seen;
     control_seen = 1'b0;
     stopped = 1'b0;
     response_stop = 1'b0;
     fetched_count = 0;
+    packet_push = 1'b0;
+    packed_pair = 1'b0;
     nextpc = response.pc;
     for (int s = 0; s < Width; s++) begin
       fetched[s] = '0;
       fetched[s].inst = raw[s];
       fetched[s].pc = candidate_pc[s];
       fetched[s].pnpc = sequential[s];
+      fetched[s].tage_meta = response.tage_meta;
+      if (s != 0 || refresh_primary) fetched[s].tage_meta = ifu_bpu.aux_meta;
       fetched[s].predicted_taken = is_cond[s] && s == 0 && response_primary_taken;
       if (s == 0 && response_primary_taken) fetched[s].pnpc = response_primary_npc;
 `ifdef RAPT_FETCH_LOOKAHEAD
@@ -527,6 +629,12 @@ module rapt_ifu #(
         fetched[s].auxiliary_index = ifu_bpu.aux_index;
       end
 `endif
+      if (pair_slot[s]) begin
+        fetched[s].predicted_taken = ifu_bpu.pair_taken;
+        fetched[s].pnpc = ifu_bpu.pair_taken ? cond_target[s] : sequential[s];
+        fetched[s].tage_meta = ifu_bpu.pair_meta;
+        fetched[s].auxiliary = 1'b0;
+      end
       if ((s != 0 || (!response_primary_taken && !response.trap))
           && expanded[s][6:0] == `RAPT_OP_JAL___) begin
         fetched[s].pnpc = jal_target[s];
@@ -537,17 +645,20 @@ module rapt_ifu #(
       fetched[s].trap  = s == 0 && response.trap;
       fetched[s].fetch_tval_plus2 = response.tval == `RAPT_PC_SEXT(XLEN, candidate_pc[s]) + XLEN'(2);
       fetched[s].cause = 6'(response.cause);
-      if (!stopped && available[s] && !split_indirect[s] && !(is_control[s] && control_seen)) begin
+      if (!stopped && available[s] && !split_indirect[s] && !(split_control[s] && control_seen)) begin
         fetched_count++;
+        packed_pair |= pair_slot[s];
+        packet_push |= ras_act[s].push && !(s == 0 && response.trap);
         nextpc = fetched[s].pnpc;
         response_stop |= is_serial[s] || fetched[s].trap;
       end
       stopped |= !available[s] || split_indirect[s] || is_serial[s]
-          || (is_control[s] && control_seen)
+          || (split_control[s] && control_seen)
           || (is_control[s] && (!is_cond[s] || fetched[s].predicted_taken))
           || (s == 0 && (response_primary_taken || response.trap));
       control_seen |= is_control[s];
     end
+    fetched[first_cond_index].pair_head = packed_pair;
   end
   always_comb begin
     ifu_bpu.ras_push = 1'b0;
@@ -573,21 +684,28 @@ module rapt_ifu #(
       ? cmu_bcast.redirect_pc
       : (cmu_bcast.flush_pipe && !recovery.preserve_fetch) ? cmu_bcast.cpc
       : recovery.redirect_valid ? recovery.target : ifu_idu.resteer_pc;
-  always_comb begin
-    consumed = 0;
-    for (int s = 0; s < Width; s++) begin
-      ifu_idu.slot[s]  = held[s];
-      ifu_idu.valid[s] = s < 32'(held_count) && !redirect_event && !reset;
+  for (genvar s = 0; s < Width; s++) begin : g_offer
+    assign ifu_idu.slot[s] = held[s];
+    assign ifu_idu.valid[s] = s < 32'(held_count) && !redirect_event && !reset;
+    if (WholePacket && s > 0) begin : g_packet_contract
+      `RAPT_SVA(clock, reset, IFU_PACKET_READY, ifu_idu.ready[s] == ifu_idu.ready[0])
+    end
+  end
+  if (WholePacket) begin : g_packet_accept
+    assign consumed = ifu_idu.ready[0] && !redirect_event && !reset ? 32'(held_count) : 0;
+  end else begin : g_prefix_accept
+    always_comb begin
+      consumed = 0;
+      for (int s = 0; s < Width; s++)
       if (s == consumed && ifu_idu.valid[s] && ifu_idu.ready[s]) consumed++;
     end
   end
   // Checkpoint history is installed on the redirect edge. Fetch may then
   // fill IFU/FQU while decode waits for precise backend cleanup.
   assign recv_ready = 32'(held_count) == consumed && !blocked && !redirect_event
-      && !reset && response_valid;
-  // Once any control occupies a slot, the single-control budget excludes all
-  // younger conditionals, regardless of its direction. A stale primary BTB
-  // hit on a non-control instruction also terminates the packet at slot zero.
+      && !reset && response_valid && !((ExactAux ? may_push : packet_push) && ifu_bpu.ras_full);
+  // A stale primary BTB hit ends the prefix at slot zero. A paired prediction
+  // contributes an older fallthrough and the younger conditional in program order.
   logic [Width-1:0] cond_accept_no_aux;
   logic hist_uses_aux, hist_primary_taken, aux_taken;
 `ifdef RAPT_FETCH_LOOKAHEAD
@@ -610,11 +728,15 @@ module rapt_ifu #(
       stopped_for_cond |= !available[s] || is_serial[s] || is_control[s]
           || (s == 0 && (response.predicted_taken || response.trap));
     end
+    if (recv_ready && packed_pair) ifu_bpu.history_pc = ifu_bpu.pair_pc[15:1];
   end
   assign ifu_bpu.history_valid = |cond_accept_no_aux;
   assign ifu_bpu.history_pc_bit = ifu_bpu.history_pc[1];
   assign hist_primary_taken = cond_accept_no_aux[0] && response.predicted_taken;
-  assign ifu_bpu.history_taken = hist_uses_aux ? aux_taken : hist_primary_taken;
+  assign ifu_bpu.prior_valid = recv_ready && packed_pair;
+  assign ifu_bpu.prior_pc_bit = ifu_bpu.first_pc[1];
+  assign ifu_bpu.history_taken = ifu_bpu.prior_valid ? ifu_bpu.pair_taken
+      : hist_uses_aux ? aux_taken : hist_primary_taken;
   assign ifu_hazard = blocked;
   // Read the predictor continuously. The query is selected only from the
   // registered fetch PC, predictor response, and packet-successor response.
@@ -634,7 +756,9 @@ module rapt_ifu #(
     logic signed [21:0] delta;
     logic [OffsetBits-1:0] length;
     logic [3:0] position;
-    logic conditional, direct, ret;
+    // A conditional stores its observed direction in steer. Other packets
+    // use steer for a direct target. Both cases share the same signed delta.
+    logic conditional, steer, ret;
   } hint_t;
   hint_t hints[HintEntries];
   hint_t hint_q, hint_train, hint_write_q;
@@ -643,6 +767,9 @@ module rapt_ifu #(
   logic hint_valid_read[1];
   logic hint_valid_q, query_valid_q, saved_valid_q;
   logic [PcW-1:0] query_pc_q;
+  localparam bit RunAhead = `RAPT_FDIP_RUNAHEAD != 0 && `RAPT_L1I_PREFETCH != 0;
+  logic [PcW-1:0] saved_successor;
+  logic walk;
   logic saved_taken_q;
   logic [OffsetBits-1:0] stride_q;
   // Walk the fallthrough prefix once. The taken candidate shares that prefix
@@ -659,7 +786,7 @@ module rapt_ifu #(
     stop_nt = 1'b0;
     stop_t = 1'b0;
     for (int s = 0; s < Width; s++) begin
-      prefix &= available[s] && !split_indirect[s] && !(is_control[s] && control_seen);
+      prefix &= available[s] && !split_indirect[s] && !(split_control[s] && control_seen);
       if (prefix) begin
         stride_nt = OffsetBits'(offset[s+1]);
         stop_nt = is_serial[s] || fetched[s].trap;
@@ -684,7 +811,6 @@ module rapt_ifu #(
   wire [OffsetBits-1:0] next_stride_t = (stride_t & {OffsetBits{update_stride_t}})
       | (stride_q & {OffsetBits{!update_stride_t}});
   wire [OffsetBits-1:0] next_stride = aux_taken ? next_stride_t : next_stride_nt;
-  logic hint_match;
   logic [PcW-1:0] predicted_successor;
   wire [HintBits-1:0] hint_read_index = ifu_bpu.nextpc[HintBits:1]
       ^ ifu_bpu.nextpc[2*HintBits:HintBits+1];
@@ -708,10 +834,10 @@ module rapt_ifu #(
       .write_index(hint_write_index_q),
       .write_bit(1'b1)
   );
-  assign hint_match = hint_valid_q && hint_q.tag == hint_tag_of(pc_ifu);
   assign prediction_ready = saved_valid_q || query_match;
+  assign prediction_meta = saved_valid_q ? saved_meta_q : ifu_bpu.tage_meta;
   assign prediction_taken = saved_valid_q ? saved_taken_q : ifu_bpu.taken;
-  assign prediction_npc = saved_valid_q ? query_pc_q : ifu_bpu.npc;
+  assign prediction_npc = saved_valid_q ? saved_successor : ifu_bpu.npc;
   logic request_aux_taken;
 `ifdef RAPT_FETCH_LOOKAHEAD
   assign ifu_bpu.request_aux_position = hint_q.position;
@@ -730,19 +856,21 @@ module rapt_ifu #(
     // instructions; using the maximum window there causes repeated retries.
     for (int s = 0; s < Width; s++) begin
       if (s != 0 && expanded[s][6:0] == `RAPT_OP_JALR__) prefix = 1'b0;
-      if (is_control[s] && control_seen) prefix = 1'b0;
+      if (split_control[s] && control_seen) prefix = 1'b0;
       if (prefix && available[s]) hint_train.length = OffsetBits'(offset[s+1]);
       prefix &= available[s] && !is_serial[s] && !fetched[s].trap && (!is_control[s] || is_cond[s]);
       control_seen |= is_control[s];
     end
     hint_train.conditional = secondary_query;
+    hint_train.steer = ExactAux && RunAhead && secondary_query && aux_taken;
     hint_train.position = 4'(offset[CountBits'(secondary_index)] - 1);
     hint_train.delta = 22'($signed(branch_delta[secondary_index]));
     for (int s = 0; s < Width; s++) begin
       if (s < fetched_count && expanded[s][6:0] ==
           `RAPT_OP_JAL___
           && !(s == 0 && response.trap)) begin
-        hint_train.direct = 1'b1;
+        hint_train.conditional = 1'b0;
+        hint_train.steer = 1'b1;
         hint_train.delta = jal_delta[s];
       end
       if (s < fetched_count && is_pure_ret[s] && !(s == 0 && response.trap)) begin
@@ -751,18 +879,75 @@ module rapt_ifu #(
     end
     if (ResponseStage) begin
       hint_train.conditional = 1'b0;
-      hint_train.direct = 1'b1;
+      hint_train.steer = 1'b1;
       hint_train.ret = 1'b0;
       hint_train.delta = 22'(nextpc - response.pc);
     end
   end
+  // In a demand lookup query_pc_q equals pc_ifu. While a miss holds the
+  // demand metadata, the same BTB and packet-hint port can walk later PCs.
+  wire [PcW-1:0] hint_pc = RunAhead ? query_pc_q : pc_ifu;
+  wire successor_match = hint_valid_q && hint_q.tag == hint_tag_of(hint_pc);
+  wire hint_ras_ok = ifu_bpu.ras_valid
+      && (!PcIsolation || ifu_bpu.ras_addr[PcW-1] == hint_pc[PcW-1]);
+  localparam int SectorBytes = 4 * `RAPT_L1I_REFILL_WORDS;
+  wire [PcW-1:0] sequential_hint = hint_pc
+      + (successor_match ? PcW'({hint_q.length, 1'b0}) : PcW'({stride_q, 1'b0}));
+  wire [PcW-1:0] next_sector = (hint_pc | PcW'(SectorBytes-1)) + 1'b1;
+  wire [PcW-1:0] hint_target = hint_pc + PcW'($signed(hint_q.delta));
+  // Exact auxiliary ports stay with the demand bytes. A runahead query
+  // can use the direction learned for its own packet in the hint table.
+  wire live_aux_direction = hint_q.conditional && !(ExactAux && RunAhead && saved_valid_q);
+  wire hint_steer = live_aux_direction ? request_aux_taken : hint_q.steer;
   assign predicted_successor = ifu_bpu.taken ? ifu_bpu.npc
-      : hint_match && hint_q.ret && request_ras_ok ? ifu_bpu.ras_addr
-      : hint_match && (hint_q.direct || (hint_q.conditional && request_aux_taken))
-      ? pc_ifu + PcW'($signed(hint_q.delta))
-      : pc_ifu + (hint_match ? PcW'({hint_q.length, 1'b0}) : PcW'({stride_q, 1'b0}));
+      : successor_match && hint_q.ret && hint_ras_ok ? ifu_bpu.ras_addr
+      : successor_match && hint_steer ? hint_target
+      : walk && !successor_match ? next_sector : sequential_hint;
+  if (RunAhead) begin : g_fdip_walk
+    logic [3:0] hops;
+    logic [2:0] fallthrough_packets;
+    logic query_target_known_q, saved_target_known_q;
+    wire stream = &fallthrough_packets;
+    wire successor_known = ifu_bpu.taken || successor_match || stream;
+    logic leaves_block;
+    always_comb begin
+      leaves_block = response_stop || response_primary_taken;
+      for (int s = 0; s < Width; s++) begin
+        leaves_block |= s < fetched_count && is_control[s]
+            && (!is_cond[s] || fetched[s].predicted_taken);
+      end
+    end
+    // A cold taken jump provides no evidence about its sequential neighbour.
+    // Require a run of fallthrough packets before inventing sequential targets.
+    always_ff @(posedge clock) begin
+      if (query_match && !saved_valid_q) saved_target_known_q <= successor_known;
+      if (reset || redirect_event || !prediction_ready) query_target_known_q <= 1'b0;
+      else if (saved_valid_q && !walk) query_target_known_q <= saved_target_known_q;
+      else query_target_known_q <= successor_known;
+      if (reset || redirect_event || (recv_ready && leaves_block)) fallthrough_packets <= '0;
+      else if (recv_ready && !(&fallthrough_packets))
+        fallthrough_packets <= fallthrough_packets + 1'b1;
+    end
+    assign ifu_l1i.fdip_valid = walk && !redirect_event;
+    logic [PcW-1:1] saved_q;
+    assign walk = saved_valid_q && ifu_l1i.fdip_ready && !hops[3] && !blocked
+        && (query_target_known_q || stream);
+    assign saved_successor = {saved_q, 1'b0};
+    always_ff @(posedge clock) begin
+      if (query_match && !saved_valid_q) saved_q <= predicted_successor[PcW-1:1];
+      if (reset || redirect_event || request_advance) hops <= '0;
+      else if (walk) hops <= successor_known ? hops + 1'b1 : 4'd8;
+    end
+  end else begin : g_single_target
+    assign walk = 1'b0;
+    assign ifu_l1i.fdip_valid = 1'b0;
+    assign saved_successor = query_pc_q;
+  end
+  assign ifu_bpu.hold_aux = RunAhead && saved_valid_q;
+
+  assign ifu_l1i.fdip_pc = query_pc_q;
   assign ifu_bpu.nextpc = redirect_event ? redirect_pc
-      : !prediction_ready ? pc_ifu : saved_valid_q ? query_pc_q : predicted_successor;
+      : !prediction_ready ? pc_ifu : saved_valid_q && !walk ? saved_successor : predicted_successor;
   assign ifu_bpu.pc_update = 1'b1;
   always_ff @(posedge clock) begin
     query_pc_q <= ifu_bpu.nextpc;
@@ -776,12 +961,14 @@ module rapt_ifu #(
     hint_write_valid_q <= recv_ready && !response_stop && !reset && !cmu_bcast.fence_i;
     if (hint_write_valid_q && !reset && !cmu_bcast.fence_i)
       hints[hint_write_index_q] <= hint_write_q;
-    stride_q <= next_stride;
+    if (packed_pair && ifu_bpu.pair_taken)
+      stride_q <= recv_ready ? OffsetBits'(offset[CountBits'(pair_index)+1'b1]) : stride_q;
+    else stride_q <= next_stride;
     if (query_match && !saved_valid_q) begin
       saved_valid_q <= 1'b1;
-      // This edge also captures predicted_successor in query_pc_q. Hold that
-      // query while stalled, sharing its register with the saved target.
+      // Record the demand observation before lending the read port to FDIP.
       saved_taken_q <= ifu_bpu.taken;
+      saved_meta_q <= ifu_bpu.tage_meta;
     end
     if (request_advance || redirect_event) saved_valid_q <= 1'b0;
     if (reset) begin
@@ -798,7 +985,7 @@ module rapt_ifu #(
   // state (no cache-data or decode path). L1I accepts speculative read-ahead
   // only when the current PC's SRAM banks are already warmed in IDLE.
   wire ifu_can_advance_reg = !ResponseStage && !saved_valid_q && query_match && !blocked
-      && (held_count == 0 || ifu_idu.ready[CountBits'(held_count - 1'b1)]);
+      && (held_count == 0 || ifu_idu.ready[SlotBits'(held_count - 1'b1)]);
   assign ifu_l1i.prefetch_valid = redirect_event || ifu_can_advance_reg;
   assign ifu_l1i.prefetch_pc = redirect_event ? redirect_pc : predicted_successor;
 `ifndef SYNTHESIS
@@ -898,7 +1085,7 @@ module rapt_ifu #(
   always_ff @(posedge clock) begin
     for (int s = 0; s < Width; s++) begin
       if (32'(held_count) == consumed) held[s] <= fetched[s];
-      else if (s + consumed < 32'(held_count)) held[s] <= held[s+consumed];
+      else if (!WholePacket && s + consumed < 32'(held_count)) held[s] <= held[s+consumed];
     end
   end
 `ifdef RAPT_SVA_ACTIVE
@@ -931,9 +1118,9 @@ module rapt_ifu #(
   end
   `RAPT_SVA(clock, reset, IFU_COUNT_BOUNDS, consumed <= 32'(held_count) && fetched_count <= Width)
   `RAPT_SVA_IMPLY(clock, reset, IFU_SAVED_QUERY_CAPTURE, saved_valid_q && !$past(saved_valid_q),
-                  query_pc_q == $past(predicted_successor))
+                  saved_successor == $past(predicted_successor))
   `RAPT_SVA_IMPLY(clock, reset, IFU_SAVED_QUERY_HOLD, saved_valid_q && $past(saved_valid_q),
-                  $stable(query_pc_q))
+                  $stable(saved_successor))
   `RAPT_SVA_IMPLY(clock, reset, IFU_RECOVERY_NO_RESPONSE_ACCEPT, recovery.redirect_valid,
                   !recv_ready && !ifu_bpu.history_valid)
   `RAPT_SVA_IMPLY(clock, reset, IFU_STABLE_REDIRECT_KEEPS_PC,

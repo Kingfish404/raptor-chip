@@ -30,18 +30,15 @@ module rapt_recovery_pending #(
     output logic [GenerationBits-1:0] generation
 );
   localparam int ActivePorts = $countones(PortMask);
-  localparam int Sources = ActivePorts + 1;
+  localparam int Sources = ActivePorts > 0 ? ActivePorts : 1;
   localparam int TreeLeaves = 1 << $clog2(Sources);
   localparam int TreeNodes = 2 * TreeLeaves;
   wire tree_valid[TreeNodes];
-  wire [IndexBits-1:0] tree_owner[TreeNodes];
+  wire selected[TreeNodes];
+  wire beats_held[TreeNodes];
   wire [IndexBits:0] tree_order[TreeNodes];
-  wire [Xlen-1:0] tree_target[TreeNodes];
-  wire [GenerationBits-1:0] tree_generation[TreeNodes];
-
-  logic [IndexBits-1:0] owner_q;
-  logic [Xlen-1:0] target_q;
-  logic [GenerationBits-1:0] generation_q;
+  localparam int PayloadBits = IndexBits + GenerationBits + Xlen;
+  wire [PayloadBits-1:0] payload[TreeLeaves];
 
   function automatic int active_port(input int ordinal);
     int count;
@@ -57,27 +54,16 @@ module rapt_recovery_pending #(
 
   function automatic logic [IndexBits:0] order_key(input logic [IndexBits-1:0] index);
     // Owners at or above head precede all wrapped owners. Within each half
-    // numerical order is age order. No subtractor is needed on a full ring.
-    if (Entries == 2 ** IndexBits) return {index < head, index};
-    return {
-      1'b0,
-      IndexBits'(index >= head ? int'(index) - int'(head) : Entries + int'(index) - int'(head))
-    };
+    // numerical order is age order, including on a non-power-of-two ring.
+    return {index < head, index};
   endfunction
 
-  // Leaf zero is the held request. It therefore wins every equal-age tie.
-  // Candidate leaves follow in port order, so lower port numbers win their
-  // ties as each balanced node selects its left input on equality.
+  wire held_valid = pending && int'(owner) < Entries && live[owner]
+      && owner_generation[owner] == generation;
   for (genvar leaf = 0; leaf < TreeLeaves; leaf++) begin : g_leaf
-    if (leaf == 0) begin : g_held
-      assign tree_valid[TreeLeaves + leaf] = pending && int'(owner_q) < Entries && live[owner_q]
-          && owner_generation[owner_q] == generation_q;
-      assign tree_generation[TreeLeaves + leaf] = generation_q;
-      assign tree_owner[TreeLeaves + leaf] = owner_q;
-      assign tree_target[TreeLeaves + leaf] = target_q;
-      assign tree_order[TreeLeaves + leaf] = order_key(owner_q);
-    end else if (leaf < Sources) begin : g_candidate
-      localparam int Port = active_port(leaf - 1);
+    if (leaf < ActivePorts) begin : g_candidate
+      localparam int Port = active_port(leaf);
+      assign beats_held[TreeLeaves+leaf] = tree_order[TreeLeaves+leaf] < order_key(owner);
       if (CandidatesValidated) begin : g_accepted
         assign tree_valid[TreeLeaves+leaf] = candidate_valid[Port];
       end else begin : g_validate
@@ -85,15 +71,13 @@ module rapt_recovery_pending #(
         assign tree_valid[TreeLeaves + leaf] = candidate_valid[Port] && int'(index) < Entries
             && live[index] && owner_generation[index] == candidate_generation[Port];
       end
-      assign tree_generation[TreeLeaves + leaf] = candidate_generation[Port];
-      assign tree_owner[TreeLeaves + leaf] = candidate_index[Port];
-      assign tree_target[TreeLeaves + leaf] = candidate_target[Port];
+      assign payload[leaf] = selected[TreeLeaves+leaf]
+          ? {candidate_index[Port], candidate_generation[Port], candidate_target[Port]} : '0;
       assign tree_order[TreeLeaves + leaf] = order_key(candidate_index[Port]);
     end else begin : g_padding
+      assign payload[leaf] = '0;
       assign tree_valid[TreeLeaves + leaf] = 1'b0;
-      assign tree_generation[TreeLeaves + leaf] = '0;
-      assign tree_owner[TreeLeaves + leaf] = '0;
-      assign tree_target[TreeLeaves + leaf] = '0;
+      assign beats_held[TreeLeaves+leaf] = 1'b0;
       assign tree_order[TreeLeaves + leaf] = '0;
     end
   end
@@ -103,23 +87,27 @@ module rapt_recovery_pending #(
   for (genvar node = 1; node < TreeLeaves; node++) begin : g_reduce
     wire choose_left = tree_valid[2*node]
         && (!tree_valid[2*node+1] || tree_order[2*node] <= tree_order[2*node+1]);
+    assign beats_held[node] = choose_left ? beats_held[2*node] : beats_held[2*node+1];
     assign tree_valid[node] = tree_valid[2*node] || tree_valid[2*node+1];
-    assign tree_owner[node] = choose_left ? tree_owner[2*node] : tree_owner[2*node+1];
-    assign tree_target[node] = choose_left ? tree_target[2*node] : tree_target[2*node+1];
-    assign tree_generation[node] = choose_left ? tree_generation[2*node]
-        : tree_generation[2*node+1];
+    assign selected[2*node] = selected[node] && choose_left;
+    assign selected[2*node+1] = selected[node] && !choose_left;
     assign tree_order[node] = choose_left ? tree_order[2*node] : tree_order[2*node+1];
   end
 
-  assign owner = pending ? owner_q : '0;
-  assign target = pending ? target_q : '0;
-  assign generation = pending ? generation_q : '0;
+  // Select the candidate payload in parallel with validating the held owner.
+  assign selected[1] = 1'b1;
+  logic [PayloadBits-1:0] next_payload;
+  always_comb begin
+    next_payload = '0;
+    for (int i = 0; i < ActivePorts; i++) next_payload |= payload[i];
+  end
+
+  wire keep_pending = !reset && !flush && (held_valid || tree_valid[1]);
   always_ff @(posedge clock) begin
-    pending <= tree_valid[1];
-    owner_q <= tree_owner[1];
-    target_q <= tree_target[1];
-    generation_q <= tree_generation[1];
-    if (reset || flush) pending <= 1'b0;
+    pending <= keep_pending;
+    if (!keep_pending) {owner, generation, target} <= '0;
+    else if (tree_valid[1] && (!held_valid || beats_held[1]))
+      {owner, generation, target} <= next_payload;
   end
   if (!(Entries > 0 && Ports > 0 && Xlen > 0 && GenerationBits > 0)) begin : g_invalid_config_0
     $error("Invalid rapt_recovery_pending configuration");

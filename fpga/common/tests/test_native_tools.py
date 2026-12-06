@@ -128,6 +128,21 @@ class NativeToolsTests(unittest.TestCase):
             self.assertIn('litex,tx-slots = <2>', tree)
             self.assertIn('interrupts = <2>', tree)
 
+    def test_native_io_dma_devices_advertise_hardware_coherence(self):
+        build.configure(FPGA / "mlk-cu08-ku15p")
+        devices = ("virtio_mmio@10002000", "virtio_mmio@10001000", "virtio_mmio@10003000",
+                   "sdhci@42000000", "pci@41000000")
+        for preset in ("default", "default-w4-l2"):
+            with self.subTest(preset=preset), tempfile.TemporaryDirectory() as temp:
+                args = types.SimpleNamespace(xlen=64, clock_mhz=50, preset=preset,
+                                             virtio_net=1, qemu_bridge=1)
+                with patch.object(build, "run"):
+                    build.device_tree(args, Path(temp), 1 << 32)
+                tree = (Path(temp) / "native.dts").read_text()
+                for device in devices:
+                    node = tree.split(device + " {", 1)[1].split("};", 1)[0]
+                    self.assertIn("dma-coherent;", node)
+
     def test_vector_configuration_and_device_tree_agree(self):
         build.configure(FPGA / "mlk-cu08-ku15p")
         for xlen in (32, 64):
@@ -386,7 +401,8 @@ class NativeToolsTests(unittest.TestCase):
                             build.validate_load(None, out)
                         self.assertEqual(build.sha(out / "rapt_cu08.bit"), old_bit)
                         self.assertEqual(json.loads((out / "implemented_manifest.json").read_text()), before)
-                        self.assertEqual(json.loads((out / "result.json").read_text())["implementation_identity"], "old")
+                        res_json = json.loads((out / "result.json").read_text())
+                        self.assertEqual(res_json["implementation_identity"], "old")
                     else:
                         with self.assertRaisesRegex(RuntimeError, "Hardware inputs changed|artifact changed"):
                             build.refresh_software(None, out)

@@ -146,10 +146,8 @@ module formal_l2_mshr_frontend #(
       end
       // 5. Preemption stall contract: C stalls BC and normal on same set.
       for (int i = 0; i < NormalMshrs; i++) begin
-        if (mshr_valid[CMshr] && mshr_set[i] == mshr_set[CMshr])
-          c_stalls_normal : assert (schedule_stalled[i]);
-        if (mshr_valid[BcMshr] && mshr_set[i] == mshr_set[BcMshr])
-          bc_stalls_normal : assert (schedule_stalled[i]);
+        if (mshr_valid[CMshr] && mshr_set[i] == mshr_set[CMshr]) assert (schedule_stalled[i]);
+        if (mshr_valid[BcMshr] && mshr_set[i] == mshr_set[BcMshr]) assert (schedule_stalled[i]);
       end
       if (mshr_valid[CMshr] && mshr_set[BcMshr] == mshr_set[CMshr])
         c_stalls_bc : assert (schedule_stalled[BcMshr]);

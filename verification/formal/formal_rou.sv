@@ -14,8 +14,7 @@
 module formal_rou_retire #(
     parameter bit ValidateCompletionInputs = 1'b0
 ) (
-    input rapt_pkg::uop_t fp_queue_read_uop,
-    input logic [2:0][$clog2(rapt_pkg::CoreConfig.rob_entries):0] fp_queue_read_tag,
+    input rapt_pkg::fp_sources_t fp_read_source,
 `ifdef RAPT_FORMAL_ROU_DEBUG
     input logic debug_enable,
     input logic debug_step,
@@ -112,8 +111,7 @@ rapt_pkg::SteerScanEntries
   rapt_rou #(
       .ValidateCompletionInputs(ValidateCompletionInputs)
   ) dut_rou (
-      .fp_queue_read_uop,
-      .fp_queue_read_tag,
+      .fp_read_source,
       .completion(accepted_completion),
       .operand_wake(accepted_completion),
       .early_branch('0),
@@ -173,6 +171,8 @@ module formal_rou_retire_properties #(
     parameter int RetireBits = 1,
     parameter int Entries = 4,
     parameter int Lanes = 2,
+    parameter int QueueEntries = 2,
+    parameter int QueueIndexBits = 1,
     parameter int RetireWidth = 2,
     parameter int IndexBits = 2,
     parameter int PcBits = 32,
@@ -186,6 +186,8 @@ module formal_rou_retire_properties #(
     input logic deq_fire[Lanes],
     input logic [IndexBits-1:0] rob_alloc[Lanes],
     input rapt_pkg::dispatch_slot_t allocation[Lanes],
+    input logic [QueueIndexBits-1:0] deq_index[Lanes],
+    input rapt_pkg::tage_meta_t uoq_tage_meta[QueueEntries],
     input logic [Entries-1:0] rob_entry_busy,
     input logic rob_serializing[Entries],
     input logic serialize_in_flight,
@@ -199,6 +201,7 @@ module formal_rou_retire_properties #(
   typedef struct packed {logic atomic_sc;} IntT;
   typedef struct packed {
     logic conditional, jump, indirect;
+    rapt_pkg::tage_meta_t tage_meta;
     rapt_pkg::ras_action_t ras;
   } BranchT;
   typedef struct packed {
@@ -297,6 +300,7 @@ module formal_rou_retire_properties #(
             expected[e].execute.branch.jump <= allocation[s].uop.execute.branch.jump;
             expected[e].execute.branch.indirect <= allocation[s].uop.execute.branch.indirect;
             expected[e].execute.branch.ras <= allocation[s].uop.execute.branch.ras;
+            expected[e].execute.branch.tage_meta <= uoq_tage_meta[deq_index[s]];
             expected[e].execute.sys.valid <= allocation[s].uop.execute.sys.valid;
             expected[e].execute.sys.ecall <= allocation[s].uop.execute.sys.ecall;
             expected[e].execute.sys.ebreak <= allocation[s].uop.execute.sys.ebreak;
@@ -383,6 +387,8 @@ bind rapt_rou formal_rou_retire_properties #(
     .RetireBits($bits(retire_uop_t)),
     .Entries(ROB_SIZE),
     .Lanes(NumSlots),
+    .QueueEntries(IIQ_SIZE),
+    .QueueIndexBits(QBits),
     .RetireWidth(CommitWidth),
     .IndexBits(RBits),
     .PcBits(PcW),
@@ -396,6 +402,8 @@ bind rapt_rou formal_rou_retire_properties #(
     .deq_fire,
     .rob_alloc,
     .allocation,
+    .deq_index,
+    .uoq_tage_meta,
     .rob_entry_busy,
     .rob_serializing,
     .serialize_in_flight,
@@ -584,9 +592,18 @@ rapt_pkg::SteerScanEntries
       end
     end
   end
+  logic [N-1:0] write_permission, traced_write;
+  if (N >= 4) begin : g_dual_store
+    always_ff @(posedge clock) cover (rou_lsu.second_store && $countones(traced_write) == 2);
+  end
   for (genvar c = 0; c < N; c++) begin : g_retirement
     wire [rapt_pkg::ROBIndexBits-1:0] owner = dut_rou.commit_index[c];
     wire [31:0] insn = rou_cmu.slot[c].inst;
+    localparam logic [N-1:0] OlderSlots = (N'(1) << c) - 1'b1;
+    // Hostile completion inputs can grant write permission to an opcode that
+    // RVFI does not decode as a store. Its SQ mark still precedes this owner.
+    assign write_permission[c] = valid[c] && rou_cmu.slot[c].rvfi_mem_wen && !trapped[c];
+    assign traced_write[c] = valid[c] && write_mask[c*B+:B] != 0;
     wire load = insn[6:0] == 7'h03;
     wire atomic = insn[6:0] == 7'h2f;
     wire sc = atomic && insn[31:27] == 5'b00011;
@@ -601,7 +618,9 @@ rapt_pkg::SteerScanEntries
         if (gpr_address[c*5+:5] == 0) assert (gpr_data[c*X+:X] == 0);
         if (write_mask[c*B+:B] != 0) begin
           assert (rou_lsu.valid && rou_lsu.store);
-          assert (rou_lsu.dest == owner);
+          if ((write_permission & OlderSlots) == '0)
+            assert (rou_lsu.dest == owner);
+            else assert (rou_lsu.second_store && rou_lsu.second_dest == owner);
         end
         if (known[owner] && !trapped[c]) begin
           if (read_mask[c*B+:B] != 0) assert (read_data[c*X+:X] == expected_result[owner]);

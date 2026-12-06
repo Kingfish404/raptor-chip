@@ -18,21 +18,32 @@ module rapt_fqu #(
   localparam int Entries = DEPTH * (FetchWidth > DecodeWidth ? FetchWidth : DecodeWidth);
   logic [$clog2(Entries+1)-1:0] pmu_count;
   logic pmu_full;
+  logic lane_ready[FetchWidth], packet_valid[FetchWidth];
+  // IFU holds its packet when any valid lane lacks a registered queue credit.
+  // IDU can consume any prefix. The queue stores the unconsumed suffix.
+  logic [FetchWidth-1:0] blocked;
+  wire packet_ready = lane_ready[0] && !(|blocked);
+  for (genvar s = 0; s < FetchWidth; s++) begin : g_packet
+    assign blocked[s] = ifu_in.valid[s] && !lane_ready[s];
+    assign ifu_in.ready[s] = packet_ready;
+    assign packet_valid[s] = ifu_in.valid[s] && packet_ready;
+  end
   rapt_stream_queue #(
       .ItemT(rapt_pkg::fetch_slot_t),
       .Depth(Entries),
       .InWidth(FetchWidth),
       .OutWidth(DecodeWidth),
       // Break decode-ready feedback into IFU acceptance during fetch-ahead.
-      .ReclaimSameCycle(1'b0)
+      .ReclaimSameCycle(1'b0),
+      .FallThrough(1'b1)
   ) queue (
       .clock(clock),
       .reset(reset),
       .flush((cmu_bcast.flush_pipe && !recovery.preserve_fetch)
           || recovery.redirect_valid || idu_out.resteer),
       .in_data(ifu_in.slot),
-      .in_valid(ifu_in.valid),
-      .in_ready(ifu_in.ready),
+      .in_valid(packet_valid),
+      .in_ready(lane_ready),
       .out_data(idu_out.slot),
       .out_valid(idu_out.valid),
       .out_ready(idu_out.ready),

@@ -1,5 +1,8 @@
 """Host-side checks for privileged rootfs overlays and boot artifact integrity."""
 import array
+import contextlib
+import io
+import json
 import fcntl
 import os
 from pathlib import Path
@@ -12,6 +15,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import fast_upload
 import distro as ubuntu
+import native_build
 from unittest.mock import patch
 
 FPGA = Path(__file__).resolve().parents[2]
@@ -22,12 +26,19 @@ class DistroTests(unittest.TestCase):
         for board, driver, address in (("rk-xcku5p-f", "raptor", "192.168.50.88"),
                                        ("mlk-cu08-ku15p", "liteeth", "192.168.50.90")):
             ubuntu.configure(FPGA / board)
-            self.assertEqual(ubuntu.network_profile()["driver"], driver)
+            self.assertEqual(ubuntu.network_profile({})["driver"], driver)
+            self.assertEqual(ubuntu.network_profile()["driver"], "virtio_net")
             self.assertEqual(ubuntu.PROFILE["ubuntu"]["boot_ip"], address)
             with patch.object(sys, "argv", ["distro.py", "kernel"]), \
                     patch.object(ubuntu, "kernel") as kernel:
                 ubuntu.main()
                 self.assertEqual(kernel.call_args.args[0].preset, "default")
+                self.assertEqual(kernel.call_args.args[0].virtio_net, 1)
+            stderr = io.StringIO()
+            with patch.object(sys, "argv", ["distro.py", "kernel", "--virtio-net", "0"]), \
+                    patch.object(ubuntu, "kernel"), contextlib.redirect_stderr(stderr):
+                ubuntu.main()
+            self.assertIn("DEPRECATED", stderr.getvalue())
 
     def test_kernel_config_enables_rva23_and_kvm_without_conflict(self):
         source = ubuntu.json.loads((ubuntu.COMMON / "linux/kernel-source.json").read_text())
@@ -58,7 +69,7 @@ class DistroTests(unittest.TestCase):
             record = {"schema": "raptor-ubuntu-kernel-v1", "inputs": {"driver": {}},
                       "files": {"kernel.config": ubuntu.sha(config)}}
             ubuntu.save(root / "manifest.json", record)
-            args = SimpleNamespace(kernel_dir=root)
+            args = SimpleNamespace(kernel_dir=root, virtio_net=0)
             ubuntu.configure(FPGA / "rk-xcku5p-f")
             self.assertEqual(ubuntu.kernel(args), root)
             ubuntu.configure(FPGA / "mlk-cu08-ku15p")
@@ -68,6 +79,160 @@ class DistroTests(unittest.TestCase):
             record["inputs"]["driver"][name] = ubuntu.sha(ubuntu.COMMON / "linux" / name)
             ubuntu.save(root / "manifest.json", record)
             self.assertEqual(ubuntu.kernel(args), root)
+
+    def test_standard_kernel_without_private_sources(self):
+        ubuntu.configure(FPGA / "mlk-cu08-ku15p")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            linux = root / "linux"
+            linux.mkdir()
+            for name in ("distro.config", "kernel-source.json"):
+                (linux / name).write_bytes((ubuntu.COMMON / "linux" / name).read_bytes())
+            args = SimpleNamespace(cross="riscv64-linux-gnu-", virtio_net=1, qemu_bridge=1)
+            with patch.object(ubuntu, "COMMON", root), patch.object(ubuntu, "opensbi_fingerprint"):
+                inputs = ubuntu.kernel_inputs(args)
+                self.assertEqual(inputs["nic"], "virtio_net")
+                self.assertEqual(set(inputs["driver"]), {"distro.config"})
+                ubuntu.install_kernel_driver(root / "absent-tree", inputs["nic"])
+            args.kernel_dir = root
+            config = root / "kernel.config"
+            for mode in ("y", "m"):
+                config.write_text("".join(f"CONFIG_{option}={mode}\n"
+                                          for option in ("VIRTIO_MMIO", "VIRTIO_BLK", "VIRTIO_NET")))
+                ubuntu.save(root / "manifest.json", {"schema": "raptor-ubuntu-kernel-v1",
+                            "files": {"kernel.config": ubuntu.sha(config)}})
+                if mode == "m":
+                    with self.assertRaisesRegex(RuntimeError, "matching --initrd"):
+                        ubuntu.kernel(args)
+                    args.initrd = root / "initrd"
+                self.assertEqual(ubuntu.kernel(args), root)
+
+    def test_dual_disk_bundle_dtb_and_make_defaults(self):
+        for board in ("rk-xcku5p-f", "mlk-cu08-ku15p"):
+            ubuntu.configure(FPGA / board)
+            native_build.configure(FPGA / board)
+            for coherent, alias in ((0, "--blk1"), (1, "--cidata")):
+                with self.subTest(board=board, coherent=coherent), tempfile.TemporaryDirectory() as temp:
+                    out = Path(temp)
+                    env = {"PATH": os.environ["PATH"]}
+                    info = ubuntu.subprocess.check_output(
+                        ["make", "-s", "-C", FPGA / board, "ubuntu-info", "QEMU_BRIDGE=1",
+                         f"COHERENT_DMA={coherent}", f"BUILD_ROOT={out}/hardware"], text=True, env=env)
+                    board_info = json.loads(info)
+                    cfg = board_info["configuration"]
+                    self.assertEqual((cfg["virtio_net"], cfg["qemu_bridge"], cfg["coherent_dma"]),
+                                     (1, 1, coherent))
+                    board_build = Path(board_info["output"])
+                    board_build.mkdir(parents=True)
+                    native_build.device_tree(SimpleNamespace(**cfg), board_build, 0x80000000)
+                    native_dtb = board_build / "native.dtb"
+                    if not coherent:
+                        # The same hardware in earlier manifests already forwarded this slot.
+                        ubuntu.run(["fdtput", "-r", native_dtb, "/soc/virtio_mmio@10004000"])
+                    ubuntu.save(board_build / "manifest.json", {
+                        "configuration": cfg, "sha256": "board",
+                        "artifacts": {"native.dtb": ubuntu.sha(native_dtb)},
+                    })
+                    files = ("Image", "fw_payload.bin", "kernel.config")
+                    for name in files:
+                        (out / name).write_bytes(b"image")
+                    ubuntu.save(out / "manifest.json", {"schema": "raptor-ubuntu-kernel-v1",
+                                "files": {name: ubuntu.sha(out / name) for name in files}})
+                    # Exercise the actual distro CLI, including DTB pruning for NFS root.
+                    seed = out / "cidata.img"
+                    args = ["distro.py", "bundle", "--output", str(out), "--qemu-bridge", "1",
+                            "--coherent-dma", str(coherent), alias, str(seed),
+                            "--board-build-root", str(out / "hardware")]
+                    if coherent:
+                        initrd = out / "distribution.initrd"
+                        initrd.write_bytes(b"matching initramfs")
+                        args += ["--root-device", "/dev/vda", "--initrd", str(initrd)]
+                    with patch.object(sys, "argv", args), patch.object(ubuntu, "kernel", return_value=out):
+                        ubuntu.main()
+                    bundle = out / "bundle"
+                    record = ubuntu.verify(bundle)
+                    self.assertEqual(record["rqio_blk1_args"], [alias, str(seed)])
+                    self.assertEqual(record["network"]["driver"], "virtio_net")
+                    dtb = bundle / "ubuntu.dtb"
+                    for addr, irq in ((0x10001000, 3), (0x10002000, 2), (0x10004000, 7)):
+                        node = f"/soc/virtio_mmio@{addr:x}"
+                        props = ubuntu.subprocess.check_output(
+                            ["fdtget", "-p", dtb, node], text=True).split()
+                        self.assertIn("dma-coherent" if coherent else "dma-noncoherent", props)
+                        self.assertNotIn("dma-noncoherent" if coherent else "dma-coherent", props)
+                        for prop, kind, value in (("compatible", "s", "virtio,mmio"),
+                                                  ("interrupts", "i", str(irq)),
+                                                  ("reg", "x", f"0 {addr:x} 0 1000")):
+                            actual = ubuntu.subprocess.check_output(
+                                ["fdtget", "-t", kind, dtb, node, prop], text=True)
+                            self.assertEqual(actual.strip(), value)
+                    self.assertNotIn("ethernet@", (board_build / "native.dts").read_text())
+                    if coherent:
+                        self.assertEqual((bundle / "initrd.img").read_bytes(), initrd.read_bytes())
+                        self.assertIn("root=/dev/vda", record["bootargs"])
+                        baud = 115200 if board == "rk-xcku5p-f" else 312500
+                        boot = ["distro.py", "boot", *args[2:], "--transport", "uart", "--port", "test",
+                                "--upload-baud", str(baud), "--wait-ready"]
+                        with patch.object(sys, "argv", boot), patch.object(ubuntu, "stamp_runtime_dtb"), \
+                                patch.object(ubuntu, "run") as rom, patch.object(fast_upload, "build"), \
+                                patch.object(fast_upload, "upload") as fast:
+                            ubuntu.main()
+                        command = rom.call_args.args[0]
+                        self.assertIn(f"0x90000000:{bundle / 'initrd.img'}", command)
+                        self.assertIn("--wait-ready", command)
+                        if baud == 115200:
+                            self.assertIn("--entry", command)
+                        else:
+                            self.assertNotIn("--entry", command)
+                            self.assertFalse(fast.call_args.kwargs["wait_ready"])
+
+    def test_standalone_nfs_prunes_rqio_slots_on_qemu_bridge_bitstream(self):
+        ubuntu.configure(FPGA / "mlk-cu08-ku15p")
+        native_build.configure(FPGA / "mlk-cu08-ku15p")
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            info = ubuntu.subprocess.check_output(
+                ["make", "-s", "-C", FPGA / "mlk-cu08-ku15p", "ubuntu-info",
+                 f"BUILD_ROOT={out}/hardware"], text=True, env={"PATH": os.environ["PATH"]})
+            board_info = json.loads(info)
+            cfg = board_info["configuration"]
+            self.assertEqual((cfg["virtio_net"], cfg["qemu_bridge"], cfg["coherent_dma"]),
+                             (1, 1, 1))
+            board_build = Path(board_info["output"])
+            board_build.mkdir(parents=True)
+            native_build.device_tree(SimpleNamespace(**cfg), board_build, 0x80000000)
+            ubuntu.save(board_build / "manifest.json", {
+                "configuration": cfg, "sha256": "board",
+                "artifacts": {"native.dtb": ubuntu.sha(board_build / "native.dtb")},
+            })
+            for name in ("Image", "fw_payload.bin", "kernel.config"):
+                (out / name).write_text(name)
+            ubuntu.save(out / "manifest.json", {
+                "schema": "raptor-ubuntu-kernel-v1",
+                "files": {n: ubuntu.sha(out / n) for n in ("Image", "fw_payload.bin",
+                                                           "kernel.config")},
+            })
+            rootfs = out / "rootfs"
+            (rootfs / "etc").mkdir(parents=True)
+            (rootfs / "etc/raptor-ubuntu-ready").write_text("ready\n")
+            base = ["--board", str(FPGA / "mlk-cu08-ku15p"), "--output", str(out),
+                    "--rootfs", str(rootfs), "--board-build", str(board_build),
+                    "--server", "192.168.50.1", "--root-device", "nfs"]
+            with patch.object(sys, "argv", ["distro.py", "bundle", *base]), \
+                    patch.object(ubuntu, "kernel", return_value=out):
+                ubuntu.main()
+            with patch.object(sys, "argv", ["distro.py", "check", *base]), \
+                    patch.object(ubuntu, "has_rootfs_marker", return_value=True):
+                ubuntu.main()
+            dtb = out / "bundle/ubuntu.dtb"
+            self.assertEqual(ubuntu.subprocess.check_output(
+                ["fdtget", "-t", "s", dtb, "/soc/virtio_mmio@10002000", "compatible"],
+                text=True).strip(), "virtio,mmio")
+            for addr in (0x10001000, 0x10003000, 0x10004000):
+                probe = ubuntu.subprocess.run(
+                    ["fdtget", "-t", "s", dtb, f"/soc/virtio_mmio@{addr:x}", "compatible"],
+                    stdout=ubuntu.subprocess.DEVNULL, stderr=ubuntu.subprocess.DEVNULL)
+                self.assertNotEqual(probe.returncode, 0)
 
     def test_cu08_dma_requires_matching_board_and_kernel(self):
         ubuntu.configure(FPGA / "mlk-cu08-ku15p")

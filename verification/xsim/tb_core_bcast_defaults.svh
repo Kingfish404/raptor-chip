@@ -3,6 +3,7 @@ task automatic init_cmu_bcast_defaults;
     cmu_bcast.rpc = '0;
     cmu_bcast.cpc = '0;
     cmu_bcast.ben = 1'b0;
+    cmu_bcast.tage_meta = '0;
     cmu_bcast.jen = 1'b0;
     cmu_bcast.jren = 1'b0;
     cmu_bcast.btaken = 1'b0;

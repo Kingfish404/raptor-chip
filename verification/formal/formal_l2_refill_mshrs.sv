@@ -51,7 +51,7 @@ module formal_l2_refill_mshrs #(
   logic [LineWords-1:0] slot_beat_valid[NumMshrs];
   logic [1:0] slot_resp[NumMshrs];
   logic [LineWords-1:0] retire_beat_valid;
-  logic [LineBytes*8-1:0] retire_line;
+  logic [XLEN-1:0] retire_data;
   logic [1:0] retire_resp;
   logic [XLEN-1:0] retire_addr;
   logic [ID_W-1:0] retire_inner_id;
@@ -106,7 +106,8 @@ module formal_l2_refill_mshrs #(
       .retire_valid,
       .retire_slot,
       .retire_beat_valid,
-      .retire_line,
+      .retire_word(watched_word),
+      .retire_data,
       .retire_resp,
       .retire_addr,
       .retire_inner_id,
@@ -190,6 +191,27 @@ module formal_l2_refill_mshrs #(
       sh_w_resp <= 2'b00;
       saw_interleaved_r <= 1'b0;
     end else begin
+      // Relate persistent owners even when a different retire_slot is selected.
+      // An induction step can otherwise start with an arbitrary dormant payload
+      // or treat a held, unissued AR as a completed slot eligible for reload.
+      assert (dut.issue_held == ar_stall_q);
+      if (dut.issue_held) begin
+        assert (slot_valid[dut.last_issue] && !dut.ar_sent[dut.last_issue]);
+      end
+      for (int s = 0; s < NumMshrs; s++) begin
+        if (slot_done[s]) assert (slot_valid[s] && dut.ar_sent[s]);
+        if (slot_valid[s]) begin
+          assert (dut.ar_sent[s] == sh_ar_sent[s]);
+          assert (dut.fill_word[s] == sh_beat_cnt[s]);
+        end
+      end
+      if (sh_w_valid) begin
+        assert (dut.addr[watched_slot] == sh_w_addr);
+        assert (dut.inner_id[watched_slot] == sh_w_inner_id);
+        assert (dut.critical_word[watched_slot] == sh_w_crit_word);
+        if (sh_w_word_valid) assert (dut.beat_mem[{watched_slot, watched_word}] == sh_w_word_data);
+      end
+
       // 1. AXI4 AR channel stability under stalls.
       if (ar_stall_q) begin
         ar_valid_stable : assert (outer_arvalid);
@@ -223,7 +245,7 @@ module formal_l2_refill_mshrs #(
         w_addr_match : assert (retire_addr == sh_w_addr);
         w_id_match : assert (retire_inner_id == sh_w_inner_id);
         if (sh_w_word_valid) begin
-          w_data_match : assert (retire_line[int'(watched_word)*XLEN+:XLEN] == sh_w_word_data);
+          w_data_match : assert (retire_data == sh_w_word_data);
         end
       end
 

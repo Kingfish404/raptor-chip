@@ -313,6 +313,10 @@ module rvfi_wrapper (
 `endif
 
   rapt uut (
+      .io_dma_i('0),
+      .io_dma_o(),
+      .io_mmio_i('0),
+      .io_mmio_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock(clock),
       .reset(reset),

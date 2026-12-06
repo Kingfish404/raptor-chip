@@ -49,6 +49,7 @@ module rapt_ieu #(
 `ifdef RAPT_V_EXTENSION
     input logic vector_issue_ready,
     output IssueT vector_issue,
+    output logic vset_issue,
 `endif
 `ifdef RAPT_H_EXTENSION
     input logic hmem_issue_ready,
@@ -375,11 +376,7 @@ module rapt_ieu #(
   // meaning and the system capability can be relocated at elaboration.
   always_comb begin
     integer_issue_enable = '1;
-`ifdef RAPT_V_EXTENSION
-    integer_issue_enable[IntegerSystemPort] = integer_system_issue_enable && vector_issue_ready;
-`else
     integer_issue_enable[IntegerSystemPort] = integer_system_issue_enable;
-`endif
 `ifdef RAPT_H_EXTENSION
     integer_issue_enable[IntegerSystemPort] &= hmem_issue_ready;
 `endif
@@ -402,6 +399,7 @@ module rapt_ieu #(
 `ifdef RAPT_V_EXTENSION
   always_comb begin
     vector_issue = alq_execute[IntegerSystemPort];
+    vset_issue = vector_issue.valid && vector_issue.uop.execute.vset;
     vector_issue.valid &= vector_issue.uop.execute.vector;
   end
 `endif
@@ -480,6 +478,7 @@ module rapt_ieu #(
       .NumCompletions(NumCompletions),
       .CompletionT(CompletionT),
       .IQ_SIZE  (ALQ_SIZE),
+      .HeadVectorIssue(1'b1),
       // In TagOnly+RegisteredIssueRead mode, a registered RR stage decouples IQ
       // select from PRF read + ALU, so same-cycle tag-only load wakeup keeps
       // 1-cycle load-to-use without chaining L1D response into ALU execution.
@@ -514,9 +513,12 @@ module rapt_ieu #(
       .issue_enable (integer_issue_enable),
       .issue(alq_issue_raw),
       .occ_o        (occ_alq),
-      .pmu_iq_full  (pmu_alq_full_unused)
-  ,
+      .pmu_iq_full  (pmu_alq_full_unused),
+`ifdef RAPT_V_EXTENSION
+      .resource_ready(vector_issue_ready)
+`else
       .resource_ready('1)
+`endif
   );
 
   rapt_iq #(
@@ -612,6 +614,13 @@ module rapt_ieu #(
 `endif
 `ifdef RAPT_V_EXTENSION
         scalar_issue.valid &= !scalar_issue.uop.execute.vector;
+        if (scalar_issue.uop.execute.vset) begin
+          automatic rapt_pkg::vset_operand_t operand;
+          operand = rapt_pkg::vset_operand_t'(scalar_issue.uop.imm);
+          if (!operand.dynamic_avl) scalar_issue.op1 = '0;
+          scalar_issue.op2 = XLEN'(operand.cfg.vl);
+          scalar_issue.uop.execute.int_op.alu = operand.dynamic_avl ? `RAPT_ALU_MINU : `RAPT_ALU_ADD_;
+        end
 `endif
 `ifdef RAPT_H_EXTENSION
         scalar_issue.valid &= !(!scalar_issue.uop.trap && scalar_issue.uop.execute.sys.valid

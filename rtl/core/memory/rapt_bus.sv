@@ -177,8 +177,7 @@ module rapt_bus #(
       // Register the PTW drain request: a direct valid -> drain -> memory-idle
       // -> IO-authorize -> valid path would form a combinational loop.
       l1i_arvalid_q <= l1i_bus.arvalid && l1i_bus.ar_ptw;
-      if (!TargetedCoherence) coherent_addr <= '0;
-      else if (l1i_bus.arvalid && l1i_bus.ar_ptw) coherent_addr <= l1i_bus.araddr;
+      if (l1i_bus.arvalid && l1i_bus.ar_ptw) coherent_addr <= l1i_bus.araddr;
       case ({
         l1i_push && l1i_bus.ar_ptw, coherent_read_done
       })
@@ -195,13 +194,27 @@ module rapt_bus #(
   assign l1i_new_request = !l1i_captured
                          || (l1i_bus.araddr != l1i_last_push_addr)
                          || (l1i_bus.ar_ptw != l1i_last_push_ptw);
-  wire ptw_coherent = coherent_ready
-      && (!TargetedCoherence || (l1i_arvalid_q && coherent_addr == l1i_bus.araddr));
+  wire ptw_coherent = coherent_ready && (!TargetedCoherence || l1i_arvalid_q)
+      && coherent_addr == l1i_bus.araddr;
+  // A local word observes the same PMP-qualified AR handshake as a miss.
+  // Keep it until the shared I response port has a free beat, including
+  // across a cancelled walk. Ordinary refills may still be returning.
+  logic iptw_pending;
+  logic [XLEN-1:0] iptw_word;
+  wire iptw_accept = l1i_bus.arvalid && l1i_bus.ar_ptw && l1i_new_request
+      && ptw_coherent && l1d_bus.iptw_hit && !iptw_pending;
+  wire iptw_return = iptw_pending && !(mem.rd_rsp_valid && mem.rd_rsp_id inside {L1I, TLBI});
+  always_ff @(posedge clock) begin
+    if (reset) iptw_pending <= 1'b0;
+    else if (iptw_accept) iptw_pending <= 1'b1;
+    else if (iptw_return) iptw_pending <= 1'b0;
+    if (iptw_accept) iptw_word <= l1d_bus.iptw_data;
+  end
   assign l1i_push       = l1i_bus.arvalid && !l1i_q_full && l1i_new_request
-      && (!l1i_bus.ar_ptw || ptw_coherent);
+      && (!l1i_bus.ar_ptw || (ptw_coherent && !l1d_bus.iptw_hit));
   assign l1d_push       = l1d_bus.arvalid && !l1d_bus.ar_mshr && !l1d_slot_busy;
   assign l1i_bus.burst_capable = (XLEN == 64);
-  assign l1i_bus.rready = l1i_push;
+  assign l1i_bus.rready = l1i_push || iptw_accept;
   assign l1d_bus.rready = l1d_push || miss_push;
 
   typedef struct packed {
@@ -263,10 +276,10 @@ module rapt_bus #(
   assign l1i_q_head_burst = l1i_q_burst[l1i_q_rdptr];
 
   // ifu read demux
-  assign l1i_bus.rdata = mem.rd_rsp_data;
+  assign l1i_bus.rdata = iptw_return ? iptw_word : mem.rd_rsp_data;
   assign l1i_bus.rvalid = (mem.rd_rsp_id == L1I) && mem.rd_rsp_valid;
-  assign l1i_bus.ptw_rvalid = (mem.rd_rsp_id == TLBI) && mem.rd_rsp_valid;
-  assign l1i_bus.ptw_rerr = l1i_bus.ptw_rvalid && mem.rd_rsp_error;
+  assign l1i_bus.ptw_rvalid = iptw_return || ((mem.rd_rsp_id == TLBI) && mem.rd_rsp_valid);
+  assign l1i_bus.ptw_rerr = (mem.rd_rsp_id == TLBI) && mem.rd_rsp_valid && mem.rd_rsp_error;
   assign l1i_bus.rerr = (mem.rd_rsp_id == L1I) && mem.rd_rsp_valid && mem.rd_rsp_error;
 
   // lsu read demux
@@ -428,6 +441,8 @@ module rapt_bus #(
             || (l1i_bus.ar_ptw && !ptw_line_allocatable(l1i_bus.araddr));
         l1i_q_pbmt[l1i_q_wrptr] <= l1i_bus.ar_ptw ? 2'b00 : l1i_bus.rpbmt;
         l1i_q_wrptr              <= l1i_q_wrptr + 1'b1;
+      end
+      if (l1i_push || iptw_accept) begin
         l1i_captured             <= 1'b1;
         l1i_last_push_addr       <= l1i_bus.araddr;
         l1i_last_push_ptw        <= l1i_bus.ar_ptw;

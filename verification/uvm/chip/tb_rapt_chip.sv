@@ -6,6 +6,10 @@ module tb_rapt_chip;
   always #5 clock = ~clock;
   rapt_chip_if bus (clock);
   rapt dut (
+      .io_dma_i('0),
+      .io_dma_o(),
+      .io_mmio_i('0),
+      .io_mmio_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock(clock),
       .reset(bus.reset),

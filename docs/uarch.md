@@ -58,12 +58,17 @@ The load row is an aligned, cacheable Bare-mode hit whose base register is ready
 
 The first three rows rely on local wakeup: ALQ and BRQ take integer, load, branch-link and MUL results straight from the accepted completion before it is registered. FPQ does the same for FP results. Every other consumer sees only the registered completion, so it waits one more cycle.
 
-The mispredict row assumes the branch is at the ROB head. Its recovery transaction is registered at the branch's E11. The target PC is captured at E12 and refetched at once, and the L1I pre-reads the target. IDU then waits until the branch retires before it accepts the target, so a branch that is not at the head adds its wait for retirement.
+The mispredict row assumes the branch is at the ROB head. Its recovery transaction is registered
+at E11. IFU captures the target at E12 and pre-reads L1I. A checkpointed branch can restart
+rename after fast rewind while older work is still in the ROB. A branch that uses the precise
+retirement flush keeps target instructions in FQU until that flush.
 
 These are ideal sequences, not fixed latencies. Queue or operand waits, `ROB_DP` residence, translation, cache misses, MSHR replay, and bus responses all lengthen a path. Retirement needs the stored `ROB_WB` state and an owner inside the ready head prefix. Reset or flush kills a completion before it is registered.
 
 The `default*`, `small-cache`, and `middle-cache` presets use L1D write-back:
-- Eligible cacheable store hits complete locally. Without inclusive L2, aligned full-word misses can also allocate locally. With L1D MSHRs and no L2, other cacheable store misses complete when an MSHR accepts their bytes.
+- Eligible cacheable store hits complete locally. Without inclusive L2, aligned full-word
+  misses can also allocate locally. With L1D MSHRs and a non-inclusive client, other store misses
+  complete when an MSHR accepts their bytes.
 - Device, uncacheable, and other nonallocating stores wait for the B response.
 - Explicit write-through configurations without L2 can set `RAPT_POSTED_WRITES=4`. Eligible stores are then released when AXI accepts the write, with up to four B responses pending.
 
@@ -82,7 +87,10 @@ single-hart presets (`NHARTS == 1`) retain a zero-overhead bypass, while
 multi-hart presets (`*-smp2`, `middle-smp4`, `NHARTS >= 2`) insert
 `rapt_coherence_hub` to serialize cross-hart L1D snoop probes, dirty write-back
 interventions, Zicbom CMO broadcasts, and LR/SC invalidations, and force L2 to
-non-inclusive mode (`Inclusive = 0`).
+non-inclusive mode (`Inclusive = 0`). The single-hart `default-l2` and
+`default-w4-l2` presets also select this policy. A clean L2 victim can be
+discarded and a dirty victim writes back to outer AXI. L1D can retain a newer
+copy until coherence or software cache maintenance requests its publication.
 
 `rtl/` holds only the processor. Its directories follow the instance hierarchy
 under the cluster top `rapt`:
@@ -135,14 +143,38 @@ The predictor query PC is `ifu_bpu.nextpc`. IFU and IDU report accepted branch-h
 
 ## Backend: Rename, dispatch, and execution
 
-- **RNU and PRF:** The eight-entry RNQ stores decoded instructions; RNU maps architectural GPRs to a 64-entry physical register file, resolves dependencies within a rename group, and writes a separate registered `rename_pipe` output queue (`2 x RenameWidth` entries). A separate `rapt_operand_stage` holds one renamed group before the ROU's eight-entry UOQ. The UOQ keeps physical tags and immediate-derived constants, not register values. PRF operands are read on the dispatch lane, and a value completing in that cycle is bypassed into the read. Commit updates the architectural RAT and releases stale mappings; a full flush rebuilds speculative MAP/free state from committed state. Branch checkpoints are a separate bounded resource: 16 by default, each holding GHR/PHR, a conditional-branch flag, and an ancestor set. They do not snapshot MAP/free state; that state is rebuilt from the post-commit RAT at the precise flush.
+- **RNU and PRF.** The eight-entry RNQ feeds integer rename. RNU maps GPRs into 64 physical
+  registers and resolves dependencies within each rename group. A registered `rename_pipe`
+  holds up to `2 x RenameWidth` instructions, followed by a one-group operand stage and the
+  ROU's eight-entry UOQ. The UOQ carries physical tags and immediate-derived constants.
+  Dispatch reads the PRF and bypasses same-cycle completions. Retirement updates the committed
+  RAT and frees replaced mappings. Each of the 16 default branch checkpoints records predictor
+  history, RAS state, the integer map and its free bitmap. Older retirements update the saved
+  free bitmaps. The same checkpoint ID selects the corresponding FP rename cursor.
 - **ROU and DPU:** UOQ feeds a 32-entry ROB (`64` in `default-w3`/`default-w4`) with states `ROB_DP -> ROB_EX -> ROB_WB -> ROB_CM`. When `RenameWidth == DispatchWidth` (all standard presets), `rapt_backend` enables `DirectDispatch=1`, which dispatches an in-order prefix directly into eligible issue queues, bypassing `rapt_rob_dispatch_window`, `rapt_operand_value_spill`, and `RegisteredDispatchPayload`. When `RenameWidth != DispatchWidth`, `rapt_rob_dispatch_window` and the operand spill bank remain available for out-of-order domain steering across blocked domains.
-- **Issue queues:** The default ALQ has eight entries and two integer issue ports (`default-w4` and `default-w4-l2` widen to `ALQ=16`, `BRQ=12`, `IOQ=16`, and three integer issue ports); BRQ has eight entries, MDQ has four, FPQ has eight, and IOQ has eight. Integer/branch/FP issue queues capture operands and wake on accepted completions; ALQ selection and the simple ALU execute in the same cycle. Current IQ instances use the default `ReclaimOnIssue=0` module parameter in every preset: a slot issued on an edge cannot be reused on that same edge. This delays reuse without adding an execution stage.
+- **Issue queues:** The default ALQ has eight entries and two integer issue ports (`default-w4` and `default-w4-l2` widen to `ALQ=16`, `BRQ=12`, and three integer issue ports while keeping `IOQ=8` and `SQ=8`); BRQ has eight entries, MDQ has four, FPQ has eight, and IOQ has eight. Integer/branch/FP issue queues capture operands and wake on accepted completions; ALQ selection and the simple ALU execute in the same cycle. Current IQ instances use the default `ReclaimOnIssue=0` module parameter in every preset: a slot issued on an edge cannot be reused on that same edge. This delays reuse without adding an execution stage.
 - **Execution and completion:** One integer port owns CSR/system operations; FP has an independent completion endpoint. Branches use a separate compare path, and MUL/DIV uses a private queue with a two-stage pipelined multiply and an iterative divide that skips the dividend's leading zero bits in one normalization cycle and then resolves two quotient bits per cycle (about 2 + ceil(significant dividend bits / 2) cycles). For `N` integer ports the guarded fabric has `N+4` outputs: `N` integer, branch, memory, integer MUL/DIV and FP. Every accepted completion enters a completion register.
 - **Local wakeup:** ALQ and BRQ capture integer, load, branch-link and MUL results from the live accepted packet. FPQ does the same for FP results.
 - **Registered wakeup:** every other operand holder, including the ROU dispatch bypass, IOQ, MDQ and FEU integer sources, wakes from the registered copy, one cycle later.
 - **Writeback and recovery:** ROU writes back the registered copy on the next edge, and retirement is possible on the edge after that. Recovery also consumes the registered copy. A ROB slot plus a 4-bit allocation generation identifies each live producer before it can affect ROB, register results or wakeup state.
-- **Floating point and commit:** F/D and Zfhmin use the same value-capturing issue queue, age selection, accepted wakeup and recovery contracts as integers. The FP instance adds a third source for FMA and selects the oldest ready instruction whose arithmetic unit has capacity. Independent units overlap; a busy DIV/SQRT does not block ready ADD, conversion or integer work. Fixed arithmetic pipelines accept one operation per cycle; MUL and FMA share one product pipeline per precision with eight-cycle result latency. Each unit reserves result-queue capacity before launch and preserves owner/data/flags through completion backpressure. ROB-backed FP renaming provides one 64-bit speculative result per live instruction, a map for all 32 FPRs including f0, and captured source versions for RAW/WAR/WAW dependencies. The architectural 32x64-bit bank changes only at commit. LSU captures renamed FP store data and publishes nonfaulting FP loads through the common completion fabric, including younger loads before IOQ-head removal. RV32 FLD uses the A lane's two-beat payload; RV64 FLD can use A or B. ROU commits a ready prefix in order and ORs floating-point exception flags across the actual retiring prefix. CSR/system operations still serialize, keeping FRM/FS changes ordered; ordinary FP operations do not. An ordinary commit group admits at most one store and one control-flow instruction, and may retire younger ordinary instructions after that store. CMU broadcasts retirement, redirect, fence and trap effects; CSR holds privilege, translation, interrupt and PMP state.
+- **Floating point and commit.** The FP issue queue selects the oldest ready instruction whose
+  arithmetic unit has capacity. FMA uses a third source. Independent units allow ADD,
+  conversion and integer work to proceed during DIV/SQRT. The fixed arithmetic pipelines
+  accept one operation per cycle. MUL and FMA share one product pipeline per precision with
+  eight-cycle result latency. Each unit reserves result-queue capacity before launch and holds
+  the owner, data and flags through completion backpressure.
+  The FP RAT maps all 32 FPRs, including f0, into a 64-entry, 64-bit physical register file.
+  Consumers retain their physical source names through issue. A checkpointed branch records
+  the FP allocation cursor after its lane. Fast rewind restores that mapping and releases the
+  younger names. Retirement updates the committed RAT, frees each replaced mapping and marks
+  FS dirty for an FP register write. The LSU captures renamed FP store data at dispatch and
+  publishes nonfaulting loads through the completion fabric, including younger loads before
+  IOQ-head removal. RV32 FLD uses the A lane's two-beat payload. RV64 FLD can use A or B.
+  ROU retires a ready prefix in order and ORs its FP exception flags. CSR/system operations
+  serialize FRM/FS changes. An ordinary commit group admits at most one store and one
+  control-flow instruction and may retire younger ordinary instructions after that store.
+  CMU broadcasts retirement, redirect, fence and trap effects. CSR holds privilege,
+  translation, interrupt and PMP state.
 
 On RV64, `RAPT_BPU_PC_ISOLATION` defaults to 1. The high virtual PC bit
 selects the half of the bimodal table and participates directly in TAGE, BTB
@@ -169,33 +201,47 @@ and returns guest page-fault metadata. See the [VPU manual](./vpu.md).
 - **LSU:** IOQ computes addresses through one per-entry preparation register (with decoupled Load/Store AGU arbitration and an 8-entry store-data cache), checks older-store dependencies, and can issue a younger ready load when older stores are resolved and nonconflicting. Atomics and uncacheable/MMIO accesses remain ordered at the IOQ head. An aligned full-width store in the unified 16-entry SQ may forward to a load contained in the same word; unresolved or stale-context stores block unsafe forwarding. All presets allow contained narrow-load forwarding in Bare mode; partial overlap without full byte coverage still blocks. The IOQ allocates a store's SQ entry when its completion is accepted; ROB commit marks that entry committed; the SQ drains committed entries in order to L1D or the bus. Flush discards speculative SQ entries but preserves committed ones. In every preset, a load whose base arrives on an eligible registered completion (including memory-port results for pointer chasing; MUL/DIV-port results are excluded) can form its address directly in the registered request stage. All presets also sample older-store disjointness and ordering before early completion and precheck the oldest ready eligible resident store's permission.
 - **Memory completion contract:** Load, store, and atomic results use one typed IOQ completion packet and one owner check before ROB writeback. A store-side permission fault takes priority over an atomic read fault; a non-faulting completion reports zero exception cause. A same-cycle reset or pipeline flush suppresses the completion and speculative SQ handoff, while already committed SQ entries retain their independent drain lifetime. An early younger-load broadcast is restricted to a clean result and keeps its IOQ entry until ordered removal. The store permission check remains registered; an ordinary L1D hit can use the direct response path when `RAPT_IOQ_LOAD_RESPONSE_STAGE=0`. Setting that macro to `1` captures the response before completion and disables live response wakeup across that boundary. In every preset, the SC reservation decision is registered, and the SQ load path registers PMP decisions when they cannot bypass. The memory endpoint checks the ROB owner contract with a verification assertion rather than a combinational owner lookup. The shared completion register described above is after accepted operand wakeup; there is no separate preset-controlled memory completion register before CDB fanout.
 - **Wider configurations:** This contract is lane independent, but the current IOQ still presents one memory completion packet per cycle and the L1D A/B load paths share one data SRAM read port. Raising dispatch and integer issue widths to four, eight, or sixteen does not add memory completion or hot-hit read bandwidth. If a fraction `f` of committed instructions needs this memory completion port, its steady-state IPC ceiling is `min(issue width, 1/f)`, even with perfect frontend and cache hits. A future multi-lane LSU must apply the same owner, exception, flush, and SQ handoff rules to each accepted packet; then it needs explicit completion arbitration, enough cache banks/read ports, and SQ admission bandwidth. With sixteen integer lanes, the current `N+4` completion fabric already has twenty broadcast endpoints, so banked/distributed wakeup and physically local completion paths also need measurement before adopting that width. Widening dispatch alone does not provide those resources.
-- **L1D:** The default 16 KiB, four-way L1D has 64-byte lines, banked synchronous SRAM, four physical-line MSHRs (`8` in `default-w4` and `default-w4-l2`), a decoupled degree-2 16-entry IP-stride prefetcher, separate load/store DTLB lookup replicas, and a shared data PTW. Cacheable replayable loads translate and pass permission checks before allocating a miss. IOQ parks these requests and retries them after a wake; a held miss also yields to a late local store so the store can reach the idle cache port; independent Sv32/Sv39 misses can overlap, including later page walks while earlier refills remain outstanding. Same-line misses share a refill, and demanded words can return before RLAST. Replays recheck translation and permissions. MMIO, atomics, and nonreplayable split accesses retain the ordered path. The B hit-under-miss channel (`RAPT_LSU_HUM`) also accepts eligible host translated
+- **L1D:** The default 16 KiB, four-way L1D has 64-byte lines, banked synchronous SRAM, four physical-line MSHRs (`8` in `default-w4` and `default-w4-l2`), a 16-entry best-offset load prefetcher, separate load/store DTLB lookup replicas, and a shared data PTW. Cacheable replayable loads translate and pass permission checks before allocating a miss. IOQ parks these requests and retries them after a wake; a held miss also yields to a late local store so the store can reach the idle cache port; independent Sv32/Sv39 misses can overlap, including later page walks while earlier refills remain outstanding. Same-line misses share a refill, and demanded words can return before RLAST. Replays recheck translation and permissions. MMIO, atomics, and nonreplayable split accesses retain the ordered path. The B hit-under-miss channel (`RAPT_LSU_HUM`) also accepts eligible host translated
   loads on a DTLB hit with readable, uniform, cacheable main-memory permissions. A conflict,
   invalidation or unavailable bank sends the load back to the A path. Larger capacities are available as [optional presets](#optional-l1d-capacities).
 - **Store policy:** All `default*` presets, `small-cache`, and `middle-cache` set
   `RAPT_L1D_WRITEBACK=1` and `RAPT_L1D_MSHRS=4` (`8` in `default-w4` and `default-w4-l2`). Both macros remain overridable.
   L1D has two full-line writeback buffers with per-word dirty masks. Without
   inclusive L2, a captured dirty victim releases its array slot before B, while
-  unrelated replayable loads continue. A read of a buffered physical line waits
-  for its writeback. Full queues backpressure victim capture, and failed B
-  responses retain queued data until reset. With L1D MSHRs and no L2
+  unrelated hits and refills continue. A request behind a buffered physical
+  line yields MSHR arbitration until a write response permits another check.
+  A full queue stalls victim capture. A failed B response retains queued data until reset.
+  With L1D MSHRs and a non-inclusive link
   (`RAPT_L1D_STORE_MERGE`, on by default), a cacheable store miss is acknowledged
   when its word and byte enables enter the MSHR for that line, and the refill
   merges around those bytes. A line that holds store bytes survives a flush.
   A replayable load issues its read first, and its victim moves to the writeback
   queue when the refill installs. The cache captures dirty words of the same
   physical line before issuing the read. Device and other nonallocating writes
-  wait for queued writebacks and for store bytes in MSHRs. Without MSHRs or with
-  L2, stores drain active refills and local stores wait for queued writebacks.
+  wait for queued writebacks and for store bytes in MSHRs. With store merging
+  disabled, stores wait for conflicting refills. An inclusive L1D client also
+  waits for all queued writebacks before accepting a local store.
   A store to a line whose install is still queued waits for the install, so it
   completes as a local hit and updates the resident copy. Inclusive L2 victim
   Release/ReleaseAck and Probe operations retain their serialized ownership
-  protocol. MSHR refills acquire the L2 D-client mark, and a Release also
-  invalidates any retained refill copy. Fences and coherence wait for dirty
-  resident data and queued writebacks. Instruction and data walkers trigger dirty
+  protocol. In that mode MSHR refills acquire the L2 D-client mark, and a
+  Release invalidates any retained refill copy. In non-inclusive banked L2, reads that
+  stay within one line can pass known buffered write hits in other sets.
+  Streaming reads issue one word per cycle when the next bank is available.
+  Fences and coherence wait for dirty resident data and queued writebacks.
+  Instruction and data walkers trigger dirty
   publication when their PTE reads reach the bus. Earlier bus stores retain
-  their response ownership, and new stores wait while a walk is active. DMA
-  coherence remains a platform/software responsibility.
+  their response ownership, and new stores wait while a walk is active. For
+  non-coherent DMA, software publishes dirty lines before handing them to a device
+  and invalidates device-written lines before the CPU reads them.
+- **I/O-coherent DMA.** The native I/O SoC enables the cluster's `WithCoherentDma` port
+  for the VirtIO NIC and QEMU bridge. It accepts one AXI read burst and one write burst
+  at a time within the configured RAM window. Before each cacheable write, the hub
+  probes all L1Ds and clears matching reservations. With write-back L1D it also probes
+  before reads and waits for every dirty word to reach L2 or memory. DMA byte strobes
+  then update the current word, including on a partial-line write. A stalled DMA response
+  releases the memory link for CPU traffic. A failed dirty writeback retains the data,
+  raises `writeback_error_o`, and returns DMA errors until reset.
 - **Translation and protection:** The fully associative ITLB has 16 entries by
   default. Load and store DTLB replicas each have 64 entries with two-way set
   associativity. Host misses share a 512-entry four-way L2 TLB (1024 entries in
@@ -226,11 +272,17 @@ and returns guest page-fault metadata. See the [VPU manual](./vpu.md).
   an already completed store. These limits and FPGA timing acceptance are tracked separately
   from the passing functional regressions.
 
-Load scheduling conservatively waits behind older stores with unresolved addresses; there is no learned memory-dependence predictor or speculative RAW-violation rollback. L1I uses next-line and 8-entry FDIP target prefetching (`RAPT_L1I_PREFETCH`), and L1D uses a decoupled 16-entry degree-2 IP-stride prefetcher (`RAPT_L1D_PREFETCH`), complementing MSHR miss replay and Zicbop hints.
+Load scheduling conservatively waits behind older stores with unresolved addresses; there is no learned memory-dependence predictor or speculative RAW-violation rollback. L1I uses next-line and 8-entry FDIP target prefetching (`RAPT_L1I_PREFETCH`), and L1D trains eight signed line offsets against a 16-entry recent-request table
+(`RAPT_L1D_PREFETCH`). A high-confidence prediction can cross a 4 KiB boundary inside a readable
+host superpage. The target stays within the same 2 MiB region and passes a fresh physical read
+permission and cacheability check. Set `RAPT_L1D_CROSS_PAGE_PF=0` to keep predictions within
+4 KiB or `RAPT_L1D_BOP=0` to select the page-local IP-stride predictor.
 
 On a host Sv39 walk, an eight-entry page-walk cache can reuse a level-1
 non-leaf PTE to start at the leaf table. The walker checks the leaf PTE
-and its permissions on each such walk.
+and its permissions on each such walk. Instruction and data walkers probe the L1D for every
+implicit PTE read that passes PMP/PMA. They share its demand tag and SRAM ports. A resident
+word can supply a dirty software PTE update directly. A missing word uses the coherent bus path.
 
 ### RV64 guest translation and traps
 
@@ -259,7 +311,18 @@ A nonfaulting branch misprediction produces a registered oldest-owner recovery t
 - IFU and FQU discard their younger fetch state.
 - IFU redirects to the target with an L1I pre-read.
 
-Fetch then continues down the target path into FQU. While `recovery.pending` is set, IDU, RNQ, `rename_pipe` and the operand stage stay empty, so no new ROB allocation occurs; older ROB work continues until the mispredicted instruction reaches the head. Retirement then performs the precise whole-pipe flush and rebuilds rename state from committed state. When the announced owner retires cleanly, IFU and FQU keep the target stream they already fetched (`recovery.preserve_fetch`). An older exception, interrupt, serializing operation or superseding recovery discards that stream. The announcement selectively cancels younger integer/branch issue entries, issue packets, and MUL/DIV owners. Younger MUL pipeline and iterative DIV owners are cancelled before their MDQ slots can be reused; older operations and the recovery owner survive. ROB/IOQ/SQ and rename still use the retirement-time precise flush, so correct-path execution cannot restart at the announcement. Correct branch resolutions release checkpoints independently, and completion ownership guards reject stale generations. The 4-bit generation guard is used together with producer cancellation and flush ownership; its finite width alone does not establish safety for arbitrarily late completions.
+While `recovery.pending` is set, fetch fills FQU from the target, allocation pauses and older
+instructions continue. On fast rewind, the ROU drops younger ROB entries, the issue queues
+cancel their younger owners, and integer and FP rename restore the branch checkpoint.
+The target path can then enter rename while older instructions remain live. A younger FP
+writer can have completed by this point. Restoring the FP map makes its result unreachable.
+A younger in-flight LSU request can defer fast rewind until its response is safe to discard.
+
+When recovery reaches retirement first, the precise flush rebuilds both speculative maps from
+their committed state. A clean retirement of the announced branch preserves the target stream
+in IFU and FQU. An older trap, interrupt or superseding redirect takes precedence. Correctly
+resolved branches release their checkpoints independently. Producer cancellation and checks
+on ROB owner and generation protect reused destinations from late completions.
 
 The CSR file holds privilege, trap delegation, translation, and counter state.
 On RV64 with H it also holds the guest status, trap and translation CSRs.
@@ -299,13 +362,13 @@ depend on the board and build constraints.
 | Fetch | Six-halfword L1I lookahead; no IFU response register |
 | Ordered buffers | FQU 4, RNQ 8, `rename_pipe` 4, operand stage 2, UOQ 8 |
 | Window | ROB 32 (4-bit generation), integer PRF 64, direct prefix dispatch, branch checkpoints 16 |
-| Execution queues | ALQ 8, BRQ 8, MDQ 4, FPQ 8, IOQ 8 (decoupled Load/Store AGU, 8-entry store-data cache), unified SQ 16 |
-| Floating point | Renamed F/D/Zfhmin and RV64 Zfa; ROB-backed results; 32 x 64-bit committed FPRs |
+| Execution queues | ALQ 8, BRQ 8, MDQ 4, FPQ 8, IOQ 8 (decoupled Load/Store AGU, 8-entry store-data cache), unified SQ 8 |
+| Floating point | F/D/Zfhmin and RV64 Zfa with 32 FPRs mapped into 64 physical registers |
 | Vector | V 1.0, VLEN=128, ELEN=64 in both XLENs; single ROB-head owner |
 | RV64 supervisor profile | RVA23S64 with Sha/H, Sv39 and Sv39x4 guest translation |
-| Branch prediction | TAGE (1024 bimodal + 3 x 1024 tagged), side conditional query of the same TAGE, 512-entry four-way BTB, 32-entry ITT, 32-entry loop predictor, 16-entry RAS |
+| Branch prediction | TAGE (1024 bimodal + 3 x 1024 tagged), side conditional query of the same TAGE, 512-entry four-way BTB, 32-entry ITT, 32-entry loop predictor, 8-entry RAS |
 | L1I | 16 KiB, four-way, 64 sets, 64-byte lines, 32-byte refill sector, hit-under-prefetch, next-line + 8-entry pure-DFF FDIP target prefetcher |
-| L1D | 16 KiB, four-way, 64 sets, 64-byte lines, write-back, 4 MSHRs (`8` in `default-w4` / `default-w4-l2`), 2 writeback buffers, degree-2 16-entry IP-stride prefetcher, Sv32/Sv39 miss replay |
+| L1D | 16 KiB, four-way, 64 sets, 64-byte lines, write-back, 4 MSHRs (`8` in `default-w4` / `default-w4-l2`), 2 writeback buffers, 16-entry best-offset load prefetcher, Sv32/Sv39 miss replay |
 | TLB | ITLB 16 (fully associative), DTLB 64 (two-way, replicated load/store lookup); shared four-way L2 TLB 512 (`1024` in `default-w3`/`default-w4*`) |
 | L2 | No cache: the L2 subsystem only bridges to AXI (`default-l2`, `default-w4-l2` and `chip64-rva23` add 512 KiB, `default-w4-l2-smp2` adds 256 KiB) |
 | AXI master | In `rapt_l2_subsystem`: 4-bit ID, XLEN-bit data, up to 8 reads; up to 4 eligible cacheable writes without L2; buffered writebacks complete on B |

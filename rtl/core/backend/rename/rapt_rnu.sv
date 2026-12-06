@@ -28,6 +28,9 @@ module rapt_rnu #(
     rnu_rou_if.master rnu_rou,
     rapt_recovery_if.sink recovery,
     checkpoint_release_if.sink checkpoint_release,
+`ifdef RAPT_V_EXTENSION
+    input rapt_pkg::vector_config_t committed_vector_config,
+`endif
     input logic [63:0] snapshot_ghr,
     input logic [7:0] snapshot_phr,
     input logic [15:0] snapshot_ras_ckpt,
@@ -48,6 +51,7 @@ module rapt_rnu #(
   typedef struct packed {
     UopT uop;
     logic [`RAPT_PC_BITS_OF(XLEN)-1:0] pnpc;
+    rapt_pkg::tage_meta_t tage_meta;
     logic [XLEN-1:0] op1, op2;
     logic [RLEN-1:0] rs1, rs2;
     history_position_t history_position;
@@ -56,6 +60,7 @@ module rapt_rnu #(
   typedef struct packed {
     UopT uop;
     logic [`RAPT_PC_BITS_OF(XLEN)-1:0] pnpc;
+    rapt_pkg::tage_meta_t tage_meta;
     logic [XLEN-1:0] op1, op2;
     logic [PLEN-1:0] pr1, pr2, prd, prs;
     logic checkpoint_valid;
@@ -123,12 +128,71 @@ module rapt_rnu #(
       .found(checkpoint_found),
       .index(checkpoint_index)
   );
+  UopT rename_uop[RenameWidth];
+`ifdef RAPT_V_EXTENSION
+  typedef struct packed {
+    checkpoint_map_t map;
+    rapt_pkg::vector_snapshot_t vector_state;
+  } rename_snapshot_t;
+  rename_snapshot_t allocate_snapshot[RenameWidth], restore_snapshot;
+  rapt_pkg::vector_snapshot_t vector_q, vector_prefix[RenameWidth+1];
+  assign vector_prefix[0] = vector_q;
+  assign checkpoint_restore_map = restore_snapshot.map;
+
+  for (genvar s = 0; s < RenameWidth; s++) begin : g_vector_rename
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire rapt_pkg::uop_t u = rapt_pkg::uop_t'(candidate[s].uop);
+    /* verilator lint_on UNUSEDSIGNAL */
+    rapt_pkg::vector_snapshot_t post;
+    rapt_pkg::vset_operand_t operand;
+    logic fast;
+    rapt_vset_rename vset (
+        .insn(u.imm),
+        .is_vector(($bits(UopT) == $bits(u)) && u.execute.vector && !u.trap),
+        .prior(vector_prefix[s]),
+        .post,
+        .fast,
+        .operand
+    );
+    assign vector_prefix[s+1] = renamed_valid[s] ? post : vector_prefix[s];
+    assign allocate_snapshot[s] = {slot_post_map[s], vector_prefix[s+1]};
+    if ($bits(UopT) == $bits(u)) begin : g_standard
+      always_comb begin
+        rename_uop[s] = candidate[s].uop;
+        if (fast) begin
+          rename_uop[s].execute.vector = 1'b0;
+          rename_uop[s].execute.vset = 1'b1;
+          rename_uop[s].execute.sys.valid = 1'b0;
+          rename_uop[s].imm = 32'(operand);
+        end
+      end
+    end else begin : g_custom
+      assign rename_uop[s] = candidate[s].uop;
+    end
+  end
+  always_ff @(posedge clock) begin
+    if (reset) vector_q <= '{known: 1'b1, cfg: '{vill: 1'b1, default: '0}};
+    else if (cmu_bcast.flush_pipe && !preserve_ahead) vector_q <= {1'b1, committed_vector_config};
+    else if (recovery.redirect_valid)
+      vector_q <= checkpoint_restore_hit ? restore_snapshot.vector_state
+          : {1'b1, committed_vector_config};
+    else if (recovery.pending && !rename_ahead_active_q)
+      vector_q <= {1'b1, committed_vector_config};
+    else vector_q <= vector_prefix[RenameWidth];
+  end
+`else
+  typedef checkpoint_map_t rename_snapshot_t;
+  rename_snapshot_t allocate_snapshot[RenameWidth], restore_snapshot;
+  assign allocate_snapshot = slot_post_map;
+  assign checkpoint_restore_map = restore_snapshot;
+  for (genvar s = 0; s < RenameWidth; s++) assign rename_uop[s] = candidate[s].uop;
+`endif
   rapt_rename_checkpoint #(
       .Entries(CheckpointEntries),
       .RenameWidth(RenameWidth),
       .ResolvePorts(ResolvePorts),
       .CheckpointBits(CheckpointBits),
-      .MapBits($bits(checkpoint_map_t)),
+      .MapBits($bits(rename_snapshot_t)),
       .FreeBits(PNUM)
   ) checkpoints (
       .clock(clock),
@@ -141,7 +205,7 @@ module rapt_rnu #(
       .allocate_valid(checkpoint_allocate_valid),
       .allocate_id(checkpoint_allocate_id),
       .allocate_ghr(checkpoint_allocate_ghr),
-      .allocate_map(slot_post_map),
+      .allocate_map(allocate_snapshot),
       .allocate_free(slot_post_free),
       .allocate_phr(checkpoint_allocate_phr),
       .allocate_ras(checkpoint_allocate_ras),
@@ -153,7 +217,7 @@ module rapt_rnu #(
       .restore_id(recovery.checkpoint),
       .restore_hit(checkpoint_restore_hit),
       .restore_ghr(checkpoint_restore_ghr),
-      .restore_map(checkpoint_restore_map),
+      .restore_map(restore_snapshot),
       .restore_free(checkpoint_restore_free),
       .restore_phr(checkpoint_restore_phr),
       .restore_ras(checkpoint_restore_ras),
@@ -198,37 +262,40 @@ module rapt_rnu #(
   logic [63+RIQ_SIZE:0] queued_ghr;
   logic [7+RIQ_SIZE:0] queued_phr;
   history_position_t history_position, enqueue_position;
-  logic enqueue_conditional;
-  always_comb begin
-    enqueue_conditional = 1'b0;
-    for (int s = 0; s < DecodeWidth; s++)
-    if (idu_rnu.valid[s] && idu_rnu.ready[s] && !idu_rnu.slot[s].uop.trap
-        && idu_rnu.slot[s].uop.execute.branch.conditional)
-      enqueue_conditional = 1'b1;
+  localparam bit DualCond = DecodeWidth >= 4 && rapt_pkg::DualConditionalFetch;
+  logic [DecodeWidth-1:0] cond_fire;
+  for (genvar s = 0; s < DecodeWidth; s++) begin : g_cond_fire
+    assign cond_fire[s] = idu_rnu.valid[s] && idu_rnu.ready[s] && !idu_rnu.slot[s].uop.trap
+        && idu_rnu.slot[s].uop.execute.branch.conditional;
   end
-  assign enqueue_position = history_position + HistoryPositionBits'(enqueue_conditional);
-  assign queued_ghr = {enqueue_conditional ? overflow_ghr[RIQ_SIZE-1:0] :
-      overflow_ghr[RIQ_SIZE:1], snapshot_ghr};
-  assign queued_phr = {enqueue_conditional ? overflow_phr[RIQ_SIZE-1:0] :
-      overflow_phr[RIQ_SIZE:1], snapshot_phr};
+  wire enqueue_conditional = |cond_fire;
+  wire two_edges = DualCond && ((cond_fire & (cond_fire - 1'b1)) != '0);
+  assign enqueue_position = history_position + HistoryPositionBits'(enqueue_conditional)
+      + HistoryPositionBits'(two_edges);
+  wire [RIQ_SIZE-1:0] older_ghr = two_edges
+      ? (RIQ_SIZE'(overflow_ghr) << 1) | RIQ_SIZE'(idu_rnu.prior_ghr_msb)
+      : enqueue_conditional ? overflow_ghr[RIQ_SIZE-1:0] : overflow_ghr[RIQ_SIZE:1];
+  wire [RIQ_SIZE-1:0] older_phr = two_edges
+      ? (RIQ_SIZE'(overflow_phr) << 1) | RIQ_SIZE'(idu_rnu.prior_phr_msb)
+      : enqueue_conditional ? overflow_phr[RIQ_SIZE-1:0] : overflow_phr[RIQ_SIZE:1];
+  assign queued_ghr = {older_ghr, snapshot_ghr};
+  assign queued_phr = {older_phr, snapshot_phr};
   wire rnq_flush = (cmu_bcast.flush_pipe && !recovery.preserve_fetch) || recovery.redirect_valid;
   always_ff @(posedge clock) begin
     if (reset || rnq_flush) begin
       history_position <= '0;
     end else if (idu_rnu.valid[0] && idu_rnu.ready[0]) begin
       history_position <= enqueue_position;
-      overflow_ghr[0] <= snapshot_ghr[63];
-      overflow_phr[0] <= snapshot_phr[7];
-      if (enqueue_conditional) begin
-        overflow_ghr[RIQ_SIZE:1] <= overflow_ghr[RIQ_SIZE-1:0];
-        overflow_phr[RIQ_SIZE:1] <= overflow_phr[RIQ_SIZE-1:0];
-      end
+      overflow_ghr <= {older_ghr, snapshot_ghr[63]};
+      overflow_phr <= {older_phr, snapshot_phr[7]};
     end
   end
   for (genvar s = 0; s < DecodeWidth; s++) begin : g_decode_copy
-    // IDU accepts at most one control-flow edge per cycle. Its post-decode
-    // watermark includes this edge, even when it waits for a checkpoint.
-    assign decoded[s] = {idu_rnu.slot[s], enqueue_position, snapshot_ras_ckpt};
+    // Only a conditional or indirect instruction consumes a history checkpoint.
+    wire younger_cond = |(cond_fire >> (s+1));
+    wire [HistoryPositionBits-1:0] position = enqueue_position
+        - HistoryPositionBits'(two_edges && younger_cond);
+    assign decoded[s] = {idu_rnu.slot[s], position, snapshot_ras_ckpt};
   end
   rapt_stream_queue #(
       .ItemT(decoded_t),
@@ -276,6 +343,7 @@ module rapt_rnu #(
       rnu_rou.slot[s] = '0;
       rnu_rou.slot[s].uop = buffered[s].uop;
       rnu_rou.slot[s].pnpc = buffered[s].pnpc;
+      rnu_rou.slot[s].tage_meta = buffered[s].tage_meta;
       rnu_rou.slot[s].op1 = buffered[s].op1;
       rnu_rou.slot[s].op2 = buffered[s].op2;
       rnu_rou.slot[s].pr1 = buffered[s].pr1;
@@ -287,13 +355,10 @@ module rapt_rnu #(
     assign rnu_rou.checkpoint[s] = buffered[s].checkpoint;
   end
 
-  function automatic logic control_flow(input UopT u);
-    return u.execute.branch.conditional || u.execute.branch.jump || u.execute.branch.indirect;
-  endfunction
-
   for (genvar s = 0; s < RenameWidth; s++) begin : g_resource_demand
     assign destination_needed[s] = candidate[s].uop.rd != 0;
-    assign checkpoint_needed[s] = control_flow(candidate[s].uop);
+    assign checkpoint_needed[s] = candidate[s].uop.execute.branch.conditional
+        || candidate[s].uop.execute.branch.indirect;
     // An accepted lane has accepted every older lane. Its rank can therefore
     // be selected from demand alone, in parallel with admission.
     if (s == 0) begin : g_first
@@ -365,8 +430,9 @@ module rapt_rnu #(
     // and writeback arbitration must never race a newly allocated identity.
     for (int s = 0; s < RenameWidth; s++) begin
       renamed[s] = '0;
-      renamed[s].uop = candidate[s].uop;
+      renamed[s].uop = rename_uop[s];
       renamed[s].pnpc = candidate[s].pnpc;
+      renamed[s].tage_meta = candidate[s].tage_meta;
       renamed[s].op1 = candidate[s].op1;
       renamed[s].op2 = candidate[s].op2;
       // Read the cycle-start MAP once, then bypass only older slot tags.
@@ -387,7 +453,7 @@ module rapt_rnu #(
       end
       slot_post_free[s] = free_after_commit & ~allocated_prds;
       slot_post_free[s][0] = 1'b0;
-      renamed[s].checkpoint_valid = renamed_valid[s] && control_flow(candidate[s].uop);
+      renamed[s].checkpoint_valid = renamed_valid[s] && checkpoint_needed[s];
       renamed[s].checkpoint = checkpoint_chosen[s];
       checkpoint_allocate_valid[s] = renamed[s].checkpoint_valid;
       checkpoint_allocate_id[s] = renamed[s].checkpoint;

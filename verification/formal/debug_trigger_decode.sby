@@ -1,0 +1,41 @@
+[tasks]
+rv32_prove rv32 prove
+rv64_prove rv64 prove
+rv32_cover rv32 cover
+rv64_cover rv64 cover
+
+[options]
+prove: mode prove
+cover: mode cover
+depth 6
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+plugin -i slang
+rv32: tcl read_trigger.tcl 32
+rv64: tcl read_trigger.tcl 64
+prep -top rapt_idu -flatten
+async2sync
+chformal -lower
+select -assert-count 8 t:$assert
+select -assert-count 2 t:$cover
+
+[file read_trigger.tcl]
+set defines [list -DSYNTHESIS]
+if {[lindex $argv 0] == 64} {lappend defines -DRAPT_RV64}
+yosys read_slang --single-unit --allow-toplevel-iface-ports {*}$defines \
+    -Iconfig -Iinclude -Iinclude/npc -Iinclude/dpic_mock --top rapt_idu \
+    rapt_pkg.sv rapt_idu_decoder_c.sv rapt_idu_decoder.sv rapt_decode_slot.sv rapt_idu.sv \
+    formal_debug_trigger_decode.sv
+
+[files]
+formal_debug_trigger_decode.sv
+include ../../rtl/include
+config ../../rtl/configs/default-w4
+rapt_pkg.sv ../../rtl/rapt_pkg.sv
+rapt_idu_decoder_c.sv ../../rtl/generated/rapt_idu_decoder_c.sv
+rapt_idu_decoder.sv ../../rtl/generated/rapt_idu_decoder.sv
+rapt_decode_slot.sv ../../rtl/core/frontend/rapt_decode_slot.sv
+rapt_idu.sv ../../rtl/core/frontend/rapt_idu.sv

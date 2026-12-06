@@ -33,6 +33,7 @@
   WordT csr_wdata; \
   logic fp_flags_valid; \
   logic [4:0] fp_flags; \
+  rapt_pkg::fp_phys_t fp_prd; \
   logic fp_wen; \
   logic [63:0] fp_result; \
   logic wen; \
@@ -181,6 +182,7 @@
   ArchT rd; \
   logic fp_flags_valid; \
   logic [4:0] fp_flags; \
+  rapt_pkg::fp_phys_t fp_prd; \
   logic fp_wen; \
   logic [63:0] fp_result; \
   logic trap; \
@@ -203,6 +205,7 @@
   Dst.rd = Src.rd; \
   Dst.fp_flags_valid = Src.fp_flags_valid; \
   Dst.fp_flags = Src.fp_flags; \
+  Dst.fp_prd = Src.fp_prd; \
   Dst.fp_wen = Src.fp_wen; \
   Dst.fp_result = Src.fp_result; \
   Dst.trap = Src.trap; \
@@ -220,6 +223,7 @@
   WordT result; \
   PhysT prd; \
   ArchT rd; \
+  rapt_pkg::fp_phys_t fp_prd; \
   logic fp_wen; \
   logic [63:0] fp_result; \
   logic wen; \
@@ -247,6 +251,7 @@
   Dst.result = Src.result; \
   Dst.prd = Src.prd; \
   Dst.rd = Src.rd; \
+  Dst.fp_prd = Src.fp_prd; \
   Dst.fp_wen = Src.fp_wen; \
   Dst.fp_result = Src.fp_result; \
   Dst.wen = Src.wen; \
@@ -306,7 +311,7 @@
   RobT dest; \
   GenerationT generation; \
   logic [2:0][63:0] fp_value; \
-  logic [2:0][$bits(RobT):0] fp_tag; \
+  rapt_pkg::fp_wait_t [2:0] fp_tag; \
   logic [31:0] resources; \
   } Name;
 
@@ -326,6 +331,7 @@
   typedef struct packed { \
   UopT uop; \
   PcT pnpc; \
+  rapt_pkg::tage_meta_t tage_meta; \
   WordT op1; \
   WordT op2; \
   PhysT pr1; \

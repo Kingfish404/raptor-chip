@@ -7,9 +7,31 @@ import re
 import subprocess
 
 
+ABC_SCRIPTS = {
+    "default": "",
+    # Bounded FRAIG + AIG rewriting + modern &nf Liberty mapping and delay-
+    # targeted sizing: avoids SAT/legacy-map stalls on large SoC netlists.
+    "fast": (
+        "+strash;&get,-n;&fraig,-x;&put;dc2;"
+        "&get,-n;&nf,{D};&put;buffer;upsize,{D};dnsize,{D};stime,-p;"
+    ),
+}
+
 SYNTH_WRAPPER = """proc synth {args} {
     yosys memory_collect
+    if {[info exists ::env(SYNTH_GENERIC_ABC)] && $::env(SYNTH_GENERIC_ABC) eq "0"} {
+        lappend args -noabc
+    }
     yosys synth {*}$args
+}
+if {[info exists ::env(STA_REPORT_ONLY)] && $::env(STA_REPORT_ONLY) eq "1"} {
+    proc write_json {args} {}
+    proc write_verilog {args} {
+        if {[llength $args] > 0 && [string match "*.netlist.src.v" [lindex $args end]]} {
+            return
+        }
+        yosys write_verilog {*}$args
+    }
 }
 source $::env(RAPT_STA_BACKEND_YOSYS)
 """
@@ -54,7 +76,11 @@ def main() -> None:
     parser.add_argument("--frequency", type=float, required=True)
     parser.add_argument("--memory", choices=("dff", "sram"), default="dff")
     parser.add_argument("--report-only", action="store_true",
-                        help="skip large SDC/SDF/timing-model/netlist exports")
+                        help="skip large SDC/SDF/timing-model/JSON/src-netlist exports")
+    parser.add_argument("--no-generic-abc", action="store_true",
+                        help="pass -noabc to yosys synth before Liberty ABC mapping")
+    parser.add_argument("--abc-script", choices=tuple(ABC_SCRIPTS), default="default",
+                        help="Liberty ABC optimization script preset (default|fast)")
     parser.add_argument("--lib", action="append", type=Path, default=[])
     parser.add_argument("--detail", action="store_true")
     args = parser.parse_args()
@@ -78,6 +104,13 @@ def main() -> None:
     env["RAPT_STA_BACKEND_YOSYS"] = str(backend / "scripts/yosys.tcl")
     if args.report_only:
         env["STA_REPORT_ONLY"] = "1"
+    else:
+        env.pop("STA_REPORT_ONLY", None)
+    if args.no_generic_abc:
+        env["SYNTH_GENERIC_ABC"] = "0"
+    else:
+        env.pop("SYNTH_GENERIC_ABC", None)
+    abc_script = ABC_SCRIPTS[args.abc_script]
     frequency = format(args.frequency, "g")
     print(f"{args.memory.upper()} STA workspace: {work}", flush=True)
     command = ["make", "-j1", "-C", str(work), "sta",
@@ -85,8 +118,11 @@ def main() -> None:
                "DESIGN=rapt", f"PLATFORM={args.platform}",
                f"SCRIPT_DIR={work / 'synth-scripts'}",
                f"CLK_FREQ_MHZ={frequency}", f"RTL_FILES={rtl}",
-               f"EXTRA_LIB_FILES={' '.join(str(p.resolve()) for p in args.lib)}", "EXTRA_BLACKBOX_V_FILES=",
-               f"SYNTH_HIERARCHICAL={int(args.memory == 'sram')}", "SYNTH_SHARE=0", "SYNTH_MEMORY_DFF=0"]
+               f"ABC_SCRIPT={abc_script}",
+               f"EXTRA_LIB_FILES={' '.join(str(p.resolve()) for p in args.lib)}",
+               "EXTRA_BLACKBOX_V_FILES=",
+               f"SYNTH_HIERARCHICAL={int(args.memory == 'sram')}",
+               "SYNTH_SHARE=0", "SYNTH_MEMORY_DFF=0"]
     result = subprocess.run(command, env=env, check=False)
     if result.returncode == 0:
         # OpenSTA can print an error yet exit zero; never report that as PASS.

@@ -55,7 +55,9 @@ module rapt_frontend #(
   // IFU (Instruction Fetch Unit)
   logic ifu_response_pending;
   logic unused_ifu_hazard;
-  rapt_ifu ifu (
+  rapt_ifu #(
+      .WholePacket(1'b1)
+  ) ifu (
       .clock(clock),
 
       .cmu_bcast(cmu_bcast),

@@ -372,3 +372,70 @@ sim-smp-check: ## Full multi-hart Alpine Linux SMP acceptance on Verilator RTL s
 	$(MAKE) sim-distro-check DISTRO_BOOT=alpine DISTRO_HARTS=$(SMP_HARTS)
 sim-smp-run: ## Interactive multi-hart Alpine Linux SMP console on Verilator RTL sim
 	$(MAKE) sim-distro-run DISTRO_BOOT=alpine DISTRO_HARTS=$(SMP_HARTS)
+
+# ==============================================================================
+# Stock RV64 EBBR firmware and Ubuntu disks
+# ==============================================================================
+EBBR_TOOL := $(LINUX_PYTHON) $(LINUX_HOME)/uboot_efi.py
+EBBR_DIR ?= $(PWD_DIR)/build/ebbr
+EBBR_UPSTREAM ?= $(PWD_DIR)/build/ebbr-upstream
+EBBR_FW ?= $(EBBR_UPSTREAM)/fw_dynamic.bin
+EBBR_UBOOT ?= $(EBBR_UPSTREAM)/u-boot.bin
+EBBR_MIRROR ?= https://archive.ubuntu.com/ubuntu
+EBBR_DTS ?= $(LINUX_HOME)/dts/raptor-rva23-uefi.dts
+EBBR_CIDATA ?= $(PWD_DIR)/build/ebbr-seed/cidata.img
+EBBR_CROSS ?= riscv64-unknown-elf-
+EBBR_FLASH_HEADER ?= 0
+EBBR_CPU ?= rva23s64
+EBBR_TIMEOUT ?= 600
+_ebbr_fw_args = --firmware "$(EBBR_FW)" --uboot "$(EBBR_UBOOT)" \
+	$(if $(EBBR_OPENSBI_SHA256),--opensbi-sha256 "$(EBBR_OPENSBI_SHA256)") \
+	$(if $(EBBR_UBOOT_SHA256),--uboot-sha256 "$(EBBR_UBOOT_SHA256)")
+_ebbr_rom_args = --cross "$(EBBR_CROSS)" --flash-header "$(EBBR_FLASH_HEADER)"
+
+.PHONY: ebbr-bootrom ebbr-dtb ebbr-cidata ebbr-fetch ebbr-verify-upstream prepare-ebbr \
+	verify-image jtag-load-script boot-qemu-ebbr boot-fpga-ebbr ebbr-test
+
+ebbr-bootrom: ## Build the reset ROM, RV64 readmemh file and OpenSBI dynamic info
+	$(EBBR_TOOL) ebbr-bootrom -o "$(EBBR_DIR)" $(_ebbr_rom_args)
+
+ebbr-dtb: ## Compile all three static hardware trees
+	@mkdir -p "$(EBBR_DIR)"
+	@set -e; for board in raptor-rva23-uefi raptor-ku15p-ebbr raptor-ku5p-ebbr; do \
+		dtc -I dts -O dtb -o "$(EBBR_DIR)/$$board.dtb" "$(LINUX_HOME)/dts/$$board.dts"; done
+
+ebbr-cidata: $(EBBR_CIDATA) ## Build the reproducible FAT NoCloud seed
+$(PWD_DIR)/build/ebbr-seed/cidata.img: $(LINUX_HOME)/uboot_efi.py
+	$(EBBR_TOOL) cidata --format fat16 --report-boot --no-serial-autologin -o "$@"
+
+ebbr-fetch: ## Fetch pinned OpenSBI and S-mode U-Boot binaries and check SHA-256
+	$(EBBR_TOOL) fetch-upstream --mirror "$(EBBR_MIRROR)" -o "$(EBBR_UPSTREAM)"
+$(EBBR_UPSTREAM)/fw_dynamic.bin $(EBBR_UPSTREAM)/u-boot.bin &:
+	$(EBBR_TOOL) fetch-upstream --mirror "$(EBBR_MIRROR)" -o "$(EBBR_UPSTREAM)"
+
+ebbr-verify-upstream: $(EBBR_FW) $(EBBR_UBOOT) ## Verify the selected firmware binaries
+	$(EBBR_TOOL) verify-upstream $(_ebbr_fw_args)
+
+prepare-ebbr: $(EBBR_FW) $(EBBR_UBOOT) $(EBBR_CIDATA) ## Assemble the FPGA boot bundle
+	$(EBBR_TOOL) prepare-ebbr -o "$(EBBR_DIR)" $(_ebbr_fw_args) $(_ebbr_rom_args) \
+		--dts "$(EBBR_DTS)" --cidata "$(EBBR_CIDATA)"
+
+verify-image: ## Verify an official EBBR_IMAGE without writing it
+	@test -f "$(EBBR_IMAGE)" || { echo 'Set EBBR_IMAGE to the Ubuntu disk image'; exit 1; }
+	$(EBBR_TOOL) verify-image "$(EBBR_IMAGE)" \
+		$(if $(EBBR_IMAGE_SHA256),--sha256 "$(EBBR_IMAGE_SHA256)")
+
+jtag-load-script: prepare-ebbr ## Generate load.tcl for the board OpenOCD target
+	$(EBBR_TOOL) jtag-load-script --bundle "$(EBBR_DIR)"
+
+boot-fpga-ebbr: jtag-load-script ## Boot the prepared firmware over JTAG SBA
+	@test -f "$(OPENOCD_CFG)" || { echo 'Set OPENOCD_CFG to the board target config'; exit 1; }
+	openocd -f "$(OPENOCD_CFG)" -f "$(EBBR_DIR)/load.tcl"
+
+boot-qemu-ebbr: prepare-ebbr ## Boot the stock disk in a QEMU snapshot and test NoCloud
+	@test -f "$(EBBR_IMAGE)" || { echo 'Set EBBR_IMAGE to the Ubuntu disk image'; exit 1; }
+	$(EBBR_TOOL) boot-qemu-ebbr --bundle "$(EBBR_DIR)" --disk "$(EBBR_IMAGE)" \
+		--cpu "$(EBBR_CPU)" --timeout "$(EBBR_TIMEOUT)"
+
+ebbr-test: ## Run the EBBR unit tests, including RV64 handoff tests when QEMU is installed
+	cd "$(LINUX_HOME)/.." && $(LINUX_PYTHON) -m unittest linux/test_uboot_efi.py

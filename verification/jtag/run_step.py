@@ -51,7 +51,7 @@ def main():
         '  if {$actual != $expected} {error "register $name: $actual expected $expected"}',
         '}',
         'reset halt', f'load_image {{{image}}} 0x80000000 bin', 'reset halt',
-        'reg dcsr 0x40008003', 'reg s0 0x10001000', 'reg t5 0',
+        'reg dcsr 0x40008003', 'reg fp 0x10001000', 'reg t5 0',
     ]
     expected = []
 
@@ -135,11 +135,11 @@ def main():
     commands.append('reg dcsr 0x40008003')
 
     def reset_halt():
-        commands.extend(['reset halt', 'reg s0 0x10001000'])
+        commands.extend(['reset halt', 'reg fp 0x10001000'])
         expected.append(dict(pc=0x20000000, retire=0, commit=0, admit=0,
                              cause=3, prv=3, reads=0, writes=0, name='reset halt'))
 
-    # Privilege is restored by normal MRET; dcsr.prv writes are read-only.
+    # Enter S/U through MRET and preserve the captured privilege for the exception step.
     for privilege, control in [(1, 0x4000a003), (0, 0x40009003)]:
         reset_halt()
         commands.append(f'reg dcsr {control:#x}')
@@ -150,9 +150,9 @@ def main():
         step('mstatus', regs=[('t0', privilege << 11)])
         step('mret', 'ebreak', prv=privilege)
         step('ebreak', 'ebreak', retired=0, cause=1, prv=privilege)
-        commands.append('reg dcsr 0x40008003')
+        commands.append(f'reg dcsr {0x40008000 | privilege:#x}')
         commands.append(f'if {{([value dcsr] & 3) != {privilege}}} '
-                        '{error "prv is not read-only"}')
+                        '{error "incorrect resume privilege"}')
         mode = 's' if privilege else 'u'
         commands.append(f'riscv set_ebreak{mode} off')
         step('ebreak', 'handler', retired=0)

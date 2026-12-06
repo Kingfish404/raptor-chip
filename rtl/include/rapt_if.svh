@@ -27,7 +27,7 @@ interface lsu_l1d_if #(
   logic rvalid;
   // Probe checks permissions without reading the target; precise stores wait
   // for the final write response instead of an early posted acknowledgement.
-  logic rprobe, rnonidempotent, wprecise;
+  logic rprobe, rnonidempotent, wprecise, wdebug;
   logic idle;  // No L1D owner, PTW, maintenance, or incoming request.
   // Original architectural alignment, preserved across aligned split beats.
   logic rmisaligned;
@@ -92,7 +92,7 @@ interface lsu_l1d_if #(
 
 `ifdef RAPT_H_EXTENSION
   modport master(
-      output raddr, rcontext, ralu, rvalid, rprobe, wprecise, rmisaligned,
+      output raddr, rcontext, ralu, rvalid, rprobe, wprecise, wdebug, rmisaligned,
       output rcheck_valid, rcheck_offset, rcheck_size_m1, rorig_size_m1,
       output atomic_lock, ordered, rpc_hash, replay_allowed, rguest, rexec,
       input rpbmt, gpaddr, gptw,
@@ -103,7 +103,7 @@ interface lsu_l1d_if #(
       input wready, werr
   );
   modport slave(
-      input raddr, rcontext, ralu, rvalid, rprobe, wprecise, rmisaligned,
+      input raddr, rcontext, ralu, rvalid, rprobe, wprecise, wdebug, rmisaligned,
       input rcheck_valid, rcheck_offset, rcheck_size_m1, rorig_size_m1,
       input atomic_lock, ordered, rpc_hash, replay_allowed, rguest, rexec,
       output rpbmt, gpaddr, gptw,
@@ -115,7 +115,7 @@ interface lsu_l1d_if #(
   );
 `else
   modport master(
-      output raddr, rcontext, ralu, rvalid, rprobe, wprecise, rmisaligned,
+      output raddr, rcontext, ralu, rvalid, rprobe, wprecise, wdebug, rmisaligned,
       output rcheck_valid, rcheck_offset, rcheck_size_m1, rorig_size_m1,
       output atomic_lock, ordered, rpc_hash, replay_allowed,
       input idle, rdata, trap, cause, difftest_skip, rready, rretry, rmiss, miss_wake, rnonidempotent,
@@ -125,7 +125,7 @@ interface lsu_l1d_if #(
       input wready, werr
   );
   modport slave(
-      input raddr, rcontext, ralu, rvalid, rprobe, wprecise, rmisaligned,
+      input raddr, rcontext, ralu, rvalid, rprobe, wprecise, wdebug, rmisaligned,
       input rcheck_valid, rcheck_offset, rcheck_size_m1, rorig_size_m1,
       input atomic_lock, ordered, rpc_hash, replay_allowed,
       output idle, rdata, trap, cause, difftest_skip, rready, rretry, rmiss, miss_wake, rnonidempotent,
@@ -180,6 +180,9 @@ interface l1d_bus_if #(
   logic [2:0] ar_mshr_id;
   logic r_mshr;
   logic [2:0] r_mshr_id;
+  // Resident instruction-walker word at the registered coherence address.
+  logic iptw_hit;
+  logic [XLEN-1:0] iptw_data;
   logic idle;  // D-side reads and all writes have completed at mem_link.
   logic [XLEN-1:0] araddr;
   logic [7:0] rstrb;
@@ -231,7 +234,7 @@ interface l1d_bus_if #(
   logic [XLEN-1:0] posted_error_addr;
 
   modport master(
-      output arvalid, ar_mshr, ar_mshr_id, araddr, arlen, noallocate, rstrb, rpbmt, ar_ptw,
+      output iptw_hit, iptw_data, arvalid, ar_mshr, ar_mshr_id, araddr, arlen, noallocate, rstrb, rpbmt, ar_ptw,
       input rready,
       input idle, rdata, rvalid, r_mshr, r_mshr_id, ptw_rvalid, ptw_rerr, rlast, difftest_skip, rerr,
 
@@ -239,7 +242,7 @@ interface l1d_bus_if #(
       input wready, waccept, werr, posted_busy, posted_error, posted_error_addr
   );
   modport slave(
-      input arvalid, ar_mshr, ar_mshr_id, araddr, arlen, noallocate, rstrb, rpbmt, ar_ptw,
+      input iptw_hit, iptw_data, arvalid, ar_mshr, ar_mshr_id, araddr, arlen, noallocate, rstrb, rpbmt, ar_ptw,
       output rready,
       output idle, rdata, rvalid, r_mshr, r_mshr_id, ptw_rvalid, ptw_rerr, rlast, difftest_skip, rerr,
 
@@ -315,6 +318,8 @@ interface csr_bcast_if #(
     parameter int XLEN = `RAPT_XLEN
 );
   logic [1:0] priv;
+  logic [1:0] trigger_enable;
+  logic [1:0][`RAPT_PC_BITS_OF(XLEN)-1:0] trigger_pc;
   logic [`RAPT_CSR_SATP_PPN_W-1:0] satp_ppn;
   // The low nine satp.ASID bits are implemented; RV64 ASID[15:9] are
   // WARL-zero so software discovers ASIDLEN=9.
@@ -394,7 +399,7 @@ interface csr_bcast_if #(
   logic hgatp_flush;
 
   modport in(
-      input priv, satp_ppn, satp_asid,
+      input trigger_enable, trigger_pc, priv, satp_ppn, satp_asid,
       input immu_en, dmmu_en, mtvec, tvec, timer_int_en, sw_int_en, ext_int_en, bus_error_int,
       input wrs_irq_pending,
       input mprv, mpp,
@@ -411,7 +416,7 @@ interface csr_bcast_if #(
       input senvcfg_pmm, eff_data_guest, hgatp_flush
   );
   modport out(
-      output priv, satp_ppn, satp_asid,
+      output trigger_enable, trigger_pc, priv, satp_ppn, satp_asid,
       output immu_en, dmmu_en, mtvec, tvec, timer_int_en, sw_int_en, ext_int_en, bus_error_int,
       output wrs_irq_pending,
       output mprv, mpp,
@@ -443,6 +448,7 @@ interface cmu_bcast_if #(
   logic jren;
   logic btaken;
   logic bmispredict;
+  rapt_pkg::tage_meta_t tage_meta;
   logic atomic_retired;
   logic call;
   logic ret;
@@ -478,18 +484,20 @@ interface cmu_bcast_if #(
 
 
   modport in(
-      input rpc, cpc, ben, jen, jren, btaken, bmispredict, atomic_retired, call, ret, rvc,
-      input fence_time, fence_i, sfence_valid, sfence_all_vpn, sfence_all_asid, sfence_vpn,
-      sfence_asid, cbo_inval, cbo_block, flush_pipe, flush_redirect,
-      fetch_context_stable, time_trap, mem_context_invalidate,
+      input rpc, cpc, ben, jen, jren, btaken, bmispredict, tage_meta,
+      input atomic_retired, call, ret, rvc,
+      input fence_time, fence_i, sfence_valid, sfence_all_vpn, sfence_all_asid,
+      input sfence_vpn, sfence_asid, cbo_inval, cbo_block, flush_pipe, flush_redirect,
+      input fetch_context_stable, time_trap, mem_context_invalidate,
       input redirect_pc,
       input rob_head
   );
   modport out(
-      output rpc, cpc, ben, jen, jren, btaken, bmispredict, atomic_retired, call, ret, rvc,
-      output fence_time, fence_i, sfence_valid, sfence_all_vpn, sfence_all_asid, sfence_vpn,
-      sfence_asid, cbo_inval, cbo_block, flush_pipe, flush_redirect,
-      fetch_context_stable, time_trap, mem_context_invalidate,
+      output rpc, cpc, ben, jen, jren, btaken, bmispredict, tage_meta,
+      output atomic_retired, call, ret, rvc,
+      output fence_time, fence_i, sfence_valid, sfence_all_vpn, sfence_all_asid,
+      output sfence_vpn, sfence_asid, cbo_inval, cbo_block, flush_pipe, flush_redirect,
+      output fetch_context_stable, time_trap, mem_context_invalidate,
       output redirect_pc,
       output rob_head
   );

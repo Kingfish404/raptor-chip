@@ -79,6 +79,36 @@ def install_optional_chawan(
     return True
 
 
+def install_optional_unixbench(
+    build_root: Path, rootfs: Path, bin_base: Path, local_bin: Path
+) -> bool:
+    ub_src = build_root / "unixbench"
+    if not (ub_src / "Run").is_file() or not (ub_src / "raptor-unixbench").is_file():
+        return False
+    ub_dst = ensure_contained(rootfs, "opt/raptor/app/benchmarks/unixbench")
+    copy_tree_preserve(ub_src, ub_dst)
+    target_abs = "/opt/raptor/app/benchmarks/unixbench/raptor-unixbench"
+    atomic_symlink(target_abs, bin_base / "raptor-unixbench")
+    if not system_has_binary(rootfs, "raptor-unixbench"):
+        atomic_symlink(target_abs, local_bin / "raptor-unixbench")
+    return True
+
+
+def install_optional_richos_report(
+    rootfs: Path, bin_base: Path, local_bin: Path
+) -> bool:
+    src = Path(__file__).resolve().parent.parent / "benchmarks" / "richos" / "report.py"
+    if not src.is_file():
+        return False
+    dst = ensure_contained(rootfs, "opt/raptor/app/benchmarks/richos/report.py")
+    atomic_copy_exec(src, dst)
+    target_abs = "/opt/raptor/app/benchmarks/richos/report.py"
+    atomic_symlink(target_abs, bin_base / "richos-report")
+    if not system_has_binary(rootfs, "richos-report"):
+        atomic_symlink(target_abs, local_bin / "richos-report")
+    return True
+
+
 def ensure_contained(rootfs: Path, rel: str) -> Path:
     parts = Path(rel).parts
     if Path(rel).is_absolute() or ".." in parts:
@@ -140,10 +170,19 @@ def collect_binaries(build_root: Path, llm_profile: str) -> list[tuple[Path, str
     add_glob("benchmarks/agent", "benchmarks/agent")
     add_glob("microbench", "benchmarks/microbench")
     add_glob("memprobe", "benchmarks/memprobe")
+    if (build_root / "sysio" / "sysio.elf").is_file():
+        entries.append(
+            (build_root / "sysio" / "sysio.elf", "benchmarks/sysio/sysio.elf", "sysio")
+        )
     return entries
 
 
-def build_readme(entries: list[tuple[Path, str, str]], has_chawan: bool = False) -> str:
+def build_readme(
+    entries: list[tuple[Path, str, str]],
+    has_chawan: bool = False,
+    has_unixbench: bool = False,
+    has_richos: bool = False,
+) -> str:
     lines = [
         "# Raptor RV64 Linux Application & Benchmark Suite",
         "",
@@ -169,6 +208,12 @@ def build_readme(entries: list[tuple[Path, str, str]], has_chawan: bool = False)
     ]
     if has_chawan:
         lines.append("cha https://example.org   # Chawan TUI web/markdown browser")
+    if has_unixbench:
+        lines.append("raptor-unixbench --clock-mhz 50  # Official byte-unixbench + Index/GHz")
+    if any(alias == "sysio" for _, _, alias in entries):
+        lines.append("sysio --clock-mhz 50      # Rich-OS STREAM, VFS I/O, TCP/UDP & IPC")
+    if has_richos:
+        lines.append("richos-report --help      # Aggregate UnixBench/SysIO/iperf3/fio reports")
     lines.extend([
         "```",
         "",
@@ -254,8 +299,19 @@ def main() -> int:
                 atomic_write_text(cmp_lic_dst / item.name, item.read_text(), 0o644)
 
     has_chawan = install_optional_chawan(build_root, rootfs, bin_base, local_bin)
+    has_unixbench = install_optional_unixbench(build_root, rootfs, bin_base, local_bin)
+    has_richos = install_optional_richos_report(rootfs, bin_base, local_bin)
 
-    atomic_write_text(app_base / "README.md", build_readme(entries, has_chawan=has_chawan), 0o644)
+    atomic_write_text(
+        app_base / "README.md",
+        build_readme(
+            entries,
+            has_chawan=has_chawan,
+            has_unixbench=has_unixbench,
+            has_richos=has_richos,
+        ),
+        0o644,
+    )
 
     root_home = ensure_contained(rootfs, "root")
     if root_home.is_dir():

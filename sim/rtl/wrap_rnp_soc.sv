@@ -137,6 +137,10 @@ module rng_chip #(
       .L1dWriteBack(L1dWriteBack),
       .MemoryReadCredits(1)
   ) cpu (
+      .io_dma_i('0),
+      .io_dma_o(),
+      .io_mmio_i('0),
+      .io_mmio_o(),
       .sram_ctrl_i      (rapt_pkg::SramCtrlReset),
       .core_reset_o(core_reset_unused),
       .writeback_error_o(writeback_error_o),

@@ -179,18 +179,20 @@ vector-pmp-na4: vector-smoke-data
 
 # Run against a matching NPC and NEMU reference. The benchmark reports warm
 # kernel cycles including call/return. The compute rows contain 32 instructions.
-.PHONY: vector-stream-bench vector-page-cache-diff vector-retire-diff
+.PHONY: vector-stream-bench vector-page-cache-diff vector-retire-diff vector-first-use-diff
 vector-stream-bench: STREAM_CASES := bare $(if $(filter 64,$(XLEN)),sv39)
 vector-page-cache-diff: override XLEN := 64
 vector-page-cache-diff: STREAM_CASES := cache
 vector-retire-diff: STREAM_CASES := retire
-vector-stream-bench vector-page-cache-diff vector-retire-diff: vector-smoke-data
+vector-first-use-diff: STREAM_CASES := first-use
+vector-stream-bench vector-page-cache-diff vector-retire-diff vector-first-use-diff: vector-smoke-data
 	@test -x "$(VECTOR_NPC)" && test -f "$(VECTOR_REFERENCE)"
 	@set -e -o pipefail; for mode in $(STREAM_CASES); do \
 	  src=vector_stream_bench.S; flags=(); \
 	  if [[ $$mode == cache ]]; then src=vector_page_cache.S; fi; \
 	  if [[ $$mode == sv39 ]]; then flags+=(-DBENCH_SV39); fi; \
 	  if [[ $$mode == retire ]]; then src=vector_retire.S; fi; \
+	  if [[ $$mode == first-use ]]; then src=vector_first_use.S; fi; \
 	  out="$(abspath $(BUILD_DIR))/vector-smoke/stream-$$mode"; \
 	  $(RISCV_CC) -march=rv$(XLEN)gcv -mabi=$(VECTOR_ABI) -nostdlib -nostartfiles "$${flags[@]}" \
 	    -Wl,-Ttext=0x80000000,-e,_start,--no-relax "$$src" -o "$$out.elf"; \
@@ -205,6 +207,14 @@ vector-stream-bench vector-page-cache-diff vector-retire-diff: vector-smoke-data
 	    done; \
 	  fi; \
 	done
+
+.PHONY: vector-loop-bench
+VECTOR_LOOP_BOOT ?= $(BUILD_DIR)/vector-smoke/boot.bin
+vector-loop-bench: vector-smoke-data ## Difftest short strlen, memcpy and vfmacc loops
+	python3 ../performance/rvv_loops.py --xlen "$(XLEN)" --cc "$(RISCV_CC)" \
+	  --objcopy "$(RISCV_OBJCOPY)" --npc "$(abspath $(VECTOR_NPC))" \
+	  --ref "$(abspath $(VECTOR_REFERENCE))" --boot "$(abspath $(VECTOR_LOOP_BOOT))" \
+	  --output "$(abspath $(BUILD_DIR))/vector-loops"
 
 .PHONY: vector-catalog-diff
 vector-catalog-diff: vector-smoke-data

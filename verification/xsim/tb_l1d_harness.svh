@@ -11,6 +11,8 @@
       .LineRefill(0)
   ) dut (
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
       .l2tlb_req_o(),
       .l2tlb_ready_i(1'b0),
       .l2tlb_rsp_i('0),

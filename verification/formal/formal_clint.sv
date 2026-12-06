@@ -33,6 +33,7 @@ module formal_clint #(
       .XLEN(XLEN),
       .MTIME_DIV(MTIME_DIV)
   ) dut (
+      .stop_time_i(1'b0),
       .clock,
       .reset,
       .clint_bus(bus),

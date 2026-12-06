@@ -15,7 +15,7 @@ RTL_SRCS := \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_hit_ctrl.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_mshr_frontend.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_mshr_scheduler.sv \
-	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_put_buffer.sv \
+	$(REPO_ROOT)/rtl/common/rapt_stream_queue.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_refill_ctrl.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_refill_mshrs.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_release_buffer.sv \

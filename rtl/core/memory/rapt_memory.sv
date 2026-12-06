@@ -12,7 +12,9 @@ module rapt_memory #(
     parameter bit L1dWriteBack = `RAPT_L1D_WRITEBACK,
     parameter bit TargetedCoherence = `RAPT_L1D_TARGETED_COHERENCE,
     // Capabilities of the L2 subsystem behind this hart.
-    parameter rapt_pkg::l2_link_config_t L2Link = rapt_pkg::L2LinkConfig
+    parameter rapt_pkg::l2_link_config_t L2Link = rapt_pkg::L2LinkConfig,
+    parameter bit DebugPort = 1'b0,
+    parameter bit WithCoherentDma = 0
 ) (
     input rapt_pkg::sram_ctrl_t sram_ctrl_i,
     input logic clock,
@@ -155,6 +157,7 @@ module rapt_memory #(
   );
 
   rapt_l1d #(
+      .DebugPort(DebugPort),
       .WriteBack(L1dWriteBack),
       .TargetedCoherence(TargetedCoherence),
       .L2Tlb(`RAPT_L2TLB_ENTRIES > 0),
@@ -188,6 +191,8 @@ module rapt_memory #(
       .release_last_o(l2_client.release_last),
       .release_ready_i(l2_client.release_ready),
       .release_ack_i(l2_client.release_ack),
+      .dma_hold_i(WithCoherentDma && l2_client.dma_hold),
+      .dma_busy_o(l2_client.dma_busy),
       .probe_window_i(l2_client.probe_window),
       .writeback_bus_pending_o(l2_client.writeback_pending),
       .writeback_error(writeback_error_o),

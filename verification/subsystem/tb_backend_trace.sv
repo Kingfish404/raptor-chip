@@ -136,7 +136,7 @@ module tb_backend_trace;
   rapt_pkg::decoded_slot_t decoded[rapt_pkg::DecodeWidth];
   int trace_count, image_size, feed_index, commit_index, feed_width, cycles;
 `ifdef RAPT_V_EXTENSION
-  int vector_issued, vector_completed, vector_authorized_cycles, vector_write_wait;
+  int vector_issued, vector_completed, vector_configs, vector_authorized_cycles, vector_write_wait;
   bit vector_fault_seen;
 `endif
 
@@ -243,6 +243,7 @@ module tb_backend_trace;
 `ifdef RAPT_V_EXTENSION
     vector_issued = 0;
     vector_completed = 0;
+    vector_configs = 0;
     vector_authorized_cycles = 0;
     vector_write_wait = 0;
     vector_fault_seen = 0;
@@ -311,8 +312,9 @@ module tb_backend_trace;
       @(posedge clock);
 `ifdef RAPT_V_EXTENSION
       if (dut.vector_issue.valid && dut.vector_command_ready) vector_issued++;
-      if (dut.vector_response_valid
-          && dut.g_completion_guard[rapt_pkg::IntegerSystemPort].accepted) begin
+      for (int c = 0; c < rapt_pkg::CommitWidth; c++)
+      if (dut.rou_cmu.slot[c].valid && dut.rou_cmu.slot[c].vset) vector_configs++;
+      if (dut.vector_wb) begin
         if (dut.vector_trap && $test$plusargs("VECTOR_STORE_FAULT")) begin
           if (dut.vector_cause != XLEN'(7) || dut.vector_tval != XLEN'(32'sh80001008)
               || dut.vpu.u_vpu.vstart != 2 || vector_write_wait < 12)
@@ -429,13 +431,11 @@ module tb_backend_trace;
             && dut.lsu.u_ioq.ioq_fwd1_hit[next_idx]
             && dut.lsu.u_ioq.ioq_pr2[next_idx] == '0) begin
           early_bcast_next_dependent++;
-          if (!dut.lsu.u_ioq.ioq_issue_found
-              && (!dut.lsu.u_ioq.load_req_valid_q || dut.lsu.u_ioq.exu_lsu.rready
-                  || dut.lsu.u_ioq.exu_lsu.rretry || dut.lsu.u_ioq.exu_lsu.rmiss))
+          if (!dut.lsu.u_ioq.ioq_issue_found && !dut.lsu.u_ioq.a_req_holds)
             early_bcast_next_request_slot++;
           if (dut.lsu.u_ioq.a_req_holds && !dut.lsu.u_ioq.b_issue_found
-              && (!dut.lsu.u_ioq.b_req_valid_q || dut.lsu.u_ioq.exu_lsu.rready_b
-                  || dut.lsu.u_ioq.exu_lsu.rretry_b))
+              && (!dut.lsu.u_ioq.b_req_valid_q || dut.lsu.exu_lsu.rready_b
+                  || dut.lsu.exu_lsu.rretry_b))
             early_bcast_next_b_request_slot++;
         end
       end
@@ -522,7 +522,7 @@ module tb_backend_trace;
     if ($test$plusargs("VECTOR_MEMORY_SMOKE")) begin
       if (dut.rf[5] != XLEN'(XLEN == 64 ? 2 : 4) || dut.rf[10] != XLEN'(15)
           || dut.rf[11] != XLEN'(XLEN == 64 ? 16 : 18)
-          || vector_issued != 4 || vector_completed != 4)
+          || vector_issued + vector_configs != 4 || vector_completed != vector_issued)
         $fatal(
             1,
             "vector memory result x5=%h x10=%h x11=%h issued=%0d completed=%0d",
@@ -542,7 +542,7 @@ module tb_backend_trace;
     if ($test$plusargs("VECTOR_SMOKE")) begin
       if (dut.rf[5] != XLEN'(3) || dut.rf[10] != XLEN'(12) || dut.rf[11] != XLEN'(13))
         $fatal(1, "vector smoke result x5=%h x10=%h x11=%h", dut.rf[5], dut.rf[10], dut.rf[11]);
-      if (vector_issued != 4 || vector_completed != 4)
+      if (vector_issued + vector_configs != 4 || vector_completed != vector_issued)
         $fatal(1, "vector smoke lifetime issued=%0d complete=%0d", vector_issued, vector_completed);
       $display("PASS vector backend x5=%0d x10=%0d x11=%0d issued=%0d completed=%0d active=%0d",
                dut.rf[5], dut.rf[10], dut.rf[11], vector_issued, vector_completed,

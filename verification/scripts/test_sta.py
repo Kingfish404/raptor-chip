@@ -14,7 +14,9 @@ RUNNER = Path(__file__).resolve().parents[2] / "sim/scripts/sta.py"
 
 FAKE_MAKE = """.PHONY: sta sta-detail show
 sta sta-detail show:
-	@echo 'goal=$@ platform=$(PLATFORM) frequency=$(CLK_FREQ_MHZ) design=$(DESIGN) libs=[$(EXTRA_LIB_FILES)] blackboxes=[$(EXTRA_BLACKBOX_V_FILES)]'
+	@echo 'goal=$@ platform=$(PLATFORM) frequency=$(CLK_FREQ_MHZ) design=$(DESIGN)' \\
+		'libs=[$(EXTRA_LIB_FILES)] blackboxes=[$(EXTRA_BLACKBOX_V_FILES)]' \\
+		'abc=[$(ABC_SCRIPT)] report_only=[$(STA_REPORT_ONLY)] generic_abc=[$(SYNTH_GENERIC_ABC)]'
 	@mkdir -p result/$(PLATFORM)-rapt-$(CLK_FREQ_MHZ)MHz
 	@echo "$$FAKE_STA_MESSAGE" > result/$(PLATFORM)-rapt-$(CLK_FREQ_MHZ)MHz/sta.log
 	@echo fixture > result/$(PLATFORM)-rapt-$(CLK_FREQ_MHZ)MHz/sta_detail.log
@@ -89,6 +91,21 @@ class DffFlowTest(unittest.TestCase):
         for frequency in ("0", "-1", "nan", "inf"):
             with self.subTest(frequency=frequency):
                 self.assertNotEqual(self.run_flow("--frequency", frequency).returncode, 0)
+
+    def test_fast_abc_no_generic_abc_and_report_only_controls(self):
+        default = self.run_flow(
+            STA_REPORT_ONLY="1", SYNTH_GENERIC_ABC="0", ABC_SCRIPT="stale"
+        )
+        self.assertEqual(default.returncode, 0, default.stdout + default.stderr)
+        self.assertIn("abc=[] report_only=[] generic_abc=[]", default.stdout)
+        fast = self.run_flow("--report-only", "--no-generic-abc", "--abc-script", "fast")
+        self.assertEqual(fast.returncode, 0, fast.stdout + fast.stderr)
+        self.assertIn("report_only=[1] generic_abc=[0]", fast.stdout)
+        self.assertIn("abc=[+strash;&get,-n;&fraig,-x;", fast.stdout)
+        wrapper = (self.work / "synth-scripts/yosys.tcl").read_text()
+        self.assertIn("lappend args -noabc", wrapper)
+        self.assertIn("proc write_json {args} {}", wrapper)
+        self.assertNotEqual(self.run_flow("--abc-script", "unknown").returncode, 0)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -166,9 +183,19 @@ class StaEntrypointsTest(unittest.TestCase):
         self.file("work/rtl/rapt_pack.sv", "module rapt; endmodule\n")
         # Skip elaboration only; exercise preflight, alias normalization and runner.
         run = self.run_check("STA_PLATFORM=sky130", "MEMORY=dff", "-o", "sta-check",
+                             "STA_REPORT_ONLY=1", "SYNTH_GENERIC_ABC=0",
+                             "SYNTH_ABC_SCRIPT=fast",
                              f"STA_WORK_DIR={self.root}/work", target="sta")
         self.assertEqual(run.returncode, 0, run.stdout)
         self.assertIn("goal=sta platform=sky130hd", run.stdout)
+        self.assertIn("report_only=[1] generic_abc=[0]", run.stdout)
+        self.assertIn("abc=[+strash;&get,-n;&fraig,-x;", run.stdout)
+
+    def test_invalid_sta_speed_options_rejected(self):
+        for bad in ("STA_REPORT_ONLY=2", "SYNTH_GENERIC_ABC=2", "SYNTH_ABC_SCRIPT=bogus"):
+            with self.subTest(option=bad):
+                run = self.run_check(bad)
+                self.assertNotEqual(run.returncode, 0)
 
     def test_missing_sky130_config_is_not_masked_by_alias(self):
         (self.root / self.flow / "platforms/sky130hd/config.tcl").unlink()

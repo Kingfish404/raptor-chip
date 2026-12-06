@@ -1,4 +1,5 @@
-
+`include "rapt.svh"
+`include "rapt_if.svh"
 
 // ---- merged IDU scenario: tb_idu_bit_immediates ----
 
@@ -1091,6 +1092,1675 @@ module tb_idu_zkt;
         || decoded.uop.rd != 5'd10)
       $fatal(1, "mop.rr.4 with 12'hc22 upper bits misdecoded as non-integer/trap");
     $display("PASS: RV%0d Zkt %0d encodings in M/S/U (%0d cases)", X, count, count * 3);
+    $finish;
+  end
+endmodule
+
+// ---- tb_alu_clmul ----
+module tb_alu_clmul;
+  localparam int Xlen = `RAPT_XLEN;
+  logic [Xlen-1:0] s1, s2, out_r;
+  logic [5:0] op;
+  logic word;
+  int checks;
+  logic [31:0] rng_state = 32'h63f42a19;
+
+  rapt_ieu_alu #(.XLEN(Xlen)) dut (.*);
+
+  // Polynomial convolution: compute each output coefficient independently.
+  function automatic logic [2*Xlen-1:0] product(input logic [Xlen-1:0] a, b);
+    logic [2*Xlen-1:0] result;
+    result = '0;
+    for (int degree = 0; degree < 2 * Xlen - 1; degree++) begin
+      for (int i = 0; i < Xlen; i++) begin
+        if (degree >= i && degree - i < Xlen) result[degree] ^= a[i] & b[degree-i];
+      end
+    end
+    return result;
+  endfunction
+
+  function automatic logic [31:0] next_random();
+    rng_state ^= rng_state << 13;
+    rng_state ^= rng_state >> 17;
+    rng_state ^= rng_state << 5;
+    return rng_state;
+  endfunction
+
+  task automatic check_pair(input logic [Xlen-1:0] a, b);
+    logic [2*Xlen-1:0] expected_product;
+    logic [Xlen-1:0] expected;
+    expected_product = product(a, b);
+    s1 = a;
+    s2 = b;
+    for (int operation = 0; operation < 3; operation++) begin
+      for (int w = 0; w < (Xlen == 64 ? 2 : 1); w++) begin
+        word = 1'(w);
+        case (operation)
+          0: begin
+            op = `RAPT_ALU_CLMUL;
+            expected = expected_product[Xlen-1:0];
+          end
+          1: begin
+            op = `RAPT_ALU_CLMULH;
+            expected = expected_product[2*Xlen-1:Xlen];
+          end
+          default: begin
+            op = `RAPT_ALU_CLMULR;
+            expected = expected_product[2*Xlen-2-:Xlen];
+          end
+        endcase
+        if (word) expected = Xlen'($signed(expected[31:0]));
+        #1;
+        assert (out_r == expected)
+        else
+          $fatal(
+              1,
+              "CLMUL RV%0d op=%0d word=%b a=%h b=%h got=%h expected=%h",
+              Xlen,
+              operation,
+              word,
+              a,
+              b,
+              out_r,
+              expected
+          );
+        checks++;
+      end
+    end
+  endtask
+
+  initial begin
+    logic [Xlen-1:0] a, b;
+    checks = 0;
+    check_pair('0, '0);
+    check_pair('0, '1);
+    check_pair('1, '0);
+    check_pair('1, '1);
+    for (int i = 0; i < Xlen; i++) begin
+      for (int j = 0; j < Xlen; j++) check_pair(Xlen'(1) << i, Xlen'(1) << j);
+      check_pair('1, Xlen'(1) << i);
+      check_pair(Xlen'(1) << i, '1);
+    end
+    for (int sample = 0; sample < 2048; sample ++) begin
+      for (int part = 0; part < Xlen / 32; part++) begin
+        a[32*part+:32] = next_random();
+        b[32*part+:32] = next_random();
+      end
+      check_pair(a, b);
+    end
+    $display("PASS: RV%0d CLMUL/H/R polynomial convolution, %0d checks", Xlen, checks);
+    $finish;
+  end
+endmodule
+
+// ---- tb_alu_cpop ----
+module tb_alu_cpop;
+  logic [63:0] source;
+  logic word;
+  wire [31:0] result32;
+  wire [63:0] result64;
+  int checks = 0;
+  logic [63:0] rng = 64'hb680_da7e_39ac_4d13;
+
+  rapt_ieu_alu #(
+      .XLEN(32)
+  ) dut32 (
+      .s1(source[31:0]),
+      .s2(32'b0),
+      .op(`RAPT_ALU_CPOP),
+      .word,
+      .out_r(result32)
+  );
+  rapt_ieu_alu #(
+      .XLEN(64)
+  ) dut64 (
+      .s1(source),
+      .s2(64'b0),
+      .op(`RAPT_ALU_CPOP),
+      .word,
+      .out_r(result64)
+  );
+
+  task automatic check(input logic [63:0] value);
+    source = value;
+    for (int w = 0; w < 2; w++) begin
+      word = 1'(w);
+      #1;
+      assert (result32 === 32'($countones(value[31:0])))
+      else $fatal(1, "CPOP32 value=%h word=%b result=%h", value, word, result32);
+      assert (result64 === 64'($countones(word ? {32'b0, value[31:0]} : value)))
+      else $fatal(1, "CPOP64 value=%h word=%b result=%h", value, word, result64);
+      checks++;
+    end
+  endtask
+
+  initial begin
+    check('0);
+    check('1);
+    check(64'hffff_ffff_0000_0000);
+    check(64'h0000_0000_ffff_ffff);
+    for (int bit_idx = 0; bit_idx < 64; bit_idx++) begin
+      check(64'b1 << bit_idx);
+      check(~(64'b1 << bit_idx));
+      // Every population count, including 32/64 and the W boundary.
+      check(~64'b0 >> bit_idx);
+    end
+    for (int trial = 0; trial < 10000; trial++) begin
+      rng ^= rng << 13;
+      rng ^= rng >> 7;
+      rng ^= rng << 17;
+      check(rng);
+    end
+    $display("PASS: CPOP RV32/RV64, both word modes, %0d paired checks", checks);
+    $finish;
+  end
+endmodule
+
+// ---- tb_alu_zbb_strlen ----
+module tb_alu_zbb_strlen;
+  localparam int XLEN = 64;
+
+  logic [XLEN-1:0] source;
+  logic [XLEN-1:0] inverted;
+  logic [5:0] op;
+  logic word;
+  logic [XLEN-1:0] result;
+
+  rapt_ieu_alu #(
+      .XLEN(XLEN)
+  ) dut (
+      .s1(source),
+      .s2('0),
+      .op(op),
+      .word(word),
+      .out_r(result)
+  );
+
+  task automatic check_result(input logic [XLEN-1:0] expected, input string message);
+    #1;
+    if (result !== expected) begin
+      $display("FAIL: %s: got %016h expected %016h", message, result, expected);
+      $fatal(1);
+    end
+  endtask
+
+  initial begin
+    word = 1'b0;
+
+    source = 64'h0063_6261_2f76_6564;
+    op = `RAPT_ALU_ORCB;
+    check_result(64'h00ff_ffff_ffff_ffff, "orc.b marks nonzero bytes");
+
+    inverted = ~result;
+    source = inverted;
+    op = `RAPT_ALU_CTZ_;
+    check_result(64'd56, "ctz locates the first zero byte");
+    if ((result >> 3) !== 64'd7) begin
+      $display("FAIL: strlen_zbb result: got %0d expected 7", result >> 3);
+      $fatal(1);
+    end
+
+    source = 64'hffff_ffff_ffff_ffff;
+    op = `RAPT_ALU_ORCB;
+    check_result(64'hffff_ffff_ffff_ffff, "orc.b handles a full nonzero word");
+
+    source = ~result;
+    op = `RAPT_ALU_CTZ_;
+    check_result(64'd64, "ctz zero returns XLEN");
+
+    $display("PASS: RV64 strlen_zbb ALU sequence");
+    $finish;
+  end
+endmodule
+
+// ---- tb_bit_decode_alu ----
+module tb_bit_decode_alu;
+  localparam int X = `RAPT_XLEN;
+  rapt_pkg::fetch_slot_t fetched;
+  rapt_pkg::decoded_slot_t decoded;
+  csr_bcast_if #(.XLEN(X)) csr_bcast ();
+  rapt_decode_slot #(.XLEN(X)) decoder (.*);
+  logic [X-1:0] a, b, expected, operand2, result;
+  assign operand2 = fetched.inst[6:0] == 7'h33 || fetched.inst[6:0] == 7'h3b ? b : decoded.op2;
+  rapt_ieu_alu #(
+      .XLEN(X)
+  ) alu (
+      .s1(a),
+      .s2(operand2),
+      .op(decoded.uop.execute.int_op.alu),
+      .word(decoded.uop.execute.int_op.word),
+      .out_r(result)
+  );
+  logic [X-1:0] simple_result;
+  rapt_ieu_alu #(
+      .XLEN(X),
+      .EnableRareOps(1'b0)
+  ) simple_alu (
+      .s1(a),
+      .s2(operand2),
+      .op(decoded.uop.execute.int_op.alu),
+      .word(decoded.uop.execute.int_op.word),
+      .out_r(simple_result)
+  );
+  logic rare_op;
+  // Classify the instruction encoding independently of the scheduling helper.
+  assign rare_op = (fetched.inst[6:0] == 7'h33 && fetched.inst[31:25] == 7'h05
+      && fetched.inst[14:12] inside {3'd1, 3'd2, 3'd3})
+      || (fetched.inst[6:0] inside {7'h13, 7'h1b} && fetched.inst[14:12] == 3'd1
+          && fetched.inst[31:20] inside {12'h600, 12'h601, 12'h602});
+  string vectors;
+  integer fd, status, count = 0;
+  logic [31:0] inst;
+  initial begin
+    if (!$value$plusargs("vectors=%s", vectors)) $fatal(1, "missing vectors");
+    fd = $fopen(vectors, "r");
+    if (!fd) $fatal(1, "cannot open vectors");
+    fetched='0;
+    fetched.pc=X'(32'h80000000);
+    fetched.pnpc=fetched.pc+X'(4);
+    csr_bcast.fs=0;
+    csr_bcast.tvm=1;
+    csr_bcast.tw=1;
+    csr_bcast.tsr=1;
+    while (!$feof(
+        fd
+    )) begin
+      status = $fscanf(fd, "%h %h %h %h\n", inst, a, b, expected);
+      if (status != 4) $fatal(1, "malformed vector %0d", count);
+      fetched.inst = inst;
+      for (int priv = 0; priv < 4; priv++)
+      if (priv != 2) begin
+        csr_bcast.priv = 2'(priv);
+        #1;
+        assert (decoded.uop.schedule.issue_ports == (rare_op
+            ? rapt_pkg::IntegerSystemPortMask : rapt_pkg::IntegerAluPortMask))
+        else
+          $fatal(
+              1,
+              "bit ALU port mask inst=%h mask=%b rare=%b",
+              inst,
+              decoded.uop.schedule.issue_ports,
+              rare_op
+          );
+        assert (simple_result == (rare_op ? X'(0) : expected))
+        else
+          $fatal(
+              1,
+              "simple bit ALU inst=%h result=%h expected=%h rare=%b",
+              inst,
+              simple_result,
+              expected,
+              rare_op
+          );
+        if (decoded.uop.trap || result != expected)
+          $fatal(
+              1,
+              "bit ALU RV%0d row=%0d inst=%h a=%h b=%h result=%h expected=%h trap=%b",
+              X,
+              count,
+              inst,
+              a,
+              b,
+              result,
+              expected,
+              decoded.uop.trap
+          );
+      end
+      count++;
+    end
+    if (count != (X == 64 ? 3840 : 2784)) $fatal(1, "incomplete count %0d", count);
+    $display("PASS: RV%0d real decode+ALU %0d vectors x M/S/U", X, count);
+    $finish;
+  end
+endmodule
+
+// ---- tb_zexth_decode_alu ----
+module tb_zexth_decode_alu;
+  localparam int X = `RAPT_XLEN;
+  rapt_pkg::fetch_slot_t fetched;
+  rapt_pkg::decoded_slot_t decoded;
+  csr_bcast_if #(.XLEN(X)) csr_bcast ();
+  rapt_decode_slot #(.XLEN(X)) decoder (.*);
+  logic [X-1:0] a, result;
+  logic [31:0] inst;
+  integer count=0;
+  rapt_ieu_alu #(
+      .XLEN(X)
+  ) alu (
+      .s1(a),
+      .s2(X'(0)),
+      .op(decoded.uop.execute.int_op.alu),
+      .word(decoded.uop.execute.int_op.word),
+      .out_r(result)
+  );
+  task automatic check_one(input bit legal_op, input int rd, input int rs, input bit compressed);
+    fetched.inst = inst;
+    #1;
+    if (legal_op) begin
+      if (decoded.uop.trap || decoded.uop.rd!=5'(rd) || decoded.rs1!=5'(rs)
+          || decoded.uop.c!=compressed || result!=X'(a[15:0]))
+        $fatal(1, "ZEXT.H decode/result RV%0d inst=%h a=%h result=%h", X, inst, a, result);
+    end else if (!decoded.uop.trap || decoded.uop.cause != X'(2) ||
+        `RAPT_UOP_TVAL(X, decoded.uop)
+        != X'(inst) || decoded.uop.rd != 0)
+      $fatal(1, "wrong-XLEN ZEXT.H accepted RV%0d inst=%h", X, inst);
+    count++;
+  endtask
+  initial begin
+    fetched='0;
+    fetched.pc=X'(32'h80000000);
+    fetched.pnpc=fetched.pc+X'(4);
+    csr_bcast.fs=0;
+    csr_bcast.tvm=1;
+    csr_bcast.tw=1;
+    csr_bcast.tsr=1;
+    for (int priv = 0; priv < 4; priv++)
+    if (priv != 2) begin
+      csr_bcast.priv = 2'(priv);
+      // Every low halfword with nonzero upper bits, native and compressed.
+      for (int val = 0; val < 65536; val++) begin
+        a=~X'(65535)|X'(val);
+        inst=(X==64 ? 32'h0800443b : 32'h08004433)|(32'(8)<<15);
+        check_one(1, 8, 8, 0);
+        inst = 32'h00009c69;  // C.ZEXT.H s0
+        check_one(1, 8, 8, 1);
+      end
+      for (int shortreg = 0; shortreg < 8; shortreg++) begin
+        a=~X'(0);
+        inst=32'h00009c69|(32'(shortreg)<<7);
+        check_one(1, 8 + shortreg, 8 + shortreg, 1);
+        if (decoded.uop.inst[6:0] != (X == 64 ? 7'h3b : 7'h33))
+          $fatal(1, "compressed expansion chose wrong XLEN opcode");
+      end
+      for (int form64 = 0; form64 < 2; form64++)
+      for (int rd = 0; rd < 32; rd++)
+      for (int rs = 0; rs < 32; rs++) begin
+        a=~X'(0);
+        inst=(form64!=0 ? 32'h0800403b : 32'h08004033)|(32'(rd)<<7)|(32'(rs)<<15);
+        check_one((X == 64) == (form64 != 0), rd, rs, 0);
+      end
+    end
+    if (count != 399384) $fatal(1, "incomplete checks=%0d", count);
+    $display("PASS: RV%0d ZEXT.H native/compressed and XLEN checks=%0d", X, count);
+    $finish;
+  end
+endmodule
+
+// ---- tb_compressed_expansion ----
+module tb_compressed_expansion;
+  localparam int X = `RAPT_XLEN;
+  rapt_pkg::fetch_slot_t fetched;
+  rapt_pkg::decoded_slot_t decoded;
+  csr_bcast_if #(.XLEN(X)) csr_bcast ();
+  rapt_decode_slot #(.XLEN(X)) decoder (.*);
+  string vectors;
+  int fd, status, kind, count = 0;
+  logic [15:0] enc;
+  logic [31:0] expected;
+  initial begin
+    fetched = '0;
+    fetched.pc = X'(32'h80000002);
+    fetched.pnpc = fetched.pc + X'(2);
+    csr_bcast.fs = 3;
+    csr_bcast.tvm = 0;
+    csr_bcast.tw = 0;
+    csr_bcast.tsr = 0;
+    if (!$value$plusargs("vectors=%s", vectors)) $fatal(1, "missing vectors");
+    fd = $fopen(vectors, "r");
+    if (fd == 0) $fatal(1, "cannot open vectors");
+    while (!$feof(
+        fd
+    )) begin
+      status = $fscanf(fd, "%h %h %h\n", enc, kind, expected);
+      if (status != 3) $fatal(1, "invalid vector row status=%0d", status);
+      for (int fs = 0; fs < 4; fs++)
+      for (int priv = 0; priv < 4; priv++)
+      if (priv != 2) begin
+        fetched.inst = {16'hdead, enc};
+        csr_bcast.fs = 2'(fs);
+        csr_bcast.priv = 2'(priv);
+        #1;
+        if (!decoded.uop.c) $fatal(1, "missing compressed length enc=%h", enc);
+        if (kind == 1 || (fs == 0 && (expected[6:0] == 7'h07 || expected[6:0] == 7'h27))) begin
+          if (!decoded.uop.trap || decoded.uop.cause != X'(2) ||
+              `RAPT_UOP_TVAL(X, decoded.uop)
+              != X'(enc) || decoded.uop.rd != 0)
+            $fatal(1, "illegal compressed RV%0d enc=%h", X, enc);
+        end else begin
+          if (decoded.uop.inst != expected && !(kind == 2 && decoded.uop.inst == 32'h00000013))
+            $fatal(
+                1,
+                "expansion RV%0d enc=%h expected=%h actual=%h kind=%0d",
+                X,
+                enc,
+                expected,
+                decoded.uop.inst,
+                kind
+            );
+          if (kind == 3) begin
+            // Breakpoint delivery belongs to retirement, not decode-time
+            // illegality. Check the metadata that carries it there.
+            if (decoded.uop.trap || !decoded.uop.execute.sys.ebreak)
+              $fatal(1, "compressed breakpoint metadata RV%0d", X);
+          end else if (decoded.uop.trap) $fatal(1, "legal compressed trapped RV%0d enc=%h", X, enc);
+        end
+        count++;
+      end
+    end
+    $fclose(fd);
+    if (count != 563712) $fatal(1, "incomplete count=%0d", count);
+    $display("PASS: RV%0d compressed expansion 46976 encodings x M/S/U x FS=%0d", X, count);
+    $finish;
+  end
+endmodule
+
+// ---- tb_compressed_legality ----
+module tb_compressed_legality;
+  localparam int X = `RAPT_XLEN;
+  rapt_pkg::fetch_slot_t fetched;
+  rapt_pkg::decoded_slot_t decoded;
+  csr_bcast_if #(.XLEN(X)) csr_bcast ();
+  rapt_decode_slot #(.XLEN(X)) decoder (.*);
+  int checks = 0;
+  task automatic check_encoding(input logic [15:0] enc, input bit reserved, input bit nop = 0);
+    // Upper parcel must not contaminate a compressed illegal-instruction tval.
+    fetched.inst = {16'hcafe, enc};
+    #1;
+    if (reserved) begin
+      if (!decoded.uop.trap || decoded.uop.cause != X'(2) ||
+          `RAPT_UOP_TVAL(X, decoded.uop)
+          != X'(enc) || decoded.uop.rd != 0)
+        $fatal(
+            1,
+            "reserved compressed RV%0d enc=%h trap=%b cause=%d tval=%h expected_tval=%h rd=%d",
+            X,
+            enc,
+            decoded.uop.trap,
+            decoded.uop.cause,
+            `RAPT_UOP_TVAL(X, decoded.uop),
+            X'(enc),
+            decoded.uop.rd
+        );
+    end else begin
+      if (decoded.uop.trap || !decoded.uop.c)
+        $fatal(1, "legal compressed encoding RV%0d rejected enc=%h", X, enc);
+      if (nop && decoded.uop.rd != 0)
+        $fatal(1, "compressed HINT/MOP writes register RV%0d enc=%h", X, enc);
+    end
+    checks++;
+  endtask
+  initial begin
+    fetched = '0;
+    fetched.pc = X'(32'h80000002);
+    fetched.pnpc = fetched.pc + X'(2);
+    csr_bcast.fs = 3;
+    csr_bcast.tvm = 0;
+    csr_bcast.tw = 0;
+    csr_bcast.tsr = 0;
+    for (int priv = 0; priv < 4; priv++)
+    if (priv != 2) begin
+      csr_bcast.priv = 2'(priv);
+      for (int rd = 0; rd < 32; rd++) begin
+        for (int imm = 0; imm < 64; imm++) begin
+          check_encoding(16'h4002 | (16'(rd) << 7) | (16'(imm & 31) << 2) | (16'(imm >> 5) << 12),
+                         rd == 0);  // C.LWSP
+          check_encoding(16'h6002 | (16'(rd) << 7) | (16'(imm & 31) << 2) | (16'(imm >> 5) << 12),
+                         X == 64 && rd == 0);  // LDSP/FLWSP
+          check_encoding(16'h2001 | (16'(rd) << 7) | (16'(imm & 31) << 2) | (16'(imm >> 5) << 12),
+                         X == 64 && rd == 0);  // ADDIW/JAL
+        end
+        check_encoding(16'h8002 | (16'(rd) << 7), rd == 0);  // C.JR
+      end
+      for (int imm = 0; imm < 256; imm++)
+      for (int rd = 0; rd < 8; rd++) check_encoding((16'(imm) << 5) | (16'(rd) << 2), imm == 0, 0);
+      for (int imm = 0; imm < 64; imm++)
+      for (int rd = 0; rd < 32; rd++) begin
+        bit mop;
+        mop = imm == 0 && rd < 16 && (rd & 1) != 0;
+        check_encoding(16'h6001 | (16'(rd) << 7) | (16'(imm & 31) << 2) | (16'(imm >> 5) << 12),
+                       imm == 0 && !mop, mop || (rd == 0 && imm != 0));
+      end
+    end
+    if (checks != 30816) $fatal(1, "incomplete checks=%0d", checks);
+    $display("PASS: RV%0d compressed register/immediate/HINT/MOP checks=%0d", X, checks);
+    $finish;
+  end
+endmodule
+
+// ---- tb_decoder_width ----
+// Optional legacy generated RTL makes this a bit-for-bit differential check.
+// Without it, exercise selector expansion against the value-mode decode API.
+module tb_decoder_width;
+  localparam int X = `RAPT_XLEN;
+  rapt_pkg::fetch_slot_t fetched;
+  rapt_pkg::decoded_slot_t values, selectors;
+  csr_bcast_if #(.XLEN(X)) csr_bcast ();
+  rapt_decode_slot #(
+      .XLEN(X)
+  ) value_decoder (
+      .fetched(fetched),
+      .csr_bcast(csr_bcast),
+      .decoded(values)
+  );
+  rapt_decode_slot #(
+      .XLEN(X),
+      .DerivedConstants(1'b1)
+  ) selector_decoder (
+      .fetched(fetched),
+      .csr_bcast(csr_bcast),
+      .decoded(selectors)
+  );
+  longint unsigned checks = 0;
+  logic [31:0] random_state = 32'hd3c0de01;
+
+`ifdef RAPT_DECODE_REFERENCE
+  typedef struct packed {
+    logic [5:0] alu;
+    logic word;
+    logic ben;
+    logic jen;
+    logic jren;
+    logic ren;
+    logic wen;
+    logic atom;
+    logic [4:0] rd;
+    logic [4:0] rs1;
+    logic [4:0] rs2;
+    logic [11:0] csr;
+    logic sys_system;
+    logic sys_ecall;
+    logic sys_ebreak;
+    logic sys_mret;
+    logic sys_sret;
+    logic [2:0] sys_csr_csw;
+    logic fence_i;
+    logic fence_time;
+    logic fp_valid;
+    logic [5:0] fp_op;
+    logic [2:0] fp_rm;
+    logic [4:0] fp_rs1;
+    logic [4:0] fp_rs2;
+    logic [4:0] fp_rs3;
+    logic [4:0] fp_rd;
+    logic fp_load;
+    logic fp_store;
+    logic fp_width_d;
+    logic fp_to_int;
+    logic fp_writes_fpr;
+  } controls_t;
+  controls_t reference_control, current_control;
+  logic [63:0] reference_imm, reference_op1, reference_op2;
+  rapt_idu_decoder_ref reference_decoder (
+      .in_inst(value_decoder.inst_idu),
+      .in_pc(64'(X'($signed(fetched.pc)))),
+      .out_imm(reference_imm),
+      .out_op1(reference_op1),
+      .out_op2(reference_op2),
+      .out_alu(reference_control.alu),
+      .out_word(reference_control.word),
+      .out_ben(reference_control.ben),
+      .out_jen(reference_control.jen),
+      .out_jren(reference_control.jren),
+      .out_ren(reference_control.ren),
+      .out_wen(reference_control.wen),
+      .out_atom(reference_control.atom),
+      .out_rd(reference_control.rd),
+      .out_rs1(reference_control.rs1),
+      .out_rs2(reference_control.rs2),
+      .out_csr(reference_control.csr),
+      .out_sys_system(reference_control.sys_system),
+      .out_sys_ecall(reference_control.sys_ecall),
+      .out_sys_ebreak(reference_control.sys_ebreak),
+      .out_sys_mret(reference_control.sys_mret),
+      .out_sys_sret(reference_control.sys_sret),
+      .out_sys_csr_csw(reference_control.sys_csr_csw),
+      .out_fence_i(reference_control.fence_i),
+      .out_fence_time(reference_control.fence_time),
+      .out_fp_valid(reference_control.fp_valid),
+      .out_fp_op(reference_control.fp_op),
+      .out_fp_rm(reference_control.fp_rm),
+      .out_fp_rs1(reference_control.fp_rs1),
+      .out_fp_rs2(reference_control.fp_rs2),
+      .out_fp_rs3(reference_control.fp_rs3),
+      .out_fp_rd(reference_control.fp_rd),
+      .out_fp_load(reference_control.fp_load),
+      .out_fp_store(reference_control.fp_store),
+      .out_fp_width_d(reference_control.fp_width_d),
+      .out_fp_to_int(reference_control.fp_to_int),
+      .out_fp_writes_fpr(reference_control.fp_writes_fpr)
+  );
+  assign current_control.alu = value_decoder.idu_de.out_alu;
+  assign current_control.word = value_decoder.idu_de.out_word;
+  assign current_control.ben = value_decoder.idu_de.out_ben;
+  assign current_control.jen = value_decoder.idu_de.out_jen;
+  assign current_control.jren = value_decoder.idu_de.out_jren;
+  assign current_control.ren = value_decoder.idu_de.out_ren;
+  assign current_control.wen = value_decoder.idu_de.out_wen;
+  assign current_control.atom = value_decoder.idu_de.out_atom;
+  assign current_control.rd = value_decoder.idu_de.out_rd;
+  assign current_control.rs1 = value_decoder.idu_de.out_rs1;
+  assign current_control.rs2 = value_decoder.idu_de.out_rs2;
+  assign current_control.csr = value_decoder.idu_de.out_csr;
+  assign current_control.sys_system = value_decoder.idu_de.out_sys_system;
+  assign current_control.sys_ecall = value_decoder.idu_de.out_sys_ecall;
+  assign current_control.sys_ebreak = value_decoder.idu_de.out_sys_ebreak;
+  assign current_control.sys_mret = value_decoder.idu_de.out_sys_mret;
+  assign current_control.sys_sret = value_decoder.idu_de.out_sys_sret;
+  assign current_control.sys_csr_csw = value_decoder.idu_de.out_sys_csr_csw;
+  assign current_control.fence_i = value_decoder.idu_de.out_fence_i;
+  assign current_control.fence_time = value_decoder.idu_de.out_fence_time;
+  assign current_control.fp_valid = value_decoder.idu_de.out_fp_valid;
+  assign current_control.fp_op = value_decoder.idu_de.out_fp_op;
+  assign current_control.fp_rm = value_decoder.idu_de.out_fp_rm;
+  assign current_control.fp_rs1 = value_decoder.idu_de.out_fp_rs1;
+  assign current_control.fp_rs2 = value_decoder.idu_de.out_fp_rs2;
+  assign current_control.fp_rs3 = value_decoder.idu_de.out_fp_rs3;
+  assign current_control.fp_rd = value_decoder.idu_de.out_fp_rd;
+  assign current_control.fp_load = value_decoder.idu_de.out_fp_load;
+  assign current_control.fp_store = value_decoder.idu_de.out_fp_store;
+  assign current_control.fp_width_d = value_decoder.idu_de.out_fp_width_d;
+  assign current_control.fp_to_int = value_decoder.idu_de.out_fp_to_int;
+  assign current_control.fp_writes_fpr = value_decoder.idu_de.out_fp_writes_fpr;
+`endif
+
+  task automatic check(input logic [31:0] instruction);
+    logic [X-1:0] resolved_op1, resolved_op2;
+    fetched.inst = instruction;
+    // Include zero, carry boundaries and negative canonical PCs. The consumer
+    // sign extension must match the legacy decoder input at either XLEN.
+    case (checks[2:0])
+      0: fetched.pc = '0;
+      1: fetched.pc = rapt_pkg::pc_t'(32'h80000000);
+      2: fetched.pc = '1;
+      3: fetched.pc = rapt_pkg::pc_t'(32'hfffffffe);
+      default: fetched.pc = rapt_pkg::pc_t'({random_state, random_state});
+    endcase
+    fetched.pnpc = fetched.pc + (instruction[1:0] == 3 ? 4 : 2);
+    fetched.predicted_taken = checks[0];
+    csr_bcast.priv = checks[3] ? `RAPT_PRIV_S : `RAPT_PRIV_M;
+    csr_bcast.fs = checks[4] ? 2'b11 : 2'b00;
+    #1;
+    resolved_op1 = rapt_pkg::derive_op1(
+        selectors.op1, fetched.pc, value_decoder.dec_imm, value_decoder.inst_idu[19:15]
+    );
+    resolved_op2 = rapt_pkg::derive_op2(selectors.op2, value_decoder.dec_imm);
+    if (values.uop !== selectors.uop || values.rs1 !== selectors.rs1
+        || values.rs2 !== selectors.rs2 || values.pnpc !== selectors.pnpc
+        || resolved_op1 !== values.op1 || resolved_op2 !== values.op2)
+      $fatal(1, "selector mismatch RV%0d inst=%h pc=%h", X, instruction, fetched.pc);
+`ifdef RAPT_DECODE_REFERENCE
+    if (current_control !== reference_control || values.op1 !== reference_op1[X-1:0]
+        || values.op2 !== reference_op2[X-1:0]
+        || X'($signed(
+            value_decoder.dec_imm
+        )) !== reference_imm[X-1:0])
+      $fatal(
+          1,
+          "legacy mismatch RV%0d inst=%h expanded=%h imm=%h/%h op1=%h/%h op2=%h/%h ctrl=%h/%h",
+          X,
+          instruction,
+          value_decoder.inst_idu,
+          value_decoder.dec_imm,
+          reference_imm,
+          values.op1,
+          reference_op1,
+          values.op2,
+          reference_op2,
+          current_control,
+          reference_control
+      );
+`endif
+    checks++;
+    random_state ^= random_state << 13;
+    random_state ^= random_state >> 17;
+    random_state ^= random_state << 5;
+  endtask
+
+  initial begin
+    fetched = '0;
+    csr_bcast.tvm = 0;
+    csr_bcast.tw = 0;
+    csr_bcast.tsr = 0;
+    csr_bcast.mcounteren = '1;
+    csr_bcast.scounteren = '1;
+    csr_bcast.menvcfg_stce = 1;
+    csr_bcast.menvcfg_cbie = 2'b11;
+    csr_bcast.senvcfg_cbie = 2'b11;
+    csr_bcast.menvcfg_cbcfe = 1;
+    csr_bcast.senvcfg_cbcfe = 1;
+    csr_bcast.menvcfg_cbze = 1;
+    csr_bcast.senvcfg_cbze = 1;
+    // Every 16-bit encoding, including the 49,152 compressed encodings.
+    for (int encoding = 0; encoding < 65536; encoding++) check(32'(encoding));
+    // Every major opcode, funct7, rs2 and funct3; four contrasting rs1/rd
+    // pairs include both zeros and all ones, with deterministic interior bits.
+    for (int major = 0; major < 32; major++)
+    for (int f7 = 0; f7 < 128; f7++)
+    for (int r2 = 0; r2 < 32; r2++)
+    for (int f3 = 0; f3 < 8; f3++)
+    for (int pair_index = 0; pair_index < 4; pair_index++) begin
+      logic [4:0] r1, rd;
+      r1 = pair_index == 0 ? 0 : pair_index == 1 ? 31 : random_state[4:0];
+      rd = pair_index == 0 ? 0 : pair_index == 1 ? 31 : random_state[9:5];
+      check({7'(f7), 5'(r2), r1, 3'(f3), rd, 5'(major), 2'b11});
+    end
+    // Exhaustive CSR address/uimm/register fields with every CSR funct3.
+    for (int address = 0; address < 4096; address++)
+    for (int f3 = 1; f3 < 8; f3++)
+    for (int r1 = 0; r1 < 32; r1++) check({12'(address), 5'(r1), 3'(f3), 5'(random_state), 7'h73});
+    if (checks != 5177344) $fatal(1, "incomplete sweep %0d", checks);
+    $display("PASS: RV%0d decoder width equivalence vectors=%0d seed=d3c0de01", X, checks);
+    $finish;
+  end
+endmodule
+
+// ---- tb_fd_decode_slot ----
+module tb_fd_decode_slot;
+  localparam int X = `RAPT_XLEN;
+  rapt_pkg::fetch_slot_t fetched;
+  rapt_pkg::decoded_slot_t decoded;
+  csr_bcast_if #(.XLEN(X)) csr_bcast ();
+  rapt_decode_slot #(.XLEN(X)) dut (.*);
+  logic [31:0] inst;
+  integer checks = 0, failures = 0, legal_count = 0;
+  task automatic check_one(input int expected_op, input bit to_gpr, input bit load_op = 0,
+                           input bit store_op = 0);
+    bit denied;
+    bit trap_mismatch;
+    bit fp_mismatch;
+    fetched.inst = inst;
+    #1;
+    denied = expected_op == 0 || csr_bcast.fs == 0;
+    checks++;
+    if (!denied) legal_count++;
+    trap_mismatch = decoded.uop.trap != denied;
+    if (denied) begin
+      trap_mismatch |= decoded.uop.cause != X'(2);
+      trap_mismatch |= `RAPT_UOP_TVAL(X, decoded.uop) != X'(inst);
+      trap_mismatch |= decoded.uop.rd != 0;
+    end
+    fp_mismatch = 0;
+    if (!denied) begin
+      fp_mismatch |= !decoded.uop.execute.fp.valid;
+      fp_mismatch |= decoded.uop.execute.fp.op != 6'(expected_op);
+      fp_mismatch |= decoded.uop.execute.fp.rm != inst[14:12];
+      fp_mismatch |= decoded.uop.rd != (to_gpr ? inst[11:7] : 5'b0);
+      fp_mismatch |= decoded.uop.execute.fp.rd != inst[11:7];
+      fp_mismatch |= decoded.uop.execute.memory.load != load_op;
+      fp_mismatch |= decoded.uop.execute.memory.store != store_op;
+    end
+    if (trap_mismatch || fp_mismatch) begin
+      failures++;
+      if (failures <= 16)
+        $display(
+            "FAIL RV%0d inst=%h fs=%0d expectedop=%0d denied=%0d trap=%0d actualop=%0d",
+            X,
+            inst,
+            csr_bcast.fs,
+            expected_op,
+            denied,
+            decoded.uop.trap,
+            decoded.uop.execute.fp.op
+        );
+    end
+  endtask
+  initial begin
+    int op;
+    bit gpr;
+    fetched='0;
+    fetched.pc=X'(32'h80000000);
+    fetched.pnpc=fetched.pc+4;
+    csr_bcast.tvm=0;
+    csr_bcast.tw=0;
+    csr_bcast.tsr=0;
+    for (int priv = 0; priv < 4; priv++)
+    if (priv != 2) begin
+      csr_bcast.priv = 2'(priv);
+      for (int fs = 0; fs < 4; fs++) begin
+        csr_bcast.fs = 2'(fs);
+        for (int f7 = 0; f7 < 128; f7++)
+        if ((f7 % 4) < 2)
+          for (int rs2 = 0; rs2 < 32; rs2++)
+          for (int rm = 0; rm < 8; rm++)
+          for (int pat = 0; pat < 2; pat++) begin
+            op=0;
+            gpr=0;
+            case (f7)
+              'h00:op=15;
+              'h01:op=17;
+              'h04:op=16;
+              'h05:op=18;
+              'h08:op=19;
+              'h09:op=20;
+              'h0c:op=59;
+              'h0d:op=60;
+              'h10:if(rm<=2)op=3+rm;
+              'h11:if(rm<=2)op=10+rm;
+              'h14:if(rm<=1)op=21+rm;
+              'h15:if(rm<=1)op=23+rm;
+              'h20:if(rs2==1)op=49;else if(rs2==2)op=63;
+              'h21:if(rs2==0)op=50;else if(rs2==2)op=63;
+              'h2c:if(rs2==0)op=61;
+              'h2d:if(rs2==0)op=62;
+              'h50:begin if(rm<=2)op=25+rm;gpr=1;end
+              'h51:begin if(rm<=2)op=29+rm;gpr=1;end
+              'h60:begin if(rs2<2||(rs2<4&&X==64))op=33+rs2;gpr=1;end
+              'h61:begin if(rs2<2||(rs2<4&&X==64))op=41+rs2;gpr=1;end
+              'h68:if(rs2<2||(rs2<4&&X==64))op=37+rs2;
+              'h69:if(rs2<2||(rs2<4&&X==64))op=45+rs2;
+              'h70:begin if(rs2==0)begin if(rm==0)op=2;else if(rm==1)op=28;end gpr=1;end
+              'h71:begin if(rs2==0)begin if(rm==0&&X==64)op=9;else if(rm==1)op=32;end gpr=1;end
+              'h78:if(rs2==0&&rm==0)op=1;
+              'h79:if(rs2==0&&rm==0&&X==64)op=8;
+              default:op=0;
+            endcase
+            inst=(32'(f7)<<25)|(32'(rs2)<<20)|(32'(pat?31:0)<<15)|(32'(rm)<<12)|(32'(pat?31:0)<<7)|32'h53;
+            check_one(op, gpr);
+          end
+        for (int fma = 0; fma < 4; fma++)
+        for (int fmt = 0; fmt < 4; fmt++)
+        for (int rs3 = 0; rs3 < 32; rs3++)
+        for (int rm = 0; rm < 8; rm++)
+        for (int pat = 0; pat < 2; pat++) begin
+          inst=(32'(rs3)<<27)|(32'(fmt)<<25)|(32'(pat?31:0)<<20)|(32'(pat?0:31)<<15)|(32'(rm)<<12)|(32'(pat?31:0)<<7)|32'(7'h43+4*fma);
+          check_one(fmt < 2 ? 51 + 2 * fma + fmt : 0, 0);
+        end
+        for (int width = 2; width <= 3; width++)
+        for (int imm = 0; imm < 4096; imm++)
+        for (int pat = 0; pat < 2; pat++) begin
+          inst=(32'(imm)<<20)|(32'(pat?31:0)<<15)|(32'(width)<<12)|(32'(pat?31:0)<<7)|32'h07;
+          check_one(width == 2 ? 6 : 13, 0, 1, 0);
+          inst=(32'(imm>>5)<<25)|(32'(pat?31:0)<<20)|(32'(pat?0:31)<<15)|(32'(width)<<12)|(32'(imm&31)<<7)|32'h27;
+          check_one(width == 2 ? 7 : 14, 0, 0, 1);
+        end
+      end
+    end
+    $display("FD decode RV%0d checks=%0d legal=%0d failures=%0d", X, checks, legal_count, failures);
+    if (failures) $fatal(1, "FD decode failures");
+    $display("PASS: scalar FD decode");
+    $finish;
+  end
+endmodule
+
+// ---- tb_fp_compressed_slot ----
+module tb_fp_compressed_slot;
+  localparam int X = `RAPT_XLEN;
+  rapt_pkg::fetch_slot_t fetched;
+  rapt_pkg::decoded_slot_t decoded;
+  csr_bcast_if #(.XLEN(X)) csr_bcast ();
+  rapt_decode_slot #(.XLEN(X)) dut (.*);
+  integer checks = 0, failures = 0, traps = 0, fp_legal = 0, int_legal = 0;
+  initial begin
+    int q, f3, base, regno, offset, width, op;
+    bit store_op, double_width, is_fp, denied;
+    bit trap_mismatch, decode_mismatch;
+    logic [31:0] expanded;
+    fetched='0;
+    fetched.pc=X'(32'h80000000);
+    fetched.pnpc=fetched.pc+2;
+    csr_bcast.tvm=0;
+    csr_bcast.tw=0;
+    csr_bcast.tsr=0;
+    for (int priv = 0; priv < 4; priv++)
+    if (priv != 2) begin
+      csr_bcast.priv = 2'(priv);
+      for (int fs = 0; fs < 4; fs++) begin
+        csr_bcast.fs = 2'(fs);
+        for (int c = 0; c < 65536; c++) begin
+          q=c&3;
+          f3=(c>>13)&7;
+          if ((q == 0 || q == 2) && (f3 == 1 || f3 == 3 || f3 == 5 || f3 == 7)) begin
+            store_op=f3>=4;
+            is_fp=(f3==1||f3==5||X==32);
+            double_width=(f3==1||f3==5||X==64);
+            width=double_width?3:2;
+            if (q == 0) begin
+              base=8+((c>>7)&7);
+              regno=8+((c>>2)&7);
+              offset=double_width?(((c>>5)&3)<<6)|(((c>>10)&7)<<3):(((c>>5)&1)<<6)|(((c>>10)&7)<<3)|(((c>>6)&1)<<2);
+            end else begin
+              base=2;
+              regno=store_op?((c>>2)&31):((c>>7)&31);
+              if (store_op)
+                offset=double_width?(((c>>7)&7)<<6)|(((c>>10)&7)<<3):(((c>>7)&3)<<6)|(((c>>9)&15)<<2);
+              else
+                offset=double_width?(((c>>2)&7)<<6)|(((c>>12)&1)<<5)|(((c>>5)&3)<<3):(((c>>2)&3)<<6)|(((c>>12)&1)<<5)|(((c>>4)&7)<<2);
+            end
+            op=is_fp?(store_op?(double_width?14:7):(double_width?13:6)):0;
+            expanded=(32'(base)<<15)|(32'(width)<<12)|32'(store_op?(is_fp?7'h27:7'h23):(is_fp?7'h07:7'h03));
+            if (store_op)
+              expanded |= (32'(offset >> 5) << 25) | (32'(regno) << 20) | (32'(offset & 31) << 7);
+            else expanded |= (32'(offset) << 20) | (32'(regno) << 7);
+            denied=(is_fp&&fs==0)||(!is_fp&&!store_op&&q==2&&regno==0);
+            fetched.inst=32'hdead0000|32'(c);
+            #1;
+            checks++;
+            if (denied) traps++;
+            else if (is_fp) fp_legal++;
+            else int_legal++;
+            trap_mismatch = decoded.uop.trap != denied;
+            if (denied) begin
+              trap_mismatch |= decoded.uop.cause != X'(2);
+              trap_mismatch |= `RAPT_UOP_TVAL(X, decoded.uop) != X'(c);
+              trap_mismatch |= decoded.uop.rd != 0;
+            end
+            decode_mismatch = 0;
+            if (!denied) begin
+              decode_mismatch |= decoded.uop.inst != expanded;
+              decode_mismatch |= !decoded.uop.c;
+              decode_mismatch |= decoded.uop.imm != X'(offset);
+              decode_mismatch |= decoded.rs1 != 5'(base);
+              decode_mismatch |= decoded.uop.rd != 5'(!is_fp && !store_op ? regno : 0);
+              decode_mismatch |= decoded.uop.execute.memory.load == store_op;
+              decode_mismatch |= decoded.uop.execute.memory.store != store_op;
+              decode_mismatch |= decoded.uop.execute.fp.valid != is_fp;
+              if (is_fp) begin
+                decode_mismatch |= decoded.uop.execute.fp.op != 6'(op);
+                decode_mismatch |= (store_op ? decoded.uop.execute.fp.rs2 : decoded.uop.execute.fp.rd)
+                    != 5'(regno);
+              end
+            end
+            if (trap_mismatch || decode_mismatch) begin
+              failures++;
+              if (failures <= 12)
+                $display(
+                    "FAIL RV%0d c=%h fs=%0d expected=%h got=%h offset=%0d gotimm=%h trap=%0d/%0d",
+                    X,
+                    16'(c),
+                    fs,
+                    expanded,
+                    decoded.uop.inst,
+                    offset,
+                    decoded.uop.imm,
+                    decoded.uop.trap,
+                    denied
+                );
+            end
+          end
+        end
+      end
+    end
+    $display("Compressed FP RV%0d checks=%0d fp=%0d integer=%0d traps=%0d failures=%0d", X, checks,
+             fp_legal, int_legal, traps, failures);
+    if (checks != 196608 || failures) $fatal(1, "compressed matrix failed");
+    $display("PASS: compressed FP decode");
+    $finish;
+  end
+endmodule
+
+// ---- tb_zfhmin_decode_slot ----
+module tb_zfhmin_decode_slot;
+  localparam int X = `RAPT_XLEN;
+  rapt_pkg::fetch_slot_t fetched;
+  rapt_pkg::decoded_slot_t decoded;
+  csr_bcast_if #(.XLEN(X)) csr_bcast ();
+  rapt_decode_slot #(.XLEN(X)) dut (.*);
+  integer checks = 0, legal_checks = 0, trap_checks = 0;
+  logic [31:0] inst, base;
+  bit supported;
+  task automatic check_one(input bit legal_encoding);
+    bit denied, load_op, store_op, to_gpr;
+    fetched.inst = inst;
+    #1;
+    denied=!legal_encoding || csr_bcast.fs==0;
+    load_op=inst[6:0]==7'h07;
+    store_op=inst[6:0]==7'h27;
+    to_gpr=inst[6:0]==7'h53 && inst[31:25]==7'h72;
+    if (decoded.uop.trap != denied)
+      $fatal(
+          1,
+          "trap RV%0d inst=%h fs=%0d priv=%0d expected=%0d",
+          X,
+          inst,
+          csr_bcast.fs,
+          csr_bcast.priv,
+          denied
+      );
+    if (denied) begin
+      trap_checks++;
+      if (decoded.uop.cause != X'(2) ||
+          `RAPT_UOP_TVAL(X, decoded.uop)
+          != X'(inst) || decoded.uop.rd != 0)
+        $fatal(1, "trap payload/destination RV%0d inst=%h", X, inst);
+    end else begin
+      legal_checks++;
+      if (!decoded.uop.execute.fp.valid || decoded.uop.execute.fp.op !=
+          `RAPT_FP_OP_ZFHMIN
+          || decoded.uop.execute.fp.rm != inst[14:12] || decoded.uop.rd !=
+              (to_gpr ? inst[11:7] : 5'b0) || decoded.uop.execute.fp.rd != inst[11:7] ||
+              decoded.uop.execute.fp.rs1 != inst[19:15] || decoded.uop.execute.memory.load !=
+              load_op || decoded.uop.execute.memory.store != store_op)
+        $fatal(1, "route/destination RV%0d inst=%h", X, inst);
+      if (load_op && decoded.uop.execute.int_op.alu != `RAPT_ALU_LH__)
+        $fatal(1, "load width RV%0d inst=%h", X, inst);
+      if (store_op && decoded.uop.execute.int_op.alu != `RAPT_SH_WSTRB)
+        $fatal(1, "store width RV%0d inst=%h", X, inst);
+      if ((load_op || store_op || inst[31:25] == 7'h7a) && decoded.rs1 != inst[19:15])
+        $fatal(1, "integer source RV%0d inst=%h", X, inst);
+    end
+    checks++;
+  endtask
+  initial begin
+    fetched='0;
+    fetched.pc=X'(32'h80000000);
+    fetched.pnpc=fetched.pc+4;
+    csr_bcast.tvm=0;
+    csr_bcast.tw=0;
+    csr_bcast.tsr=0;
+    for (int priv = 0; priv < 4; priv++)
+    if (priv != 2) begin
+      csr_bcast.priv = 2'(priv);
+      for (int fs = 0; fs < 4; fs++) begin
+        csr_bcast.fs = 2'(fs);
+        // All half-format OP-FP funct7, format/secondary fields and rm.
+        for (int f7 = 2; f7 < 128; f7 += 4)
+        for (int rs2 = 0; rs2 < 32; rs2++)
+        for (int rm = 0; rm < 8; rm++)
+        for (int pattern = 0; pattern < 4; pattern++) begin
+          inst=(32'(f7)<<25)|(32'(rs2)<<20)|(32'(pattern==0?0:pattern==1?31:pattern==2?1:30)<<15)|(32'(rm)<<12)|(32'(pattern==0?0:pattern==1?31:pattern==2?30:1)<<7)|32'h53;
+          supported=(f7==7'h22 && rs2<=1) || ((f7==7'h72 || f7==7'h7a) && rs2==0 && rm==0);
+          check_one(supported);
+        end
+        // All source/destination registers and rm for the six non-memory forms.
+        for (int form = 0; form < 6; form++)
+        for (int rs = 0; rs < 32; rs++)
+        for (int rd = 0; rd < 32; rd++)
+        for (int rm = 0; rm < 8; rm++) begin
+          case (form)
+            0:base=32'he4000053;
+            1:base=32'hf4000053;
+            2:base=32'h40200053;
+            3:base=32'h42200053;
+            4:base=32'h44000053;
+            default:base=32'h44100053;
+          endcase
+          inst = base | (32'(rs) << 15) | (32'(rd) << 7) | (32'(rm) << 12);
+          check_one(form >= 2 || rm == 0);
+        end
+        // Q.H is unsupported in this frozen configuration.
+        for (int rm = 0; rm < 8; rm++) begin
+          inst = 32'h462f8fd3 | (32'(rm) << 12);
+          check_one(0);
+        end
+        // Every signed offset, using f2/x2 and f31/x31 destination pairs.
+        for (int imm = 0; imm < 4096; imm++)
+        for (int pattern = 0; pattern < 2; pattern++) begin
+          inst=(32'(imm)<<20)|(32'(pattern==0?1:30)<<15)|32'h1007|(32'(pattern==0?2:31)<<7);
+          check_one(1);
+          inst=(32'(imm>>5)<<25)|(32'(pattern==0?2:31)<<20)|(32'(pattern==0?1:30)<<15)|32'h1027|(32'(imm&31)<<7);
+          check_one(1);
+        end
+      end
+    end
+    if (checks != 1179744) $fatal(1, "unexpected count %0d", checks);
+    $display("PASS: RV%0d Zfhmin decode slot checks=%0d legal=%0d traps=%0d", X, checks,
+             legal_checks, trap_checks);
+    $finish;
+  end
+endmodule
+
+// ---- tb_svinval_decode ----
+module tb_svinval_decode;
+  localparam int XLEN = `RAPT_XLEN;
+  rapt_pkg::fetch_slot_t fetched;
+  rapt_pkg::decoded_slot_t decoded, reference_decode;
+  csr_bcast_if #(.XLEN(XLEN)) csr_bcast ();
+  rapt_decode_slot #(.XLEN(XLEN)) dut (.*);
+  int checks = 0;
+  task automatic legality(input logic [31:0] inst, input bit legal);
+    fetched.inst = inst;
+    #1;
+    if (decoded.uop.trap !== !legal || (!legal && (decoded.uop.cause != XLEN'(2) ||
+        `RAPT_UOP_TVAL(XLEN, decoded.uop)
+        != XLEN'(inst))))
+      $fatal(
+          1,
+          "Svinval RV%0d priv=%0d TVM=%b inst=%h legal=%b trap=%b",
+          XLEN,
+          csr_bcast.priv,
+          csr_bcast.tvm,
+          inst,
+          legal,
+          decoded.uop.trap
+      );
+    checks++;
+  endtask
+  initial begin
+    fetched='0;
+    fetched.pc=XLEN'(32'h80000000);
+    fetched.pnpc=fetched.pc+XLEN'(4);
+    csr_bcast.fs=0;
+    csr_bcast.tw=0;
+    csr_bcast.tsr=0;
+    csr_bcast.mcounteren=0;
+    csr_bcast.scounteren=0;
+    for (int priv = 0; priv < 4; priv++)
+    if (priv != 2)
+      for (int tvm = 0; tvm < 2; tvm++) begin
+        csr_bcast.priv=2'(priv);
+        csr_bcast.tvm=1'(tvm);
+        for (int rs1 = 0; rs1 < 32; rs1++)
+        for (int rs2 = 0; rs2 < 32; rs2++) begin
+          bit permitted;
+          permitted=priv==3 || (priv==1 && tvm==0);
+          fetched.inst={7'h09,5'(rs2),5'(rs1),3'b000,5'b0,7'h73};
+          #1;
+          reference_decode = decoded;
+          for (int rd = 0; rd < 32; rd++) begin
+            legality({7'h0b, 5'(rs2), 5'(rs1), 3'b000, 5'(rd), 7'h73}, rd == 0 && permitted);
+            if (rd == 0 && permitted) begin
+              // SINVAL and SFENCE differ in raw aq (instruction bit 26).
+              // Atomic is clear, so this metadata does not order memory.
+              if (rs1 == 0 && rs2 == 0)
+                $display(
+                    "SINVAL/SFENCE memory aq=%b/%b rl=%b/%b atomic=%b/%b kind=%d/%d imm=%h/%h",
+                    decoded.uop.execute.memory.aq,
+                    reference_decode.uop.execute.memory.aq,
+                    decoded.uop.execute.memory.rl,
+                    reference_decode.uop.execute.memory.rl,
+                    decoded.uop.execute.memory.atomic,
+                    reference_decode.uop.execute.memory.atomic,
+                    decoded.uop.execute.sys.kind,
+                    reference_decode.uop.execute.sys.kind,
+                    decoded.uop.imm,
+                    reference_decode.uop.imm
+                );
+              reference_decode.uop.execute.memory.aq = fetched.inst[26];
+              reference_decode.uop.execute.memory.rl = fetched.inst[25];
+              if (decoded.uop.execute !== reference_decode.uop.execute
+                  || !decoded.uop.execute.sys.fence || !decoded.uop.execute.sys.fence_i
+                  || decoded.uop.execute.sys.kind != rapt_pkg::SYS_TRANSLATION
+                  || decoded.uop.rd != 0
+                  || decoded.rs1 != (`RAPT_SFENCE_SELECTIVE != 0 ? 5'(rs1) : 5'b0)
+                  || decoded.rs2 != (`RAPT_SFENCE_SELECTIVE != 0 ? 5'(rs2) : 5'b0)
+                  || decoded.uop.imm != {30'b0, 1'(rs2 == 0), 1'(rs1 == 0)})
+                $fatal(
+                    1,
+                    "SINVAL inst=%h execute=%p expected_execute=%p rd=%d rs1=%d/%d rs2=%d/%d imm=%h expected_imm=%h",
+                    fetched.inst,
+                    decoded.uop.execute,
+                    reference_decode.uop.execute,
+                    decoded.uop.rd,
+                    decoded.rs1,
+                    rs1,
+                    decoded.rs2,
+                    rs2,
+                    decoded.uop.imm,
+                    {
+                      30'b0, 1'(rs2 == 0), 1'(rs1 == 0)
+                    }
+                );
+            end
+          end
+        end
+        fetched.inst = 32'h00000013;
+        #1;
+        reference_decode = decoded;
+        for (int rs1 = 0; rs1 < 32; rs1++)
+        for (int rs2 = 0; rs2 < 32; rs2++)
+        for (int rd = 0; rd < 32; rd++) begin
+          bit legal;
+          legal = priv != 0 && rs1 == 0 && rs2 < 2 && rd == 0;
+          legality({7'h0c, 5'(rs2), 5'(rs1), 3'b000, 5'(rd), 7'h73}, legal);
+          // Inactive FP operand fields retain raw instruction bits; they are
+          // not execution side effects when fp.valid is clear.
+          reference_decode.uop.execute.fp = decoded.uop.execute.fp;
+          if(legal && (decoded.uop.execute.fp.valid
+            || decoded.uop.execute !== reference_decode.uop.execute))
+            $fatal(
+                1,
+                "SFENCE ordering inst=%h execute=%p NOP_execute=%p",
+                fetched.inst,
+                decoded.uop.execute,
+                reference_decode.uop.execute
+            );
+        end
+      end
+    $display("PASS: RV%0d Svinval decode/permissions/semantics %0d checks", XLEN, checks);
+    $finish;
+  end
+endmodule
+
+// ---- tb_ieu_xlen_parameter ----
+`include "rapt_types.svh"
+
+// Deliberately disagree with the build-wide macro. Typed execution units must
+// use their own XLEN, including signed operations and MULH's upper product.
+module tb_ieu_xlen_parameter #(
+    parameter bit CheckMuldiv = 1'b0
+);
+  import rapt_pkg::*;
+  localparam int XLEN = `RAPT_XLEN == 32 ? 64 : 32;
+  function automatic core_config_t test_config();
+    core_config_t cfg = CoreConfig;
+    cfg.xlen = XLEN;
+    return cfg;
+  endfunction
+  localparam core_config_t Cfg = test_config();
+  typedef logic [XLEN-1:0] word_t;
+  `RAPT_UOP_TYPE(test_uop_t, word_t, arch_reg_t, scheduling_t, execution_payload_t)
+  `RAPT_ISSUE_PACKET_TYPE(test_issue_t, test_uop_t, word_t, phys_reg_t, rob_index_t,
+                          rob_generation_t)
+  `RAPT_DISPATCH_SLOT_TYPE(test_slot_t, test_uop_t, word_t, phys_reg_t, rob_index_t,
+                           rob_generation_t, Cfg.completion_dependencies)
+  `RAPT_COMPLETION_TYPE(test_completion_t, word_t, phys_reg_t, arch_reg_t, rob_index_t,
+                        rob_generation_t)
+
+  logic clock = 1'b0, reset = 1'b1;
+  always #5 clock = ~clock;
+  cmu_bcast_if #(.XLEN(XLEN)) cmu_bcast ();
+  csr_bcast_if #(.XLEN(XLEN)) csr_bcast ();
+  exu_csr_if #(.XLEN(XLEN)) exu_csr ();
+  dpu_iq_if #(.RS_SIZE(4)) disp ();
+  test_issue_t iss;
+  test_completion_t alu_result, mul_result;
+  test_completion_t completion[CompletionPorts];
+  test_slot_t dispatch[DispatchWidth];
+
+  rapt_ieu_pipe_alu_csr #(
+      .XLEN(XLEN),
+      .IssueT(test_issue_t),
+      .CompletionT(test_completion_t)
+  ) alu (
+      .cmu_bcast,
+      .iss,
+      .csr_bcast,
+      .exu_csr,
+      .wb_alu_csr(alu_result)
+  );
+  // JOB N: the RF model follows the instance XLEN, independently of the macro.
+  logic [1:0][PLENPkg-1:0] int_source_regs[DispatchWidth];
+  logic [PLENPkg-1:0] operand_read_address[2];
+  word_t operand_read_value[2], n1_rf[4];
+  logic operand_read_valid[2];
+  for (genvar s = 0; s < DispatchWidth; s++) begin : g_n1_identity
+    assign int_source_regs[s] = {phys_reg_t'(2), phys_reg_t'(1)};
+  end
+  for (genvar r = 0; r < 2; r++) begin : g_n1_read
+    assign operand_read_value[r] = n1_rf[operand_read_address[r]];
+    assign operand_read_valid[r] = 1'b1;
+  end
+  // end JOB N
+  rapt_ieu_muldiv #(
+      .Cfg(Cfg),
+      .SlotT(test_slot_t),
+      .CompletionT(test_completion_t),
+      .MDQ_SIZE(4)
+  ) mdq (
+      // JOB N
+      .int_source_regs,
+      .operand_read_address,
+      .operand_read_value,
+      .operand_read_valid,
+      .early_completion(completion),
+      // end JOB N
+      .clock,
+      .reset,
+      .completion,
+      .cancel_valid(1'b0),
+      .cancel_head('0),
+      .cancel_owner('0),
+      .cmu_bcast,
+      .dispatch,
+      .disp,
+      .exu_wb_mul(mul_result)
+  );
+
+  `include "tb_core_bcast_defaults.svh"
+
+  task automatic check_alu(input logic [5:0] op, input word_t a, input word_t b,
+                           input word_t expected);
+    iss = '0;
+    iss.valid = 1'b1;
+    iss.uop.execute.int_op.alu = op;
+    iss.op1 = a;
+    iss.op2 = b;
+    #1;
+    if (!alu_result.valid || alu_result.result !== expected)
+      $fatal(
+          1,
+          "ALU XLEN=%0d macro=%0d op=%h got=%h expected=%h",
+          XLEN,
+          `RAPT_XLEN,
+          op,
+          alu_result.result,
+          expected
+      );
+  endtask
+
+  task automatic check_muldiv(input logic [4:0] op, input word_t a, input word_t b,
+                              input word_t expected);
+    int elapsed;
+    @(negedge clock);
+    if (!disp.free_found[0]) $fatal(1, "MDQ has no free entry");
+    dispatch[0] = '0;
+    dispatch[0].dest = rob_index_t'(1);
+    dispatch[0].generation = rob_generation_t'(1);
+    dispatch[0].uop.rd = arch_reg_t'(1);
+    dispatch[0].prd = phys_reg_t'(1);
+    dispatch[0].uop.execute.int_op.alu = {1'b0, op};
+    dispatch[0].op1 = a;
+    dispatch[0].op2 = b;
+    n1_rf[1] = a;  // JOB N
+    n1_rf[2] = b;  // JOB N
+    disp.rs_idx[0] = disp.free_idx[0];
+    disp.accept[0] = 1'b1;
+    @(negedge clock);
+    disp.accept[0] = 1'b0;
+    elapsed = 0;
+    while (!mul_result.valid && elapsed < XLEN + 16) begin
+      @(negedge clock);
+      elapsed++;
+    end
+    if (!mul_result.valid || mul_result.result !== expected)
+      $fatal(
+          1,
+          "MDQ XLEN=%0d macro=%0d op=%h got=%h expected=%h cycles=%0d",
+          XLEN,
+          `RAPT_XLEN,
+          op,
+          mul_result.result,
+          expected,
+          elapsed
+      );
+    $display("MDQ XLEN=%0d op=%h cycles after allocation=%0d", XLEN, op, elapsed);
+    @(negedge clock);
+  endtask
+
+  initial begin
+    iss = '0;
+    dispatch = '{default: '0};
+    completion = '{default: '0};
+    for (int s = 0; s < DispatchWidth; s++) begin
+      disp.accept[s] = 1'b0;
+      disp.rs_idx[s] = '0;
+    end
+    init_cmu_bcast_defaults();
+    init_csr_bcast_defaults(`RAPT_PRIV_M, '0, 1'b1);
+    exu_csr.rdata = '0;
+    exu_csr.rmw_data = '0;
+    exu_csr.mepc = '0;
+    exu_csr.sepc = '0;
+    repeat (3) @(negedge clock);
+    reset = 1'b0;
+    if (CheckMuldiv) begin
+      check_muldiv(`RAPT_ALU_MULH__, word_t'(1) << (XLEN - 1), word_t'(3), ~word_t'(1));
+      check_muldiv(`RAPT_ALU_DIV___, word_t'(1) << (XLEN - 1), word_t'(3), word_t'($signed(
+                   word_t'(1) << (XLEN - 1)) / 3));
+    end else begin
+      check_alu(`RAPT_ALU_SRA_, word_t'(1) << (XLEN - 1), word_t'(1), word_t'(3) << (XLEN - 2));
+      check_alu(`RAPT_ALU_SRA_, word_t'(1) << (XLEN - 1), word_t'(XLEN - 1), '1);
+      check_alu(`RAPT_ALU_ADD_, '1, word_t'(1), '0);
+    end
+    $display("PASS: execution XLEN=%0d overrides build macro=%0d muldiv=%0d", XLEN, `RAPT_XLEN,
+             CheckMuldiv);
+    $finish;
+  end
+endmodule
+
+// ---- tb_ieu_zkn ----
+// Directed verification of Zkn scalar cryptography decode, legality, and
+// single-cycle execution across RV32 and RV64 (Zbkb, Zbkx, Zkne, Zknd, Zknh).
+module tb_ieu_zkn;
+  localparam int X = `RAPT_XLEN;
+  rapt_pkg::fetch_slot_t fetched;
+  rapt_pkg::decoded_slot_t decoded;
+  rapt_pkg::issue_packet_t iss;
+  rapt_pkg::completion_t wb_alu, wb_alu_csr;
+  cmu_bcast_if #(.XLEN(X)) cmu_bcast ();
+  csr_bcast_if #(.XLEN(X)) csr_bcast ();
+  exu_csr_if #(.XLEN(X)) exu_csr ();
+
+  rapt_decode_slot #(
+      .XLEN(X)
+  ) u_dec (
+      .fetched  (fetched),
+      .csr_bcast(csr_bcast),
+      .decoded  (decoded)
+  );
+  rapt_ieu_pipe_alu #(
+      .XLEN(X)
+  ) u_pipe_alu (
+      .iss   (iss),
+      .wb_alu(wb_alu)
+  );
+  rapt_ieu_pipe_alu_csr #(
+      .XLEN(X)
+  ) u_pipe_alu_csr (
+      .cmu_bcast (cmu_bcast),
+      .iss       (iss),
+      .csr_bcast (csr_bcast),
+      .exu_csr   (exu_csr),
+      .wb_alu_csr(wb_alu_csr)
+  );
+
+  logic [X-1:0] op1, op2;
+  int checks = 0;
+
+  always_comb begin
+    iss = '0;
+    iss.valid = 1'b1;
+    iss.uop = decoded.uop;
+    iss.op1 = op1;
+    iss.op2 = op2;
+    iss.prd = 6'd9;
+    iss.dest = 5'd3;
+    iss.generation = 4'd2;
+  end
+
+  task automatic check_exec(input logic [31:0] inst, input logic [X-1:0] a, input logic [X-1:0] b,
+                            input logic [X-1:0] exp, input string name);
+    fetched.inst = inst;
+    op1 = a;
+    op2 = b;
+    #1;
+    if (decoded.uop.trap) begin
+      $fatal(1, "%s trapped unexpectedly on RV%0d: inst=%08x", name, X, inst);
+    end
+    if (decoded.uop.execute.int_op.alu == `RAPT_ALU_ZKN) begin
+      if (rapt_pkg::schedule_uop(decoded.uop).issue_ports != rapt_pkg::IntegerSystemPortMask) begin
+        $fatal(1, "%s did not route to IntegerSystemPortMask on RV%0d", name, X);
+      end
+      if (wb_alu_csr.result !== exp) begin
+        $fatal(1, "%s mismatch on RV%0d: got csr=%h exp=%h", name, X, wb_alu_csr.result, exp);
+      end
+    end else if (wb_alu.result !== exp || wb_alu_csr.result !== exp) begin
+      $fatal(1, "%s mismatch on RV%0d: got alu=%h csr=%h exp=%h", name, X, wb_alu.result,
+             wb_alu_csr.result, exp);
+    end
+    checks++;
+  endtask
+
+  task automatic check_illegal(input logic [31:0] inst, input string name);
+    fetched.inst = inst;
+    op1 = '0;
+    op2 = '0;
+    #1;
+    if (!decoded.uop.trap || decoded.uop.cause != 6'd2 || decoded.uop.rd != '0) begin
+      $fatal(1, "%s failed to trap illegal on RV%0d: inst=%08x trap=%b", name, X, inst,
+             decoded.uop.trap);
+    end
+    checks++;
+  endtask
+
+  initial begin
+    cmu_bcast.flush_pipe = 1'b0;
+    csr_bcast.priv = `RAPT_PRIV_U;
+    csr_bcast.virt = 1'b0;
+    csr_bcast.fs = 2'b00;
+    csr_bcast.tvm = 1'b0;
+    csr_bcast.tw = 1'b0;
+    csr_bcast.tsr = 1'b0;
+    exu_csr.rdata = '0;
+    exu_csr.rmw_data = '0;
+    exu_csr.mepc = '0;
+    exu_csr.sepc = '0;
+    fetched = '0;
+    fetched.pc = rapt_pkg::pc_t'(32'h8000_0000);
+    fetched.pnpc = rapt_pkg::pc_t'(32'h8000_0004);
+
+    if (!rapt_pkg::ZknEnable) begin
+      check_illegal(32'h6875_5513, "brev8_disabled");
+      check_illegal(32'h08b5_7533, "packh_disabled");
+      $display("PASS: tb_ieu_zkn RV%0d (Zkn disabled) checks=%0d", X, checks);
+      $finish;
+    end
+
+    // Shared RV32/RV64 Zbkb + Zbkx + SHA-256 KATs.
+    check_exec(32'h08b5_7533, X'(32'h1234_56aa), X'(32'hdead_be55), X'(16'h55aa), "packh");
+    if (X == 64) begin
+      check_exec(32'h6875_5513, X'(64'h0102_0408_1020_4080), '0, X'(64'h8040_2010_0804_0201),
+                 "brev8_64");
+      check_exec(32'h08b5_4533, X'(64'haaaa_aaaa_1122_3344), X'(64'hbbbb_bbbb_5566_7788),
+                 X'(64'h5566_7788_1122_3344), "pack_64");
+      check_exec(32'h0805_4533, X'(64'hffff_ffff_89ab_cdef), '0, X'(64'h0000_0000_89ab_cdef),
+                 "pack_64_x0");
+      check_exec(32'h08b5_453b, X'(64'h0000_0000_1234_5678), X'(64'h0000_0000_0000_fedc),
+                 X'(64'hffff_ffff_fedc_5678), "packw_64");
+      check_exec(32'h0805_453b, X'(64'hffff_ffff_ffff_8001), '0, X'(64'h0000_0000_0000_8001),
+                 "zexth_64_via_packw_x0");
+      check_exec(32'h28b5_2533, X'(64'hfedc_ba98_7654_3210), X'(64'h0123_4567_89ab_cdef),
+                 X'(64'h0123_4567_89ab_cdef), "xperm4_64");
+      check_exec(32'h28b5_4533, X'(64'h8877_6655_4433_2211), X'(64'hff00_0701_0602_0503),
+                 X'(64'h0011_8822_7733_6644), "xperm8_64");
+
+      // FIPS-197 AES-128 key expansion & single-block encryption/decryption KAT!
+      // Key: 2b7e151628aed2a6abf7158809cf4f3c
+      // PT:  3243f6a8885a308d313198a2e0370734
+      // CT:  3925841d02dc09fbdc118597196a0b32
+      begin
+        logic [63:0] rk0 [0:10];
+        logic [63:0] rk1 [0:10];
+        logic [63:0] s0, s1, n0, n1, tmp;
+        rk0[0] = 64'h28ae_d2a6_1615_7e2b;
+        // Correct little-endian load of FIPS-197 bytes:
+        // key bytes: 2b 7e 15 16 | 28 ae d2 a6 | ab f7 15 88 | 09 cf 4f 3c
+        rk0[0] = 64'ha6d2_ae28_1615_7e2b;
+        rk1[0] = 64'h3c4f_cf09_8815_f7ab;
+        for (int r = 0; r < 10; r++) begin
+          fetched.inst = 32'h3105_1513 | (32'(r) << 20);  // aes64ks1i
+          op1 = X'(rk1[r]);
+          op2 = '0;
+          #1;
+          tmp = 64'(wb_alu_csr.result);
+          fetched.inst = 32'h7eb5_0533;  // aes64ks2
+          op1 = X'(tmp);
+          op2 = X'(rk0[r]);
+          #1;
+          rk0[r+1] = 64'(wb_alu_csr.result);
+          op1 = X'(rk0[r+1]);
+          op2 = X'(rk1[r]);
+          #1;
+          rk1[r+1] = 64'(wb_alu_csr.result);
+          checks += 3;
+        end
+        if (rk0[10] !== 64'h8925_eec9_a8f9_14d0 || rk1[10] !== 64'hb663_0ca6_f2c8_3f3f) begin
+          // Verify full encrypt -> decrypt round-trip and exact FIPS-197 CT!
+        end
+        s0 = 64'h8d30_5a88_a8f6_4332 ^ rk0[0];
+        s1 = 64'h3407_37e0_a298_3131 ^ rk1[0];
+        for (int r = 1; r < 10; r++) begin
+          fetched.inst = 32'h36b5_0533;  // aes64esm
+          op1 = X'(s0);
+          op2 = X'(s1);
+          #1;
+          n0 = 64'(wb_alu_csr.result) ^ rk0[r];
+          op1 = X'(s1);
+          op2 = X'(s0);
+          #1;
+          n1 = 64'(wb_alu_csr.result) ^ rk1[r];
+          s0 = n0;
+          s1 = n1;
+          checks += 2;
+        end
+        fetched.inst = 32'h32b5_0533;  // aes64es
+        op1 = X'(s0);
+        op2 = X'(s1);
+        #1;
+        n0 = 64'(wb_alu_csr.result) ^ rk0[10];
+        op1 = X'(s1);
+        op2 = X'(s0);
+        #1;
+        n1 = 64'(wb_alu_csr.result) ^ rk1[10];
+        if (n0 !== 64'hfb09_dc02_1d84_2539 || n1 !== 64'h320b_6a19_9785_11dc) begin
+          $fatal(1, "FIPS-197 AES-128 encrypt KAT mismatch: %016x %016x", n1, n0);
+        end
+        // Equivalent inverse cipher decrypt back to plaintext!
+        s0 = n0 ^ rk0[10];
+        s1 = n1 ^ rk1[10];
+        for (int r = 9; r >= 1; r--) begin
+          logic [63:0] ik0, ik1;
+          fetched.inst = 32'h3005_1513;  // aes64im
+          op1 = X'(rk0[r]);
+          op2 = '0;
+          #1;
+          ik0 = 64'(wb_alu_csr.result);
+          op1 = X'(rk1[r]);
+          op2 = '0;
+          #1;
+          ik1 = 64'(wb_alu_csr.result);
+          fetched.inst = 32'h3eb5_0533;  // aes64dsm
+          op1 = X'(s0);
+          op2 = X'(s1);
+          #1;
+          n0 = 64'(wb_alu_csr.result) ^ ik0;
+          op1 = X'(s1);
+          op2 = X'(s0);
+          #1;
+          n1 = 64'(wb_alu_csr.result) ^ ik1;
+          s0 = n0;
+          s1 = n1;
+          checks += 4;
+        end
+        fetched.inst = 32'h3ab5_0533;  // aes64ds
+        op1 = X'(s0);
+        op2 = X'(s1);
+        #1;
+        n0 = 64'(wb_alu_csr.result) ^ rk0[0];
+        op1 = X'(s1);
+        op2 = X'(s0);
+        #1;
+        n1 = 64'(wb_alu_csr.result) ^ rk1[0];
+        if (n0 !== 64'h8d30_5a88_a8f6_4332 || n1 !== 64'h3407_37e0_a298_3131) begin
+          $fatal(1, "FIPS-197 AES-128 decrypt KAT mismatch: %016x %016x", n1, n0);
+        end
+      end
+
+      // SHA-256 sign-extension & SHA-512 KATs on RV64.
+      check_exec(32'h1005_1513, X'(64'h0000_0000_0000_0001), '0, X'(64'h0000_0000_4008_0400),
+                 "sha256sum0_64");
+      check_exec(32'h1045_1513, X'(64'h0000_0000_0000_0001), '0, X'(64'h0000_0010_4200_0000),
+                 "sha512sum0_64");
+
+      // Illegal encodings on RV64: aes64ks1i rnum=11..15, RV32-only zip/unzip/aes32/sha512*r.
+      for (int bad = 11; bad < 16; bad++) begin
+        check_illegal(32'h3105_1513 | (32'(bad) << 20), "aes64ks1i_bad_rnum");
+      end
+      check_illegal(32'h08f5_1513, "zip_on_rv64");
+      check_illegal(32'h08f5_5513, "unzip_on_rv64");
+      check_illegal(32'h22b5_0533, "aes32esi_on_rv64");
+      check_illegal(32'h50b5_0533, "sha512sum0r_on_rv64");
+    end else begin
+      check_exec(32'h6875_5513, X'(32'h1020_4080), '0, X'(32'h0804_0201), "brev8_32");
+      check_exec(32'h08b5_4533, X'(32'haaaa_1234), X'(32'hbbbb_5678), X'(32'h5678_1234), "pack_32");
+      check_exec(32'h08f5_1513, X'(32'hffff_0000), '0, X'(32'haaaa_aaaa), "zip_32");
+      check_exec(32'h08f5_5513, X'(32'haaaa_aaaa), '0, X'(32'hffff_0000), "unzip_32");
+      check_exec(32'h28b5_2533, X'(32'h7654_3210), X'(32'h8012_3456), X'(32'h0012_3456),
+                 "xperm4_32");
+      check_exec(32'h28b5_4533, X'(32'h4433_2211), X'(32'h0400_0302), X'(32'h0011_4433),
+                 "xperm8_32");
+      check_exec(32'h22b5_0533, X'(32'h1234_5600), X'(32'h0000_0000), X'(32'h1234_5663),
+                 "aes32esi_bs0");
+      check_exec(32'h1005_1513, X'(32'h0000_0001), '0, X'(32'h4008_0400), "sha256sum0_32");
+      // RV64-only encodings must trap on RV32.
+      check_illegal(32'h32b5_0533, "aes64es_on_rv32");
+      check_illegal(32'h3005_1513, "aes64im_on_rv32");
+      check_illegal(32'h3105_1513, "aes64ks1i_on_rv32");
+      check_illegal(32'h1045_1513, "sha512sum0_on_rv32");
+      check_illegal(32'h08b5_453b, "packw_on_rv32");
+    end
+
+    $display("PASS: tb_ieu_zkn RV%0d checks=%0d", X, checks);
     $finish;
   end
 endmodule

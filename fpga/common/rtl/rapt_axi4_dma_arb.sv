@@ -1,4 +1,4 @@
-// Two-master burst-granularity round-robin AXI4 arbiter for non-coherent DMA.
+// Two-master burst-granularity round-robin AXI4 arbiter for DMA.
 // Read and write channels arbitrate independently so TX/RX Virtqueue DMA and
 // remote QEMU bridge DMA never deadlock each other.
 module rapt_axi4_dma_arb #(

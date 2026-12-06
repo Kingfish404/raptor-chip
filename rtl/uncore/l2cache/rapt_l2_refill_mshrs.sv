@@ -55,7 +55,8 @@ module rapt_l2_refill_mshrs #(
     input logic retire_valid,
     input logic [MshrBits-1:0] retire_slot,
     output logic [LineWords-1:0] retire_beat_valid,
-    output logic [LineBytes*8-1:0] retire_line,
+    input logic [WordBits-1:0] retire_word,
+    output logic [XLEN-1:0] retire_data,
     output logic [1:0] retire_resp,
     output logic [XLEN-1:0] retire_addr,
     output logic [ID_W-1:0] retire_inner_id,
@@ -75,7 +76,7 @@ module rapt_l2_refill_mshrs #(
   logic [WordBits-1:0] fill_word[NumMshrs];
   logic [WordBits-1:0] critical_word[NumMshrs];
   logic [LineWords-1:0] beat_valid[NumMshrs];
-  logic [LineBytes*8-1:0] line_buf[NumMshrs];
+  logic [XLEN-1:0] beat_mem[NumMshrs << WordBits];
   logic [1:0] fill_resp[NumMshrs];
   logic [XLEN-1:0] addr[NumMshrs];
   logic [ID_W-1:0] inner_id[NumMshrs];
@@ -111,10 +112,10 @@ module rapt_l2_refill_mshrs #(
   end
   assign r_fire = outer_rvalid && outer_rready;
 
-  // The selected line and beat-valid mask may be inspected before retire.
-  // This permits early critical-beat return while later beats are in flight.
+  // SinkD installs the line as the beats arrive. Early and secondary replies
+  // need only one word, addressed by its saved context and beat number.
   assign retire_beat_valid = beat_valid[int'(retire_slot)];
-  assign retire_line = line_buf[int'(retire_slot)];
+  assign retire_data = beat_mem[{retire_slot, retire_word}];
   assign retire_resp = fill_resp[int'(retire_slot)];
   assign retire_addr = addr[int'(retire_slot)];
   assign retire_inner_id = inner_id[int'(retire_slot)];
@@ -128,6 +129,10 @@ module rapt_l2_refill_mshrs #(
     assign slot_resp[slot] = fill_resp[slot];
     assign slot_critical_ready[slot] = slot_valid[slot]
         && beat_valid[slot][critical_word[slot]] && fill_resp[slot] == 2'b00;
+  end
+
+  always_ff @(posedge clock) begin
+    if (!reset && r_fire) beat_mem[{MshrBits'(outer_rid), outer_rbeat}] <= outer_rdata;
   end
 
   // Use a round-robin AR grant so a ready outer bus sees all pending slots.
@@ -197,7 +202,6 @@ module rapt_l2_refill_mshrs #(
       if (outer_arvalid) last_issue <= issue_slot;
       if (outer_arvalid && outer_arready) ar_sent[int'(issue_slot)] <= 1'b1;
       if (r_fire) begin
-        line_buf[int'(outer_rid)][int'(fill_word[int'(outer_rid)])*XLEN+:XLEN] <= outer_rdata;
         beat_valid[int'(outer_rid)][int'(fill_word[int'(outer_rid)])] <= 1'b1;
         if (outer_rresp != 2'b00) fill_resp[int'(outer_rid)] <= outer_rresp;
         if (outer_rlast) slot_done[int'(outer_rid)] <= 1'b1;

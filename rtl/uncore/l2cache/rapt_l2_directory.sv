@@ -68,7 +68,7 @@ module rapt_l2_directory #(
   logic [TagBits-1:0] read_tag_q;
   logic [WayBits-1:0] victim_way_q;
   logic [WayBits-1:0] plru_victim_way;
-  logic [WayBits-1:0] first_invalid_way;
+  logic [Ways-1:0] unowned, clean_unowned;
   logic [EntryBits-1:0] way_data[Ways];
   logic [EntryBits-1:0] eff_way_data[Ways];
   logic [Ways-1:0] way_valid;
@@ -241,6 +241,8 @@ module rapt_l2_directory #(
     );
     assign eff_way_data[way] = (bypass_valid_q && bypass_way_q == WayBits'(way))
         ? bypass_entry_q : way_data[way];
+    assign unowned[way] = eff_way_data[way][TagBits+:ClientBits] == '0;
+    assign clean_unowned[way] = unowned[way] && !eff_way_data[way][EntryBits-1];
     assign way_valid[way] = eff_way_data[way][TagBits+ClientBits+1:TagBits+ClientBits] != Invalid;
     assign way_hit[way] = way_valid[way] && (eff_way_data[way][TagBits-1:0] == read_tag_q);
     assign scan_entries[way*EntryBits+:EntryBits] =
@@ -305,26 +307,17 @@ module rapt_l2_directory #(
 
   always_comb begin
     automatic logic [WayBits-1:0] base_victim_way;
-    // Visit invalid ways in descending order so the lowest invalid way wins.
-    // When full, prefer clean ways without L1 clients so misses can allocate
-    // into non-blocking MSHRs without back-invalidating hot L1 lines.
-    first_invalid_way = '0;
-    for (int way = Ways - 1; way >= 0; way--) begin
-      if (!way_valid[way]) first_invalid_way = WayBits'(way);
-    end
-    result_hit = |way_hit;
+    logic [Ways-1:0] preferred, after_base, candidates;
+    // A fixed-order priority encoder implements the circular search. Prefer
+    // the first eligible way at or above the cursor, wrapping only if needed.
     base_victim_way = UsePlru ? plru_victim_way : victim_way_q;
+    preferred = (|clean_unowned) ? clean_unowned : unowned;
+    for (int way = 0; way < Ways; way++)
+    after_base[way] = preferred[way] && WayBits'(way) >= base_victim_way;
+    candidates = !(&way_valid) ? ~way_valid : (|after_base) ? after_base : preferred;
+    result_hit = |way_hit;
     result_way = base_victim_way;
-    for (int offset = Ways - 1; offset >= 0; offset--) begin
-      automatic logic [WayBits-1:0] cand = Ways == 1 ? '0 : base_victim_way + WayBits'(offset);
-      if (eff_way_data[cand][TagBits+:ClientBits] == '0) result_way = cand;
-    end
-    for (int offset = Ways - 1; offset >= 0; offset--) begin
-      automatic logic [WayBits-1:0] cand = Ways == 1 ? '0 : base_victim_way + WayBits'(offset);
-      if (eff_way_data[cand][TagBits+:ClientBits] == '0 && !eff_way_data[cand][EntryBits-1])
-        result_way = cand;
-    end
-    if (!(&way_valid)) result_way = first_invalid_way;
+    for (int way = Ways - 1; way >= 0; way--) if (candidates[way]) result_way = WayBits'(way);
     if (bypass_valid_q && bypass_entry_q[TagBits-1:0] == read_tag_q) begin
       // Even an INVALID write keeps its way as the replacement target.
       // BOOM's scheduler then reuses the way it just invalidated.

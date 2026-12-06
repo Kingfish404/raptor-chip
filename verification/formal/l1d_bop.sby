@@ -1,0 +1,32 @@
+[tasks]
+prove32 prove rv32
+prove64 prove rv64
+cover32 cover rv32
+cover64 cover rv64
+
+[options]
+prove: mode prove
+prove: depth 4
+cover: mode cover
+cover: depth 72
+
+[engines]
+smtbmc --unroll bitwuzla
+
+[script]
+plugin -i slang
+prove32: read_slang --single-unit --top formal_l1d_bop rapt_pkg.sv rapt_l1d_bop.sv formal_l1d_bop.sv
+prove64: read_slang --single-unit --top formal_l1d_bop -DRAPT_RV64 rapt_pkg.sv rapt_l1d_bop.sv formal_l1d_bop.sv
+cover32: read_slang --single-unit --top formal_l1d_bop -DBOP_COVER_STREAM rapt_pkg.sv rapt_l1d_bop.sv formal_l1d_bop.sv
+cover64: read_slang --single-unit --top formal_l1d_bop -DBOP_COVER_STREAM -DRAPT_RV64 rapt_pkg.sv rapt_l1d_bop.sv formal_l1d_bop.sv
+prep -top formal_l1d_bop
+
+[files]
+formal_l1d_bop.sv
+rapt_pkg.sv ../../rtl/rapt_pkg.sv
+rapt_l1d_bop.sv ../../rtl/core/memory/dcache/rapt_l1d_bop.sv
+rapt_config.svh ../../rtl/configs/default/rapt_config.svh
+rapt.svh ../../rtl/include/rapt.svh
+rapt_types.svh ../../rtl/include/rapt_types.svh
+rapt_sva.svh ../../rtl/include/rapt_sva.svh
+rapt_fp_ops.svh ../../rtl/include/rapt_fp_ops.svh

@@ -1,3 +1,71 @@
+// Relate a shifting sequence of allocated slot IDs to each physical linked list.
+module formal_l2_list_layout #(
+    parameter int Lists = 4,
+    parameter int Entries = 6,
+    parameter int Bits = 8,
+    localparam int IdBits = $clog2(Entries),
+    localparam int ListBits = $clog2(Lists),
+    localparam int CountBits = $clog2(Entries + 1)
+) (
+    input logic clock,
+    reset,
+    push,
+    pop,
+    input logic [ListBits-1:0] push_list,
+    pop_list,
+    watched,
+    input logic [CountBits-1:0] count[Lists],
+    total,
+    watch_count,
+    input logic [IdBits-1:0] allocated,
+    head[Lists],
+    tail[Lists],
+    link[Entries],
+    input logic [Entries-1:0] used,
+    input logic [Bits-1:0] payload[Entries],
+    expected[Entries]
+);
+  logic [IdBits-1:0] sequence_id[Lists][Entries];
+  for (genvar entry = 0; entry < Entries; entry++) begin : g_owner
+    int uses;
+    always_comb begin
+      uses = 0;
+      for (int q = 0; q < Lists; q++)
+      for (int i = 0; i < Entries; i++)
+      if (i < int'(count[q]) && sequence_id[q][i] == IdBits'(entry)) uses++;
+    end
+    always_ff @(posedge clock) if (!reset) assert (uses == int'(used[entry]));
+  end
+  for (genvar q = 0; q < Lists; q++) begin : g_queue
+    wire dequeue = pop && pop_list == ListBits'(q);
+    wire enqueue = push && push_list == ListBits'(q);
+    always_ff @(posedge clock) begin
+      if (!reset) begin
+        assert (int'(count[q]) <= Entries);
+        for (int i = 0; i < Entries; i++) begin
+          if (i < int'(count[q])) begin
+            assert (int'(sequence_id[q][i]) < Entries);
+            if (i == 0) assert (head[q] == sequence_id[q][i]);
+            if (i == int'(count[q]) - 1) assert (tail[q] == sequence_id[q][i]);
+            if (i + 1 < int'(count[q])) assert (link[sequence_id[q][i]] == sequence_id[q][i+1]);
+            if (watched == ListBits'(q)) assert (payload[sequence_id[q][i]] == expected[i]);
+          end
+        end
+        if (dequeue) begin
+          for (int i = 0; i < Entries - 1; i++) sequence_id[q][i] <= sequence_id[q][i+1];
+        end
+        if (enqueue) sequence_id[q][count[q]-CountBits'(dequeue)] <= allocated;
+      end
+    end
+  end
+  always_ff @(posedge clock) begin
+    if (!reset) begin
+      assert (int'(total) == $countones(used));
+      assert (watch_count == count[watched]);
+    end
+  end
+endmodule
+
 // Formal verification harnesses for rapt_l2_put_buffer, rapt_l2_release_buffer,
 // and rapt_l2_secondary_buffer: exact FIFO ordering, linked-list pool
 // conservation, simultaneous push/pop on 1-element lists, and leak freedom.
@@ -57,6 +125,32 @@ module formal_l2_put_buffer #(
   wire watch_push = push_fire && push_list == watched_list;
   wire watch_pop = pop_valid && pop_list == watched_list;
 
+  wire [BeatW-1:0] slot_data[NumBeats];
+  for (genvar i = 0; i < NumBeats; i++) assign slot_data[i] = dut.beat[i];
+  formal_l2_list_layout #(
+      .Lists(NumLists),
+      .Entries(NumBeats),
+      .Bits(BeatW)
+  ) layout (
+      .clock,
+      .reset,
+      .push(push_fire),
+      .pop(pop_valid),
+      .push_list(push_list),
+      .pop_list(pop_list),
+      .watched(watched_list),
+      .count(list_cnt),
+      .total(total_cnt),
+      .watch_count(q_cnt),
+      .allocated(dut.free_index),
+      .head(dut.head),
+      .tail(dut.tail),
+      .link(dut.next),
+      .used(dut.used),
+      .payload(slot_data),
+      .expected(q_mem)
+  );
+
   always_comb begin
     if (!past_valid) assume (reset);
     if (!reset) begin
@@ -80,7 +174,7 @@ module formal_l2_put_buffer #(
       ready_exact : assert (push_ready == (int'(total_cnt) < NumBeats));
       watched_valid_exact : assert (list_valid[watched_list] == (q_cnt != 0));
       for (int i = 0; i < NumLists; i++) begin
-        all_valid_exact : assert (list_valid[i] == (list_cnt[i] != 0));
+        assert (list_valid[i] == (list_cnt[i] != 0));
       end
 
       // Exact FIFO head check for watched_list.
@@ -205,6 +299,29 @@ module formal_l2_release_buffer #(
       sh_wword <= '0;
       for (int l = 0; l < 2; l++) sh_wvalid[l] <= '0;
     end else begin
+      // Every valid shadow word owns one distinct physical payload slot.
+      assert (sh_occ == dut.occupied && sh_comp == dut.complete);
+      assert (sh_wlist == dut.write_list && sh_rlist == dut.read_list);
+      assert (sh_recv == dut.receiving && sh_wword == dut.write_word);
+      assert ((sh_comp & ~sh_occ) == 0);
+      if (sh_recv) assert (sh_occ[sh_wlist] && !sh_comp[sh_wlist]);
+      for (int l = 0; l < 2; l++) begin
+        assert (dut.word_valid[l] == sh_wvalid[l]);
+        if (!sh_occ[l]) assert (sh_wvalid[l] == 0);
+        if (sh_occ[l]) begin
+          assert (dut.addr[l] == sh_addr[l] && dut.has_data[l] == sh_has_data[l]);
+        end
+        for (int w = 0; w < LineWords; w++) begin
+          if (sh_wvalid[l][w]) begin
+            assert (dut.used[dut.entry_index[l][w]]);
+            assert (dut.data[dut.entry_index[l][w]] == sh_data[l][w]);
+            assert (dut.mask[dut.entry_index[l][w]] == sh_mask[l][w]);
+            for (int k = 0; k < 2 * LineWords; k++)
+            if (k != l * LineWords + w && sh_wvalid[k/LineWords][k%LineWords])
+              assert (dut.entry_index[k/LineWords][k%LineWords] != dut.entry_index[l][w]);
+          end
+        end
+      end
       busy_exact : assert (busy_o == |sh_occ);
       head_valid_exact : assert (head_valid == (sh_occ[sh_rlist] || bypass));
       head_complete_exact : assert (head_complete == sh_comp[sh_rlist]);
@@ -311,6 +428,32 @@ module formal_l2_secondary_buffer #(
   wire watch_push = push_fire && push_index == watched_queue;
   wire watch_pop = pop_valid && pop_index == watched_queue;
 
+  wire [DataBits-1:0] slot_data[NumEntries];
+  for (genvar i = 0; i < NumEntries; i++) assign slot_data[i] = dut.data[i];
+  formal_l2_list_layout #(
+      .Lists(NumQueues),
+      .Entries(NumEntries),
+      .Bits(DataBits)
+  ) layout (
+      .clock,
+      .reset,
+      .push(push_fire),
+      .pop(pop_valid),
+      .push_list(push_index),
+      .pop_list(pop_index),
+      .watched(watched_queue),
+      .count(per_q_cnt),
+      .total(total_cnt),
+      .watch_count(q_cnt),
+      .allocated(dut.free_index),
+      .head(dut.head),
+      .tail(dut.tail),
+      .link(dut.next),
+      .used(dut.used),
+      .payload(slot_data),
+      .expected(q_mem)
+  );
+
   always_comb begin
     if (!past_valid) assume (reset);
     if (!reset) begin
@@ -332,7 +475,7 @@ module formal_l2_secondary_buffer #(
     end else begin
       ready_exact : assert (push_ready == (int'(total_cnt) < NumEntries));
       for (int i = 0; i < NumQueues; i++) begin
-        valid_exact : assert (queue_valid[i] == (per_q_cnt[i] != 0));
+        assert (queue_valid[i] == (per_q_cnt[i] != 0));
       end
       if (watch_pop) begin
         pop_matches_fifo : assert (pop_data == q_mem[0]);

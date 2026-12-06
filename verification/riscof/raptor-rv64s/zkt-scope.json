@@ -140,19 +140,19 @@
     },
     {
       "scope": "finite paired default IQ with complemented dispatch/wakeup operands, RV32/RV64 seeds1/42",
-      "testbench": "verification/xsim/tb_iq_reclaim_random.sv",
+      "testbench": "verification/xsim/tb_iq_all_contract.sv",
       "parameter": "CheckOperandIndependence=1",
       "manifest": "/tmp/raptor-rva22s64-phase63/final-manifest.json"
     },
     {
       "scope": "finite paired actual IQ recovery, entries7/dispatch2, ordered1/unordered2 ports, cancel0/1, both XLENs; fast confirmation/stale generation/rebusy and recovery",
-      "testbench": "verification/xsim/tb_iq_recovery_window.sv",
+      "testbench": "verification/xsim/tb_iq_all_contract.sv",
       "parameter": "CheckOperandIndependence=1",
       "manifest": "/tmp/raptor-rva22s64-phase64/final-manifest.json"
     },
     {
       "scope": "finite paired actual IQ: three completion dependencies, wrong tag/generation/invalid rejection, sequential and dispatch-cycle resolution, cancellation/flush; RV32/RV64",
-      "testbench": "verification/xsim/tb_iq_recovery_window.sv",
+      "testbench": "verification/xsim/tb_iq_all_contract.sv",
       "parameters": "CheckOperandIndependence=1 CheckDependencyCases=1",
       "manifest": "/tmp/raptor-rva22s64-phase65/final-manifest.json"
     },
@@ -165,7 +165,7 @@
     },
     {
       "scope": "actual private MDQ and MUL/DIV pair, enqueue/resident wakeup, own-result dependent chain, divide flush/reuse and RV64 word cases",
-      "testbench": "verification/xsim/tb_muldiv_flush_reuse.sv",
+      "testbench": "verification/xsim/tb_fp_all_contract.sv",
       "parameter": "CheckOperandIndependence=1",
       "manifest": "/tmp/raptor-rva22s64-phase67/final-manifest.json"
     },

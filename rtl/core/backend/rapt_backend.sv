@@ -27,7 +27,8 @@ module rapt_backend #(
     // Keep FP-to-FP queue capture live when the FP broadcast is registered.
     parameter bit LocalFpWake = 1'b0,
     // Reuse the ownership-checked completion register for selected wake ports.
-    parameter logic [rapt_pkg::CompletionPorts-1:0] RegisteredOperandWakePorts = '0
+    parameter logic [rapt_pkg::CompletionPorts-1:0] RegisteredOperandWakePorts = '0,
+    parameter bit WithCoherentDma = 0
 ) (
     input logic clock,
     input rapt_pkg::sram_ctrl_t sram_ctrl_i,
@@ -128,6 +129,8 @@ module rapt_backend #(
   rou_csr_if rou_csr ();
 
   dpu_iq_if disp_alq ();
+  rapt_pkg::dispatch_grant_t alu_grant;
+  rapt_pkg::dispatch_grant_t dispatch_grant[rapt_pkg::ExecutionDomains];
   dpu_iq_if #(.RS_SIZE(rapt_pkg::BranchQueueEntries)) disp_brq ();
   dpu_iq_if #(.RS_SIZE(rapt_pkg::MulDivQueueEntries)) disp_mdq ();
   dpu_iq_if #(.RS_SIZE(rapt_pkg::CoreConfig.iq_entries)) disp_fpq ();
@@ -177,7 +180,7 @@ module rapt_backend #(
 `endif
 
 `ifdef RAPT_V_EXTENSION
-  // Serialized RVV execution with ROB ownership and precise memory faults.
+  // The ROB head owns irreversible VRF and vector-memory effects.
   localparam int VectorRobBits = BridgeRobBits;
   localparam int VectorGenerationBits = BridgeGenerationBits;
   localparam int VectorTagBits = BridgeTagBits;
@@ -192,7 +195,7 @@ module rapt_backend #(
   logic vector_command_ready, vector_response_valid, vector_authorized;
   logic vector_cancelled, vector_kill_blocked, vector_busy, vector_response_dropped;
   logic vector_trap, vector_dirty, vector_fp_dirty, vector_fp_write, vector_mem_valid;
-  logic [4:0] vector_rd, vector_fflags;
+  logic [4:0] vector_rd, vector_fflags, vector_frs1;
   logic [XLEN-1:0] vector_cause, vector_tval, vector_result;
   logic [63:0] vector_fp_result, vector_fp_scalar;
   logic [VectorTagBits-1:0] vector_response_tag, vector_owner_tag;
@@ -211,18 +214,105 @@ module rapt_backend #(
   logic [XLEN-1:0] vector_mem_cause, vector_mem_tval;
   logic vector_memory_q, vector_drain_request;
 
-  // Even the combinational RR preset admits a serialized vector command to
-  // the ALQ before issue. Keep its architectural scalar address across that edge.
-  logic [4:0] vector_rs1_addr_q;
-  always_ff @(posedge clock) begin
-    for (int s = 0; s < rapt_pkg::DispatchWidth; s++) begin
-      if (disp_alq.accept[s] && dispatch[s].uop.execute.vector)
-        vector_rs1_addr_q <= dispatch[s].uop.imm[19:15];
+  logic vset_issue, retire_vset;
+  rapt_pkg::vector_config_t retire_cfg, arch_cfg;
+  wire [8:0] vset_type = vector_issue.uop.imm[rapt_pkg::VectorVlBits+:9];
+  // Rename has already produced the constant rd and CSR values. Send one
+  // constant per dispatch group straight to the normal scalar result bus.
+  // Further constants and register AVL operations can use the ordinary ALQ.
+  typedef struct packed {
+    vector_metadata_t meta;
+    rapt_pkg::rob_index_t owner;
+    rapt_pkg::rob_generation_t generation;
+    rapt_pkg::vector_config_t cfg;
+  } vset_result_t;
+  vset_result_t direct_cfg, direct_next;
+  logic direct_valid, direct_enqueue, direct_writeback;
+  wire direct_killed = cmu_bcast.flush_pipe || (direct_valid && recovery.fast_rewind &&
+  `RAPT_ROB_YOUNGER(direct_cfg.owner, recovery.owner, recovery.head)
+  );
+
+  always_comb begin
+    alu_grant = dispatch_grant[rapt_pkg::DOMAIN_INTEGER];
+    direct_enqueue = 1'b0;
+    direct_next = '0;
+    for (int lane = 0; lane < rapt_pkg::DispatchWidth; lane++) begin
+      if (!direct_valid && !direct_enqueue && alu_grant.accept[lane]
+          && dispatch[lane].uop.execute.vset
+          && !dispatch[lane].uop.imm[$bits(
+              rapt_pkg::vector_config_t
+          )]) begin
+        direct_enqueue = 1'b1;
+        alu_grant.accept[lane] = 1'b0;
+        direct_next.meta = {dispatch[lane].uop.pc, dispatch[lane].prd, dispatch[lane].uop.rd};
+        direct_next.owner = dispatch[lane].dest;
+        direct_next.generation = dispatch[lane].generation;
+        direct_next.cfg = rapt_pkg::vector_config_t'(dispatch[lane].uop.imm);
+      end
     end
   end
-  `RAPT_SVA_IMPLY(clock, reset, VECTOR_ISSUE_RS1_ADDRESS, vector_issue.valid,
-                  vector_rs1_addr_q == vector_issue.uop.imm[19:15])
+  always_ff @(posedge clock) begin
+    if (reset || direct_killed || direct_writeback) direct_valid <= 1'b0;
+    else if (direct_enqueue) direct_valid <= 1'b1;
+    if (direct_enqueue) direct_cfg <= direct_next;
+  end
+  rapt_pkg::completion_t direct_completion;
+  always_comb begin
+    direct_completion = '0;
+    // Recovery releases the buffered slot on the clock edge. The normal
+    // completion firewall and ROB rollback handle a simultaneous result.
+    direct_completion.valid = direct_valid;
+    direct_completion.pc = direct_cfg.meta.pc;
+    direct_completion.npc = direct_cfg.meta.pc + rapt_pkg::pc_t'(4);
+    direct_completion.rd = direct_cfg.meta.rd;
+    direct_completion.prd = direct_cfg.meta.prd;
+    direct_completion.dest = direct_cfg.owner;
+    direct_completion.generation = direct_cfg.generation;
+    direct_completion.result = XLEN'(direct_cfg.cfg.vl);
+    direct_completion.updates.control_flow = 1'b1;
+  end
 
+
+  // One system-port write, addressed by the ROB owner. A reused address
+  // cannot retire as a vset until its own scalar completion has arrived.
+  // Only the youngest retiring configuration changes the CSR bank.
+  rapt_pkg::vector_config_t cfg_result[rapt_pkg::CoreConfig.rob_entries];
+  wire rapt_pkg::rob_index_t cfg_write_owner = direct_writeback ? direct_cfg.owner : vector_issue.dest;
+  always_ff @(posedge clock)
+    if (vset_issue || direct_writeback)
+      cfg_result[cfg_write_owner] <= direct_writeback ? direct_cfg.cfg : {vset_type,
+          wb_integer_ieu[IntegerSystemPort].result[rapt_pkg::VectorVlBits-1:0]};
+  // Select the youngest commit address before reading so the distributed
+  // RAM has one read port even when several vsets retire in one group.
+  rapt_pkg::rob_index_t cfg_read_owner;
+  always_comb begin
+    retire_vset = 1'b0;
+    cfg_read_owner = rou_cmu.rob_head;
+    for (int lane = 0; lane < rapt_pkg::CommitWidth; lane++) begin
+      if (rou_cmu.slot[lane].valid && !rou_cmu.slot[lane].trap && rou_cmu.slot[lane].vset) begin
+        retire_vset = 1'b1;
+        cfg_read_owner = VectorRobBits'((int'(rou_cmu.rob_head) + lane) % rapt_pkg::CoreConfig.rob_entries);
+      end
+    end
+  end
+  assign retire_cfg = cfg_result[cfg_read_owner];
+  wire accept_vector_result = !wb_integer_ieu[IntegerSystemPort].valid;
+  wire vector_wb = vector_response_valid && accept_vector_result
+      && completion_guard_accepted[IntegerSystemPort];
+  logic retire_vector_dirty, retire_vector_fp_dirty;
+  // Only the head can receive an irrevocable grant. Hold partial-fault VS
+  // updates as well as successful FP/VS updates until that instruction retires.
+  always_ff @(posedge clock) begin
+    if (reset || cmu_bcast.flush_pipe || rou_cmu.slot[0].valid) begin
+      retire_vector_dirty <= 1'b0;
+      retire_vector_fp_dirty <= 1'b0;
+    end else if (vector_wb) begin
+      retire_vector_dirty <= vector_dirty;
+      retire_vector_fp_dirty <= vector_fp_dirty && !vector_trap;
+    end
+  end
+  `RAPT_SVA_IMPLY(clock, reset, VECTOR_ISSUE_AT_HEAD, vector_issue.valid,
+                  vector_command_ready && vector_issue.dest == rou_cmu.rob_head)
   // Vector memory reaches the irrevocable owner only after the complete
   // memory drain, including older posted responses and outstanding fills.
   assign vector_head_valid = bridge_head_valid;
@@ -237,6 +327,7 @@ module rapt_backend #(
       vector_owner_tag <= '0;
       vector_memory_q <= 1'b0;
     end else if (vector_issue.valid && vector_command_ready) begin
+      vector_frs1 <= vector_issue.uop.imm[19:15];
       vector_owner_tag <= {vector_issue.generation, vector_issue.dest};
       vector_memory_q <= vector_issue.uop.imm[6:0] == 7'h07
           || vector_issue.uop.imm[6:0] == 7'h27;
@@ -270,6 +361,7 @@ module rapt_backend #(
       .RobBits(VectorRobBits),
       .GenerationBits(VectorGenerationBits),
       .MetadataBits($bits(vector_metadata_t)),
+      .ScalarFpAtHead(1'b1),
       .XLEN(XLEN),
       .VLEN(rapt_pkg::VectorLength),
       .ELEN(rapt_pkg::VectorElen),
@@ -289,6 +381,9 @@ module rapt_backend #(
       .authorized(vector_authorized),
       .response_dropped(vector_response_dropped),
       .vector_enabled(csr_bcast.vs != 2'b00),
+      .retire_cfg_valid(retire_vset),
+      .retire_cfg,
+      .arch_cfg,
       .cmd_valid(vector_issue.valid),
       .cmd_ready(vector_command_ready),
       .cmd_tag({vector_issue.generation, vector_issue.dest}),
@@ -307,7 +402,7 @@ module rapt_backend #(
       .kill_blocked(vector_kill_blocked),
       .busy(vector_busy),
       .rsp_valid(vector_response_valid),
-      .rsp_ready(completion_guard_accepted[IntegerSystemPort]),
+      .rsp_ready(accept_vector_result && completion_guard_accepted[IntegerSystemPort]),
       .rsp_tag(vector_response_tag),
       .rsp_trap(vector_trap),
       .rsp_cause(vector_cause),
@@ -382,6 +477,9 @@ module rapt_backend #(
 `else
   wire vector_drain_request = 1'b0;
   wire vector_response_valid = 1'b0;
+  wire direct_writeback = 1'b0;
+  wire rapt_pkg::completion_t direct_completion = '0;
+  wire accept_vector_result = 1'b0;
   wire rapt_pkg::completion_t vector_completion = '0;
   wire vector_mem_valid = 1'b0;
   wire vector_mem_write = 1'b0;
@@ -519,11 +617,15 @@ module rapt_backend #(
   wire hmem_wait_ack = 1'b1;
 `endif
 
+`ifdef RAPT_V_EXTENSION
+  assign direct_writeback = direct_completion.valid && accept_vector_result
+      && !vector_response_valid && !hmem_response_valid;
+`endif
   assign writeback_drain = rou_writeback_drain || vector_drain_request || hmem_drain_request;
   for (genvar p = 0; p < IntegerIssuePorts; p++) begin : g_vector_completion_mux
     if (p == IntegerSystemPort) begin : g_system
-      assign wb_integer_raw[p] = vector_response_valid ? vector_completion
-          : hmem_response_valid ? hmem_completion : wb_integer_ieu[p];
+      assign wb_integer_raw[p] = (vector_response_valid && accept_vector_result) ? vector_completion
+          : hmem_response_valid ? hmem_completion : direct_writeback ? direct_completion : wb_integer_ieu[p];
     end else begin : g_other
       assign wb_integer_raw[p] = wb_integer_ieu[p];
     end
@@ -1092,6 +1194,9 @@ module rapt_backend #(
     rapt_pkg::completion_t result;
     result = packet;
     result.valid = packet.valid && accepted;
+    // The producer carries ROB identity through execution. Bind its immutable
+    // FP destination once, before the registered and local wake paths diverge.
+    result.fp_prd = packet.fp_wen ? completion_owner.fp_prd[packet.dest] : '0;
     return result;
   endfunction
 
@@ -1375,6 +1480,9 @@ module rapt_backend #(
   logic lsu_younger_busy;
 
   rapt_rnu rnu (
+`ifdef RAPT_V_EXTENSION
+      .committed_vector_config(retire_vset ? retire_cfg : arch_cfg),
+`endif
       .clock(clock),
 
       .rou_cmu  (rou_cmu),
@@ -1424,8 +1532,6 @@ module rapt_backend #(
     end
   end
 
-  localparam int OperandOwnerBits = rapt_pkg::index_bits(rapt_pkg::CoreConfig.rob_entries);
-  localparam int OperandGenerationBits = rapt_pkg::CoreConfig.rob_generation_bits;
   localparam bit TagOnlyBackend = DerivedConstants;
   localparam int IeuReadPorts = TagOnlyBackend ? (2 + 2 * (IntegerIssuePorts + 1)) : 2;
   localparam int BaseIntReadPorts = IeuReadPorts + 1;
@@ -1440,22 +1546,15 @@ module rapt_backend #(
   logic [XLEN-1:0] int_operand_value[BaseIntReadPorts];
   logic int_operand_valid[BaseIntReadPorts];
   logic [1:0][rapt_pkg::PLENPkg-1:0] int_source_regs[rapt_pkg::DispatchWidth];
-  rapt_pkg::uop_t fp_queue_read_uop;
-  logic [2:0][OperandOwnerBits:0] fp_queue_read_tag, fp_queue_read_ready_tag;
+  rapt_pkg::fp_sources_t fp_read_source, fp_dispatch_source[rapt_pkg::DispatchWidth];
   logic [2:0][63:0] fp_queue_read_value;
-  logic [2:0][OperandGenerationBits-1:0] fp_queue_read_generation;
-  logic [2:0][OperandOwnerBits:0] fp_dispatch_tag[rapt_pkg::DispatchWidth];
-  logic [2:0][OperandGenerationBits-1:0] fp_dispatch_generation[rapt_pkg::DispatchWidth];
-  logic fp_retire_valid[rapt_pkg::CommitWidth];
-  logic [63:0] fp_retire_value[rapt_pkg::CommitWidth];
-  logic [OperandOwnerBits-1:0] fp_retire_owner[rapt_pkg::CommitWidth];
-  logic [OperandGenerationBits-1:0] fp_retire_generation[rapt_pkg::CommitWidth];
+  logic [2:0] fp_read_ready;
   for (genvar s = 0; s < rapt_pkg::DispatchWidth; s++) begin : g_operand_int_dispatch
     assign int_source_regs[s] = {exu_prf.pr2[s], exu_prf.pr1[s]};
   end
   rapt_rou #(
-      // Vector scalar moves use the system completion port in this experiment.
 `ifdef RAPT_V_EXTENSION
+      .ShareVectorFpPort(1'b1),
       .FpWritePorts((32'(1) << MemoryPort) | (32'(1) << FpuPort)
                     | (32'(1) << IntegerSystemPort)),
 `else
@@ -1474,20 +1573,13 @@ module rapt_backend #(
       .SteerCandidates(SteerCandidates)
   ) rou (
 `ifdef RAPT_V_EXTENSION
-      .fp_scalar_rs1_addr(vector_rs1_addr_q),
+      .fp_scalar_rs1_addr(vector_frs1),
       .fp_scalar_rs1_data(vector_fp_scalar),
 `endif
-      .fp_queue_read_uop(fp_queue_read_uop),
-      .fp_queue_read_tag(fp_queue_read_tag),
+      .fp_read_source,
+      .fp_dispatch_source,
       .operand_read_value(fp_queue_read_value),
-      .fp_queue_ready_tag(fp_queue_read_ready_tag),
-      .fp_queue_read_generation(fp_queue_read_generation),
-      .fp_queue_dispatch_tag(fp_dispatch_tag),
-      .fp_queue_dispatch_generation(fp_dispatch_generation),
-      .fp_retire_valid,
-      .fp_retire_value,
-      .fp_retire_owner,
-      .fp_retire_generation,
+      .fp_read_ready,
       .operand_wake(operand_wake),
       .early_branch(completion_accepted[BranchPort]),
       .checkpoint_restore_hit_i(rnu_checkpoint_restored),
@@ -1601,7 +1693,6 @@ module rapt_backend #(
   );
 
   rapt_pkg::dispatch_capacity_t dispatch_capacity[rapt_pkg::ExecutionDomains];
-  rapt_pkg::dispatch_grant_t dispatch_grant[rapt_pkg::ExecutionDomains];
   rapt_dpu #(
       .NumCandidates(SteerCandidates),
       .InOrderPrefix(DirectDispatch)
@@ -1617,10 +1708,13 @@ module rapt_backend #(
       .grant(dispatch_grant)
   );
 
+`ifndef RAPT_V_EXTENSION
+  assign alu_grant = dispatch_grant[rapt_pkg::DOMAIN_INTEGER];
+`endif
   rapt_dispatch_iq_adapter dispatch_alq (
       .queue(disp_alq),
       .capacity(dispatch_capacity[rapt_pkg::DOMAIN_INTEGER]),
-      .grant(dispatch_grant[rapt_pkg::DOMAIN_INTEGER])
+      .grant(alu_grant)
   );
   rapt_dispatch_iq_adapter dispatch_brq (
       .queue(disp_brq),
@@ -1713,6 +1807,7 @@ module rapt_backend #(
 `ifdef RAPT_V_EXTENSION
       .vector_issue_ready(vector_command_ready),
       .vector_issue(vector_issue),
+      .vset_issue,
 `endif
 `ifdef RAPT_H_EXTENSION
       .hmem_issue_ready(hmem_issue_ready),
@@ -1739,17 +1834,10 @@ module rapt_backend #(
     ) feu (
         .early_completion(completion_accepted),
         .int_source_regs,
-        .fp_dispatch_tag,
-        .fp_dispatch_generation,
-        .fp_retire_valid,
-        .fp_retire_value,
-        .fp_retire_owner,
-        .fp_retire_generation,
-        .fp_queue_read_uop(fp_queue_read_uop),
-        .fp_queue_read_tag(fp_queue_read_tag),
+        .fp_dispatch_source,
+        .fp_read_source,
         .operand_read_value(fp_queue_read_value),
-        .fp_queue_ready_tag(fp_queue_read_ready_tag),
-        .fp_queue_read_generation(fp_queue_read_generation),
+        .fp_read_ready,
         .int_operand_address(int_operand_address[IeuReadPorts]),
         .int_operand_value(int_operand_value[IeuReadPorts]),
         .int_operand_valid(int_operand_valid[IeuReadPorts]),
@@ -1773,8 +1861,7 @@ module rapt_backend #(
   end else begin : g_no_feu
     // FP uops trap at decode and retire through the integer system pipe, so
     // the FP queue, its operand reads and the FPU completion port stay idle.
-    assign fp_queue_read_uop = '0;
-    assign fp_queue_read_tag = '0;
+    assign fp_read_source = '0;
     assign int_operand_address[IeuReadPorts] = '0;
     assign wb_fpu = '0;
     assign fp_issue_enable_unused = 1'b0;
@@ -1792,6 +1879,9 @@ module rapt_backend #(
       .reset(reset)
   );
 
+  // The cluster shares one CSR map. The DM decodes the address once for all harts.
+  assign debug.csr_supported = 1'b1;
+  assign debug.csr_rdata = exu_csr.rdata;
   rapt_csr csrs (
       .clock  (clock),
       .mtime_i(mtime_i),
@@ -1819,10 +1909,8 @@ module rapt_backend #(
       .store_error_addr_i(lsu_l1d.waddr),
       .store_error_strb_i(lsu_l1d.walu),
 `ifdef RAPT_V_EXTENSION
-      .vector_dirty_i(vector_response_valid && vector_dirty
-                      && completion_guard_accepted[IntegerSystemPort]),
-      .vector_fp_dirty_i(vector_response_valid && vector_fp_dirty && !vector_trap
-                         && completion_guard_accepted[IntegerSystemPort]),
+      .vector_dirty_i(retire_vset || (rou_cmu.slot[0].valid && retire_vector_dirty)),
+      .vector_fp_dirty_i(rou_cmu.slot[0].valid && retire_vector_fp_dirty),
 `endif
 
       .reset(reset)
@@ -1830,6 +1918,7 @@ module rapt_backend #(
 
   // LSU (Load/Store Unit)
   rapt_lsu #(
+      .WithCoherentDma(WithCoherentDma),
       .LateOperands(1'b1),
       .IntegerReadPorts(IOQIntegerReadPorts)
   ) lsu (

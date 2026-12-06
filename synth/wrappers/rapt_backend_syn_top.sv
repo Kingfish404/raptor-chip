@@ -222,6 +222,14 @@ module rapt_backend_syn_top #(
   assign debug.ebreak = '0;
   assign debug.resume_valid = 1'b0;
   assign debug.resume_pc = '0;
+  assign debug.resume_prv = '0;
+  assign debug.stopcount = 1'b0;
+  assign debug.csr_sel = 1'b0;
+  assign debug.csr_we = 1'b0;
+  assign debug.fpr_sel = 1'b0;
+  assign debug.fpr_we = 1'b0;
+  assign debug.reg_addr = '0;
+  assign debug.reg_wdata = '0;
 
   rapt_backend #(
       .XLEN(XLEN),

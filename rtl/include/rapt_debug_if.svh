@@ -3,27 +3,40 @@
 `define RAPT_DEBUG_IF_SVH
 `include "rapt.svh"
 
-// Hart control separate from DMI/SBA. A resume is held until the hart has
-// flushed speculative state and applied its redirect. All controls are inert
-// when enable is clear. prv is observation only: debug does not change privilege.
+// The cluster link carries independent run control for every hart. A hart
+// instance uses NHARTS=1. Abstract register transfers share a selected port.
 interface rapt_debug_if #(
-    parameter int XLEN = `RAPT_XLEN
+    parameter int XLEN = `RAPT_XLEN,
+    parameter int NHARTS = 1
 );
-  logic enable, step, stepie;
-  logic [2:0] ebreak;  // {M, S, U}
-  logic resume_valid, resume_ack;
-  logic [`RAPT_PC_BITS_OF(XLEN)-1:0] resume_pc;
-  logic [2:0] cause;
-  logic [1:0] prv;
+  localparam int PcBits = `RAPT_PC_BITS_OF(XLEN);
+  logic enable;
+  logic [NHARTS-1:0] step, stepie, stopcount, stoptime, resume_valid, resume_ack;
+  logic [3*NHARTS-1:0] ebreak, cause;
+  logic [2*NHARTS-1:0] prv, resume_prv;
+  logic [PcBits*NHARTS-1:0] resume_pc;
   logic fetch_block;
   logic [3:0] hartsel;
+  logic csr_sel, csr_we, csr_supported, fpr_sel, fpr_we;
+  logic [11:0] reg_addr;
+  logic [63:0] reg_wdata, fpr_rdata;
+  logic [XLEN-1:0] csr_rdata;
+  logic mem_valid, mem_write, mem_ready, mem_error;
+  logic [1:0] mem_size;
+  logic [XLEN-1:0] mem_addr, mem_wdata, mem_rdata;
   modport dm(
-      output enable, step, stepie, ebreak, resume_valid, resume_pc, hartsel,
-      input resume_ack, cause, prv
+      output enable, step, stepie, stopcount, stoptime, ebreak, resume_valid, resume_pc,
+      resume_prv, hartsel, csr_sel, csr_we, fpr_sel, fpr_we, reg_addr, reg_wdata,
+      output mem_valid, mem_write, mem_size, mem_addr, mem_wdata,
+      input resume_ack, cause, prv, csr_supported, csr_rdata, fpr_rdata, mem_ready, mem_error,
+      mem_rdata
   );
   modport hart(
-      input enable, step, stepie, ebreak, resume_valid, resume_pc,
-      output resume_ack, cause, prv, fetch_block
+      input enable, step, stepie, stopcount, ebreak, resume_valid, resume_pc, resume_prv,
+      csr_sel, csr_we, fpr_sel, fpr_we, reg_addr, reg_wdata,
+      input mem_valid, mem_write, mem_size, mem_addr, mem_wdata,
+      output resume_ack, cause, prv, fetch_block, csr_supported, csr_rdata, fpr_rdata, mem_ready,
+      mem_error, mem_rdata
   );
 endinterface
 `endif

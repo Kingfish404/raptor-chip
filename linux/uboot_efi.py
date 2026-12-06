@@ -6,9 +6,13 @@ GRUB BOOTRISCV64.EFI + upstream vmlinuz/initrd.img + ext4 rootfs) via OpenSBI
 + U-Boot (EFI_LOADER) and Cloud-Init NoCloud (cidata) seed disks.
 """
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
+import re
+import selectors
 from pathlib import Path
 import shlex
 import shutil
@@ -16,9 +20,34 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
+import zlib
 
 HOME = Path(__file__).resolve().parent
 DEFAULT_DTS = HOME / 'dts' / 'raptor-rva23-uefi.dts'
+
+ROM_BASE = 0x20000000
+SLOTS = {'fw_dynamic.bin': 0x80000000, 'u-boot.bin': 0x80200000, 'ebbr.dtb': 0x82000000}
+HEADER_ADDR = 0x82200000
+HEADER = struct.Struct('<4sIIIQQ')
+EFI_FALLBACK = 'EFI/BOOT/BOOTRISCV64.EFI'
+FW_SOURCE = HOME.parent / 'fpga/common/firmware'
+PACKAGE_MIRROR = 'https://archive.ubuntu.com/ubuntu'
+# Ubuntu 26.04 archive Packages SHA256, member path and SHA256 of the unpacked binary.
+UPSTREAM = {
+    'fw_dynamic.bin': (
+        'pool/main/o/opensbi/opensbi_1.8.1-1_all.deb',
+        'ba78a00c48dfc5d2adf2ea5f6d01dcbfe7019e132ff02d3c7207ead51d645a32',
+        'usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin',
+        'b296d711ecb879489689109c0fd7e0698b5b9550725b4e50fac456bbd3ecbcdf',
+    ),
+    'u-boot.bin': (
+        'pool/main/u/u-boot/u-boot-qemu_2025.10-0ubuntu2.2_all.deb',
+        'ac050a654bc606cc408a33575dcf7396c3f12f32dd7a86b1d1b6bab077eaf802',
+        'usr/lib/u-boot/qemu-riscv64_smode/u-boot.bin',
+        '4584a232fadc45386af0d81f19f3369eebfa18189c9fa9c6ea270dd2a0907fe8',
+    ),
+}
 
 SECTOR_SIZE = 512
 GPT_SIGNATURE = b'EFI PART'
@@ -114,6 +143,7 @@ def render_user_data(
     systemd_start_timeout=600,
     systemd_device_timeout=1800,
     ntp_servers=None,
+    report_boot=False,
 ):
     """Render Cloud-Init NoCloud user-data YAML without touching the OS image."""
     keys = [k.strip() for k in (ssh_authorized_keys or []) if k.strip()]
@@ -191,7 +221,18 @@ def render_user_data(
         for content_line in content.splitlines():
             lines.append('      ' + content_line)
 
-    bootcmd = ['systemctl daemon-reload']
+    bootcmd = []
+    if report_boot:
+        bootcmd.append(
+            'test "$(cloud-init query v1.platform)" = nocloud && '
+            'seed=$(cloud-init query v1.subplatform) && seed=${seed%)} && '
+            'test -b "/dev/${seed##*/}" && '
+            'rootdev=$(findmnt -n -o MAJ:MIN /) && test -d /sys/firmware/efi && '
+            'echo "EBBR NoCloud root=$(findmnt -n -o FSTYPE /) '
+            'os=$(readlink -f /sys/dev/block/$rootdev) '
+            'seed=$(readlink -f /sys/class/block/${seed##*/})" > /dev/ttyS0'
+        )
+    bootcmd.append('systemctl daemon-reload')
     if serial_autologin:
         bootcmd.append('systemctl restart serial-getty@ttyS0.service || true')
     if ntp:
@@ -297,6 +338,9 @@ def _write_pure_fat16(output, files, volume_label='CIDATA'):
         if payload:
             cluster_bytes = sectors_per_cluster * bytes_per_sector
             num_clusters = (len(payload) + cluster_bytes - 1) // cluster_bytes
+            capacity = (len(image) - data_offset) // cluster_bytes
+            if next_cluster - 2 + num_clusters > capacity:
+                raise ValueError('NoCloud files exceed the FAT16 seed capacity')
             for c_idx in range(num_clusters):
                 cluster = next_cluster + c_idx
                 fat[cluster] = (
@@ -338,6 +382,7 @@ def create_cidata_image(
     ntp_servers=None,
     network_config=None,
     include_network_config=True,
+    report_boot=False,
 ):
     """Create a Cloud-Init NoCloud cidata seed disk (ISO9660 or VFAT)."""
     output = Path(output).resolve()
@@ -352,6 +397,7 @@ def create_cidata_image(
         systemd_start_timeout=systemd_start_timeout,
         systemd_device_timeout=systemd_device_timeout,
         ntp_servers=ntp_servers,
+        report_boot=report_boot,
     )
     meta_data = render_meta_data(instance_id=instance_id, hostname=hostname)
     files = {
@@ -383,21 +429,20 @@ def create_cidata_image(
                 'ISO format requested, but genisoimage/mkisofs/xorrisofs not found'
             )
         with tempfile.TemporaryDirectory(prefix='raptor-cidata-') as tmp:
-            stage = Path(tmp)
-            for name, data in files.items():
-                (stage / name).write_bytes(data)
+            stage = _stage_files(tmp, files)
             subprocess.run(
                 [iso_tool, '-quiet', '-output', str(output),
                  '-volid', 'cidata', '-joliet', '-rock', str(stage)],
                 check=True,
             )
         backend = Path(iso_tool).name
+    elif chosen_fmt == 'fat16':
+        _write_pure_fat16(output, files)
+        backend = 'pure-python-fat16'
     elif chosen_fmt == 'vfat':
         if mkfs_vfat and mcopy:
             with tempfile.TemporaryDirectory(prefix='raptor-cidata-') as tmp:
-                stage = Path(tmp)
-                for name, data in files.items():
-                    (stage / name).write_bytes(data)
+                stage = _stage_files(tmp, files)
                 with output.open('wb') as stream:
                     stream.truncate(2 * 1024 * 1024)
                 subprocess.run(
@@ -428,6 +473,28 @@ def create_cidata_image(
     }
 
 
+def _stage_files(directory, files):
+    stage = Path(directory)
+    for name, data in files.items():
+        (stage / name).write_bytes(data)
+    return stage
+
+
+def _read_image_sectors(path, fmt, lba, count):
+    if fmt == 'qcow2':
+        return _qcow2_read_sectors(path, lba, count)
+    with Path(path).open('rb') as stream:
+        stream.seek(lba * SECTOR_SIZE)
+        return stream.read(count * SECTOR_SIZE)
+
+
+def _load_ssh_keys(key_paths, extra=None):
+    keys = list(extra or [])
+    for key_path in key_paths or []:
+        keys.append(Path(key_path).read_text(encoding='utf-8').strip())
+    return keys
+
+
 def detect_image_format(path):
     """Detect whether a disk image is qcow2 or raw (read-only)."""
     with Path(path).open('rb') as stream:
@@ -450,29 +517,24 @@ def probe_filesystem(first_2k):
 
 def _qcow2_read_sectors(path, skip_lba, count_sectors):
     """Read sectors from a qcow2 image read-only via QEMU raw slice driver."""
-    qemu_img = shutil.which('qemu-img')
-    if not qemu_img:
-        raise RuntimeError('qemu-img is required to inspect qcow2 images')
-    offset = skip_lba * SECTOR_SIZE
-    size = count_sectors * SECTOR_SIZE
+    with tempfile.TemporaryDirectory(prefix='raptor-qcow2-probe-') as tmp:
+        out = Path(tmp) / 'slice.raw'
+        _qcow2_slice(path, skip_lba * SECTOR_SIZE, count_sectors * SECTOR_SIZE, out)
+        return out.read_bytes()
+
+
+def _qcow2_slice(path, offset, size, out):
     escaped = str(path).replace(',', ',,')
     image_opts = (
         f'driver=raw,offset={offset},size={size},'
         'file.driver=qcow2,file.read-only=on,'
         f'file.file.driver=file,file.file.filename={escaped}'
     )
-    with tempfile.TemporaryDirectory(prefix='raptor-qcow2-probe-') as tmp:
-        out = Path(tmp) / 'slice.raw'
-        subprocess.run(
-            [qemu_img, 'convert', '--image-opts', image_opts, '-O', 'raw', str(out)],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        return out.read_bytes()
+    subprocess.run(['qemu-img', 'convert', '--image-opts', image_opts, '-O', 'raw', str(out)],
+                   check=True)
 
 
-def inspect_image(path):
+def inspect_image(path, *, strict=False):
     """Inspect a raw or qcow2 Ubuntu .img GPT layout without modifying it."""
     path = Path(path).resolve()
     fmt = detect_image_format(path)
@@ -483,14 +545,14 @@ def inspect_image(path):
         info = json.loads(subprocess.check_output(
             [qemu_img, 'info', '--output=json', str(path)], text=True
         ))
+        if strict and 'backing-filename' in info:
+            raise ValueError('expected a standalone Ubuntu image')
         disk_size = int(info['virtual-size'])
-        header_block = _qcow2_read_sectors(path, 1, 1)
     else:
         disk_size = path.stat().st_size
-        with path.open('rb') as stream:
-            stream.seek(SECTOR_SIZE)
-            header_block = stream.read(SECTOR_SIZE)
+    blocks = _read_image_sectors(path, fmt, 0, 2)
 
+    header_block = blocks[SECTOR_SIZE:]
     if len(header_block) < 92 or header_block[:8] != GPT_SIGNATURE:
         raise ValueError(f'not a GPT disk image (missing EFI PART header): {path}')
 
@@ -499,13 +561,27 @@ def inspect_image(path):
         raise ValueError(f'invalid GPT geometry: count={part_count}, entry_size={entry_size}')
 
     table_bytes_len = part_count * entry_size
-    if fmt == 'qcow2':
-        table_sectors = (table_bytes_len + SECTOR_SIZE - 1) // SECTOR_SIZE
-        table_bytes = _qcow2_read_sectors(path, table_lba, table_sectors)
-    else:
-        with path.open('rb') as stream:
-            stream.seek(table_lba * SECTOR_SIZE)
-            table_bytes = stream.read(table_bytes_len)
+    if table_lba < 2 or table_lba * SECTOR_SIZE + table_bytes_len > disk_size:
+        raise ValueError('GPT partition table outside the disk')
+    table_sectors = (table_bytes_len + SECTOR_SIZE - 1) // SECTOR_SIZE
+    table_bytes = _read_image_sectors(path, fmt, table_lba, table_sectors)[:table_bytes_len]
+
+    if strict:
+        if (blocks[510:512] != b'\x55\xaa' or
+                0xee not in (blocks[450 + i * 16] for i in range(4))):
+            raise ValueError('missing protective GPT MBR')
+        header_size, header_crc = struct.unpack_from('<II', header_block, 12)
+        current, backup, first, last = struct.unpack_from('<4Q', header_block, 24)
+        if not (92 <= header_size <= SECTOR_SIZE and current == 1 and
+                table_lba * SECTOR_SIZE + table_bytes_len <= first * SECTOR_SIZE and
+                first <= last < backup < disk_size // SECTOR_SIZE):
+            raise ValueError('invalid primary GPT header geometry')
+        header = bytearray(header_block[:header_size])
+        header[16:20] = bytes(4)
+        table_crc, = struct.unpack_from('<I', header, 88)
+        actual_crc = zlib.crc32(table_bytes[:table_bytes_len])
+        if zlib.crc32(header) != header_crc or actual_crc != table_crc:
+            raise ValueError('GPT header or partition table checksum mismatch')
 
     partitions = []
     for idx in range(part_count):
@@ -519,17 +595,19 @@ def inspect_image(path):
             raise ValueError(
                 f'partition {idx + 1} out of bounds: LBA {first_lba}..{last_lba}'
             )
+        if strict and not first <= first_lba <= last_lba <= last:
+            raise ValueError(f'partition {idx + 1} outside usable LBAs')
         raw_name = entry[56:128].decode('utf-16le', errors='ignore').rstrip('\x00')
         size_bytes = (last_lba - first_lba + 1) * SECTOR_SIZE
 
-        if fmt == 'qcow2':
-            probe_bytes = _qcow2_read_sectors(path, first_lba, 4)
-        else:
-            with path.open('rb') as stream:
-                stream.seek(first_lba * SECTOR_SIZE)
-                probe_bytes = stream.read(2048)
+        probe_sectors = min(4, last_lba - first_lba + 1)
+        probe_bytes = _read_image_sectors(path, fmt, first_lba, probe_sectors)
 
         fs_type = probe_filesystem(probe_bytes)
+        if strict and fs_type == 'ext4':
+            incompat, = struct.unpack_from('<I', probe_bytes, EXT4_SUPERBLOCK_OFFSET + 96)
+            if not incompat & 0x40:  # Official ext4 roots use extents; ext2/3 share the magic.
+                fs_type = 'ext2/3'
         partitions.append({
             'index': idx + 1,
             'name': raw_name,
@@ -544,6 +622,10 @@ def inspect_image(path):
             'filesystem': fs_type,
         })
 
+    if strict:
+        ordered = sorted(partitions, key=lambda p: p['first_lba'])
+        if any(a['last_lba'] >= b['first_lba'] for a, b in zip(ordered, ordered[1:])):
+            raise ValueError('overlapping GPT partitions')
     esp_parts = [p for p in partitions if p['type_guid'] == ESP_GUID]
     ext4_parts = [p for p in partitions if p['filesystem'] == 'ext4']
 
@@ -575,7 +657,7 @@ def render_uboot_config(target='qemu-riscv64_smode_defconfig', bootcmd=None):
         '#   make ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- olddefconfig',
         '#',
         '# Cache maintenance note (CONFIG_SYS_RISCV_ZICBOM):',
-        '#   Raptor SoC DMA masters (VirtIO, SDHCI, PCIe) are dma-noncoherent.',
+        '#   Legacy simulation profiles can require non-coherent DMA maintenance.',
         '#   Enable Zicbom cache maintenance in U-Boot when available in your',
         '#   U-Boot tree (CONFIG_SYS_RISCV_ZICBOM=y) so DMA buffers are flushed',
         '#   and invalidated across block/network transfers before ExitBootServices.',
@@ -755,19 +837,19 @@ def build_qemu_smoke_command(
         cmd.append('-snapshot')
 
     cmd.extend([
-        '-drive', f'file={disk},format={disk_format},if=none,id=osdisk',
-        '-device', 'virtio-blk-device,drive=osdisk',
+        '-drive', f'file={str(disk).replace(",", ",,")},format={disk_format},if=none,id=osdisk',
+        '-device', 'virtio-blk-device,drive=osdisk,bus=virtio-mmio-bus.0',
     ])
     if cidata is not None:
         cmd.extend([
-            '-drive', f'file={cidata},format=raw,if=none,id=cidata',
-            '-device', 'virtio-blk-device,drive=cidata',
+            '-drive', f'file={str(cidata).replace(",", ",,")},format=raw,if=none,id=cidata',
+            '-device', 'virtio-blk-device,drive=cidata,bus=virtio-mmio-bus.3',
         ])
     cmd.extend([
         '-netdev', 'user,id=net0',
-        '-device', 'virtio-net-device,netdev=net0',
+        '-device', 'virtio-net-device,netdev=net0,bus=virtio-mmio-bus.1',
         '-object', 'rng-random,filename=/dev/urandom,id=rng0',
-        '-device', 'virtio-rng-device,rng=rng0',
+        '-device', 'virtio-rng-device,rng=rng0,bus=virtio-mmio-bus.2',
     ])
     return cmd
 
@@ -799,10 +881,315 @@ def run_qemu_smoke(command, timeout=60):
         }
 
 
+def checked_digest(path, expected):
+    digest = sha256_file(path)
+    if digest != expected.lower():
+        raise ValueError(f'SHA-256 mismatch for {path.name}: {digest} (expected {expected})')
+    return digest
+
+
+@contextmanager
+def bundle_lock(directory, mode):
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, mode)
+        yield
+    finally:
+        os.close(fd)
+
+
+def fetch_upstream(output, mirror=PACKAGE_MIRROR):
+    """Extract the two stock binaries from authenticated-by-digest archive packages."""
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        stage = Path(tmp)
+        for name, (package, digest, member, binary_digest) in UPSTREAM.items():
+            if (output / name).is_file() and sha256_file(output / name) == binary_digest:
+                continue
+            url = f'{mirror.rstrip("/")}/{package}'
+            deb = stage / Path(package).name
+            subprocess.run(['curl', '-fsSL', '--connect-timeout', '10', '--max-time', '120',
+                            '--retry', '3', '-o', deb, url], check=True)
+            checked_digest(deb, digest)
+            subprocess.run(['dpkg-deb', '-x', deb, stage], check=True)
+            binary = stage / member
+            checked_digest(binary, binary_digest)
+            binary.replace(output / name)
+
+
+def build_bootrom(output, cross='riscv64-unknown-elf-', flash_header=0):
+    if not 0 <= flash_header < 2**64 - HEADER.size or flash_header % 8:
+        raise ValueError('flash header must be an aligned physical address')
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        stage = Path(tmp)
+        elf = stage / 'ebbr_bootrom.elf'
+        subprocess.run([
+            cross + 'gcc', '-march=rv64i_zicsr_zifencei', '-mabi=lp64', '-nostdlib',
+            '-static', '-no-pie', '-Wl,--no-relax,--build-id=none',
+            f'-DEBBR_FLASH_HEADER={flash_header:#x}', '-T', FW_SOURCE / 'ebbr_bootrom.ld',
+            FW_SOURCE / 'ebbr_bootrom.S', '-o', elf,
+        ], check=True)
+        rom = stage / 'ebbr_bootrom.bin'
+        info = stage / 'fw_dynamic_info.bin'
+        objcopy = [cross + 'objcopy', '-O', 'binary']
+        subprocess.run([*objcopy, elf, rom], check=True)
+        subprocess.run([*objcopy, '-j', '.dynamic_info', elf, info], check=True)
+        data = rom.read_bytes()
+        expected = struct.pack('<6Q', 0x4942534f, 2, 0x80200000, 1, 0, 0)
+        if len(data) >= 512 or info.read_bytes() != expected:
+            raise ValueError('unexpected BootROM size or fw_dynamic_info')
+        words = struct.iter_unpack('<Q', data + bytes(-len(data) % 8))
+        hexfile = stage / 'ebbr_bootrom.hex'
+        hexfile.write_text(''.join(f'{word:016x}\n' for word, in words))
+        with bundle_lock(output, fcntl.LOCK_EX):
+            for file in (rom, hexfile, info):
+                file.replace(output / file.name)
+
+
+def boot_header(sizes, source=0):
+    sizes = tuple(sizes)
+    limits = list(SLOTS.values())[1:] + [HEADER_ADDR]
+    for (name, start), end, size in zip(SLOTS.items(), limits, sizes, strict=True):
+        if not 0 < size <= end - start:
+            raise ValueError(f'{name} size {size} outside its DDR slot')
+    if not 0 <= source <= 2**64 - sum(sizes):
+        raise ValueError('packed source exceeds the physical address space')
+    return HEADER.pack(b'EBBR', *sizes, source, 0)
+
+
+def verify_cidata(seed):
+    probe = subprocess.run(['blkid', '-p', '-o', 'export', seed], capture_output=True, text=True)
+    fields = dict(line.split('=', 1) for line in probe.stdout.splitlines() if '=' in line)
+    if fields.get('LABEL', '').upper() != 'CIDATA':
+        raise ValueError('NoCloud seed must have the CIDATA volume label')
+    if fields.get('TYPE') == 'vfat':
+        for name in ('user-data', 'meta-data'):
+            if subprocess.run(['mdir', '-i', seed, '::/' + name], capture_output=True).returncode:
+                raise ValueError(f'NoCloud seed lacks {name}')
+    elif fields.get('TYPE') == 'iso9660':
+        for extension in ('-R', '-J'):
+            listing = subprocess.run(['isoinfo', extension, '-f', '-i', seed],
+                                     capture_output=True, text=True)
+            if {'/user-data', '/meta-data'} <= set(listing.stdout.splitlines()):
+                return
+        raise ValueError('NoCloud ISO lacks user-data or meta-data')
+    else:
+        raise ValueError('expected a NoCloud FAT or ISO9660 disk')
+
+
+def prepare_ebbr(output, firmware, uboot, *, dts=DEFAULT_DTS, cidata=None,
+                 opensbi_sha256=None, uboot_sha256=None, cross='riscv64-unknown-elf-',
+                 flash_header=0):
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        stage = Path(tmp)
+        for name, src, digest in [('fw_dynamic.bin', firmware, opensbi_sha256),
+                                  ('u-boot.bin', uboot, uboot_sha256)]:
+            shutil.copyfile(src, stage / name)
+            checked_digest(stage / name, digest or UPSTREAM[name][3])
+        compile_dtb(dts, stage / 'ebbr.dtb')
+        sizes = [(stage / name).stat().st_size for name in SLOTS]
+        (stage / 'ebbr.header').write_bytes(boot_header(sizes))
+        build_bootrom(stage, cross, flash_header)
+        if flash_header:
+            with (stage / 'ebbr.flash').open('wb') as stream:
+                stream.write(boot_header(sizes, flash_header + HEADER.size))
+                for name in SLOTS:
+                    with (stage / name).open('rb') as payload:
+                        shutil.copyfileobj(payload, stream)
+        if cidata is None:
+            create_cidata_image(stage / 'cidata.img', fmt='fat16', serial_autologin=False,
+                                report_boot=True)
+        else:
+            shutil.copyfile(cidata, stage / 'cidata.img')
+            verify_cidata(stage / 'cidata.img')
+        files = {p.name: sha256_file(p) for p in sorted(stage.iterdir())}
+        manifest = {'schema': 'raptor-ebbr-v1', 'dts': Path(dts).name, 'files': files,
+                    'flash_header': flash_header}
+        (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
+        # Publish one writer's files and commit its manifest last.
+        with bundle_lock(output, fcntl.LOCK_EX):
+            flash = output / 'ebbr.flash'
+            previous = output / 'manifest.json'
+            if not flash_header and flash.is_file() and previous.is_file():
+                old_files = json.loads(previous.read_text()).get('files', {})
+                if old_files.get(flash.name) == sha256_file(flash):
+                    flash.unlink()
+            for name in (*files, 'manifest.json'):
+                (stage / name).replace(output / name)
+        return manifest
+
+
+def verify_bundle(bundle):
+    bundle = Path(bundle)
+    manifest = json.loads((bundle / 'manifest.json').read_text())
+    files = {*SLOTS, 'ebbr.header', 'ebbr_bootrom.bin', 'ebbr_bootrom.hex',
+             'fw_dynamic_info.bin', 'cidata.img'}
+    if manifest.get('flash_header'):
+        files.add('ebbr.flash')
+    if manifest.get('schema') != 'raptor-ebbr-v1' or set(manifest.get('files', {})) != files:
+        raise ValueError('incomplete EBBR bundle')
+    for name in files:
+        checked_digest(bundle / name, manifest['files'][name])
+
+
+def jtag_load_script(bundle, output):
+    bundle, output = Path(bundle), Path(output)
+    with bundle_lock(bundle, fcntl.LOCK_SH):
+        verify_bundle(bundle)
+    directory = os.path.relpath(bundle, output.parent)
+    # Double-quoted Jim Tcl word, relative to the script, also works with spaces.
+    directory = re.sub(r'([\\$"\[])', r'\\\1', directory)
+    lines = ['# Source after selecting the board adapter and RISC-V hart 0 target.',
+             f'set dir [file join [file dirname [info script]] "{directory}"]',
+             'riscv set_mem_access sysbus', 'init', 'reset halt',
+             f'mww {HEADER_ADDR:#x} 0']
+    for name, addr in {**SLOTS, 'ebbr.header': HEADER_ADDR}.items():
+        lines.append(f'load_image [file join $dir {name}] {addr:#x} bin')
+        lines.append(f'verify_image [file join $dir {name}] {addr:#x} bin')
+    lines.extend([f'resume {ROM_BASE:#x}', 'shutdown'])
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text('\n'.join(lines) + '\n')
+
+
+def inspect_esp(image, fmt, part, stage):
+    """Use mtools to traverse the real FAT directory (including VFAT long names)."""
+    offset = part['first_lba'] * SECTOR_SIZE
+    if fmt == 'qcow2':
+        device = stage / 'esp.raw'
+        _qcow2_slice(image, offset, part['size_bytes'], device)
+    else:
+        device = f'{image}@@{offset}'
+    boot = stage / 'fallback.efi'
+    mcopy = ['mcopy', '-o', '-i', device]
+    if subprocess.run([*mcopy, '::/' + EFI_FALLBACK, boot], capture_output=True).returncode:
+        return None
+    with boot.open('rb') as stream:
+        dos = stream.read(64)
+        if len(dos) != 64 or dos[:2] != b'MZ':
+            return None
+        stream.seek(struct.unpack_from('<I', dos, 60)[0])
+        pe = stream.read(24 + 70)
+        if (len(pe) < 94 or pe[:6] != b'PE\0\0\x64\x50' or pe[24:26] != b'\x0b\x02'
+                or struct.unpack_from('<H', pe, 20)[0] < 70
+                or struct.unpack_from('<H', pe, 24 + 68)[0] != 10):
+            return None
+    digest = sha256_file(boot)
+    grub = stage / 'ubuntu-grub.efi'
+    found = subprocess.run([*mcopy, '::/EFI/ubuntu/grubriscv64.efi', grub], capture_output=True)
+    return {'path': EFI_FALLBACK, 'partition': part['index'], 'sha256': digest,
+            'matches_ubuntu_grub': found.returncode == 0 and sha256_file(grub) == digest}
+
+
+def verify_image(image, expected=None):
+    image = Path(image).resolve()
+    before = sha256_file(image)
+    try:
+        if expected and before != expected.lower():
+            raise ValueError('Ubuntu image SHA-256 differs from the supplied digest')
+        report = inspect_image(image, strict=True)
+        roots = [p['index'] for p in report['partitions'] if p['filesystem'] == 'ext4'
+                 and p['type_guid'] in (LINUX_FS_GUID, LINUX_ROOT_RISCV64_GUID)]
+        if not roots:
+            raise ValueError('no ext4 Linux root partition')
+        with tempfile.TemporaryDirectory(prefix='ebbr-esp-') as tmp:
+            for part in report['partitions']:
+                if part['type_guid'] == ESP_GUID and part['filesystem'] == 'vfat':
+                    efi = inspect_esp(image, report['format'], part, Path(tmp))
+                    if efi:
+                        break
+            else:
+                raise ValueError(f'no FAT ESP containing RV64 EFI application {EFI_FALLBACK}')
+    finally:
+        after = sha256_file(image)
+        if after != before:
+            raise ValueError('disk image changed during verification')
+    return {**report, 'ext4_partitions': roots, 'efi': efi,
+            'sha256_before': before, 'sha256_after': after}
+
+
+def qemu_loader(path, addr, *, reset_pc=False):
+    file = str(path).replace(',', ',,')
+    device = f'loader,file={file},addr={addr:#x},force-raw=on'
+    return ['-device', device + (',cpu-num=0' if reset_pc else '')]
+
+
+BOOT_EVIDENCE = {
+    'OpenSBI': rb'OpenSBI v[0-9]',
+    'U-Boot': rb'U-Boot 20[0-9]{2}\.',
+    'UEFI': rb'efi: EFI v[^\r\n]+by Das U-Boot',
+    'GRUB': rb'GNU GRUB|Welcome to GRUB',
+    'generic kernel': rb'Linux version [^ ]+-generic ',
+    'initrd': rb'Booting initrd of Ubuntu|efi: [^\r\n]*INITRD=0x',
+    'NoCloud': (rb'EBBR NoCloud root=ext4 os=/[^ ]*10001000[^ ]*/block/vd[a-z]+/vd[a-z]+[0-9]+ '
+                rb'seed=/[^\r\n ]*10004000[^\r\n ]*/block/vd[a-z]+\r*\n'),
+}
+
+
+def monitor_boot(command, seconds, console, grub_identified):
+    pending = dict(BOOT_EVIDENCE)
+    if grub_identified:
+        del pending['GRUB']
+    deadline = time.monotonic() + seconds
+    tail = b''
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT) as proc, selectors.DefaultSelector() as poll:
+        poll.register(proc.stdout, selectors.EVENT_READ)
+        try:
+            while pending and time.monotonic() < deadline:
+                if not poll.select(max(0, deadline - time.monotonic())):
+                    break
+                chunk = os.read(proc.stdout.fileno(), 16384)
+                if not chunk:
+                    break
+                console.write(chunk)
+                console.flush()
+                text = tail + chunk
+                pending = {k: v for k, v in pending.items() if not re.search(v, text)}
+                tail = text[-1024:]
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    if pending:
+        raise RuntimeError('QEMU boot missing serial evidence for ' + ', '.join(pending))
+
+
+def boot_qemu_ebbr(bundle, disk, *, cpu='rva23s64', timeout=600):
+    bundle = Path(bundle)
+    report = verify_image(disk)
+    command = build_qemu_smoke_command(bios='none', disk=disk, disk_format=report['format'],
+                                       cidata=bundle / 'cidata.img', cpu=cpu)
+    try:
+        with bundle_lock(bundle, fcntl.LOCK_SH), tempfile.TemporaryDirectory() as tmp:
+            verify_bundle(bundle)
+            dtb = Path(tmp) / 'virt.dtb'
+            dump = command.copy()
+            dump[dump.index('virt')] += f',dumpdtb={dtb}'
+            subprocess.run(dump, stdin=subprocess.DEVNULL, check=True, timeout=30)
+            paths = {name: dtb if name == 'ebbr.dtb' else bundle / name for name in SLOTS}
+            header = Path(tmp) / 'ebbr.header'
+            header.write_bytes(boot_header([p.stat().st_size for p in paths.values()]))
+            command += qemu_loader(bundle / 'ebbr_bootrom.bin', ROM_BASE, reset_pc=True)
+            for name, addr in SLOTS.items():
+                command += qemu_loader(paths[name], addr)
+            command += qemu_loader(header, HEADER_ADDR)
+            monitor_boot(command, timeout, sys.stdout.buffer, report['efi']['matches_ubuntu_grub'])
+    finally:
+        checked_digest(Path(disk), report['sha256_before'])
+    return {'booted': list(BOOT_EVIDENCE),
+            'efi': report['efi'],
+            'sha256_after_boot': report['sha256_before']}
+
+
 def _cmd_cidata(args):
-    keys = list(args.ssh_key_text or [])
-    for key_path in args.ssh_key or []:
-        keys.append(Path(key_path).read_text(encoding='utf-8').strip())
+    keys = _load_ssh_keys(args.ssh_key, args.ssh_key_text)
     net_cfg = None
     if args.network_config:
         net_cfg = Path(args.network_config).read_text(encoding='utf-8')
@@ -812,6 +1199,7 @@ def _cmd_cidata(args):
         instance_id=args.instance_id,
         hostname=args.hostname,
         username=args.user,
+        report_boot=args.report_boot,
         ssh_authorized_keys=keys,
         password=args.password,
         serial_autologin=not args.no_serial_autologin,
@@ -844,14 +1232,11 @@ def _cmd_uboot_config(args):
 def _cmd_bundle(args):
     cidata_opts = None
     if args.cidata is None:
-        keys = []
-        for key_path in args.ssh_key or []:
-            keys.append(Path(key_path).read_text(encoding='utf-8').strip())
         cidata_opts = {
             'fmt': args.cidata_format,
             'hostname': args.hostname,
             'username': args.user,
-            'ssh_authorized_keys': keys,
+            'ssh_authorized_keys': _load_ssh_keys(args.ssh_key),
             'password': args.password,
         }
     manifest = create_bundle(
@@ -898,7 +1283,7 @@ def build_parser():
 
     p_ci = sub.add_parser('cidata', help='Generate a Cloud-Init NoCloud cidata seed disk')
     p_ci.add_argument('-o', '--output', type=Path, required=True, help='Output image path')
-    p_ci.add_argument('--format', choices=('auto', 'iso', 'vfat'), default='auto')
+    p_ci.add_argument('--format', choices=('auto', 'iso', 'vfat', 'fat16'), default='auto')
     p_ci.add_argument('--instance-id', default='raptor-nocloud-01')
     p_ci.add_argument('--hostname', default='raptor-ubuntu')
     p_ci.add_argument('--user', default='ubuntu')
@@ -912,6 +1297,8 @@ def build_parser():
     p_ci.add_argument('--ntp-server', action='append', help='NTP server hostname/IP')
     p_ci.add_argument('--network-config', type=Path, help='Custom network-config YAML')
     p_ci.add_argument('--no-network-config', action='store_true')
+    p_ci.add_argument('--report-boot', action='store_true',
+                      help='Report the EFI root and seed devices on ttyS0')
     p_ci.set_defaults(func=_cmd_cidata)
 
     p_ins = sub.add_parser('inspect-img', help='Inspect GPT/ESP/ext4 layout of an Ubuntu .img')
@@ -936,7 +1323,7 @@ def build_parser():
     p_bun.add_argument('--uboot', type=Path, help='Optional U-Boot binary (for fw_dynamic)')
     p_bun.add_argument('--dts', type=Path, default=DEFAULT_DTS)
     p_bun.add_argument('--cidata', type=Path, help='Existing cidata image (generated if omitted)')
-    p_bun.add_argument('--cidata-format', choices=('auto', 'iso', 'vfat'), default='auto')
+    p_bun.add_argument('--cidata-format', choices=('auto', 'iso', 'vfat', 'fat16'), default='auto')
     p_bun.add_argument('--hostname', default='raptor-ubuntu')
     p_bun.add_argument('--user', default='ubuntu')
     p_bun.add_argument('--ssh-key', type=Path, action='append')
@@ -959,13 +1346,64 @@ def build_parser():
     p_qs.add_argument('--json', action='store_true')
     p_qs.set_defaults(func=_cmd_qemu_smoke)
 
+    fetch = sub.add_parser('fetch-upstream', help='Fetch and verify pinned stock Ubuntu packages')
+    fetch.add_argument('-o', '--output', type=Path, required=True)
+    fetch.add_argument('--mirror', default=PACKAGE_MIRROR)
+    fetch.set_defaults(func=lambda a: fetch_upstream(a.output, a.mirror))
+
+    rom = sub.add_parser('ebbr-bootrom', help='Build the RV64 reset ROM and dynamic info')
+    prep = sub.add_parser('prepare-ebbr', help='Stage verified stock firmware and hardware DTB')
+    for p in (rom, prep):
+        p.add_argument('-o', '--output', type=Path, required=True)
+        p.add_argument('--cross', default='riscv64-unknown-elf-')
+        p.add_argument('--flash-header', type=lambda s: int(s, 0), default=0)
+    rom.set_defaults(func=lambda a: build_bootrom(a.output, a.cross, a.flash_header))
+
+    upstream = sub.add_parser('verify-upstream', help='Check both stock firmware binaries')
+    for p in (prep, upstream):
+        p.add_argument('--firmware', type=Path, default=Path('/') / UPSTREAM['fw_dynamic.bin'][2])
+        p.add_argument('--uboot', type=Path, default=Path('/') / UPSTREAM['u-boot.bin'][2])
+        p.add_argument('--opensbi-sha256', default=UPSTREAM['fw_dynamic.bin'][3])
+        p.add_argument('--uboot-sha256', default=UPSTREAM['u-boot.bin'][3])
+    upstream.set_defaults(func=lambda a: {
+        'fw_dynamic.bin': checked_digest(a.firmware, a.opensbi_sha256),
+        'u-boot.bin': checked_digest(a.uboot, a.uboot_sha256),
+    })
+    prep.add_argument('--dts', type=Path, default=DEFAULT_DTS)
+    prep.add_argument('--cidata', type=Path)
+    prep.set_defaults(func=lambda a: prepare_ebbr(
+        a.output, a.firmware, a.uboot, dts=a.dts, cidata=a.cidata, cross=a.cross,
+        flash_header=a.flash_header, opensbi_sha256=a.opensbi_sha256, uboot_sha256=a.uboot_sha256))
+
+    verify = sub.add_parser('verify-image', help='Check GPT, ext4, fallback RV64 EFI and SHA-256')
+    verify.add_argument('image', type=Path)
+    verify.add_argument('--sha256', help='Expected published digest of the input file')
+    verify.set_defaults(func=lambda a: verify_image(a.image, a.sha256))
+
+    jtag = sub.add_parser('jtag-load-script', help='Generate a hart 0 OpenOCD SBA load script')
+    jtag.add_argument('--bundle', type=Path, required=True)
+    jtag.add_argument('-o', '--output', type=Path)
+    jtag.set_defaults(func=lambda a: jtag_load_script(a.bundle, a.output or a.bundle / 'load.tcl'))
+
+    boot = sub.add_parser('boot-qemu-ebbr', help='Run the reset ROM through Ubuntu NoCloud')
+    boot.add_argument('--bundle', type=Path, required=True)
+    boot.add_argument('--disk', type=Path, required=True)
+    boot.add_argument('--cpu', default='rva23s64')
+    boot.add_argument('--timeout', type=int, default=600)
+    boot.set_defaults(func=lambda a: boot_qemu_ebbr(a.bundle, a.disk, cpu=a.cpu, timeout=a.timeout))
+
     return parser
 
 
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    args.func(args)
+    try:
+        result = args.func(args)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        parser.exit(1, f'{parser.prog}: {exc}\n')
+    if result is not None:
+        print(json.dumps(result, indent=2))
 
 
 if __name__ == '__main__':

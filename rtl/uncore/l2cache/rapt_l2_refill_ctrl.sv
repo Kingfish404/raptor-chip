@@ -3,8 +3,7 @@
 module rapt_l2_refill_ctrl #(
     parameter int XLEN = 64,
     parameter int LINE_LEN = 3,
-    parameter int LINE_SIZE = 8,
-    parameter int LINE_BITS = XLEN * LINE_SIZE
+    parameter int LINE_SIZE = 8
 ) (
     input  logic clock,
     input  logic reset,
@@ -14,8 +13,6 @@ module rapt_l2_refill_ctrl #(
     output logic [1:0] phase_o,
     input  logic invalidate_ready_i,
     input  logic ar_done_i,
-    input  logic complete_valid_i,
-    input  logic [LINE_BITS-1:0] complete_line_i,
     input  logic merge_valid_i,
     input  logic [LINE_LEN-1:0] merge_word_i,
     input  logic [XLEN-1:0] merge_old_i,
@@ -61,10 +58,7 @@ module rapt_l2_refill_ctrl #(
 
   always_ff @(posedge clock) begin
     if (!reset) begin
-      if (complete_valid_i) begin
-        for (int word = 0; word < LINE_SIZE; word++)
-        line_o[word] <= complete_line_i[word*XLEN+:XLEN];
-      end else if (merge_valid_i) begin
+      if (merge_valid_i) begin
         line_o[merge_word_i] <= merge_word(merge_old_i, merge_data_i, merge_mask_i);
       end else if (beat_valid_i && !beat_streamed_i) begin
         line_o[beat_word_i] <= beat_store_i && beat_word_i == wanted_word_i ?

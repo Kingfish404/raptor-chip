@@ -13,6 +13,8 @@ static std::vector<BusRequest> bus_log;
 static BusRequest pending_bus{};
 static bool bus_pending, bus_finish, bus_authorized;
 static unsigned bus_delay, bus_stall;
+// Select an always-ready bus for fixed-latency and zero-cycle fault tests.
+static int fixed_bus_delay = -1;
 // Focused final-store-response tests may stretch actual write completion.
 static int store_response_delay = -1;
 static uint64_t store_wait_cycles;
@@ -37,7 +39,7 @@ static void memory_before_tick() {
         // Reproducible pseudo-random stalls keyed by transaction number,
         // independent of DUT command latency and operand randomization.
         const uint64_t schedule = (bus_requests+1)*6364136223846793005ULL+1442695040888963407ULL;
-        if (bus_stall++ < ((schedule>>32)%4)) return;
+        if (fixed_bus_delay < 0 && bus_stall++ < ((schedule>>32)%4)) return;
         bus_stall = 0; dut.mem_ready = 1;
         pending_bus = {uint64_t(dut.mem_addr), uint64_t(dut.mem_wdata),
             unsigned(dut.mem_size), unsigned(dut.mem_tag), unsigned(dut.mem_index),
@@ -45,7 +47,7 @@ static void memory_before_tick() {
         bus_log.push_back(pending_bus);
         bus_pending = true;
         ++bus_requests;
-        bus_delay = (schedule>>40)%6;
+        bus_delay = fixed_bus_delay >= 0 ? unsigned(fixed_bus_delay) : (schedule>>40)%6;
         if(pending_bus.write&&!pending_bus.probe&&store_response_delay>=0)
             bus_delay=unsigned(store_response_delay);
         if (!bus_delay) ++bus_zero;
@@ -61,7 +63,7 @@ static void memory_before_tick() {
     if (!dut.mem_fault && !r.probe && !r.write)
         for (unsigned b = 0; b < (1u<<r.size); ++b)
             dut.mem_rdata |= uint64_t(data_ram.at(r.addr-data_base+b)) << (8*b);
-    if (bus_delay == 1) {
+    if (bus_delay == 1 && fixed_bus_delay < 0) {
         // Wrong full ownership tuple must be consumed without progress.
         dut.mem_rsp_valid = 1;
         const unsigned kind = (bus_requests/4)%4;

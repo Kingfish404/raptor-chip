@@ -1,3 +1,8 @@
+`include "rapt.svh"
+`include "rapt_if.svh"
+`include "rapt_soc_if.svh"
+
+// ---- tb_l1d_all_contract ----
 `include "tb_l1d_unused_release_ports.svh"
 
 // ---- tb_l1d_byte_rom ----
@@ -23,6 +28,8 @@ module tb_l1d_byte_rom;
   rapt_l1d #(
       .LineRefill(0)
   ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .l2tlb_req_o(),
       .l2tlb_ready_i(1'b0),
@@ -185,6 +192,8 @@ module tb_l1d_cmo_permissions;
   rapt_l1d #(
       .LineRefill(0)
   ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .l2tlb_req_o(),
       .l2tlb_ready_i(1'b0),
@@ -379,6 +388,8 @@ module tb_l1d_flush_ordered;
   rapt_l1d #(
       .LineRefill(0)
   ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .l2tlb_req_o(),
       .l2tlb_ready_i(1'b0),
@@ -693,6 +704,8 @@ module tb_l1d_load_pbmt;
   rapt_l1d #(
       .LineRefill(0)
   ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .l2tlb_req_o(),
       .l2tlb_ready_i(1'b0),
@@ -1152,6 +1165,8 @@ module tb_l1d_ptw_axi_error;
   rapt_l1d #(
       .LineRefill(0)
   ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .l2tlb_req_o(),
       .l2tlb_ready_i(1'b0),
@@ -1639,6 +1654,8 @@ module tb_l1d_reservation_external;
   rapt_l1d #(
       .LineRefill(0)
   ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .l2tlb_req_o(),
       .l2tlb_ready_i(1'b0),
@@ -1962,6 +1979,8 @@ module tb_l1d_store_coherence #(
       .TargetedCoherence(TargetedCoherence),
       .LineRefill(LineRefill)
   ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .l2tlb_req_o(),
       .l2tlb_ready_i(1'b0),
@@ -2032,6 +2051,7 @@ module tb_l1d_store_coherence #(
   task automatic write_store(input logic [31:0] addr, input logic [31:0] data,
                              input logic [7:0] walu, input int settle_cycles);
     bit masked_hit;
+    bit resident_ack;
     begin
       masked_hit = 0;
       @(negedge clock);
@@ -2048,13 +2068,20 @@ module tb_l1d_store_coherence #(
               && !(|dut.fence_clear_set);
         end
         if (lsu_l1d.wready) begin
+          resident_ack = dut.resident_store_ack;
+          // Resident hits acknowledge at acceptance. Their registered SRAM command
+          // becomes visible immediately after that edge.
+          if (resident_ack) begin
+            @(posedge clock);
+            #1;
+          end
           if (masked_hit) begin
             check(dut.l1d_update && dut.l1d_valid_u && !dut.l1d_inv_all_ways,
-                  "store acknowledgement did not accompany its masked update");
+                  "acknowledged store did not issue its masked update");
             check(dut.l1d_strobe_u == (walu[XLEN/8-1:0] << (addr % (XLEN / 8))),
                   "store hit byte enables do not match the address lanes");
           end
-          @(posedge clock);
+          if (!resident_ack) @(posedge clock);
           @(negedge clock);
           lsu_l1d.wvalid = 1'b0;
           tick(settle_cycles);
@@ -2202,9 +2229,8 @@ module tb_l1d_store_coherence #(
     lsu_l1d.wdata = 32'h7654_abcd;
     lsu_l1d.wvalid = 1;
     #1;
-    check(!lsu_l1d.wready, "local store bypassed its response register");
-    tick(1);
-    check(lsu_l1d.wready && !l1d_bus.wvalid, "concurrent partial store was not accepted locally");
+    check(dut.resident_store_ack && lsu_l1d.wready && !l1d_bus.wvalid,
+          "concurrent resident store did not acknowledge its local byte update");
     @(posedge clock);
     @(negedge clock);
     lsu_l1d.wvalid = 0;
@@ -2263,7 +2289,7 @@ module tb_l1d_store_coherence #(
                                           input bit partial_miss = 0);
     logic [XLEN-1:0] held_addr, held_data;
     logic [31:0] original_word[`RAPT_L1D_N_WAYS];
-    bit store_done = 0;
+    bit store_done = 0, read_done = 0;
     @(negedge clock);
     reset = 1;
     init_l1d_inputs();
@@ -2356,19 +2382,28 @@ module tb_l1d_store_coherence #(
     check(l1d_bus.wvalid && dut.wb_targeted, "miss did not start targeted writeback");
     held_addr = l1d_bus.awaddr;
     held_data = l1d_bus.wdata;
-    repeat (32) begin
-      tick(1);
+    repeat (configured_bus_delay_max + LineWords + 32) begin
+      @(posedge clock);
       check(l1d_bus.wvalid && l1d_bus.awaddr == held_addr && l1d_bus.wdata == held_data,
             "targeted writeback payload changed under backpressure");
-      // Its dirty victim has left the array, so a store now owns the way.
-      if (store_miss && dut.MergeStores && lsu_l1d.wready && !store_done) begin
+      if (l1d_bus.arvalid)
+        check(l1d_bus.araddr / (LineWords * 4) != held_addr / (LineWords * 4),
+              "read overtook a writeback to its own physical line");
+      if (lsu_l1d.wvalid && lsu_l1d.wready) begin
+        check(store_miss && !lsu_l1d.werr, "independent store returned a spurious response");
         store_done = 1;
-        tick(1);
-        lsu_l1d.wvalid = 0;
       end
-      check(!lsu_l1d.rready && (store_done || !lsu_l1d.wready) && !l1d_bus.arvalid,
-            "miss escaped before targeted writeback response");
+      if (lsu_l1d.rvalid && lsu_l1d.rready) begin
+        check(!store_miss && !lsu_l1d.trap && lsu_l1d.rdata[31:0] == mem_word[`RAPT_L1D_N_WAYS][0],
+              "independent refill returned stale data during writeback");
+        read_done = 1;
+      end
+      @(negedge clock);
+      if (store_done) lsu_l1d.wvalid = 0;
+      if (read_done) lsu_l1d.rvalid = 0;
     end
+    if (!dut.L2Inclusive)
+      check(store_miss ? store_done : read_done, "independent miss waited for the victim B");
     @(negedge clock);
     if (!inject_error) begin
       coherent_addr = XLEN'(TestAddr + ((`RAPT_L1D_N_WAYS - 1) << ConflictShift));
@@ -2381,8 +2416,12 @@ module tb_l1d_store_coherence #(
       check(coherent_ready && !writeback_error,
             "targeted coherence did not complete after the queued victim");
       for (int line_idx = 0; line_idx < `RAPT_L1D_N_WAYS; line_idx++) begin
-        if (!TargetedCoherence || XLEN'(TestAddr + (line_idx << ConflictShift)) == coherent_addr
-            || XLEN'(TestAddr + (line_idx << ConflictShift)) == held_addr)
+        automatic logic [XLEN-1:0] line_addr = XLEN'(TestAddr + (line_idx << ConflictShift));
+        if (l1d_bus.iptw_hit && line_addr == coherent_addr) begin
+          check(l1d_bus.iptw_data[31:0] == ~original_word[line_idx],
+                "forwarded coherent read returned stale data");
+        end else if ((!TargetedCoherence && !l1d_bus.iptw_hit) || line_addr == coherent_addr
+                     || line_addr == held_addr)
           check(mem_word[line_idx][0] == ~original_word[line_idx],
                 "coherence released before its target or queued victim reached memory");
         else
@@ -2413,6 +2452,10 @@ module tb_l1d_store_coherence #(
     tick(1);
     @(negedge clock);
     l1d_bus.werr = 0;
+    // An error retains the original victim and blocks a fresh request for it.
+    lsu_l1d.raddr = held_addr;
+    lsu_l1d.ralu = `RAPT_ALU_LW__;
+    lsu_l1d.rvalid = 1;
     repeat (64) begin
       tick(1);
       check(
@@ -2760,6 +2803,8 @@ module tb_l1d_store_coherence #(
         // A block operation and a coherent read both follow any store bytes
         // still in a refill buffer: the target's memory must be current after.
         automatic logic [31:0] line_addr = TestAddr + (line_idx << ConflictShift);
+        automatic bit iptw_forwarded = 1'b0;
+        automatic logic [31:0] iptw_word = '0;
         if ($urandom_range(0, 1) == 0) begin
           @(negedge clock);
           writeback_block = (XLEN'(line_addr) >> 6);
@@ -2777,18 +2822,29 @@ module tb_l1d_store_coherence #(
           coherent_request = 1'b1;
           for (int n = 0; n < 8192 && !coherent_ready; n++) tick(1);
           check(coherent_ready, "stress coherent read timed out");
+          iptw_forwarded = l1d_bus.iptw_hit;
+          iptw_word = l1d_bus.iptw_data[31:0];
           @(negedge clock);
           coherent_request = 1'b0;
         end
         for (int n = 0; n < 8192 && dut.wb_busy; n++) tick(1);
-        for (int word = 0; word < 4; word++) begin
-          check(mem_word[line_idx][word] == expected_word[line_idx][word], $sformatf(
-                "operation left line=%0d word=%0d mem=%08x expected=%08x",
+        if (iptw_forwarded) begin
+          check(iptw_word == expected_word[line_idx][0], $sformatf(
+                "forwarded coherent read line=%0d data=%08x expected=%08x",
                 line_idx,
-                word,
-                mem_word[line_idx][word],
-                expected_word[line_idx][word]
+                iptw_word,
+                expected_word[line_idx][0]
                 ));
+        end else begin
+          for (int word = 0; word < 4; word++) begin
+            check(mem_word[line_idx][word] == expected_word[line_idx][word], $sformatf(
+                  "operation left line=%0d word=%0d mem=%08x expected=%08x",
+                  line_idx,
+                  word,
+                  mem_word[line_idx][word],
+                  expected_word[line_idx][word]
+                  ));
+          end
         end
       end
       if (merge_stress && (operation % 61) == 60) begin
@@ -3149,6 +3205,7 @@ module tb_l1d_store_coherence #(
       check(mem_word[0][0] == expected_word[0][0], "dirty store reached memory before B");
       coherent_addr = XLEN'(TestAddr);
       coherent_request = 1;
+      writeback_drain = 1;
       cmu_bcast.fence_time = 1;
       tick(1);
       cmu_bcast.fence_time = 0;
@@ -3428,6 +3485,8 @@ module tb_l1d_write_error;
       .WriteBack(1'b0),
       .LineRefill(0)
   ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .l2tlb_req_o(),
       .l2tlb_ready_i(1'b0),
@@ -3817,6 +3876,8 @@ module tb_l1d_mmio_retry_wb;
       .DirtySkip(1'b0),
       .L2Tlb(`RAPT_L2TLB_ENTRIES > 0)
   ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .l2tlb_req_o(l2tlb_req[1]),
       .l2tlb_ready_i(l2tlb_ready[1]),
@@ -4087,3 +4148,2237 @@ endmodule
 `include "rapt.svh"
 
 `include "rapt.svh"
+
+// ---- tb_l1d_pmp_shared ----
+module tb_l1d_pmp_shared;
+  localparam int XLEN = `RAPT_XLEN;
+  localparam int AW = `RAPT_PADDR_BITS - 2;
+  localparam int G = `RAPT_PMP_GRANULARITY_LOG2 - 2;
+  localparam int N = `RAPT_PMP_NUM;
+  localparam int PteSizeM1 = XLEN / 8 - 1;
+  csr_bcast_if csr_bcast ();
+  rapt_pkg::mem_context_t check_context;
+  assign check_context = '{
+          mmu_en: csr_bcast.dmmu_en,
+          eff_priv:
+          (
+          csr_bcast.priv == `RAPT_PRIV_M && csr_bcast.mprv
+          ) ?
+          csr_bcast.mpp
+          :
+          csr_bcast.priv,
+          sum: csr_bcast.sum,
+          mxr: csr_bcast.mxr,
+          pbmte: csr_bcast.menvcfg_pbmte,
+          asid: csr_bcast.satp_asid,
+          version: 8'd0
+      };
+  pmp_state_if pmp_state ();
+  logic [XLEN-1:0] load_addr, store_addr, ptw_addr;
+  logic [3:0] load_size_m1;
+  logic [7:0] store_walu;
+  logic cmo_mgmt, tlb_hit, stlb_hit, ptw_check_active;
+  logic [6:0] dtlb_pte, dstlb_pte, ptw_result_pte;
+  logic [1:0] load_fault, walk_fault;
+  logic [6:0] other[2];
+  int unsigned rng = 32'h51d0cafe;
+  function automatic int unsigned next_random();
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+  endfunction
+  for (genvar g = 0; g < 2; g++) begin : models
+    rapt_l1d_access #(
+        .XLEN(XLEN),
+        .ShareLoadWalk(g != 0)
+    ) dut (
+        .load_context(check_context),
+        .store_context(check_context),
+        .ptw_context(check_context),
+        .pmp_state,
+        .load_addr,
+        .store_addr,
+        .ptw_addr,
+        .ptw_check_active,
+        .load_size_m1,
+        .store_walu,
+        .cmo_mgmt,
+`ifdef RAPT_H_EXTENSION
+        .load_exec(1'b0),
+        .ptw_exec(1'b0),
+`endif
+        .tlb_hit,
+        .stlb_hit,
+        .dtlb_pte,
+        .dstlb_pte,
+        .ptw_result_pte,
+        .pmp_load_fault(load_fault[g]),
+        .pmp_ptw_fault(walk_fault[g]),
+        .store_unmapped_fault_mmu(other[g][0]),
+        .load_unmapped_fault(other[g][1]),
+        .pf_load_tlb(other[g][2]),
+        .pf_store_tlb(other[g][3]),
+        .pf_load_ptw(other[g][4]),
+        .pf_store_ptw(other[g][5]),
+        .pmp_store_fault_mmu(other[g][6])
+    );
+  end
+  initial begin
+    for (int trial = 0; trial < 10000; trial++) begin
+      csr_bcast.priv = trial%3 == 0 ? `RAPT_PRIV_M
+          : trial%3 == 1 ? `RAPT_PRIV_S : `RAPT_PRIV_U;
+      csr_bcast.mprv = 1'(next_random());
+      csr_bcast.mpp = trial%2 == 0 ? `RAPT_PRIV_S : `RAPT_PRIV_U;
+      csr_bcast.sum = 1'(next_random());
+      csr_bcast.mxr = 1'(next_random());
+      pmp_state.pmp_cfg_r = N'(next_random());
+      pmp_state.pmp_cfg_w = N'(next_random());
+      pmp_state.pmp_cfg_x = N'(next_random());
+      pmp_state.pmp_cfg_l = N'(next_random());
+      for (int i = 0; i < N; i++) begin
+        pmp_state.pmp_raw_addr[i] = AW'('h20000000 + i*(1 << G));
+        pmp_state.pmp_napot_mask[i] = (AW'(1) << (1+G+(next_random()%4))) - 1'b1;
+        pmp_state.pmp_mode_off[i] = (trial+i)%4 == 0 || (G != 0 && (trial+i)%4 == 2);
+        pmp_state.pmp_mode_tor[i] = (trial+i)%4 == 1;
+        pmp_state.pmp_mode_na4[i] = (trial+i)%4 == 2 && G == 0;
+        pmp_state.pmp_mode_napot[i] = (trial+i)%4 == 3;
+      end
+      load_addr = XLEN'('h80000000) + XLEN'(next_random()%(2048 << G)) - 16;
+      store_addr = XLEN'('h80000000) + XLEN'(next_random()%(2048 << G)) - 16;
+      ptw_addr = (XLEN'('h80000000) + XLEN'(next_random()%(2048 << G)) - 16)
+          & ~XLEN'(PteSizeM1);
+      if (trial % 16 == 0) load_addr = '1;
+      if (trial % 16 == 1) ptw_addr = '0;
+      load_size_m1 = 4'(next_random());
+      case (next_random() % 4)
+        0: store_walu = 8'(`RAPT_SB_WSTRB);
+        1: store_walu = 8'(`RAPT_SH_WSTRB);
+        2: store_walu = 8'(`RAPT_SW_WSTRB);
+        3: store_walu = 8'(`RAPT_SD_WSTRB);
+      endcase
+      cmo_mgmt = 1'(next_random());
+      tlb_hit = 1'(next_random());
+      stlb_hit = 1'(next_random());
+      dtlb_pte = 7'(next_random());
+      dstlb_pte = 7'(next_random());
+      ptw_result_pte = 7'(next_random());
+      for (int walk = 0; walk < 2; walk++) begin
+        ptw_check_active = 1'(walk);
+        #1;
+        if (other[0] !== other[1])
+          $fatal(1, "independent store/PMA/PTE result changed trial=%0d walk=%0d", trial, walk);
+        if (walk != 0 ? (walk_fault[0] !== walk_fault[1]) : (load_fault[0] !== load_fault[1]))
+          $fatal(1, "selected read PMP mismatch trial=%0d walk=%0d", trial, walk);
+      end
+    end
+    $display(
+        "PASS: L1D shared PMP XLEN=%0d seed=51d0cafe selected_checks=20000 independent_store_checks=20000",
+        XLEN);
+    $finish;
+  end
+endmodule
+
+// ---- tb_writeback ----
+module tb_writeback;
+  logic clock = 1'b0;
+  logic [3:0] done = '0;
+  always #5 clock = ~clock;
+
+  for (genvar case_idx = 0; case_idx < 4; case_idx++) begin : g_case
+    localparam int Xlen = 32 << (case_idx % 2);
+    localparam bit RetryEnabled = case_idx >= 2;
+    localparam int Words = 64 / (Xlen / 8);
+    logic reset = 1'b1;
+    logic capture_valid = 1'b0;
+    logic capture_ready;
+    logic [Xlen-1:0] capture_addr = Xlen'('h80000000);
+    logic [Words-1:0] capture_dirty = '0;
+    logic [Words*Xlen-1:0] capture_data = '0;
+    logic busy, error, write_valid;
+    logic retry = 1'b0;
+    logic [Xlen-1:0] write_addr, write_data;
+    logic write_ready = 1'b0, write_error = 1'b0;
+    logic [Xlen-1:0] held_addr, held_data;
+
+    rapt_l1d_writeback #(
+        .Xlen(Xlen),
+        .LineWords(Words),
+        .AllowRetry(RetryEnabled)
+    ) dut (
+        .write_accept(1'b0),
+        .read_addr('0),
+        .miss_addr('0),
+        .store_line('0),
+        .fill_line('0),
+        .target_line('0),
+        .store_match(),
+        .fill_match(),
+        .target_match(),
+        .read_match(),
+        .miss_match(),
+        .*
+    );
+
+    task automatic tick;
+      @(posedge clock);
+      #1;
+    endtask
+
+    initial begin
+      tick();
+      @(negedge clock);
+      reset = 1'b0;
+      for (int word_idx = 0; word_idx < Words; word_idx++)
+      capture_data[word_idx*Xlen+:Xlen] = Xlen'('h12340000 + word_idx);
+      capture_dirty = (Words'(1) << 1) | (Words'(1) << (Words - 1));
+      capture_valid = 1'b1;
+      tick();
+      @(negedge clock);
+      capture_valid = 1'b0;
+      capture_addr = '0;
+      capture_data = '0;
+      if (!busy || capture_ready || !write_valid
+          || write_addr != Xlen'('h80000000) + Xlen'(Xlen/8)
+          || write_data != Xlen'('h12340001))
+        $fatal(1, "capture or first dirty word failed");
+      held_addr = write_addr;
+      held_data = write_data;
+      repeat (5) begin
+        tick();
+        if (write_addr !== held_addr || write_data !== held_data || !write_valid)
+          $fatal(1, "write changed under backpressure");
+      end
+      @(negedge clock);
+      write_ready = 1'b1;
+      write_error = 1'b1;
+      tick();
+      if (!error || !busy || write_valid || capture_ready) $fatal(1, "write error lost ownership");
+      @(negedge clock);
+      write_ready = 1'b0;
+      write_error = 1'b0;
+      repeat (3) tick();
+      if (write_addr !== held_addr || write_data !== held_data)
+        $fatal(1, "error discarded payload");
+      @(negedge clock);
+      retry = 1'b1;
+      tick();
+      if (!RetryEnabled) begin
+        repeat (5) begin
+          tick();
+          if (!error || !busy || write_valid || capture_ready
+              || write_addr !== held_addr || write_data !== held_data)
+            $fatal(1, "fail-stop must retain ownership until reset");
+        end
+        @(negedge clock);
+        reset = 1'b1;
+        tick();
+        if (busy || error || write_valid) $fatal(1, "reset failed to release fail-stop");
+      end else begin
+        @(negedge clock);
+        retry = 1'b0;
+        write_ready = 1'b1;
+        tick();
+        if (!write_valid || write_addr != Xlen'('h80000000) + Xlen'(int'((Words-1)*(Xlen/8)))
+          || write_data != Xlen'('h12340000) + Xlen'(Words-1))
+          $fatal(1, "dirty mask traversal failed");
+        tick();
+        if (busy || !capture_ready || write_valid || error) $fatal(1, "drain failed");
+        @(negedge clock);
+        write_ready = 1'b0;
+        capture_dirty = '0;
+        capture_valid = 1'b1;
+        tick();
+        if (busy || write_valid) $fatal(1, "clean capture generated write");
+      end
+      done[case_idx] = 1'b1;
+    end
+  end
+
+  initial begin
+    wait (&done);
+    $display("PASS: RV32/RV64 writeback masks, backpressure, fail-stop and optional retry");
+    $finish;
+  end
+  initial begin
+    #2000;
+    $fatal(1, "writeback timeout");
+  end
+endmodule
+
+// ---- tb_cbo_set ----
+`include "tb_l1d_unused_release_ports.svh"
+module tb_cbo_set;
+  localparam int LineBytes = `RAPT_CACHE_LINE_BYTES;
+  localparam int WayBytes = LineBytes * (1 << `RAPT_L1D_LEN);
+  localparam int Capacity = WayBytes * `RAPT_L1D_N_WAYS;
+  localparam int XLEN = `RAPT_XLEN;
+  localparam bit Targeted = `RAPT_L1D_WRITEBACK && `RAPT_L1D_TARGETED_COHERENCE;
+  logic writeback_cbo = 0, writeback_cbo_invalidate = 0;
+  logic writeback_cbo_done;
+  logic [XLEN-1:6] writeback_block = '0;
+  logic clock = 0, reset = 1;
+  logic coherent_request = 0, coherent_write = 0, writeback_drain = 0;
+  logic coherent_ready, writeback_error, writeback_idle;
+  always #5 clock = ~clock;
+  cmu_bcast_if cmu_bcast ();
+  lsu_l1d_if lsu_l1d ();
+  l1d_bus_if l1d_bus ();
+  csr_bcast_if csr_bcast ();
+  pmp_update_if pmp_update ();
+  lsu_l1d_mmu_if exu_l1d ();
+  rou_cmu_if rou_cmu ();
+  rapt_l1d #(
+      .LineRefill(0)
+  ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
+      .l2tlb_req_o(),
+      .l2tlb_ready_i(1'b0),
+      .l2tlb_rsp_i('0),
+      .external_write_valid_i(1'b0),
+      .external_write_pending_i(1'b0),
+      .external_write_first_i('0),
+      .external_write_last_i('0),
+      `TB_L1D_UNUSED_RELEASE_PORTS,
+      .coherent_addr('0),
+      .writeback_cbo_invalidate(writeback_cbo_invalidate),
+      .*
+  );
+  `include "tb_l1d_defaults.svh"
+  int reads = 0;
+  function automatic logic [XLEN-1:0] word_at(input logic [XLEN-1:0] addr);
+    return (addr * XLEN'('h1020305)) ^ XLEN'('hfedcba9876543210);
+  endfunction
+
+  task automatic load(input logic [XLEN-1:0] addr, input bit hot, input bit clear_with_fill = 0);
+    bit responded;
+    int before_reads;
+    @(negedge clock);
+    before_reads = reads;
+    responded = 0;
+    lsu_l1d.raddr = addr;
+    lsu_l1d.ralu = XLEN == 64 ? 5'b00011 : 5'b00010;
+    lsu_l1d.rvalid = 1;
+    for (int cycle = 0; cycle < 100; cycle++) begin
+      @(negedge clock);
+      if (lsu_l1d.rready) begin
+        if (lsu_l1d.trap || lsu_l1d.rdata != word_at(addr))
+          $fatal(1, "load addr=%h got=%h expected=%h", addr, lsu_l1d.rdata, word_at(addr));
+        if (clear_with_fill && !Targeted) begin
+          cmu_bcast.cbo_block = addr[XLEN-1:6];
+          cmu_bcast.cbo_inval = 1;
+        end
+        @(posedge clock);
+        @(negedge clock);
+        cmu_bcast.cbo_inval = 0;
+        lsu_l1d.rvalid = 0;
+        l1d_bus.rvalid = 0;
+        repeat (3) @(negedge clock);
+        if (hot && reads != before_reads) $fatal(1, "resident D word missed addr=%h", addr);
+        // The integrated WB path starts precommit maintenance only after
+        // earlier refill installation is idle; emulate that caller contract.
+        if (clear_with_fill && Targeted) invalidate(addr);
+        return;
+      end
+      if (l1d_bus.arvalid && !responded) begin
+        if (l1d_bus.araddr != addr || l1d_bus.ar_ptw)
+          $fatal(1, "unexpected D refill address=%h expected=%h", l1d_bus.araddr, addr);
+        reads++;
+        responded = 1;
+        // Acceptance and response are deliberately separated.
+        @(posedge clock);
+        repeat (2) @(negedge clock);
+        l1d_bus.rdata = word_at(addr);
+        l1d_bus.rvalid = 1;
+      end
+    end
+    $fatal(1, "load timeout addr=%h", addr);
+  endtask
+  task automatic invalidate(input logic [XLEN-1:0] va);
+    @(negedge clock);
+    if (Targeted) begin
+      for (int cycle = 0; cycle < 100 && !lsu_l1d.idle; cycle++) @(negedge clock);
+      if (!lsu_l1d.idle) $fatal(1, "CBO started before older refill installation was idle");
+      writeback_block = va[XLEN-1:6];
+      writeback_cbo_invalidate = 1;
+      writeback_cbo = 1;
+      for (int cycle = 0; cycle < 100 && !writeback_cbo_done; cycle++) @(negedge clock);
+      if (!writeback_cbo_done) $fatal(1, "targeted CBO did not finish");
+      @(negedge clock);
+      writeback_cbo = 0;
+      writeback_cbo_invalidate = 0;
+    end
+    cmu_bcast.cbo_block = va[XLEN-1:6];
+    cmu_bcast.cbo_inval = 1;
+    cmu_bcast.flush_pipe = 1;
+    @(negedge clock);
+    cmu_bcast.cbo_inval = 0;
+    cmu_bcast.flush_pipe = 0;
+    repeat (3) @(negedge clock);
+  endtask
+  initial begin
+    init_l1d_inputs();
+    lsu_l1d.rvalid_b = 0;
+    l1d_bus.rready = 1;
+    repeat (4) @(negedge clock);
+    reset = 0;
+    // Populate every word, set and way. With partial fills, filling all words
+    // also avoids imposing a particular replacement policy on this test.
+    for (int offset = 0; offset < Capacity; offset += XLEN / 8)
+    load(XLEN'(32'h80000000 + offset), 0);
+    for (int offset = 0; offset < Capacity; offset += XLEN / 8)
+    load(XLEN'(32'h80000000 + offset), 1);
+    for (int alias_id = 0; alias_id < 2; alias_id++) begin
+      logic [XLEN-1:0] block_addr;
+      // WB receives the translated physical block. The WT commit pulse keeps
+      // its conservative index-based invalidation of all matching ways.
+      block_addr = Targeted ? XLEN'('h8000003f + (alias_id % `RAPT_L1D_N_WAYS) * WayBytes)
+          : XLEN'('h4000003f + alias_id * 'h12345000);
+      invalidate(block_addr);
+      for (int offset = 0; offset < Capacity; offset += XLEN / 8) begin
+        logic [XLEN-1:0] addr;
+        bit invalidated;
+        int before_reads;
+        addr = XLEN'('h80000000 + offset);
+        invalidated = Targeted ? addr[XLEN-1:6] == block_addr[XLEN-1:6] : (offset % WayBytes) < 64;
+        before_reads = reads;
+        load(addr, !invalidated);
+        if (invalidated && reads != before_reads + 1)
+          $fatal(1, "CBO left target word valid addr=%h", addr);
+        load(addr, 1);
+      end
+    end
+    // Translation maintenance preserves physically tagged cache contents.
+    @(negedge clock);
+    cmu_bcast.fence_time = 1;
+    @(negedge clock);
+    cmu_bcast.fence_time = 0;
+    repeat (3) @(negedge clock);
+    for (int offset = 0; offset < Capacity; offset += LineBytes) begin
+      load(XLEN'(32'h80000000 + offset), 1);
+    end
+    // A returned word schedules its tag update before maintenance completes.
+    // WT tests the clear/fill edge; WB waits for that earlier installation.
+    invalidate(XLEN'('h8000003f));
+    load(XLEN'('h80000000) + XLEN'(XLEN / 8), 0, 1);
+    begin
+      int before_reads;
+      before_reads = reads;
+      load(XLEN'('h80000000) + XLEN'(XLEN / 8), 0);
+      if (reads != before_reads + 1) $fatal(1, "pending fill resurrected cleared set");
+      load(XLEN'('h80000040), 1);
+    end
+    $display(
+        "PASS: CBO RV%0d line=%0d sets=%0d ways=%0d; physical block/index scope, all words/ways, translation preservation",
+        XLEN, LineBytes, 1 << `RAPT_L1D_LEN, `RAPT_L1D_N_WAYS);
+    $finish;
+  end
+  initial begin
+    #2000000;
+    $fatal(1, "CBO test timeout");
+  end
+endmodule
+
+// ---- tb_cbo_tlb ----
+`include "tb_l1d_unused_release_ports.svh"
+module tb_cbo_tlb #(
+    parameter bit L2Tlb = 0
+);
+  localparam int LineBytes = `RAPT_CACHE_LINE_BYTES;
+  localparam int WayBytes = LineBytes * (1 << `RAPT_L1D_LEN);
+  localparam int Capacity = WayBytes * `RAPT_L1D_N_WAYS;
+  localparam int XLEN = `RAPT_XLEN;
+  logic clock = 0, reset = 1;
+  always #5 clock = ~clock;
+  cmu_bcast_if cmu_bcast ();
+  lsu_l1d_if lsu_l1d ();
+  l1d_bus_if l1d_bus ();
+  csr_bcast_if csr_bcast ();
+  pmp_update_if pmp_update ();
+  lsu_l1d_mmu_if exu_l1d ();
+  rou_cmu_if rou_cmu ();
+  rapt_pkg::l2tlb_req_t l2_req [2];
+  rapt_pkg::l2tlb_rsp_t l2_rsp [2];
+  logic [1:0] l2_ready;
+  rapt_l2tlb shared_tlb (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
+      .clock(clock),
+      .reset(reset),
+      .flush((`RAPT_SFENCE_SELECTIVE == 0) && cmu_bcast.fence_time),
+      .cancel(cmu_bcast.fence_time || cmu_bcast.flush_pipe),
+      .sfence_valid(cmu_bcast.sfence_valid),
+      .sfence_vpn(cmu_bcast.sfence_vpn),
+      .sfence_asid(cmu_bcast.sfence_asid),
+      .sfence_all_vpn(cmu_bcast.sfence_all_vpn),
+      .sfence_all_asid(cmu_bcast.sfence_all_asid),
+      .req_i(l2_req),
+      .ready_o(l2_ready),
+      .rsp_o(l2_rsp)
+  );
+  rapt_l1d #(
+      .WriteBack(L2Tlb ? 1'b1 : `RAPT_L1D_WRITEBACK),
+      .L2Tlb(L2Tlb),
+      .LineRefill(0)
+  ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
+      .l2tlb_req_o(l2_req[0]),
+      .l2tlb_ready_i(l2_ready[0]),
+      .l2tlb_rsp_i(l2_rsp[0]),
+      .external_write_valid_i(1'b0),
+      .external_write_pending_i(1'b0),
+      .external_write_first_i('0),
+      .external_write_last_i('0),
+      .coherent_request(1'b0),
+      .coherent_write(1'b0),
+      .coherent_ready(),
+      .writeback_error(),
+      .writeback_idle(),
+      .writeback_drain(1'b0),
+      `TB_L1D_UNUSED_RELEASE_PORTS,
+      .writeback_cbo_done(),
+      .coherent_addr('0),
+      .writeback_cbo(1'b0),
+      .writeback_cbo_invalidate(1'b0),
+      .writeback_block('0),
+      .*
+  );
+  `include "tb_l1d_defaults.svh"
+  task automatic translate(input bit hot);
+    bit responded;
+    responded = 0;
+    @(negedge clock);
+    exu_l1d.valid = 1;
+    for (int cycle = 0; cycle < 100; cycle++) begin
+      #1;
+      if (hot && L2Tlb && (l1d_bus.awvalid || l1d_bus.wvalid))
+        $fatal(1, "L2 TLB hit unexpectedly drained dirty data");
+      if (exu_l1d.trap) $fatal(1, "CMO translation trapped cause=%h", exu_l1d.cause);
+      if (exu_l1d.ready) begin
+        if (exu_l1d.paddr != XLEN'('h8000003f)) $fatal(1, "CMO translated PA wrong");
+        @(posedge clock);
+        @(negedge clock);
+        exu_l1d.valid = 0;
+        repeat (3) @(negedge clock);
+        return;
+      end
+      if (l1d_bus.arvalid) begin
+        if (hot || responded || !l1d_bus.ar_ptw) $fatal(1, "unexpected PTW after CBO");
+        if (l1d_bus.araddr != XLEN'('h80001000) + XLEN'(XLEN == 64 ? 8 : 1024))
+          $fatal(1, "unexpected root PTE address %h", l1d_bus.araddr);
+        responded = 1;
+        @(posedge clock);
+        @(negedge clock);
+        // Leaf at the root: aligned 1 GiB (Sv39) / 4 MiB (Sv32), R/W/A/D.
+        l1d_bus.rdata = XLEN'('h200000c7);
+        l1d_bus.ptw_rvalid = 1;
+        @(posedge clock);
+        @(negedge clock);
+        l1d_bus.ptw_rvalid = 0;
+      end else @(negedge clock);
+    end
+    $fatal(1, "CMO translation timeout");
+  endtask
+  initial begin
+    l2_req[1] = '0;
+    init_l1d_inputs();
+    lsu_l1d.rvalid_b = 0;
+    l1d_bus.rready = 1;
+    repeat (4) @(negedge clock);
+    reset = 0;
+    if (L2Tlb) begin
+      // The shared TLB may initialize RAM validity before accepting a lookup.
+      for (int cycle = 0; cycle < `RAPT_L2TLB_ENTRIES + 2 && !(|l2_ready); cycle++)
+      @(negedge clock);
+      if (!(|l2_ready)) $fatal(1, "shared TLB initialization retained request backpressure");
+    end
+    // Translation has S/U effective privilege; permit the page-table and
+    // data RAM explicitly instead of combining M-mode PMP bypass with MMU.
+    csr_bcast.priv = `RAPT_PRIV_S;
+    pmp_update.addr_we = 1;
+    pmp_update.raw_addr = '1;
+    pmp_update.napot_mask = '1;
+    pmp_update.cfg_we = 1;
+    pmp_update.cfg_r = 1;
+    pmp_update.cfg_w = 1;
+    pmp_update.mode_off[0] = 0;
+    pmp_update.mode_napot = 1;
+    @(negedge clock);
+    pmp_update.addr_we = 0;
+    pmp_update.cfg_we = 0;
+    csr_bcast.dmmu_en = 1;
+    csr_bcast.satp_ppn = ('h80001);
+    exu_l1d.mmu_en = 1;
+    exu_l1d.vaddr = XLEN'('h4000003f);
+    exu_l1d.cmo_mgmt = 1;
+    exu_l1d.walu = `RAPT_CBO_MGMT_WALU;
+    lsu_l1d.raddr = XLEN'('h4000003f);
+    translate(0);
+    if (!dut.tlb_hit || !dut.stlb_hit) $fatal(1, "PTW did not cross-fill DTLB/DSTLB");
+    cmu_bcast.cbo_inval = 1;
+    cmu_bcast.cbo_block = 0;
+    cmu_bcast.flush_pipe = 1;
+    @(negedge clock);
+    cmu_bcast.cbo_inval = 0;
+    cmu_bcast.flush_pipe = 0;
+    repeat (3) @(negedge clock);
+    if (!dut.tlb_hit || !dut.stlb_hit) $fatal(1, "CBO invalidated DTLB/DSTLB");
+    translate(1);
+    cmu_bcast.sfence_all_vpn = 1;
+    cmu_bcast.sfence_all_asid = 1;
+    cmu_bcast.sfence_vpn = 0;
+    cmu_bcast.sfence_asid = 0;
+    cmu_bcast.sfence_valid = `RAPT_SFENCE_SELECTIVE != 0;
+    cmu_bcast.fence_time = 1;
+    @(negedge clock);
+    cmu_bcast.fence_time = 0;
+    cmu_bcast.sfence_valid = 0;
+    repeat (3) @(negedge clock);
+    if (dut.tlb_hit || dut.stlb_hit) $fatal(1, "global fence failed to clear TLBs");
+    if (L2Tlb) begin
+      // Model a translation filled by the instruction walker. A cold data
+      // L1 must consume it without issuing any PTE read, then warm both views.
+      l2_req[1].valid = 1;
+      l2_req[1].fill = 1;
+      l2_req[1].vtag = exu_l1d.vaddr[XLEN-1:12];
+      l2_req[1].asid = exu_l1d.mem_context.asid;
+      l2_req[1].root = csr_bcast.satp_ppn;
+      l2_req[1].pbmte = exu_l1d.mem_context.pbmte;
+      l2_req[1].sbe = csr_bcast.sbe;
+      l2_req[1].ptag = (XLEN-10)'('h80000);
+      l2_req[1].pte = 7'h63;
+      #1;
+      if (!l2_ready[1]) $fatal(1, "other walker fill was not accepted");
+      @(posedge clock);
+      @(negedge clock);
+      l2_req[1] = '0;
+      // Keep an unrelated dirty word resident while the L1 TLB is cold.
+      // No B response is supplied: draining before the L2 lookup deadlocks.
+      lsu_l1d.waddr = XLEN'('h80005000);
+      lsu_l1d.wdata = XLEN'('h12345678);
+      lsu_l1d.walu = 8'({XLEN / 8{1'b1}});
+      lsu_l1d.wvalid = 1;
+      for (int n = 0; n < 30 && !lsu_l1d.wready; n++) @(negedge clock);
+      if (!lsu_l1d.wready) $fatal(1, "dirty word store stalled");
+      @(posedge clock);
+      @(negedge clock);
+      lsu_l1d.wvalid = 0;
+      repeat (4) @(negedge clock);
+      if (!dut.dirty_any) $fatal(1, "test requires a dirty cache line");
+      translate(1);
+      if (!dut.dirty_any) $fatal(1, "L2 TLB hit drained dirty cache line");
+      if (!dut.tlb_hit || !dut.stlb_hit) $fatal(1, "L2 hit did not cross-fill DTLB/DSTLB");
+    end
+    $display("PASS: CBO RV%0d real PTW, translated PA, preserves DTLB/DSTLB, global flush retained",
+             XLEN);
+    $finish;
+  end
+  initial begin
+    #10000;
+    $fatal(1, "TLB test timeout");
+  end
+endmodule
+
+// ---- tb_mshr_cache ----
+`include "tb_l1d_unused_release_ports.svh"
+module tb_mshr_cache;
+  localparam int XLEN  = `RAPT_XLEN;
+  localparam int Words = `RAPT_CACHE_LINE_BYTES / (XLEN / 8);
+  bit clock = 0;
+  always #5 clock = ~clock;
+  logic reset = 1;
+  cmu_bcast_if cmu_bcast ();
+  csr_bcast_if csr_bcast ();
+  pmp_update_if pmp_update ();
+  lsu_l1d_if lsu_l1d ();
+  l1d_bus_if l1d_bus ();
+  lsu_l1d_mmu_if exu_l1d ();
+  rou_cmu_if rou_cmu ();
+  rapt_l1d #(
+      .WriteBack(1'b0)
+  ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
+      .l2tlb_req_o(),
+      .l2tlb_ready_i(1'b0),
+      .l2tlb_rsp_i('0),
+      .external_write_valid_i(1'b0),
+      .external_write_pending_i(1'b0),
+      .external_write_first_i('0),
+      .external_write_last_i('0),
+      .coherent_request(1'b0),
+      .coherent_write(1'b0),
+      .coherent_ready(),
+      .writeback_error(),
+      .writeback_idle(),
+      .writeback_drain(1'b0),
+      `TB_L1D_UNUSED_RELEASE_PORTS,
+      .writeback_cbo_done(),
+      .coherent_addr('0),
+      .writeback_cbo(1'b0),
+      .writeback_cbo_invalidate(1'b0),
+      .writeback_block('0),
+      .*
+  );
+  `include "tb_l1d_defaults.svh"
+  string mshr_trace;
+  initial
+    if ($value$plusargs("MSHR_RSP_TRACE=%s", mshr_trace)) begin
+      $dumpfile(mshr_trace);
+      $dumpvars(0, tb_mshr_cache);
+    end
+  int requests = 0;
+  logic [XLEN-1:0] issued_addr[4];
+  logic [3:0] outstanding = 0;
+  always @(posedge clock)
+    if (!reset && l1d_bus.arvalid && l1d_bus.rready) begin
+      if (!l1d_bus.ar_mshr || l1d_bus.ar_ptw || l1d_bus.arlen != 8'(Words - 1))
+        $fatal(
+            1,
+            "expected tagged line request: mshr=%b ptw=%b len=%d eligible=%b safe=%b allowed=%b atomic=%b misaligned=%b",
+            l1d_bus.ar_mshr,
+            l1d_bus.ar_ptw,
+            l1d_bus.arlen,
+            dut.mshr_eligible,
+            dut.refill_safe,
+            lsu_l1d.replay_allowed,
+            dut.l1d_atomic_lock,
+            dut.l1d_orig_misaligned
+        );
+      if (outstanding[l1d_bus.ar_mshr_id]) $fatal(1, "MSHR ID reused before RLAST");
+      issued_addr[l1d_bus.ar_mshr_id] = l1d_bus.araddr;
+      outstanding[l1d_bus.ar_mshr_id] = 1;
+      requests++;
+    end
+  function automatic logic [XLEN-1:0] value(input logic [XLEN-1:0] a);
+    return a ^ XLEN'('h12345678);
+  endfunction
+  task automatic permission_probe(input logic [XLEN-1:0] address, input bit denied);
+    int before_requests;
+    bit finished;
+    before_requests = requests;
+    finished = 0;
+    @(negedge clock);
+    lsu_l1d.rvalid = 1;
+    lsu_l1d.rprobe = 1;
+    lsu_l1d.raddr = address;
+    lsu_l1d.ralu = `RAPT_ALU_LW__;
+    for (int cycle = 0; cycle < 100 && !finished; cycle++) begin
+      @(posedge clock);
+      if (l1d_bus.arvalid || lsu_l1d.rmiss || dut.mshr_busy)
+        $fatal(1, "permission probe issued data traffic or allocated an MSHR");
+      if (lsu_l1d.rready) begin
+        if (lsu_l1d.trap != denied) $fatal(1, "permission probe returned incorrect permissions");
+        if (!denied && lsu_l1d.rnonidempotent != rapt_pkg::addr_device(address))
+          $fatal(1, "permission probe lost the device attribute");
+        finished = 1;
+      end
+    end
+    if (!finished || requests != before_requests) $fatal(1, "permission probe did not complete");
+    @(negedge clock);
+    lsu_l1d.rvalid = 0;
+    lsu_l1d.rprobe = 0;
+    repeat (3) @(negedge clock);
+  endtask
+  task automatic lookup(input logic [XLEN-1:0] a, input bit miss, input bit fault = 0);
+    @(negedge clock);
+    lsu_l1d.rvalid = 1;
+    lsu_l1d.raddr  = a;
+    lsu_l1d.ralu   = XLEN == 64 ? `RAPT_ALU_LD__ : `RAPT_ALU_LW__;
+    for (int n = 0; n < 100; n++) begin
+      @(posedge clock);
+      if (lsu_l1d.rmiss || lsu_l1d.rready) begin
+        if (lsu_l1d.rmiss != miss || (lsu_l1d.rready && lsu_l1d.trap != fault))
+          $fatal(
+              1,
+              "addr=%h expected miss/trap=%b%b got miss/ready/trap=%b%b%b",
+              a,
+              miss,
+              fault,
+              lsu_l1d.rmiss,
+              lsu_l1d.rready,
+              lsu_l1d.trap
+          );
+        if (!miss && !fault && lsu_l1d.rdata != value(a))
+          $fatal(1, "wrong replay data addr=%h got=%h", a, lsu_l1d.rdata);
+        @(negedge clock);
+        lsu_l1d.rvalid = 0;
+        repeat (3) @(negedge clock);
+        return;
+      end
+    end
+    $fatal(1, "lookup did not release or complete %h", a);
+  endtask
+  task automatic refill(input int id, input int bad_word = -1, input int first_word = 0);
+    if (!outstanding[id]) $fatal(1, "no outstanding ID %0d", id);
+    for (int w = first_word; w < Words; w++) begin
+      @(negedge clock);
+      l1d_bus.rvalid = 1;
+      l1d_bus.r_mshr = 1;
+      l1d_bus.r_mshr_id = 2'(id);
+      l1d_bus.rdata = value(issued_addr[id] + (XLEN'(w) << $clog2(XLEN / 8)));
+      l1d_bus.rerr = w == bad_word;
+      l1d_bus.rlast = w == Words - 1;
+      @(negedge clock);
+      l1d_bus.rvalid = 0;
+      l1d_bus.r_mshr = 0;
+      l1d_bus.rlast  = 0;
+      l1d_bus.rerr   = 0;
+    end
+    outstanding[id] = 0;
+  endtask
+  task automatic response_stage_probe(input bit cancel);
+    logic [XLEN-1:0] addr;
+    int id;
+    reset = 1;
+    init_l1d_inputs();
+    outstanding = 0;
+    requests = 0;
+    repeat (3) @(negedge clock);
+    reset = 0;
+    lsu_l1d.replay_allowed = 1;
+    l1d_bus.rready = 1;
+    addr = cancel ? XLEN'('h80001100) : XLEN'('h80001000);
+    lookup(addr, 1);
+    id = outstanding[0] ? 0 : 1;
+    @(negedge clock);
+    l1d_bus.rvalid = 1;
+    l1d_bus.r_mshr = 1;
+    l1d_bus.r_mshr_id = 2'(id);
+    l1d_bus.rdata = value(addr);
+    l1d_bus.rlast = 0;
+    @(negedge clock);
+    l1d_bus.rvalid = 0;
+    l1d_bus.r_mshr = 0;
+    lsu_l1d.rvalid = 1;
+    lsu_l1d.raddr  = addr;
+    lsu_l1d.ralu   = XLEN == 64 ? `RAPT_ALU_LD__ : `RAPT_ALU_LW__;
+    for (int n = 0; n < 20 && !dut.mshr_complete; n++) @(negedge clock);
+    if (!dut.mshr_complete || lsu_l1d.rready || lsu_l1d.rdata != '0)
+      $fatal(1, "MSHR response bypassed the local register");
+    @(negedge clock);
+    if (!lsu_l1d.rready || lsu_l1d.rdata != value(addr))
+      $fatal(1, "registered MSHR response lost ready or data");
+    if (!cancel) begin
+      lsu_l1d.rvalid = 0;
+      #1;
+      if (lsu_l1d.rready) $fatal(1, "paused owner accepted a buffered MSHR response");
+      repeat (2) @(negedge clock);
+      if (dut.l1d_state != 3'b110 || dut.mshr_rsp_data_q != value(addr))
+        $fatal(1, "MSHR response did not remain buffered during backpressure");
+      lsu_l1d.rvalid = 1;
+      #1;
+      if (!lsu_l1d.rready) $fatal(1, "buffered MSHR response did not resume");
+    end else begin
+      cmu_bcast.flush_pipe = 1;
+      #1;
+      if (lsu_l1d.rready) $fatal(1, "flush did not cancel registered MSHR response");
+    end
+    @(negedge clock);
+    lsu_l1d.rvalid = 0;
+    cmu_bcast.flush_pipe = 0;
+    if (lsu_l1d.rready) $fatal(1, "MSHR response remained valid after ownership ended");
+  endtask
+  initial begin
+    init_l1d_inputs();
+    if ($test$plusargs("MSHR_RSP_ONLY")) begin
+      response_stage_probe(0);
+      response_stage_probe(1);
+      $display("PASS: minimal registered MSHR response and flush RV%0d", XLEN);
+      $finish;
+    end
+    lsu_l1d.rvalid_b = 0;
+    repeat (4) @(negedge clock);
+    reset = 0;
+    lsu_l1d.replay_allowed = 1;
+    l1d_bus.rready = 1;
+    if (rapt_pkg::VectorEnable) begin
+      permission_probe(XLEN'('h80002000), 0);
+      permission_probe(XLEN'('h10000040), 0);
+      csr_bcast.priv = `RAPT_PRIV_U;
+      permission_probe(XLEN'('h80002000), 1);
+      csr_bcast.priv = `RAPT_PRIV_M;
+    end
+    lookup(XLEN'('h80000000), 1);
+    lookup(XLEN'('h80000100), 1);
+    lookup(XLEN'('h80000008), 1);  // secondary miss, same line
+    lookup(XLEN'('h80000200), 1);  // full table, wait for progress
+    if (requests != 2 || outstanding != 4'b0011) $fatal(1, "miss merge/capacity failed");
+    refill(1);  // Return distinct IDs out of order.
+    lookup(XLEN'('h80000100), 0);
+    refill(0);
+    lookup(XLEN'('h80000000), 0);
+    lookup(XLEN'('h80000008), 0);
+    if (requests != 2) $fatal(1, "replay issued duplicate AR");
+    // Buffered data cannot bypass permissions on replay. With no PMP entries,
+    // U-mode denies RAM even though this physical line was fetched in M-mode.
+    csr_bcast.priv = `RAPT_PRIV_U;
+    lookup(XLEN'('h80000010), 0, 1);
+    csr_bcast.priv = `RAPT_PRIV_M;
+    lookup(XLEN'('h80000010), 0);
+    if (requests != 2) $fatal(1, "permission replay emitted unexpected AR");
+    lookup(XLEN'('h80000200), 1);
+    repeat (3) @(negedge clock);
+    if (requests != 3) $fatal(1, "completed entry not reusable");
+    // A branch redirect cancels the requester but may retain its physical fill.
+    cmu_bcast.flush_pipe = 1;
+    @(negedge clock);
+    cmu_bcast.flush_pipe = 0;
+    for (int i = 0; i < 4; i++) if (outstanding[i]) refill(i);
+    lookup(XLEN'('h80000200), 0);
+    // A memory context change kills an issued miss but still drains its bus ID.
+    lookup(XLEN'('h80000280), 1);
+    cmu_bcast.mem_context_invalidate = 1;
+    @(negedge clock);
+    cmu_bcast.mem_context_invalidate = 0;
+    for (int i = 0; i < 4; i++) if (outstanding[i]) refill(i);
+    lookup(XLEN'('h80000280), 1);
+    for (int i = 0; i < 4; i++) if (outstanding[i]) refill(i, 0);
+    lookup(XLEN'('h80000280), 0, 1);
+    // Error is per beat: another word of this buffered line remains usable.
+    lookup(XLEN'('h80000288), 0);
+    // A committed write cannot overtake a pending refill; after it drains,
+    // its buffered line is invalidated before the store is accepted.
+    lookup(XLEN'('h80000300), 1);
+    lsu_l1d.wvalid = 1;
+    lsu_l1d.waddr  = XLEN'('h80000300);
+    lsu_l1d.walu   = 8'((1 << (XLEN / 8)) - 1);
+    lsu_l1d.wdata  = XLEN'(77);
+    #1;
+    if (lsu_l1d.wready || l1d_bus.awvalid || l1d_bus.wvalid)
+      $fatal(1, "store overtook pending refill");
+    for (int i = 0; i < 4; i++) if (outstanding[i]) refill(i);
+    repeat (3) @(negedge clock);
+    if (!lsu_l1d.wready) $fatal(1, "store blocked after refill drain");
+    lsu_l1d.wvalid = 0;
+    // This store was already pending at RLAST and cancelled installation.
+    lookup(XLEN'('h80000308), 1);
+    for (int i = 0; i < 4; i++) if (outstanding[i]) refill(i);
+    // Backpressured, not-yet-accepted requests can be cancelled immediately.
+    @(negedge clock);
+    cmu_bcast.mem_context_invalidate = 1;
+    @(negedge clock);
+    cmu_bcast.mem_context_invalidate = 0;
+    l1d_bus.rready = 0;
+    lookup(XLEN'('h80000400), 1);
+    repeat (3) @(negedge clock);
+    if (!l1d_bus.arvalid || !l1d_bus.ar_mshr) $fatal(1, "lost stalled request");
+    cmu_bcast.mem_context_invalidate = 1;
+    @(negedge clock);
+    cmu_bcast.mem_context_invalidate = 0;
+    repeat (3) @(negedge clock);
+    if (l1d_bus.arvalid || dut.mshr_busy) $fatal(1, "unissued cancellation did not free entry");
+    // The first demanded beat must be consumable while the rest is stalled.
+    l1d_bus.rready = 1;
+    lookup(XLEN'('h80000500), 1);
+    begin
+      int id;
+      id = outstanding[0] ? 0 : 1;
+      @(negedge clock);
+      l1d_bus.rvalid = 1;
+      l1d_bus.r_mshr = 1;
+      l1d_bus.r_mshr_id = 2'(id);
+      l1d_bus.rdata = value(issued_addr[id]);
+      l1d_bus.rlast = 0;
+      @(negedge clock);
+      l1d_bus.rvalid = 0;
+      l1d_bus.r_mshr = 0;
+      lookup(XLEN'('h80000500), 0);
+      if (!dut.mshr_busy) $fatal(1, "early return released burst ownership");
+      lookup(XLEN'('h80000500) + XLEN'(XLEN / 8), 1);
+      refill(id, -1, 1);
+      lookup(XLEN'('h80000500) + XLEN'(XLEN / 8), 0);
+      // Once a line is installed, an unrelated store must preserve it and
+      // a same-line word store must preserve the other installed words.
+      lsu_l1d.wvalid = 1;
+      lsu_l1d.waddr  = XLEN'('h80000500);
+      lsu_l1d.walu   = 8'((1 << (XLEN / 8)) - 1);
+      lsu_l1d.wdata  = XLEN'(77);
+      repeat (3) @(negedge clock);
+      lsu_l1d.wvalid = 0;
+      lookup(XLEN'('h80000500) + XLEN'(XLEN / 8), 0);
+    end
+    // Hold an unrelated store through RLAST so the completed buffer cannot
+    // install yet. Selective invalidation must retain this buffered line.
+    lookup(XLEN'('h80000600), 1);
+    lsu_l1d.wvalid = 1;
+    lsu_l1d.waddr  = XLEN'('h80000700);
+    lsu_l1d.walu   = 8'((1 << (XLEN / 8)) - 1);
+    lsu_l1d.wdata  = XLEN'(77);
+    for (int i = 0; i < 4; i++) if (outstanding[i]) refill(i);
+    repeat (3) @(negedge clock);
+    lsu_l1d.wvalid = 0;
+    lookup(XLEN'('h80000600), 0);
+    // Cache-installed lines must release capacity even when their original
+    // consumers never replay through the buffer (cache/B hits can do that).
+    @(negedge clock);
+    cmu_bcast.flush_pipe = 1;
+    @(negedge clock);
+    cmu_bcast.flush_pipe = 0;
+    for (int line = 0; line < 3; line++) begin
+      int before_requests;
+      before_requests = requests;
+      lookup(XLEN'('h80000800) + XLEN'(line * 256), 1);
+      if (requests != before_requests + 1)
+        $fatal(1, "installed unconsumed lines blocked MSHR replacement");
+      for (int i = 0; i < 4; i++) if (outstanding[i]) refill(i);
+      repeat (4) @(negedge clock);
+    end
+    $display(
+        "PASS: MSHR cache RV%0d two in-flight lines, merge, full-table replay, reverse responses, flush drain, beat errors",
+        XLEN);
+    $finish;
+  end
+  initial begin
+    #200000;
+    $fatal(1, "MSHR cache timeout");
+  end
+endmodule
+
+// ---- tb_mshr_fill_selection ----
+module tb_mshr_fill_selection #(
+    parameter int Entries = 4
+);
+  localparam int Xlen  = `RAPT_XLEN;
+  localparam int Words = 64 / (Xlen / 8);
+  bit clock = 0;
+  always #5 clock = ~clock;
+  logic reset = 1;
+  logic invalidate, invalidate_line;
+  logic [Xlen-1:0] invalidate_addr;
+  logic fill_ready;
+  logic lookup_valid, cache_hit;
+  logic [Xlen-1:0] lookup_addr;
+  logic [7:0] lookup_version;
+  logic req_ready, rsp_valid, rsp_error, rsp_last;
+  logic [2:0] rsp_id;
+  logic [Xlen-1:0] rsp_data;
+  logic fill_valid[2];
+  logic [Xlen-1:0] fill_addr[2];
+  logic [Words-1:0] fill_mask[2];
+  logic [Words*Xlen-1:0] fill_data[2];
+  logic lookup_ready[2], lookup_error[2], lookup_wait[2], lookup_buffered[2];
+  logic [Xlen-1:0] lookup_data[2];
+  logic busy[2], wake[2], req_valid[2];
+  logic [2:0] req_id[2];
+  logic [Xlen-1:0] req_addr[2];
+
+  `define MSHR_TEST_PORTS(N) \
+    .clock, .reset, .invalidate, .invalidate_line, .invalidate_addr, \
+    .invalidate_range(1'b0), .invalidate_first_line('0), .invalidate_last_line('0), \
+    .fill_valid(fill_valid[N]), .fill_ready, .fill_addr(fill_addr[N]), \
+    .fill_mask(fill_mask[N]), .fill_data(fill_data[N]), .lookup_valid, \
+    .cache_hit, .lookup_addr, .lookup_version, .lookup_ready(lookup_ready[N]), \
+    .lookup_error(lookup_error[N]), .lookup_wait(lookup_wait[N]), \
+    .lookup_buffered(lookup_buffered[N]), .lookup_data(lookup_data[N]), \
+    .busy(busy[N]), .wake(wake[N]), .req_valid(req_valid[N]), \
+    .req_id(req_id[N]), .req_addr(req_addr[N]), .req_ready, \
+    .req_wb_blocked(1'b0), .wb_retired(1'b0), \
+    .rsp_valid, .rsp_id, .rsp_data, .rsp_error, .rsp_last, \
+    .store_valid(1'b0), .store_fire(1'b0), .store_alloc(1'b0), \
+    .store_addr('0), .store_data('0), .store_strobe('0), \
+    .store_line_busy(), .store_match(), .store_free(), .store_pending(), .lookup_store_match(), \
+    .prefetch_valid(1'b0), .prefetch_addr('0), .prefetch_version('0), \
+    .prefetch_accept(), .fill_dirty(), .fill_store_lost(), .fill_owned()
+
+  rapt_l1d_mshr #(
+      .Xlen(Xlen),
+      .Entries(Entries),
+      .LineBytes(64)
+  ) gold (
+      `MSHR_TEST_PORTS(0)
+  );
+  rapt_l1d_mshr #(
+      .Xlen(Xlen),
+      .Entries(Entries),
+      .LineBytes(64),
+      .StallFillOnLineInvalidate(1'b1)
+  ) dut (
+      `MSHR_TEST_PORTS(1)
+  );
+  `undef MSHR_TEST_PORTS
+
+  logic [Entries-1:0] outstanding = '0;
+  int beats[Entries];
+  int cycles = 0;
+  int accepted_requests = 0;
+  int accepted_fills = 0;
+  int response_beats = 0;
+  int invalidation_cycles = 0;
+  int masked_fills = 0;
+  int invalidated_selected = 0;
+  int killed_drain_beats = 0;
+  int simultaneous_last_invalidation = 0;
+  int global_live_flushes = 0;
+  int unsigned rng = 32'h31415926;
+  int run_cycles = 50000;
+  string trace_path;
+
+  function automatic int unsigned random_word();
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+  endfunction
+
+  always @(posedge clock) begin
+    if (reset) begin
+      outstanding = '0;
+      for (int e = 0; e < Entries; e++) beats[e] = 0;
+    end else begin
+      cycles++;
+      for (int v = 1; v < 2; v++) begin
+        if ({lookup_ready[v], lookup_error[v], lookup_wait[v], lookup_buffered[v],
+             lookup_data[v], busy[v], wake[v], req_valid[v], req_id[v], req_addr[v]}
+            !== {lookup_ready[0], lookup_error[0], lookup_wait[0], lookup_buffered[0],
+                 lookup_data[0], busy[0], wake[0], req_valid[0], req_id[0], req_addr[0]})
+          $fatal(1, "control/request mismatch variant=%0d cycle=%0d", v, cycles);
+        if (!invalidate_line
+            && {fill_valid[v], fill_addr[v], fill_mask[v], fill_data[v]}
+            !== {fill_valid[0], fill_addr[0], fill_mask[0], fill_data[0]})
+          $fatal(1, "fill payload mismatch variant=%0d cycle=%0d", v, cycles);
+        if ((fill_valid[v] && fill_ready) !== (fill_valid[0] && fill_ready))
+          $fatal(1, "fill transfer mismatch variant=%0d cycle=%0d", v, cycles);
+      end
+      if (invalidate_line) begin
+        invalidation_cycles++;
+        if (fill_ready || fill_valid[1]) $fatal(1, "exclusive-fill contract violated");
+        if (fill_valid[0]) masked_fills++;
+        if (dut.valid[dut.fill_id] && dut.done[dut.fill_id]
+            && !dut.installed[dut.fill_id] && !dut.killed[dut.fill_id]
+            && fill_addr[1][Xlen-1:6] == invalidate_addr[Xlen-1:6])
+          invalidated_selected++;
+      end
+      if (invalidate && |outstanding) global_live_flushes++;
+      if (req_valid[0] && req_ready) begin
+        if (int'(req_id[0]) >= Entries || outstanding[req_id[0]])
+          $fatal(1, "request reused live ID");
+        outstanding[req_id[0]] = 1;
+        beats[req_id[0]] = 0;
+        accepted_requests++;
+      end
+      if (rsp_valid) begin
+        if (!outstanding[rsp_id] || rsp_last != (beats[rsp_id] == Words - 1))
+          $fatal(1, "invalid response stimulus");
+        response_beats++;
+        if (gold.killed[rsp_id]) killed_drain_beats++;
+        if (rsp_last && (invalidate || invalidate_line)) simultaneous_last_invalidation++;
+        if (rsp_last) outstanding[rsp_id] = 0;
+        else beats[rsp_id]++;
+      end
+      if (fill_valid[0] && fill_ready) accepted_fills++;
+      // Inspect next state after the edge: the alternate payload policy must
+      // not change ownership, received data, errors, replacement, or progress.
+      #1;
+      if ({gold.valid, gold.sent, gold.done, gold.killed, gold.consumed,
+           gold.installed, gold.replace_q}
+          !== {dut.valid, dut.sent, dut.done, dut.killed, dut.consumed,
+               dut.installed, dut.replace_q})
+        $fatal(1, "exclusive next-state mismatch cycle=%0d", cycles);
+      for (int e = 0; e < Entries; e++) begin
+        if ({gold.tag[e], gold.version[e], gold.beat[e], gold.errors[e],
+             gold.received[e], gold.waiting[e]}
+            !== {dut.tag[e], dut.version[e], dut.beat[e], dut.errors[e],
+                 dut.received[e], dut.waiting[e]})
+          $fatal(1, "exclusive entry metadata mismatch cycle=%0d entry=%0d", cycles, e);
+        for (int w = 0; w < Words; w++) begin
+          if (gold.data[e][w] !== dut.data[e][w])
+            $fatal(1, "entry data mismatch cycle=%0d entry=%0d word=%0d", cycles, e, w);
+        end
+      end
+    end
+  end
+
+  initial begin
+    invalidate = 0;
+    invalidate_line = 0;
+    invalidate_addr = '0;
+    fill_ready = 0;
+    lookup_valid = 0;
+    cache_hit = 0;
+    lookup_addr = '0;
+    lookup_version = '0;
+    req_ready = 0;
+    rsp_valid = 0;
+    rsp_id = '0;
+    rsp_data = '0;
+    rsp_error = 0;
+    rsp_last = 0;
+    rng ^= 32'(Xlen + Entries);
+    void'($value$plusargs("SEED=%d", rng));
+    void'($value$plusargs("CYCLES=%d", run_cycles));
+    if ($value$plusargs("TRACE=%s", trace_path)) begin
+      $dumpfile(trace_path);
+      $dumpvars(0, tb_mshr_fill_selection);
+    end
+    repeat (4) @(negedge clock);
+    reset = 0;
+    for (int n = 0; n < run_cycles; n++) begin
+      int selected;
+      @(negedge clock);
+      // Hold completed fills occasionally to exercise line kills against
+      // multiple ready entries, rather than only empty-table invalidation.
+      invalidate = random_word() % 251 == 0;
+      invalidate_line = random_word() % 5 == 0;
+      invalidate_addr = Xlen'('h80000000 + 64 * (random_word() % 16));
+      if (random_word() % 3 == 0) invalidate_addr = fill_addr[1];
+      fill_ready = !invalidate_line && random_word() % 3 == 0;
+      lookup_valid = random_word() % 4 != 0;
+      cache_hit = random_word() % 8 == 0;
+      lookup_addr = Xlen'('h80000000 + 64 * (random_word() % 16)
+                         + (Xlen / 8) * (random_word() % Words));
+      lookup_version = 8'(random_word() % 4);
+      req_ready = random_word() % 4 != 0;
+      rsp_valid = 0;
+      rsp_last = 0;
+      rsp_error = 0;
+      selected = int'(random_word() % Entries);
+      for (int e = 0; e < Entries; e++) begin
+        int id;
+        id = (selected + e) % Entries;
+        if (!rsp_valid && outstanding[id] && random_word() % 4 != 0) begin
+          rsp_valid = 1;
+          rsp_id = 3'(id);
+          rsp_last = beats[id] == Words - 1;
+          rsp_error = random_word() % 31 == 0;
+          rsp_data = Xlen'(random_word());
+          if (Xlen == 64) rsp_data = (rsp_data << 32) | Xlen'(random_word());
+        end
+      end
+    end
+    @(negedge clock);
+    if (accepted_requests < 100 || accepted_fills < 20 || masked_fills < 5
+        || invalidated_selected < 5 || killed_drain_beats < 20
+        || simultaneous_last_invalidation < 10 || global_live_flushes < 5)
+      $fatal(
+          1,
+          "vacuous coverage: req=%0d fill=%0d masked=%0d selected=%0d killed=%0d last=%0d flush=%0d",
+          accepted_requests,
+          accepted_fills,
+          masked_fills,
+          invalidated_selected,
+          killed_drain_beats,
+          simultaneous_last_invalidation,
+          global_live_flushes
+      );
+    $display(
+        "PASS: MSHR fill selection RV%0d entries=%0d cycles=%0d requests=%0d fills=%0d masked=%0d selected_kills=%0d killed_beats=%0d last_invalidate=%0d live_flush=%0d",
+        Xlen, Entries, cycles, accepted_requests, accepted_fills, masked_fills,
+        invalidated_selected, killed_drain_beats, simultaneous_last_invalidation,
+        global_live_flushes);
+    $finish;
+  end
+endmodule
+
+// ---- tb_mshr_ioq ----
+module tb_mshr_ioq #(
+    parameter bit Mmu = 0
+);
+  localparam int XLEN = `RAPT_XLEN;
+  `include "tb_ioq_harness.svh"
+  task automatic await_load(input logic [XLEN-1:0] addr);
+    for (int n = 0; n < 30 && !exu_lsu.rvalid; n++) tick(1);
+    if (!exu_lsu.rvalid || exu_lsu.raddr != addr)
+      $fatal(
+          1,
+          "wrong replay/next load: expected=%h valid=%b actual=%h wait=%b",
+          addr,
+          exu_lsu.rvalid,
+          exu_lsu.raddr,
+          dut.ioq_miss_wait
+      );
+    check(exu_lsu.rcontext.mmu_en == Mmu, "replay lost its translation context");
+  endtask
+  task automatic check_rewind_reuse;
+    cancel_head = 3;
+    cancel_owner = 4;
+    dispatch[0].dest = 5;
+    dispatch[0].op1 = XLEN'('h80000300);
+    disp.accept[0] = 1;
+    tick(1);
+    disp.accept[0] = 0;
+    await_load(XLEN'('h80000300));
+    cancel_pending = 1;
+    #1;
+    check(lsu_younger_busy, "rewind crossed a held younger request");
+    exu_lsu.rmiss = 1;
+    tick(1);
+    exu_lsu.rmiss = 0;
+    check(dut.ioq_miss_wait[0] && !lsu_younger_busy, "parked miss blocked rewind");
+    cancel_valid = 1;
+    tick(1);
+    cancel_valid = 0;
+    cancel_pending = 0;
+    check(dut.ioq_valid == 0 && dut.ioq_miss_wait == 0 && dut.ioq_tail_a == 0,
+          "rewind retained a waiter or skipped its freed slot");
+
+    // Reuse the very same slot with an unresolved base and a different ROB owner.
+    dispatch[0].dest = 6;
+    dispatch[0].pr1 = 9;
+    disp.accept[0] = 1;
+    tick(1);
+    disp.accept[0] = 0;
+    exu_lsu.miss_wake = 1;
+    exu_lsu.rdata = '1;
+    tick(1);
+    exu_lsu.miss_wake = 0;
+    tick(2);
+    check(
+        dut.ioq_valid[0] && dut.ioq_dest[0] == 6 && !exu_lsu.rvalid
+          && !dut.ioq_complete[0] && !exu_ioq_bcast.valid,
+        "late refill woke an unresolved operand or completed the replacement");
+
+    exu_rou = '0;
+    exu_rou.valid = 1;
+    exu_rou.prd = 9;
+    exu_rou.result = XLEN'('h80000400);
+    tick(1);
+    exu_rou.valid = 0;
+    await_load(XLEN'('h80000400));
+    exu_lsu.rmiss = 1;
+    tick(1);
+    exu_lsu.rmiss = 0;
+    check(dut.ioq_miss_wait[0] && !dut.ioq_complete[0], "replacement did not park");
+    exu_lsu.miss_wake = 1;
+    tick(1);
+    exu_lsu.miss_wake = 0;
+    await_load(XLEN'('h80000400));
+    check(!dut.ioq_complete[0] && !exu_ioq_bcast.valid, "unowned replay data published");
+    exu_lsu.rready = 1;
+    exu_lsu.rdata = 42;
+    #1;
+    if (!exu_ioq_bcast.valid) tick(1);
+    check(exu_ioq_bcast.valid && exu_ioq_bcast.dest == 6 && exu_ioq_bcast.result == 42,
+          "replacement completion carried a stale owner or payload");
+    tick(1);
+    exu_lsu.rready = 0;
+  endtask
+
+  initial begin
+    init_ioq_inputs(1);
+    tick(3);
+    reset=0;
+    csr_bcast.dmmu_en = Mmu;
+    cmu_bcast.rob_head=3;
+    for (int i = 0; i < 2; i++) begin
+      dispatch[i]='0;
+      dispatch[i].uop.execute.memory.load=1;
+      dispatch[i].uop.execute.int_op.alu=`RAPT_ALU_LW__;
+      dispatch[i].op1=XLEN'('h80000000) + (XLEN'(i)<<8);
+      dispatch[i].prd=rapt_pkg::phys_reg_t'(10+i);
+      dispatch[i].uop.rd=5'(10+i);
+      dispatch[i].dest=rapt_pkg::rob_index_t'(3+i);
+      disp.accept[i]=1;
+    end
+    tick(1);
+    disp.accept[0]=0;
+    disp.accept[1]=0;
+    await_load(XLEN'('h80000000));
+    exu_lsu.rmiss = 1;
+    tick(1);
+    exu_lsu.rmiss = 0;
+    check(!dut.ioq_complete[0] && !dut.ioq_needs_ordered[0], "miss completed or ordered load");
+    await_load(XLEN'('h80000100));
+    exu_lsu.rmiss = 1;
+    tick(1);
+    exu_lsu.rmiss = 0;
+    tick(5);
+    check(!exu_lsu.rvalid && dut.ioq_miss_wait[1:0] == 2'b11,
+          "sleeping loads retried without refill wake");
+    exu_lsu.miss_wake = 1;
+    tick(1);
+    exu_lsu.miss_wake = 0;
+    await_load(XLEN'('h80000000));
+    // A different MSHR can finish on the same cycle this request is parked.
+    exu_lsu.rmiss=1;
+    exu_lsu.miss_wake=1;
+    tick(1);
+    exu_lsu.rmiss=0;
+    exu_lsu.miss_wake=0;
+    check(!dut.ioq_miss_wait[0], "same-cycle wake lost");
+    // The released owner is excluded from same-edge selection. The other
+    // woken load can occupy the stage immediately, then the older retries.
+    await_load(XLEN'('h80000100));
+    exu_lsu.rready=1;
+    exu_lsu.rdata=13;
+    tick(1);
+    exu_lsu.rready = 0;
+    check(exu_lsu.rvalid, "response inserted an unnecessary request bubble");
+    await_load(XLEN'('h80000000));
+    exu_lsu.rready=1;
+    exu_lsu.rdata=12;
+    tick(1);
+    exu_lsu.rready = 0;
+    for (int n = 0; n < 30 && dut.ioq_valid != 0; n++) tick(1);
+    check(dut.ioq_valid == 0, "replays failed to retire");
+    cmu_bcast.flush_pipe = 1;
+    tick(1);
+    cmu_bcast.flush_pipe = 0;
+    check(dut.ioq_miss_wait == 0, "flush retained waiters");
+    check_rewind_reuse();
+    $display("PASS: IOQ MSHR RV%0d release, younger progress, replay, simultaneous wake, flush",
+             XLEN);
+    $finish;
+  end
+endmodule
+
+// ---- tb_wb_mshr ----
+`include "tb_l1d_unused_release_ports.svh"
+// Production L1D + bus: hold all demand responses while real page walks
+// continue on their separate ID. Then interleave the four refill owners.
+module tb_wb_mshr #(
+    parameter bit L2Cache = rapt_pkg::L2LinkConfig.cache
+);
+  localparam int XLEN = `RAPT_XLEN;
+  localparam int Words = `RAPT_CACHE_LINE_BYTES / (XLEN / 8);
+  localparam int Bytes = XLEN / 8;
+  localparam logic [XLEN-1:0] RootAddr = 'h80010000 + (XLEN == 64 ? 8 : 1024);
+  localparam logic [XLEN-1:0] RootEntry = (XLEN'(XLEN == 64 ? 'h80011 : 'h80012) << 10) | 1;
+  bit clock = 0;
+  always #5 clock = ~clock;
+  logic reset = 1;
+  cmu_bcast_if cmu_bcast ();
+  csr_bcast_if csr_bcast ();
+  pmp_update_if pmp_update ();
+  lsu_l1d_if lsu_l1d ();
+  lsu_l1d_mmu_if exu_l1d ();
+  rou_cmu_if rou_cmu ();
+  l1d_bus_if l1d_bus ();
+  l1i_bus_if l1i_bus ();
+  mem_link_if mem ();
+  logic coherent_ready, coherent_request, coherent_write;
+  logic [`RAPT_XLEN-1:0] coherent_addr;
+  logic writeback_error, writeback_idle;
+  logic writeback_drain = 0;
+  logic external_write_pending = 0;
+  rapt_l1d #(
+      .WriteBack(1),
+      .L2Cache(L2Cache),
+      .L1D_LEN(2),
+      .L1D_SIZE(4),
+      .L1D_N_WAYS(1)
+  ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
+      .l2tlb_req_o(),
+      .l2tlb_ready_i(1'b0),
+      .l2tlb_rsp_i('0),
+      .external_write_valid_i(1'b0),
+      .external_write_pending_i(external_write_pending),
+      .external_write_first_i('0),
+      .external_write_last_i('0),
+      `TB_L1D_UNUSED_RELEASE_PORTS,
+      .writeback_cbo_done(),
+      .writeback_cbo(1'b0),
+      .writeback_cbo_invalidate(1'b0),
+      .writeback_block('0),
+      .*
+  );
+  rapt_bus bus_dut (
+      .rd_req_cacheable(),
+      .*
+  );
+  logic [7:0] context_version = 0;
+  `define TB_L1D_EXTERNAL_BUS
+  `define TB_L1D_CONTEXT_VERSION context_version
+  `include "tb_l1d_defaults.svh"
+  `undef TB_L1D_CONTEXT_VERSION
+  `undef TB_L1D_EXTERNAL_BUS
+
+  logic ptw_pending = 0, write_pending = 0;
+  logic [XLEN-1:0] pte_addr, written_addr, written_data;
+  logic [3:0] write_id;
+  logic hold_ar = 0, hold_b = 0, fail_b = 0;
+  logic send_data = 0, send_last = 0, send_error = 0;
+  logic [3:0] send_id = 0;
+  logic [XLEN-1:0] send_value = 0;
+  logic [3:0] outstanding = 0;
+  logic [XLEN-1:0] issued_addr[4];
+  int requests = 0, writes = 0, responses = 0;
+  int root_reads, middle_reads, leaf_reads;
+  wire [31:0] pte_reads = root_reads + middle_reads + leaf_reads;
+  int high_water = 0;
+  logic [XLEN-1:0] published[2];
+  bit deny_leaf = 0;
+  bit track_root = 0;
+  logic [XLEN-1:0] published_root;
+  int cached_root_reads;
+
+  function automatic logic [XLEN-1:0] va(input int i);
+    return XLEN'('h40000000) + XLEN'(i * 4096 + i * `RAPT_CACHE_LINE_BYTES);
+  endfunction
+  function automatic logic [XLEN-1:0] pa(input int i);
+    return XLEN'('h80000000) + XLEN'(i * 4096 + i * `RAPT_CACHE_LINE_BYTES);
+  endfunction
+  function automatic logic [XLEN-1:0] value(input logic [XLEN-1:0] a);
+    if (track_root && a == RootAddr) return published_root;
+    if (a == XLEN'('h80008000)) return published[0];
+    if (a == XLEN'('h80008040)) return published[1];
+    return a ^ XLEN'('h12345678);
+  endfunction
+  function automatic logic [XLEN-1:0] pte(input logic [XLEN-1:0] a);
+    if ((a >> 12) == XLEN'('h80010))
+      return track_root && a == RootAddr ? published_root : RootEntry;
+    if ((a >> 12) == XLEN'('h80011)) return XLEN'(('h80012 << 10) | 1);
+    if ((a >> 12) == XLEN'('h80012))
+      return deny_leaf ? '0 : ((XLEN'('h80000) + ((a & 'hfff) / XLEN'(Bytes))) << 10) | 'hc7;
+    $fatal(1, "unexpected PTE read %h", a);
+    return '0;
+  endfunction
+  assign mem.rd_req_ready = !hold_ar;
+  assign mem.rd_rsp_valid = ptw_pending || send_data;
+  assign mem.rd_rsp_id = ptw_pending ? 4'd4 : send_id;
+  assign mem.rd_rsp_data = ptw_pending ? pte(pte_addr) : send_value;
+  assign mem.rd_rsp_last = ptw_pending || send_last;
+  assign mem.rd_rsp_error = !ptw_pending && send_error;
+  assign mem.wr_req_ready = !write_pending;
+  assign mem.wr_rsp_valid = write_pending && !hold_b;
+  assign mem.wr_rsp_id = write_id;
+  assign mem.wr_rsp_error = fail_b;
+  always @(posedge clock) begin
+    if (reset) begin
+      ptw_pending <= 0;
+      write_pending <= 0;
+      outstanding = 0;
+      requests = 0;
+      root_reads = 0;
+      cached_root_reads = 0;
+      published_root = RootEntry & ~XLEN'(1);
+      middle_reads = 0;
+      leaf_reads = 0;
+      writes = 0;
+      responses = 0;
+      high_water = 0;
+      published[0] = 0;
+      published[1] = 0;
+    end else begin
+      if (dut.dptw_accept && dut.ptw_araddr == RootAddr) cached_root_reads++;
+      if (mem.rd_rsp_valid && mem.rd_rsp_ready && ptw_pending) ptw_pending <= 0;
+      if (mem.rd_req_valid && mem.rd_req_ready) begin
+        if (mem.rd_req_id == 4) begin
+          if (ptw_pending) $fatal(1, "PTW reused an occupied bus owner");
+          case (mem.rd_req_addr >> 12)
+            'h80010: root_reads++;
+            'h80011: middle_reads++;
+            'h80012: leaf_reads++;
+            default: $fatal(1, "unexpected page table %h", mem.rd_req_addr);
+          endcase
+          pte_addr <= mem.rd_req_addr;
+          ptw_pending <= 1;
+        end else begin
+          if (mem.rd_req_id[3:2] != 2'b10 || mem.rd_req_len != Words - 1)
+            $fatal(1, "expected tagged physical line request");
+          if (outstanding[mem.rd_req_id[1:0]]) $fatal(1, "ID reused before RLAST");
+          outstanding[mem.rd_req_id[1:0]] = 1;
+          issued_addr[mem.rd_req_id[1:0]] = mem.rd_req_addr;
+          requests++;
+          if ($countones(outstanding) > high_water) high_water = $countones(outstanding);
+        end
+      end
+      if (mem.rd_rsp_valid && mem.rd_rsp_ready && !ptw_pending && send_last)
+        outstanding[send_id[1:0]] = 0;
+      if (mem.wr_req_valid && mem.wr_req_ready) begin
+        if (write_pending) $fatal(1, "write owner overwritten");
+        write_pending <= 1;
+        write_id <= mem.wr_req_id;
+        written_addr <= mem.wr_req_addr;
+        written_data <= mem.wr_req_data;
+        writes++;
+      end
+      if (mem.wr_rsp_valid && mem.wr_rsp_ready) begin
+        write_pending <= 0;
+        responses++;
+        if (!fail_b) begin
+          if (written_addr == RootAddr) published_root = written_data;
+          if (written_addr == XLEN'('h80008000)) published[0] = written_data;
+          if (written_addr == XLEN'('h80008040)) published[1] = written_data;
+        end
+      end
+    end
+  end
+
+  int write_count;
+  logic [XLEN-1:0] merged;
+  task automatic lookup(input logic [XLEN-1:0] a, input bit miss,
+                        input logic [XLEN-1:0] expected = 0, input bit fault = 0);
+    @(negedge clock);
+    lsu_l1d.rvalid = 1;
+    lsu_l1d.raddr = a;
+    lsu_l1d.ralu = XLEN == 64 ? `RAPT_ALU_LD__ : `RAPT_ALU_LW__;
+    for (int n = 0; n < 500; n++) begin
+      @(posedge clock);
+      if (lsu_l1d.rmiss || lsu_l1d.rready) begin
+        if (lsu_l1d.rmiss != miss || (!miss && lsu_l1d.trap != fault))
+          $fatal(
+              1,
+              "wrong disposition addr=%h miss=%b trap=%b cause=%h",
+              a,
+              lsu_l1d.rmiss,
+              lsu_l1d.trap,
+              lsu_l1d.cause
+          );
+        if (!miss && !fault && lsu_l1d.rdata != expected)
+          $fatal(1, "wrong data addr=%h expected=%h actual=%h", a, expected, lsu_l1d.rdata);
+        @(negedge clock);
+        lsu_l1d.rvalid = 0;
+        repeat (5) @(negedge clock);
+        return;
+      end
+    end
+    $fatal(1, "lookup timeout addr=%h state=%h wb=%h", a, dut.l1d_state, dut.wb_state);
+  endtask
+  task automatic beat(input int id, input int word_idx, input bit bad = 0);
+    @(negedge clock);
+    if (!outstanding[id]) $fatal(1, "response without outstanding owner %0d", id);
+    send_data = 1;
+    send_id = 4'(8+id);
+    send_value = value(issued_addr[id] + XLEN'(word_idx * Bytes));
+    send_last = word_idx == Words-1;
+    send_error = bad;
+    do @(posedge clock); while (ptw_pending || !mem.rd_rsp_ready);
+    @(negedge clock);
+    send_data = 0;
+    send_last = 0;
+    send_error = 0;
+  endtask
+  task automatic refill(input int id, input int bad_word = -1);
+    for (int w = 0; w < Words; w++) beat(id, w, w == bad_word);
+    repeat (5) @(negedge clock);
+  endtask
+  task automatic store(input logic [XLEN-1:0] a, input logic [XLEN-1:0] d,
+                       input logic [7:0] strobe = 8'({Bytes{1'b1}}));
+    @(negedge clock);
+    lsu_l1d.wvalid = 1;
+    lsu_l1d.waddr = a;
+    lsu_l1d.wdata = d;
+    lsu_l1d.walu = strobe;
+    for (int n = 0; n < 100; n++) begin
+      @(posedge clock);
+      if (lsu_l1d.wready) begin
+        @(negedge clock);
+        lsu_l1d.wvalid = 0;
+        repeat (4) @(negedge clock);
+        return;
+      end
+    end
+    $fatal(1, "local store timeout");
+  endtask
+  task automatic init;
+    reset = 1;
+    init_l1d_inputs();
+    lsu_l1d.rvalid_b = 0;
+    l1i_bus.arvalid = 0;
+    l1i_bus.araddr = 0;
+    l1i_bus.arburst = 0;
+    l1i_bus.ar_ptw = 0;
+    l1i_bus.rpbmt = 0;
+    l1i_bus.noallocate = 0;
+    hold_ar = 0;
+    hold_b = 0;
+    fail_b = 0;
+    send_data = 0;
+    deny_leaf = 0;
+    track_root = 0;
+    writeback_drain = 0;
+    repeat (4) @(negedge clock);
+    reset = 0;
+    // Translation is an S-mode request. Grant its RAM and page-table accesses
+    // explicitly so cached page permissions agree with the live PMP checker.
+    csr_bcast.priv = `RAPT_PRIV_S;
+    csr_bcast.mpp = `RAPT_PRIV_S;
+    pmp_update.addr_we = 1;
+    pmp_update.raw_addr = '1;
+    pmp_update.napot_mask = '1;
+    pmp_update.cfg_we = 1;
+    pmp_update.cfg_r = 1;
+    pmp_update.cfg_w = 1;
+    pmp_update.cfg_x = 1;
+    pmp_update.mode_off[0] = 0;
+    pmp_update.mode_napot[0] = 1;
+    @(negedge clock);
+    pmp_update.addr_we = 0;
+    pmp_update.cfg_we = 0;
+    lsu_l1d.replay_allowed = 1;
+    csr_bcast.dmmu_en = 1;
+    csr_bcast.satp_ppn = 'h80010;
+  endtask
+  task automatic warm_translation(input int i);
+    @(negedge clock);
+    exu_l1d.valid = 1;
+    exu_l1d.mmu_en = 1;
+    exu_l1d.vaddr = va(i);
+    exu_l1d.walu = 8'({Bytes{1'b1}});
+    for (int n = 0; n < 200; n++) begin
+      @(posedge clock);
+      if (exu_l1d.ready) begin
+        if (exu_l1d.trap || exu_l1d.paddr != pa(i)) $fatal(1, "translation warmup failed");
+        @(negedge clock);
+        exu_l1d.valid = 0;
+        exu_l1d.mmu_en = 0;
+        repeat (4) @(negedge clock);
+        return;
+      end
+    end
+    $fatal(1, "translation timeout");
+  endtask
+  initial begin
+    // An RX write can defer an LR after the LSU has presented it. Deny
+    // implicit reads so that an unowned walk cannot finish in the background.
+    init();
+    pmp_update.cfg_we = 1;
+    pmp_update.cfg_r = 0;
+    pmp_update.cfg_w = 0;
+    @(negedge clock);
+    pmp_update.cfg_we = 0;
+    repeat (4) @(negedge clock);
+    external_write_pending = 1;
+    lsu_l1d.atomic_lock = 1;
+    lsu_l1d.rvalid = 1;
+    lsu_l1d.raddr = va(0);
+    lsu_l1d.ralu = XLEN == 64 ? `RAPT_ALU_LD__ : `RAPT_ALU_LW__;
+    repeat (12) @(negedge clock);
+    external_write_pending = 0;
+    lookup(va(0), 0, '0, 1);
+    if (pte_reads != 0 || lsu_l1d.cause != `RAPT_CAUSE_LOAD_ACC_FAULT)
+      $fatal(1, "blocked atomic walk did not report its PMP fault");
+    $display("PASS: RV%0d atomic translation resumes after a DMA write", XLEN);
+
+    // A committed store can arrive one cycle after load acceptance. If it
+    // is a local hit, it needs IDLE; the held miss must yield that state.
+    init();
+    warm_translation(0);
+    store(XLEN'('h80008040), XLEN'('h11223344));
+    lsu_l1d.rvalid = 1;
+    lsu_l1d.raddr = va(0);
+    lsu_l1d.ralu = XLEN == 64 ? `RAPT_ALU_LD__ : `RAPT_ALU_LW__;
+    @(negedge clock);
+    lsu_l1d.wvalid = 1;
+    lsu_l1d.waddr = XLEN'('h80008040);
+    lsu_l1d.wdata = XLEN'('h55667788);
+    lsu_l1d.walu = 8'({Bytes{1'b1}});
+    // Keep both owners asserted through an optional translated permission
+    // stage; the accepted miss must still yield as soon as tag lookup runs.
+    for (int n = 0; n < 2; n++) begin
+      @(posedge clock);
+      if (lsu_l1d.rready)
+        $fatal(
+            1,
+            "pending store allowed load response: trap=%b cause=%h state=%h wb=%h",
+            lsu_l1d.trap,
+            lsu_l1d.cause,
+            dut.l1d_state,
+            dut.wb_state
+        );
+      if (lsu_l1d.rmiss) break;
+    end
+    if (!lsu_l1d.rmiss || lsu_l1d.rready)
+      $fatal(1, "local store and accepted MSHR load failed to release each other");
+    @(negedge clock);
+    lsu_l1d.rvalid = 0;
+    for (int n = 0; n < 100; n++) begin
+      @(posedge clock);
+      if (lsu_l1d.wready) break;
+    end
+    if (!lsu_l1d.wready || !lsu_l1d.miss_wake) $fatal(1, "store failed to wake yielded load");
+    @(negedge clock);
+    lsu_l1d.wvalid = 0;
+    repeat (4) @(negedge clock);
+    lookup(va(0), 1);
+    refill(0);
+    lookup(va(0), 0, value(pa(0)));
+    $display("PASS: RV%0d load yields to late local store and replays after wake", XLEN);
+
+    init();
+    for (int i = 0; i < 4; i++) lookup(va(i), 1);
+    if (outstanding != 4'b1111 || high_water != 4) $fatal(1, "translated misses did not overlap");
+    // All four pages share Sv39 upper-level pointers. Sv32 walks the root each time.
+    if (leaf_reads != 4 || root_reads != (XLEN == 64 ? 1 : 4)
+        || middle_reads != (XLEN == 64 ? 1 : 0))
+      $fatal(
+          1,
+          "unexpected page walks: root=%0d middle=%0d leaf=%0d",
+          root_reads,
+          middle_reads,
+          leaf_reads
+      );
+    for (int i = 0; i < 4; i++)
+    if (issued_addr[i] != pa(i)) $fatal(1, "MSHR retained virtual rather than physical address");
+    lookup(va(0) + XLEN'(Bytes), 1);
+    if (requests != 4) $fatal(1, "same-line miss failed to merge");
+    // Critical words arrive before RLAST; then alternate IDs on every beat.
+    beat(3, 0);
+    lookup(va(3), 0, value(pa(3)));
+    for (int w = 0; w < Words; w++) begin
+      beat(1, w);
+      beat(0, w);
+      beat(2, w);
+      if (w != 0) beat(3, w);
+    end
+    repeat (20) @(negedge clock);
+    for (int i = 0; i < 4; i++) lookup(va(i), 0, value(pa(i)));
+    $display(
+        "PASS: RV%0d four translated misses, cold page walks, merge, interleaved IDs and early replay",
+        XLEN);
+
+    init();
+    for (int i = 0; i < 4; i++) warm_translation(i);
+    store(XLEN'('h80008000), XLEN'('haabbccdd));
+    store(XLEN'('h80008040), XLEN'('h55667788));
+    hold_b = 1;
+    // The reads go first; each dirty victim leaves only when its fill installs.
+    for (int i = 0; i < 4; i++) lookup(va(i), 1);
+    if (dut.writeback.count != 0 || responses != 0 || outstanding != 4'b1111)
+      $fatal(
+          1,
+          "four misses waited for their victims count=%0d outstanding=%b",
+          dut.writeback.count,
+          outstanding
+      );
+    for (int i = 0; i < 4; i++) refill(i);
+    if (dut.writeback.count != 2 || responses != 0)
+      $fatal(1, "two dirty victims not queued at installation count=%0d", dut.writeback.count);
+    for (int i = 0; i < 4; i++) lookup(va(i), 0, value(pa(i)));
+    // Re-read an evicted dirty line while B is held. It can park, but its
+    // read must not reach memory until the queued dirty value is published.
+    csr_bcast.dmmu_en = 0;
+`ifdef RAPT_LSU_HUM
+    if (!dut.L2Inclusive) begin
+      // With B responses held, compare the queued physical line against the
+      // second load port. A newly arriving store takes over that comparator.
+      for (int n = 0; n < 3; n++) begin
+        lsu_l1d.raddr_b = n == 1 ? XLEN'('h80008000) : pa(3);
+        lsu_l1d.ralu_b = XLEN == 64 ? `RAPT_ALU_LD__ : `RAPT_ALU_LW__;
+        lsu_l1d.rvalid_b = 1;
+        for (int c = 0; c < 32 && !dut.b_armed; c++) @(negedge clock);
+        if (!dut.b_armed || !dut.wb_busy) $fatal(1, "port B missed held writeback");
+        if (n == 2) begin
+          lsu_l1d.waddr = pa(2);
+          lsu_l1d.wdata = value(pa(2));
+          lsu_l1d.walu = 8'({Bytes{1'b1}});
+          lsu_l1d.wvalid = 1;
+        end
+        #1;
+        if (dut.wb_store_hold != (n == 1) || dut.b_wb_conflict != (n != 0))
+          $fatal(1, "wrong port B writeback interlock case %d", n);
+        if (lsu_l1d.rready_b != (n == 0) || lsu_l1d.rretry_b != (n != 0))
+          $fatal(1, "wrong port B response case %d", n);
+        if (n != 1 && (!dut.b_sram_ready || lsu_l1d.rdata_b != value(pa(3))))
+          $fatal(1, "wrong independent port B data");
+        @(posedge clock);
+        if (n == 2 && !lsu_l1d.wready) $fatal(1, "incoming resident store stalled");
+        @(negedge clock);
+        lsu_l1d.rvalid_b = 0;
+        lsu_l1d.wvalid = 0;
+      end
+      $display("PASS: RV%0d port B physical writeback match and concurrent store retry", XLEN);
+    end
+`endif
+    lookup(XLEN'('h80008000), 1);
+    repeat (20) @(negedge clock);
+    if (requests != 4 || writeback_idle || published[0] != 0)
+      $fatal(1, "read bypassed pending writeback");
+    lsu_l1d.replay_allowed = 0;
+    lookup(pa(3), 0, value(pa(3)));
+    lsu_l1d.replay_allowed = 1;
+    // The parked request may have the lowest ID. Another physical line
+    // must issue, refill and hit with both write responses still held.
+    lookup(XLEN'('h80009200), 1);
+    if (requests != 5 || !$onehot(outstanding)) $fatal(1, "parked MSHR blocked independent read");
+    for (int i = 0; i < 4; i++)
+    if (outstanding[i]) begin
+      if (issued_addr[i] != XLEN'('h80009200)) $fatal(1, "wrong line bypassed WB");
+      refill(i);
+    end
+    lookup(XLEN'('h80009200), 0, value(XLEN'('h80009200)));
+    hold_b = 0;
+    for (int n = 0; n < 100 && requests != 6; n++) @(negedge clock);
+    if (requests != 6 || published[0] != XLEN'('haabbccdd))
+      $fatal(1, "writeback hazard failed to unblock");
+    for (int i = 0; i < 4; i++) if (outstanding[i]) refill(i);
+    lookup(XLEN'('h80008000), 0, XLEN'('haabbccdd));
+    if (published[1] != XLEN'('h55667788) || responses != 2) $fatal(1, "second writeback lost");
+    $display("PASS: RV%0d two writeback buffers, loads under held B, physical line hazard", XLEN);
+
+    init();
+    for (int i = 0; i < 3; i++) warm_translation(i);
+    for (int i = 0; i < 3; i++) store(XLEN'('h80008000 + i * 64), XLEN'('h11110000 + i));
+    hold_b = 1;
+    for (int i = 0; i < 3; i++) lookup(va(i), 1);
+    if (requests != 3) $fatal(1, "a full writeback queue delayed a refill read");
+    for (int i = 0; i < 3; i++) refill(i);
+    repeat (50) begin
+      @(negedge clock);
+      if (dut.writeback.count != 2 || responses != 0 || dut.g_mshr.misses.installed[2])
+        $fatal(1, "full writeback queue failed to backpressure third victim");
+    end
+    hold_b = 0;
+    repeat (50) @(negedge clock);
+    if (responses != 3 || dut.writeback.count != 0 || !dut.g_mshr.misses.installed[2])
+      $fatal(1, "full queue failed to resume");
+    $display("PASS: RV%0d full writeback queue preserves third victim and resumes after B", XLEN);
+
+    // A store to another line does not wait for an in-flight read. Its
+    // installation must then re-probe/capture the newly dirty victim.
+    init();
+    lookup(va(0), 1);
+    hold_b = 1;
+    store(XLEN'('h80008000), XLEN'('h44332211));
+    if (requests != 1 || responses != 0 || outstanding != 4'b0001)
+      $fatal(1, "store to another line waited for an in-flight refill");
+    for (int w = 0; w < Words; w++) beat(0, w);
+    repeat (30) @(negedge clock);
+    if (dut.writeback.count != 1 || dut.wb_data != XLEN'('h44332211))
+      $fatal(1, "MSHR installation overwrote a new dirty victim");
+    lookup(va(0), 0, value(pa(0)));
+    hold_b = 0;
+    repeat (20) @(negedge clock);
+    if (published[0] != XLEN'('h44332211)) $fatal(1, "installation lost dirty victim data");
+    $display("PASS: RV%0d store under refill and installation-time dirty victim capture", XLEN);
+
+    // Partial stores to a missing line are answered at once. Their bytes join
+    // the refill, survive a flush, and become dirty words of the new line.
+    init();
+    csr_bcast.dmmu_en = 0;
+    begin
+      logic [XLEN-1:0] line = XLEN'('h80008000);
+      logic [XLEN-1:0] word1 = line + XLEN'(Bytes);
+      logic [XLEN-1:0] merged = value(word1);
+      store(word1 + 1, XLEN'('hab), 8'h01);
+      if (requests != 1 || writes != 0) $fatal(1, "byte store miss used the bus");
+      if (writeback_idle || lsu_l1d.idle) $fatal(1, "store bytes in an MSHR looked idle");
+      store(line, XLEN'('h5a5a0001));
+      store(word1 + 2, XLEN'('hcd), 8'h01);
+      if (requests != 1 || writes != 0) $fatal(1, "same-line store did not join its refill");
+      @(negedge clock);
+      cmu_bcast.flush_pipe = 1;
+      @(negedge clock);
+      cmu_bcast.flush_pipe = 0;
+      merged[15:8] = 8'hab;
+      merged[23:16] = 8'hcd;
+      beat(0, 0);
+      beat(0, 1);
+      // The third store arrives behind the second word's beat.
+      store(word1 + 3, XLEN'('hef), 8'h01);
+      merged[31:24] = 8'hef;
+      lookup(word1, 0, merged);
+      lookup(line, 0, XLEN'('h5a5a0001));
+      lookup(line + XLEN'(2 * Bytes), 1);
+      for (int w = 2; w < Words; w++) beat(0, w);
+      repeat (20) @(negedge clock);
+      lookup(line, 0, XLEN'('h5a5a0001));
+      lookup(word1, 0, merged);
+      lookup(line + XLEN'(2 * Bytes), 0, value(line + XLEN'(2 * Bytes)));
+      if (writes != 0 || !dut.dirty_any) $fatal(1, "merged line did not install dirty");
+      writeback_drain = 1;
+      for (int n = 0; n < 100 && !writeback_idle; n++) @(negedge clock);
+      writeback_drain = 0;
+      if (writes != 2 || published[0] != XLEN'('h5a5a0001))
+        $fatal(1, "dirty words of a merged line wrong writes=%0d", writes);
+    end
+    $display("PASS: RV%0d store miss joins its refill and survives a flush", XLEN);
+
+    // A load from a newer address-space epoch must find those bytes, not read
+    // a second copy of the line that lacks them.
+    init();
+    csr_bcast.dmmu_en = 0;
+    begin
+      logic [XLEN-1:0] merged = value(pa(0));
+      store(pa(0) + 1, XLEN'('h3c), 8'h01);
+      merged[15:8] = 8'h3c;
+      context_version = context_version + 8'd1;
+      lookup(pa(0), 1);
+      if (requests != 1) $fatal(1, "new epoch load read a line that holds store bytes");
+      refill(0);
+      lookup(pa(0), 0, merged);
+    end
+    $display("PASS: RV%0d new epoch load shares the refill holding store bytes", XLEN);
+
+    // A store joins a load's clean refill in the very cycle a flush kills such
+    // refills. Its entry must survive, since it now holds the only copy.
+    init();
+    csr_bcast.dmmu_en = 0;
+    lookup(pa(0), 1);
+    @(negedge clock);
+    lsu_l1d.wvalid = 1;
+    lsu_l1d.waddr = pa(0) + 1;
+    lsu_l1d.wdata = XLEN'('h96);
+    lsu_l1d.walu = 8'h01;
+    cmu_bcast.flush_pipe = 1;
+    for (int n = 0; n < 100 && !dut.store_mshr_fire; n++) begin
+      #1;
+      if (dut.store_mshr_fire) break;
+      @(negedge clock);
+    end
+    if (!dut.store_mshr_fire) $fatal(1, "store did not join the refill under a flush");
+    @(negedge clock);
+    cmu_bcast.flush_pipe = 0;
+    lsu_l1d.wvalid = 0;
+    refill(0);
+    begin
+      logic [XLEN-1:0] merged = value(pa(0));
+      merged[15:8] = 8'h96;
+      lookup(pa(0), 0, merged);
+    end
+    $display("PASS: RV%0d store joining a refill survives a same-cycle flush", XLEN);
+
+    // A store needing a new entry waits for one; only an installation frees it.
+    init();
+    csr_bcast.dmmu_en = 0;
+    for (int i = 0; i < 4; i++) lookup(pa(i), 1);
+    @(negedge clock);
+    lsu_l1d.wvalid = 1;
+    lsu_l1d.waddr = XLEN'('h80018000) + 1;
+    lsu_l1d.wdata = XLEN'('h77);
+    lsu_l1d.walu = 8'h01;
+    repeat (20) begin
+      @(negedge clock);
+      if (lsu_l1d.wready || writes != 0) $fatal(1, "store miss overflowed a full MSHR table");
+    end
+    refill(0);
+    for (int n = 0; n < 100 && !lsu_l1d.wready; n++) @(negedge clock);
+    if (!lsu_l1d.wready) $fatal(1, "store miss failed to take the freed entry");
+    @(negedge clock);
+    lsu_l1d.wvalid = 0;
+    for (int i = 1; i < 4; i++) refill(i);
+    for (int n = 0; n < 100 && !outstanding[0]; n++) @(negedge clock);
+    if (!outstanding[0] || issued_addr[0] != XLEN'('h80018000) || writes != 0)
+      $fatal(1, "store miss lost its demand read");
+    // Completing the last load can also issue one next-line prefetch on a freed ID.
+    if (requests != 5 + $countones(outstanding[3:1]) || !$onehot0(outstanding[3:1]))
+      $fatal(1, "unexpected extra reads after store miss");
+    for (int i = 1; i < 4; i++) begin
+      if (outstanding[i]) begin
+        if (issued_addr[i] != pa(3) + XLEN'(`RAPT_CACHE_LINE_BYTES))
+          $fatal(1, "unexpected prefetch address %h", issued_addr[i]);
+        refill(i);
+      end
+    end
+    refill(0);
+    begin
+      logic [XLEN-1:0] merged = value(XLEN'('h80018000));
+      merged[15:8] = 8'h77;
+      lookup(XLEN'('h80018000), 0, merged);
+    end
+    $display("PASS: RV%0d store miss waits for a free entry behind installation", XLEN);
+
+    // The backing root is invalid. Only the byte in the merging MSHR sets V.
+    init();
+    track_root = 1;
+    store(RootAddr, XLEN'(8'(RootEntry)), 8'h01);
+    if (requests != 1 || writes != 0) $fatal(1, "PTE byte store miss used the bus");
+    hold_b = 1;
+    lsu_l1d.rvalid = 1;
+    lsu_l1d.raddr = va(0);
+    lsu_l1d.ralu = XLEN == 64 ? `RAPT_ALU_LD__ : `RAPT_ALU_LW__;
+    repeat (20) begin
+      @(negedge clock);
+      if (dut.ptw_busy || pte_reads != 0) $fatal(1, "walk overtook store bytes in an MSHR");
+    end
+    for (int w = 0; w < Words; w++) beat(0, w);
+    lookup(va(0), 1);
+    if (cached_root_reads != 1 || root_reads != 0 || published_root[0] || responses != 0)
+      $fatal(1, "walker did not consume the resident merged PTE");
+    hold_b = 0;
+    for (int i = 0; i < 4; i++) if (outstanding[i]) refill(i);
+    lookup(va(0), 0, value(pa(0)));
+    $display("PASS: RV%0d D-side walk uses the resident PTE after store merge", XLEN);
+
+    init();
+    track_root = 1;
+    store(RootAddr, RootEntry);
+    hold_b = 1;
+    // Evict the PTE to the writeback queue before the walk. Its bus fallback
+    // must now wait for B to publish exactly the word the walker will read.
+    store(RootAddr + 'h10000, XLEN'('h55));
+    lsu_l1d.rvalid = 1;
+    lsu_l1d.raddr = va(0);
+    lsu_l1d.ralu = XLEN == 64 ? `RAPT_ALU_LD__ : `RAPT_ALU_LW__;
+    for (int n = 0; n < 100 && !dut.ptw_arvalid; n++) @(negedge clock);
+    if (!dut.ptw_arvalid || dut.writeback.count != 1 || pte_reads != 0)
+      $fatal(1, "raw walker did not wait for dirty PTE publication");
+    repeat (20) @(negedge clock);
+    if (pte_reads != 0) $fatal(1, "PTE read escaped before B");
+    hold_b = 0;
+    lookup(va(0), 1);
+    if (responses != 1 || written_addr != RootAddr || published_root != RootEntry
+        || root_reads != 1 || cached_root_reads != 0)
+      $fatal(1, "wrong dirty PTE publication");
+    refill(0);
+    lookup(va(0), 0, value(pa(0)));
+    $display("PASS: RV%0d real D-side walk publishes dirty PTE before reading memory", XLEN);
+
+    init();
+    lookup(va(0), 1);
+    cmu_bcast.flush_pipe = 1;
+    cmu_bcast.sfence_all_vpn = 1;
+    cmu_bcast.sfence_all_asid = 1;
+    cmu_bcast.sfence_vpn = 0;
+    cmu_bcast.sfence_asid = 0;
+    cmu_bcast.sfence_valid = `RAPT_SFENCE_SELECTIVE != 0;
+    cmu_bcast.fence_time = 1;
+    @(negedge clock);
+    cmu_bcast.flush_pipe = 0;
+    cmu_bcast.fence_time = 0;
+    cmu_bcast.sfence_valid = 0;
+    refill(0);
+    deny_leaf = 1;
+    lookup(va(0), 0, 0, 1);
+    if (requests != 1 || dut.g_mshr.misses.valid != 0)
+      $fatal(1, "cancelled refill survived or fault allocated a miss");
+    $display(
+        "PASS: RV%0d cancellation drains RLAST and translation fault cannot consume stale data",
+        XLEN);
+
+    init();
+    lookup(va(0), 1);
+    refill(0, 0);
+    lookup(va(0), 0, 0, 1);
+    $display("PASS: RV%0d refill error returns to the owning load", XLEN);
+
+    init();
+    store(XLEN'('h80008000), XLEN'('haabbccdd));
+    store(XLEN'('h80008040), XLEN'('h55667788));
+    hold_b = 1;
+    writeback_drain = 1;
+    for (int n = 0; n < 100 && dut.writeback.count != 2; n++) @(negedge clock);
+    if (dut.writeback.count != 2) $fatal(1, "drain did not capture both dirty lines");
+    fail_b = 1;
+    hold_b = 0;
+    repeat (20) @(negedge clock);
+    if (!writeback_error || writeback_idle || coherent_ready || dut.writeback.count != 2
+        || dut.wb_valid || published[0] != 0 || published[1] != 0)
+      $fatal(1, "writeback error lost buffered ownership");
+    $display("PASS: RV%0d failed B retains both writeback buffers and blocks coherence", XLEN);
+
+    // Byte store into the failed word: nothing undefined reaches the cache or memory.
+    init();
+    csr_bcast.dmmu_en = 0;
+    write_count = writes;
+    store(XLEN'('h80008001), XLEN'('haa), 8'h01);
+    refill(0, 0);
+    repeat (10) @(negedge clock);
+    if (!writeback_error || writeback_idle || coherent_ready)
+      $fatal(1, "lost store bytes were not reported");
+    writeback_drain = 1;
+    repeat (50) @(negedge clock);
+    if (writes != write_count) $fatal(1, "failed refill word reached memory");
+    $display("PASS: RV%0d byte store into a failed refill word stops the cache", XLEN);
+
+    // Byte store into a good word: only the failed word stays out of the cache.
+    init();
+    csr_bcast.dmmu_en = 0;
+    store(XLEN'('h80008000 + Bytes + 1), XLEN'('haa), 8'h01);
+    refill(0, 0);
+    if (writeback_error) $fatal(1, "good store word reported a loss");
+    merged = value(XLEN'('h80008000 + Bytes));
+    merged[15:8] = 8'haa;
+    lookup(XLEN'('h80008000 + Bytes), 0, merged);
+    // The failed word is not resident: its load refetches, moving the dirty word out first.
+    lookup(XLEN'('h80008000), 1);
+    refill(1, 0);
+    lookup(XLEN'('h80008000), 0, 0, 1);
+    if (writeback_error || writes != 1 || written_addr != XLEN'('h80008000 + Bytes)
+        || written_data != merged)
+      $fatal(1, "good store word did not reach memory before the refetch");
+    $display("PASS: RV%0d failed refill word leaves another word's store intact", XLEN);
+
+    // Stores covering the whole word need no read data, so the failed beat loses nothing.
+    init();
+    csr_bcast.dmmu_en = 0;
+    store(XLEN'('h80008001), XLEN'('haa), 8'h01);
+    store(XLEN'('h80008000), XLEN'('h5a5a1234));
+    refill(0, 0);
+    if (writeback_error) $fatal(1, "whole-word store reported a loss");
+    lookup(XLEN'('h80008000), 0, XLEN'('h5a5a1234));
+    writeback_drain = 1;
+    for (int n = 0; n < 100 && !writeback_idle; n++) @(negedge clock);
+    if (!writeback_idle || writeback_error || published[0] != XLEN'('h5a5a1234))
+      $fatal(1, "whole-word store over a failed beat was not published");
+    $display("PASS: RV%0d whole-word store survives a failed refill beat", XLEN);
+
+    // Linux clear_page() regression: an unsent MSHR load miss for pa(0)
+    // collides with a targeted CBO.ZERO to pa(1). Deferring target_clear until
+    // !mshr_busy lets pa(0) issue and drain, after which CBO.ZERO reaches the
+    // bus and still invalidates the clean resident copy of pa(1).
+    init();
+    csr_bcast.dmmu_en = 0;
+    lookup(pa(1), 1);
+    refill(0);
+    lookup(pa(1), 0, value(pa(1)));
+    hold_ar = 1;
+    lsu_l1d.rvalid = 1;
+    lsu_l1d.raddr = pa(0);
+    lsu_l1d.ralu = XLEN == 64 ? `RAPT_ALU_LD__ : `RAPT_ALU_LW__;
+    for (int n = 0; n < 20 && !lsu_l1d.rmiss; n++) @(posedge clock);
+    if (!lsu_l1d.rmiss) $fatal(1, "unsent MSHR load did not allocate");
+    @(negedge clock);
+    lsu_l1d.rvalid = 0;
+    lsu_l1d.wvalid = 1;
+    lsu_l1d.wzero = 1;
+    lsu_l1d.waddr = pa(1);
+    lsu_l1d.walu = 8'({Bytes{1'b1}});
+    hold_ar = 0;
+    for (int n = 0; n < 40 && !outstanding[1]; n++) @(posedge clock);
+    if (!outstanding[1])
+      $fatal(
+          1,
+          "CBO.ZERO target_clear starved unsent MSHR read (mshr_busy=%b target_clear=%b)",
+          dut.mshr_busy,
+          dut.target_clear
+      );
+    refill(1);
+    for (int n = 0; n < 60 && !lsu_l1d.wready; n++) @(posedge clock);
+    if (!lsu_l1d.wready) $fatal(1, "CBO.ZERO failed to complete after MSHR drained");
+    @(negedge clock);
+    lsu_l1d.wvalid = 0;
+    lsu_l1d.wzero = 0;
+    repeat (4) @(negedge clock);
+    lookup(pa(1), 1);
+    for (int i = 0; i < 4; i++) if (outstanding[i]) refill(i);
+    $display("PASS: RV%0d CBO.ZERO does not starve unsent MSHR and invalidates clean copy", XLEN);
+
+    // Same targeted-store hazard for a non-cacheable (PBMT=NC) RAM store.
+    init();
+    csr_bcast.dmmu_en = 0;
+    lookup(pa(1), 1);
+    refill(0);
+    lookup(pa(1), 0, value(pa(1)));
+    hold_ar = 1;
+    lsu_l1d.rvalid = 1;
+    lsu_l1d.raddr = pa(0);
+    lsu_l1d.ralu = XLEN == 64 ? `RAPT_ALU_LD__ : `RAPT_ALU_LW__;
+    for (int n = 0; n < 20 && !lsu_l1d.rmiss; n++) @(posedge clock);
+    if (!lsu_l1d.rmiss) $fatal(1, "unsent MSHR load did not allocate before NC store");
+    @(negedge clock);
+    lsu_l1d.rvalid = 0;
+    lsu_l1d.wvalid = 1;
+    lsu_l1d.wpbmt = 2'b01;
+    lsu_l1d.waddr = pa(1);
+    lsu_l1d.wdata = XLEN'('hdeadbeef);
+    lsu_l1d.walu = 8'({Bytes{1'b1}});
+    hold_ar = 0;
+    for (int n = 0; n < 40 && !outstanding[1]; n++) @(posedge clock);
+    if (!outstanding[1]) $fatal(1, "NC RAM store target_clear starved unsent MSHR read");
+    refill(1);
+    for (int n = 0; n < 60 && !lsu_l1d.wready; n++) @(posedge clock);
+    if (!lsu_l1d.wready) $fatal(1, "NC RAM store failed to complete after MSHR drained");
+    @(negedge clock);
+    lsu_l1d.wvalid = 0;
+    lsu_l1d.wpbmt = 2'b00;
+    repeat (4) @(negedge clock);
+    lookup(pa(1), 1);
+    for (int i = 0; i < 4; i++) if (outstanding[i]) refill(i);
+    $display("PASS: RV%0d NC RAM store does not starve unsent MSHR and invalidates clean copy",
+             XLEN);
+    $finish;
+  end
+  initial begin
+    #200000;
+    $fatal(1, "WB MSHR timeout");
+  end
+endmodule

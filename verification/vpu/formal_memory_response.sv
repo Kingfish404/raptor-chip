@@ -61,6 +61,7 @@ module formal_vpu_memory_response #(
   logic [AddrBits-1:0] vr_addr, other_vr_addr;
   logic [1:0] vr_size, other_vr_size;
   logic [63:0] vr_wdata, other_vr_wdata;
+  logic [7:0] vr_byte_enable, other_vr_byte_enable;
   logic vr_rsp_ready, other_vr_rsp_ready;
   logic mem_valid, other_mem_valid;
   logic mem_write, other_mem_write;
@@ -162,6 +163,7 @@ module formal_vpu_memory_response #(
       .vr_addr(vr_addr),
       .vr_size(vr_size),
       .vr_wdata(vr_wdata),
+      .vr_byte_enable(vr_byte_enable),
       .vr_rsp_ready(vr_rsp_ready),
       .mem_valid(mem_valid),
       .mem_write(mem_write),
@@ -220,6 +222,7 @@ module formal_vpu_memory_response #(
       .vr_addr(other_vr_addr),
       .vr_size(other_vr_size),
       .vr_wdata(other_vr_wdata),
+      .vr_byte_enable(other_vr_byte_enable),
       .vr_rsp_ready(other_vr_rsp_ready),
       .mem_valid(other_mem_valid),
       .mem_write(other_mem_write),
@@ -252,7 +255,8 @@ module formal_vpu_memory_response #(
           == {other_done_trap,other_done_update,other_done_fof,other_done_cause,other_done_tval,other_done_vl,other_done_vstart};
       if (vr_valid) begin
         observable_equal &= {vr_write,vr_addr,vr_size} == {other_vr_write,other_vr_addr,other_vr_size};
-        if (vr_write) observable_equal &= vr_wdata == other_vr_wdata;
+        if (vr_write)
+          observable_equal &= vr_wdata == other_vr_wdata && vr_byte_enable == other_vr_byte_enable;
       end
       if (mem_valid) begin
         observable_equal &= {mem_write,mem_probe,mem_addr,mem_size,mem_tag,mem_index,mem_field}

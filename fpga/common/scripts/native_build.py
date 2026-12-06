@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -92,10 +93,23 @@ def tcl(value):
     return "{" + value + "}"
 
 
+def coherent_dma(args):
+    requested = getattr(args, "coherent_dma", None)
+    if requested is not None:
+        return requested
+    # Hardware IO-Coherent DMA routes through the cluster coherence hub and L2
+    # across write-back L1, L2, and SMP configurations.
+    return 1
+
+
 def configuration(args):
     result = {key: getattr(args, key) for key in (
         "xlen", "preset", "memory", "clock_mhz", "ram_bytes", "reset_button", "ddr_part", "cross", "ethernet"
     )}
+    if getattr(args, "with_jtag_debug", 0):
+        result["with_jtag_debug"] = 1
+    if getattr(args, "with_jtag_pins", 0):
+        result["with_jtag_pins"] = 1
     result["vector"] = getattr(args, "vector", 0)
     if getattr(args, "eth_dma", 0):
         result["eth_dma"] = 1
@@ -112,6 +126,8 @@ def configuration(args):
         result["virtio_net"] = 1
     if getattr(args, "qemu_bridge", 0):
         result["qemu_bridge"] = 1
+    if result.get("virtio_net") or result.get("qemu_bridge"):
+        result["coherent_dma"] = coherent_dma(args)
     return result
 
 
@@ -236,6 +252,65 @@ def firmware(args, out, values):
     (out / "payload.hex").write_text("".join(f"{b:02x}\n" for b in (out / "payload.bin").read_bytes()))
 
 
+def upgrade_rqio_dts(dts, *, blk1):
+    """Bring a decompiled FPGA I/O DTB to the current RTC and block slot map."""
+    def set_irq(node, irq):
+        prop = f"interrupts = <{irq}>;"
+        if re.search(r"\binterrupts\s*=", node):
+            return re.sub(r"\binterrupts\s*=\s*<[^>]+>;", prop, node)
+        return node.replace("};", f"\t{prop}\n\t\t}};")
+
+    # Older FPGA DTBs put a second RTC at the new disk address. Both peripherals
+    # use the same PLIC as the root disk. Preserve its declared DMA coherency.
+    old_rtc = r"\n\s*rtc@(?:101000|10004000)\s*\{[^{}]*\};"
+    if "rtc@10009000" not in dts:
+        # Retain the original clock and phandle when relocating a legacy RTC.
+        def move_rtc(match):
+            node = re.sub(r"rtc@[0-9a-f]+", "rtc@10009000", match[0], count=1)
+            node = re.sub(r"(reg\s*=\s*<[^ >]+\s+)\S+", r"\g<1>0x10009000", node, count=1)
+            return set_irq(node, 6)
+
+        dts = re.sub(old_rtc, move_rtc, dts, count=1)
+    dts = re.sub(old_rtc, "", dts)
+    dts = re.sub(r'/rtc@(?:101000|10004000)"', '/rtc@10009000"', dts)
+    root_disk = re.search(r"\n\s*[\w,-]+@10001000\s*\{([^{}]*)\};", dts)
+    if blk1 and not root_disk:
+        raise ValueError("the second RQIO disk requires a base DTB with the root disk at 0x10001000")
+    anchor = root_disk or re.search(r"\n\s*[\w,-]+@10003000\s*\{([^{}]*)\};", dts)
+    if not anchor:
+        return dts
+    parent = re.search(r"interrupt-parent\s*=\s*<[^>]+>;", anchor[1])
+    parent_prop = parent[0] if parent else ""
+    nodes = ""
+    if "rtc@10009000" not in dts:
+        nodes += f"""
+        rtc@10009000 {{
+            compatible = "google,goldfish-rtc";
+            reg = <0 0x10009000 0 0x1000>;
+            {parent_prop}
+            interrupts = <6>;
+        }};"""
+    if blk1:
+        seed = re.search(r"\n\s*[\w,-]+@10004000\s*\{[^{}]*\};", dts)
+        if seed:
+            # Keep phandles and place the root disk first, even for QEMU DTBs
+            # whose MMIO transports were listed in descending address order.
+            nodes += set_irq(seed[0], 7)
+            dts = dts[:seed.start()] + dts[seed.end():]
+        else:
+            coherency = re.search(r"dma-(?:non)?coherent;", anchor[1])
+            nodes += f"""
+        virtio_mmio@10004000 {{
+            compatible = "virtio,mmio";
+            reg = <0 0x10004000 0 0x1000>;
+            {parent_prop}
+            interrupts = <7>;
+            {coherency[0] if coherency else ""}
+        }};"""
+    primary = set_irq(anchor[0], 3) if root_disk else anchor[0]
+    return dts.replace(anchor[0], primary + nodes, 1)
+
+
 def device_tree(args, out, ram_bytes):
     reg = region_map()
     io_soc = bool(getattr(args, "virtio_net", 0) or getattr(args, "qemu_bridge", 0))
@@ -300,14 +375,11 @@ def device_tree(args, out, ram_bytes):
             litex,slot-size = <{layout['slot_size']}>;
         }};
 '''
-    preset_name = getattr(args, "preset", "small")
-    preset_cfg = (parse_rapt_config(REPO / "rtl/configs" / preset_name / "rapt_config.svh",
-                                    args.xlen == 64)
-                  if io_soc else {})
-    has_l2 = bool(preset_cfg.get("RAPT_L2_EN"))
-    io_noncoherent = io_soc and has_l2
-    soc_dma_prop = " dma-noncoherent;" if io_noncoherent else ""
-    io_dma_prop = "\n            dma-noncoherent;" if io_noncoherent else ""
+    soc_dma_prop = io_dma_prop = ""
+    if io_soc:
+        prop = "dma-coherent;" if coherent_dma(args) else "dma-noncoherent;"
+        soc_dma_prop = " " + prop
+        io_dma_prop = "\n            " + prop
     io_dts = ""
     if io_soc:
         io_dts += f"""
@@ -317,7 +389,7 @@ def device_tree(args, out, ram_bytes):
             interrupt-parent = <&plic>;
             interrupts = <6>;
         }};
-        virtio_mmio@10002000 {{
+        virtio_net: virtio_mmio@10002000 {{
             compatible = "virtio,mmio";
             reg = <0 0x10002000 0 0x1000>;
             interrupt-parent = <&plic>;
@@ -334,7 +406,7 @@ def device_tree(args, out, ram_bytes):
     };
 """
         io_dts += f"""
-        virtio_mmio@10001000 {{
+        virtio_blk0: virtio_mmio@10001000 {{
             compatible = "virtio,mmio";
             reg = <0 0x10001000 0 0x1000>;
             interrupt-parent = <&plic>;
@@ -345,6 +417,12 @@ def device_tree(args, out, ram_bytes):
             reg = <0 0x10003000 0 0x1000>;
             interrupt-parent = <&plic>;
             interrupts = <5>;{io_dma_prop}
+        }};
+        virtio_blk1: virtio_mmio@10004000 {{
+            compatible = "virtio,mmio";
+            reg = <0 0x10004000 0 0x1000>;
+            interrupt-parent = <&plic>;
+            interrupts = <7>;{io_dma_prop}
         }};
         sdhci@42000000 {{
             compatible = "arasan,sdhci-8.9a", "generic-sdhci";
@@ -363,7 +441,7 @@ def device_tree(args, out, ram_bytes):
             #interrupt-cells = <1>;
             bus-range = <0x00 0x00>;
             reg = <0 0x41000000 0 0x01000000>;
-            ranges = <0x02000000 0x0 0x50000000 0x0 0x50000000 0x0 0x10000000>;{io_dma_prop}
+            ranges = <0x02000000 0x0 0x50000000 0 0x50000000 0 0x10000000>;{io_dma_prop}
             interrupt-map-mask = <0x0 0x0 0x0 0x7>;
             interrupt-map =
                 <0x0 0x0 0x0 0x1 &plic 11>,
@@ -425,6 +503,9 @@ def device_tree(args, out, ram_bytes):
         cpu_nodes = "\n".join(cpu_list)
         clint_irqs = "<" + " ".join(clint_entries) + ">"
         plic_irqs = "<" + " ".join(plic_entries) + ">"
+    ram_base = reg["main_ram"]["base"]
+    ram_reg = (f"0x{ram_base >> 32:x} 0x{ram_base & 0xffffffff:x} "
+               f"0x{ram_bytes >> 32:x} 0x{ram_bytes & 0xffffffff:x}")
     text = f"""/dts-v1/;
 / {{
     #address-cells = <2>;
@@ -440,10 +521,10 @@ def device_tree(args, out, ram_bytes):
         timebase-frequency = <{10000000 if getattr(args, 'sampling', False) else 1000000}>;
 {cpu_nodes}
     }};
-    memory@{reg['main_ram']['base']:x} {{ device_type = "memory";
-        reg = <0x{reg['main_ram']['base'] >> 32:x} 0x{reg['main_ram']['base'] & 0xffffffff:x} 0x{ram_bytes >> 32:x} 0x{ram_bytes & 0xffffffff:x}>; }};
+    memory@{ram_base:x} {{ device_type = "memory";
+        reg = <{ram_reg}>; }};
 {root_clocks}    soc {{
-        #address-cells = <2>; #size-cells = <2>; compatible = "simple-bus"; ranges;{soc_dma_prop}
+        #address-cells = <2>; #size-cells = <2>; compatible = "simple-bus"; ranges;
         clint@{reg['clint']['base']:x} {{ compatible = "riscv,clint0";
             reg = <{cells('clint')}>; interrupts-extended = {clint_irqs}; }};
         plic: interrupt-controller@{reg['plic']['base']:x} {{
@@ -607,6 +688,10 @@ def prepare(args, out):
 `define NATIVE_ROM_FILE "{out / 'boot.hex'}"
 `define NATIVE_SOURCE_ID 128'h{implemented['sha256'][:32]}
 """
+    if getattr(args, "with_jtag_debug", 0):
+        config += "`define NATIVE_WITH_JTAG_DEBUG\n"
+    if getattr(args, "with_jtag_pins", 0):
+        config += "`define NATIVE_WITH_JTAG_PINS\n"
     if "mmcm_mult_div_out" in PROFILE:
         mult, div, out_div = PROFILE["mmcm_mult_div_out"][str(args.clock_mhz)]
         config += (f"`define NATIVE_MMCM_MULT {mult}\n"
@@ -635,6 +720,11 @@ def prepare(args, out):
     (sources / "native_config.svh").write_text(config)
     names = ["native_config.svh", "rapt_pack.sv", "native_map.sv",
              "rapt_native_uart.sv", "rapt_native_bus.sv"]
+    if getattr(args, "with_jtag_debug", 0):
+        names.append("rapt_bscan_tunnel.sv")
+    if getattr(args, "with_jtag_pins", 0):
+        names.append("rapt_jtag_pin_sync.sv")
+    names.append("rapt_fpga_jtag_mux.sv")
     if args.sampling:
         names += ["rapt_sample_window.sv", "rapt_sample_bridge.sv"]
     else:
@@ -676,7 +766,6 @@ def prepare(args, out):
         or (
             "xcku5p" in PROFILE["part"]
             and args.preset.startswith("default")
-            and args.clock_mhz < 75
         )
     ))
     if args.clock_mhz >= 75:
@@ -693,6 +782,22 @@ def prepare(args, out):
            **{key: PROFILE[key] for key in (
                "part", "top", "bitstream", "ddr_clock_port", "reference_hz"
            )}}
+    if getattr(args, "with_jtag_debug", 0):
+        cfg["with_jtag_debug"] = 1
+        core_period = 1000.0 / args.clock_mhz
+        # Bound both directions of the bundled-data handshake. Source registers
+        # hold their payload until acknowledgement across the unrelated clocks.
+        # INTERNAL_TCK also clocks the primitive's falling-edge TDO register.
+        (sources / "debug_tck.xdc").write_text(
+            "set tap_pin [get_pins -hier -filter {NAME =~ */user4/INTERNAL_TCK}]\n"
+            f"create_clock -name rapt_debug_tck -period {128 * core_period:g} $tap_pin\n"
+            "set scan_clock [get_clocks rapt_debug_tck]\n"
+            "set core_clocks [get_clocks -filter {NAME != rapt_debug_tck}]\n"
+            f"set_max_delay -datapath_only {core_period:g} -from $scan_clock -to $core_clocks\n"
+            f"set_max_delay -datapath_only {core_period:g} -from $core_clocks -to $scan_clock\n"
+        )
+    if getattr(args, "with_jtag_pins", 0):
+        cfg["with_jtag_pins"] = 1
     (out / "config.tcl").write_text("".join(f"set {key} {tcl(value)}\n" for key, value in cfg.items()))
     if identity(args)["sha256"] != before["sha256"]:
         raise RuntimeError("Source files changed during prepare; retry to obtain a coherent build")
@@ -708,6 +813,10 @@ def verilator(args, out, top, testbench=None, binary=False):
                "-fno-dfg-break-cycles", "--output-split-cfuncs", "0", "--assert", "-Wno-fatal",
                "--top-module", top, "-I" + str(out / "sources"), "-I" + str(REPO / "rtl/include"),
                "-I" + str(REPO / "rtl/include/npc"), "-I" + str(COMMON / "tests"), out / "sources/soc_sources.sv"]
+    if getattr(args, "with_jtag_debug", 0):
+        command.append(COMMON / "tests/rapt_bscan_model.sv")
+        if top in ("rapt_native_soc", "rapt_native_io_soc"):
+            command.append("-GWithJtagDebug=1")
     if testbench:
         command += [testbench]
     if binary:
@@ -798,13 +907,18 @@ def main():
     clock_choices = [int(mhz) for mhz in PROFILE.get("mmcm_mult_div_out", (25, 50, 75, 100))]
     parser.add_argument("--clock-mhz", type=int, choices=clock_choices, default=50)
     parser.add_argument("--ram-bytes", type=int, default=131072)
+    parser.add_argument("--with-jtag-debug", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--with-jtag-pins", type=int, choices=(0, 1), default=0,
+                        help="expose physical 4-wire JTAG pins on supported boards")
     parser.add_argument("--reset-button", type=int, choices=(0, 1), default=0)
     parser.add_argument("--ethernet", type=int, choices=(0, 1), default=0,
                         help="enable gigabit Ethernet on supported boards")
     parser.add_argument("--eth-dma", type=int, choices=(0, 1), default=0,
                         help="enable 64-bit AXI4-Master Ethernet Ring DMA (ABI v2)")
-    parser.add_argument("--virtio-net", type=int, choices=(0, 1), default=0,
-                        help="expose hardware Split-Virtqueue AXI4-DMA virtio-mmio NIC")
+    parser.add_argument("--virtio-net", type=int, choices=(0, 1),
+                        help="use the RTL virtio-mmio NIC (default for an enabled CPU Ethernet port)")
+    parser.add_argument("--coherent-dma", type=int, choices=(0, 1),
+                        help="declare I/O DMA coherency in DT (auto for the selected cache topology)")
     parser.add_argument("--qemu-bridge", type=int, choices=(0, 1), default=0,
                         help="enable FPGA-to-QEMU RQIO MMIO/IRQ/AXI4-DMA tunnel bridge")
     parser.add_argument("--sampling", action="store_true",
@@ -831,8 +945,24 @@ def main():
         resolve_vector(args)
     except (OSError, ValueError) as error:
         parser.error(str(error))
+    if args.virtio_net or args.qemu_bridge:
+        if PROFILE.get("cm005_bridge"):
+            args.cm005_bridge = args.cm005_ethernet = 1
+        elif PROFILE.get("ethernet"):
+            args.ethernet = 1
+    if args.virtio_net is None:
+        args.virtio_net = int(bool(args.ethernet or args.cm005_ethernet) and
+                              not (args.eth_dma or args.sampling))
+    if (args.ethernet or args.cm005_ethernet) and not (
+            args.virtio_net or args.qemu_bridge or args.sampling):
+        print("DEPRECATED: private Ethernet drivers. Use --virtio-net 1 for mainline drivers.",
+              file=sys.stderr)
     if args.vector_device_test and not args.vector:
         parser.error("--vector-device-test requires V")
+    if args.with_jtag_debug and args.with_jtag_pins:
+        parser.error("--with-jtag-debug and --with-jtag-pins are mutually exclusive")
+    if args.with_jtag_pins and not (BOARD / "constraints/jtag.xdc").is_file():
+        parser.error("physical 4-wire JTAG pins are not defined for this board")
     if args.sampling and (args.xlen != 64 or BOARD.name != "mlk-cu08-ku15p"):
         parser.error("sampling transport currently supports RV64 on mlk-cu08-ku15p")
     if args.sampling and args.clock_mhz % 10:

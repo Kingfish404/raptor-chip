@@ -240,6 +240,9 @@ module rapt_rk_top (
   );
 
   rapt_native_io_soc #(
+`ifdef NATIVE_WITH_JTAG_DEBUG
+      .WithJtagDebug(1'b1),
+`endif
       .WithDdr(`NATIVE_DDR),
       .WithPeripheral(`NATIVE_ETHERNET),
       .WithLocalVirtioNet(`NATIVE_LOCAL_VIRTIO_NET),
@@ -281,6 +284,9 @@ module rapt_rk_top (
   );
 `else
   rapt_native_soc #(
+`ifdef NATIVE_WITH_JTAG_DEBUG
+      .WithJtagDebug(1'b1),
+`endif
       .WithDdr(`NATIVE_DDR),
       .WithPeripheral(`NATIVE_ETHERNET),
       .RamBytes(`NATIVE_RAM_BYTES),

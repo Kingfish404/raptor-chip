@@ -34,6 +34,7 @@ REPO = Path(__file__).resolve().parents[2]
 BRIDGE_SCRIPT = Path(__file__).resolve().parent / "raptor_qemu_bridge.py"
 sys.path.insert(0, str(REPO / "fpga/common/scripts"))
 import netboot  # noqa: E402
+from native_build import upgrade_rqio_dts  # noqa: E402
 
 
 QEMU_CPU_FLAGS = (
@@ -552,7 +553,7 @@ def provision_image(os_kind: str, src_img: Path, dst_img: Path, work_dir: Path,
 
 def prepare_runtime_dtb(base_dtb: Path, out_dtb: Path, bootargs: str = "",
                         strip_unused_buses: bool = True,
-                        ram_mb: int = 1024) -> Path:
+                        ram_mb: int = 1024, blk1: bool = False) -> Path:
     """Create runtime DTB with fresh rng-seed and without unused PCIe/SDHCI scans."""
     out_dtb.parent.mkdir(parents=True, exist_ok=True)
     dts_tmp = out_dtb.with_suffix(".dts")
@@ -561,26 +562,8 @@ def prepare_runtime_dtb(base_dtb: Path, out_dtb: Path, bootargs: str = "",
         check=True, stderr=subprocess.DEVNULL,
     )
     dts = dts_tmp.read_text()
-    dts = re.sub(r"\n\s*rtc@101000\s*\{.*?\n\s*\};", "", dts, flags=re.S)
     dts = re.sub(r"\n\s*syscon@102000\s*\{.*?\n\s*\};", "", dts, flags=re.S)
-    if "rtc@10004000" not in dts and "rtc@10009000" not in dts:
-        m_ip = re.search(r"virtio_mmio@10003000\s*\{[^}]*?(interrupt-parent\s*=\s*<[^>]+>;)", dts)
-        ip_line = f"\t\t\t{m_ip.group(1)}\n" if m_ip else ""
-        rtc_node = (
-            "\n\t\trtc@10004000 {\n"
-            '\t\t\tcompatible = "google,goldfish-rtc";\n'
-            "\t\t\treg = <0x00 0x10004000 0x00 0x1000>;\n"
-            + ip_line
-            + "\t\t\tinterrupts = <0x06>;\n"
-            "\t\t};\n"
-        )
-        dts = re.sub(
-            r"(\n\s*virtio_mmio@10003000\s*\{.*?\n\s*\};)",
-            r"\1" + rtc_node,
-            dts,
-            count=1,
-            flags=re.S,
-        )
+    dts = upgrade_rqio_dts(dts, blk1=blk1)
     if strip_unused_buses:
         dts = re.sub(r"\n\s*sdhci@42000000\s*\{.*?\n\s*\};", "", dts, flags=re.S)
         dts = re.sub(r"\n\s*pci@41000000\s*\{.*?\n\s*\};", "", dts, flags=re.S)
@@ -682,6 +665,7 @@ def fpga_boot(args: argparse.Namespace) -> int:
         bootargs=args.bootargs or "",
         strip_unused_buses=not args.keep_pcie,
         ram_mb=args.ram_mb,
+        blk1=bool(args.cidata or args.blk1),
     )
 
     bridge_cmd = [
@@ -692,6 +676,10 @@ def fpga_boot(args: argparse.Namespace) -> int:
         "--backend", "builtin",
         "--disk", str(disk),
     ]
+    if args.cidata:
+        bridge_cmd += ["--cidata", str(args.cidata.resolve())]
+    elif args.blk1:
+        bridge_cmd += ["--blk1", str(args.blk1.resolve())]
     if args.snapshot:
         bridge_cmd.append("--snapshot")
 
@@ -816,6 +804,9 @@ def main() -> int:
     pfb.add_argument("--board", type=Path, default=REPO / "fpga/mlk-cu08-ku15p")
     pfb.add_argument("--dtb", type=Path, required=True)
     pfb.add_argument("--disk", type=Path, required=True)
+    disks = pfb.add_mutually_exclusive_group()
+    disks.add_argument("--cidata", type=Path, help="read-only NoCloud seed disk")
+    disks.add_argument("--blk1", type=Path, help="second writable raw disk")
     pfb.add_argument("--work-dir", type=Path, required=True)
     pfb.add_argument("--port", required=True, help="FPGA UART serial device")
     pfb.add_argument("--kernel", type=Path, help="Optional direct flat kernel binary")

@@ -1,0 +1,57 @@
+[tasks]
+prove_wb prove wb
+prove_wt prove wt
+cover_wb cover wb
+cover_wt cover wt
+nested_wb nested single
+nested_wt nested smp
+
+prove_bytes bytes bytes_wb bytes_prove
+cover_bytes bytes bytes_cover
+prove_progress_wt bytes bytes_wt bytes_prove
+
+[options]
+prove: mode prove
+cover: mode cover
+prove: depth 49
+cover: depth 49
+bytes_prove: mode prove
+bytes_prove: depth 8
+bytes_cover: mode cover
+bytes_cover: depth 34
+nested: mode bmc
+nested: depth 48
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+plugin -i slang
+wb: read_slang --single-unit --top formal_io_coherent_dma -GNHARTS=1 -I. *.sv
+wt: read_slang --single-unit --top formal_io_coherent_dma -GNHARTS=2 -I. *.sv
+wb: prep -top formal_io_coherent_dma
+wt: prep -top formal_io_coherent_dma
+single: read_slang --single-unit --top formal_io_coherent_dma -GNHARTS=1 -GNested=1 -I. *.sv
+smp: read_slang --single-unit --top formal_io_coherent_dma -GNHARTS=2 -GNested=1 -I. *.sv
+nested: prep -top formal_io_coherent_dma
+bytes_wb: read_slang --single-unit --top formal_io_dma_bytes -GNHARTS=1 -I. *.sv
+bytes_wt: read_slang --single-unit --top formal_io_dma_bytes -GNHARTS=2 -I. *.sv
+bytes_cover: read_slang --single-unit --top formal_io_dma_bytes -GOrderedCover=1 -I. *.sv
+bytes: prep -top formal_io_dma_bytes
+memory_map
+opt -fast
+
+[files]
+~bytes: ../../rtl/configs/small/rapt_config.svh
+bytes: ../../rtl/configs/default/rapt_config.svh
+../../rtl/rapt_pkg.sv
+../../rtl/include/rapt.svh
+../../rtl/include/rapt_types.svh
+../../rtl/include/npc/rapt_soc.svh
+../../rtl/include/rapt_soc_if.svh
+../../rtl/include/rapt_fp_ops.svh
+rapt_sva.svh formal_sva.svh
+../../rtl/uncore/rapt_coherence_hub.sv
+../../rtl/uncore/rapt_io_coherent_dma.sv
+formal_io_coherent_dma.sv
+formal_io_dma_bytes.sv

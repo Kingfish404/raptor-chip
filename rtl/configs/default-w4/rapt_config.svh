@@ -82,11 +82,13 @@
 `define RAPT_PHT_SIZE 1024
 `define RAPT_BTB_SIZE 512
 `define RAPT_BTB_WAYS 4
-`define RAPT_RSB_SIZE 16
+`ifndef RAPT_RSB_SIZE
+`define RAPT_RSB_SIZE 8
+`endif
 
 // Direction-predictor (DIRP). The default is TAGE for the best IPC;
 // alternatives are kept for ablation / low-area builds.
-//   RAPT_BPU_DIRP_TAGE     — bimodal base + 3 tagged tables, history 8/16/64
+//   RAPT_BPU_DIRP_TAGE     — bimodal base + 3 tagged tables, history 5/18/64
 //   RAPT_BPU_DIRP_GSHARE   — PC XOR GHR indexed 2-bit counters
 //   RAPT_BPU_DIRP_BIMODAL  — PC-only 2-bit counters (default if none set)
 //   RAPT_BPU_DIRP_STATIC   — always-not-taken (control reference)
@@ -124,17 +126,16 @@
 `define RAPT_MDQ_SIZE 8
 `endif
 `ifndef RAPT_IOQ_SIZE
-`define RAPT_IOQ_SIZE 16
+`define RAPT_IOQ_SIZE 8
 `endif
 `ifndef RAPT_BRANCH_CHECKPOINTS
 `define RAPT_BRANCH_CHECKPOINTS 12
 `endif
 
-// Unified SQ (Phase A): one queue holds a store from execute to drain
-// (committed coloring), replacing the former split STQ(8)+SQ(8).  16 entries
-// preserve the former aggregate capacity and move toward the Phase A target.
+// Unified SQ: 8 entries halve the dual-port forwarding CAM and routing
+// congestion while preserving >99.9% of CoreMark/SPEC IPC.
 `ifndef RAPT_SQ_SIZE
-`define RAPT_SQ_SIZE 16
+`define RAPT_SQ_SIZE 8
 `endif
 
 // Hit-under-miss (Phase A2): while a load miss waits on the bus refill, the

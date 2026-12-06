@@ -9,15 +9,10 @@
 //   IR=0x11 DMI     : 41-bit DMI access {addr[6:0], data[31:0], op[1:0]}
 //   IR=0x1F BYPASS  : 1-bit shift through
 //
-// Clocking: the TAP runs on `clock`. tck_en marks one TCK rising edge per pulse;
-// a chip samples its TCK pin into that enable, so there is no TCK clock tree and
-// no CDC. Simulation ties tck_en high, which makes tck equal to clock.
-//   - DTMCS.dmistat is hardwired to 0 (no busy/sticky modelling).
-//   - DMI requests are dispatched combinationally to the DM and the response
-//     is captured next cycle. Result of an op-N read is visible in op-(N+1)'s
-//     Capture-DR (the standard "delayed-read" DMI pattern).
-//
-// Future work: add dtmcs.dmireset/dtmhardreset side-effects, model busy/sticky.
+// tck_en marks sampled rising TCK edges. DMI requests are single-cycle strobes.
+// A subordinate may return 3 on issue and drive its completion on a later
+// system clock. The address stays stable while waiting. Capturing DMI too
+// early latches sticky busy, without reissuing the original request.
 //
 // verilator lint_off UNUSEDSIGNAL
 module rapt_dtm #(
@@ -32,8 +27,9 @@ module rapt_dtm #(
     input  logic tms,
     input  logic tdi,
     output logic tdo,
+    output logic tdo_oe,
 
-    // DMI bus to DM (single-clock, 0-busy)
+    // DMI bus to DM (single clock, one request pulse per scan)
     output logic        dmi_req,
     output logic        dmi_wr,
     output logic [ 6:0] dmi_addr,
@@ -47,6 +43,8 @@ module rapt_dtm #(
     output logic [40:0] formal_dr,
     output logic [6:0] formal_dmi_addr_q,
     output logic [31:0] formal_dmi_data_q,
+    output logic formal_pending,
+    formal_read,
     output logic [1:0] formal_dmi_op_q
 `else
     input  logic [ 1:0] dmi_resp
@@ -106,7 +104,6 @@ module rapt_dtm #(
   localparam logic [IrWidth-1:0] IrIdcode = 5'h01;
   localparam logic [IrWidth-1:0] IrDtmcs = 5'h10;
   localparam logic [IrWidth-1:0] IrDmi = 5'h11;
-  localparam logic [IrWidth-1:0] IrBypass = 5'h1F;
 
   logic [IrWidth-1:0] ir_shift_q, ir_q;
 
@@ -120,8 +117,12 @@ module rapt_dtm #(
   logic [         6:0] dmi_addr_q;
   logic [        31:0] dmi_data_q;
   logic [         1:0] dmi_op_q;
+  logic pending_q, read_q;
+  wire [1:0] status = dmi_op_q != 0 ? dmi_op_q : pending_q ? 2'd3 : 2'd0;
 
 `ifdef FORMAL
+  assign formal_pending = pending_q;
+  assign formal_read = read_q;
   assign formal_state = state_q;
   assign formal_ir_shift = ir_shift_q;
   assign formal_ir = ir_q;
@@ -141,7 +142,7 @@ module rapt_dtm #(
     1'b0,  // [16] dmireset      W (reads 0)
     1'b0,  // [15] reserved
     3'd1,  // [14:12] idle (1 = at least one RTI cycle between ops)
-    2'd0,  // [11:10] dmistat (0 = no error)
+    status,  // [11:10] dmistat
     6'd7,  // [9:4]   abits = 7
     4'd1  // [3:0]   version = 1 (Debug 1.0)
   };
@@ -151,9 +152,8 @@ module rapt_dtm #(
     unique case (ir_q)
       IrIdcode: capture_val[31:0] = IDCODE;
       IrDtmcs:  capture_val[31:0] = dtmcs_val;
-      IrDmi:    capture_val[40:0] = {dmi_addr_q, dmi_data_q, dmi_op_q};
-      IrBypass: capture_val[0] = 1'b0;
-      default:   capture_val[31:0] = IDCODE;  // unknown IR aliases IDCODE
+      IrDmi:    capture_val[40:0] = {dmi_addr_q, dmi_data_q, status};
+      default:   capture_val = '0;  // capture zero into the one-bit BYPASS register
     endcase
   end
 
@@ -168,11 +168,11 @@ module rapt_dtm #(
   assign dmi_op_field   = dr_q[1:0];
   assign dmi_data_field = dr_q[33:2];
   assign dmi_addr_field = dr_q[40:34];
-  assign dmi_fire       = (state_q == UPD_DR) && (ir_q == IrDmi) && (dmi_op_field != 2'b00);
+  assign dmi_fire = state_q == UPD_DR && ir_q == IrDmi && dmi_op_field inside {2'd1, 2'd2};
 
-  assign dmi_req        = dmi_fire && tck_en;
+  assign dmi_req        = dmi_fire && tck_en && !reset && trst_n && status == 0;
   assign dmi_wr         = dmi_op_field == 2'b10;
-  assign dmi_addr       = dmi_addr_field;
+  assign dmi_addr       = pending_q ? dmi_addr_q : dmi_addr_field;
   assign dmi_wdata      = dmi_data_field;
 
   // ---------------------------------------------------------------------
@@ -184,17 +184,11 @@ module rapt_dtm #(
       ir_shift_q <= '0;
       ir_q       <= IrIdcode;
       dr_q       <= '0;
-      dmi_addr_q <= '0;
-      dmi_data_q <= '0;
-      dmi_op_q   <= '0;
     end else if (reset) begin
       state_q    <= TLR;
       ir_shift_q <= '0;
       ir_q       <= IrIdcode;
       dr_q       <= '0;
-      dmi_addr_q <= '0;
-      dmi_data_q <= '0;
-      dmi_op_q   <= '0;
     end else if (tck_en) begin
       // State action (taken on this rising edge while in state_q)
       unique case (state_q)
@@ -207,25 +201,10 @@ module rapt_dtm #(
         SHIFT_DR: begin
           // Shift right; tdi enters at MSB of the active width
           unique case (ir_q)
-            IrBypass: dr_q[0] <= tdi;
-            IrDmi:    dr_q[40:0] <= {tdi, dr_q[40:1]};
-            default:   dr_q[31:0] <= {tdi, dr_q[31:1]};
+            IrDmi: dr_q <= {tdi, dr_q[40:1]};
+            IrDtmcs, IrIdcode: dr_q[31:0] <= {tdi, dr_q[31:1]};
+            default: dr_q[0] <= tdi;
           endcase
-        end
-        UPD_DR: begin
-          // Latch DMI response from DM (combinational read mux)
-          if (ir_q == IrDmi) begin
-            dmi_addr_q <= dmi_addr_field;
-            if (dmi_op_field == 2'b01) begin
-              // READ: DM combinational rdata at dmi_addr is captured
-              dmi_data_q <= dmi_rdata;
-              dmi_op_q   <= dmi_resp;
-            end else if (dmi_op_field == 2'b10) begin
-              // WRITE: response op = ok; data unchanged from prior read
-              dmi_op_q <= dmi_resp;
-            end
-            // op = 00 (NOP): no-op; preserve last response
-          end
         end
         CAP_IR: begin
           // IEEE 1149.1: load 5'b00001 (LSB indicates presence)
@@ -243,21 +222,40 @@ module rapt_dtm #(
     end
   end
 
-  // ---------------------------------------------------------------------
-  // TDO output: combinational from LSB of active shift register
-  // ---------------------------------------------------------------------
-  always_comb begin
-    if (state_q == SHIFT_IR) begin
-      tdo = ir_shift_q[0];
-    end else if (state_q == SHIFT_DR) begin
-      unique case (ir_q)
-        IrBypass: tdo = dr_q[0];
-        default:   tdo = dr_q[0];
-      endcase
+  wire update_cs = tck_en && state_q == UPD_DR && ir_q == IrDtmcs;
+  wire hard_reset = (update_cs && dr_q[17]) || (tck_en && state_q == TLR);
+  always_ff @(posedge clock or negedge trst_n) begin
+    if (!trst_n) begin
+      dmi_op_q <= '0;
+      dmi_addr_q <= '0;
+      dmi_data_q <= '0;
+      pending_q <= 1'b0;
+      read_q <= 1'b0;
+    end else if (reset || hard_reset) begin
+      dmi_op_q <= '0;
+      dmi_addr_q <= '0;
+      dmi_data_q <= '0;
+      pending_q <= 1'b0;
+      read_q <= 1'b0;
     end else begin
-      tdo = 1'b0;
+      if (dmi_req) begin
+        dmi_addr_q <= dmi_addr_field;
+        read_q <= !dmi_wr;
+        pending_q <= dmi_resp == 3;
+      end
+      if ((pending_q || dmi_req) && dmi_resp != 3) begin
+        pending_q <= 1'b0;
+        if (dmi_resp != 0 && dmi_op_q == 0) dmi_op_q <= 2'd2;
+        if (dmi_resp == 0 && (pending_q ? read_q : !dmi_wr)) dmi_data_q <= dmi_rdata;
+      end
+      if (tck_en && state_q == CAP_DR && ir_q == IrDmi && pending_q && dmi_op_q == 0)
+        dmi_op_q <= 2'd3;
+      if (update_cs && dr_q[16]) dmi_op_q <= '0;
     end
   end
+
+  assign tdo_oe = trst_n && !reset && (state_q == SHIFT_IR || state_q == SHIFT_DR);
+  assign tdo = tdo_oe && (state_q == SHIFT_IR ? ir_shift_q[0] : dr_q[0]);
 
 endmodule
 // verilator lint_on UNUSEDSIGNAL

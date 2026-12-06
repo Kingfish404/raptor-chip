@@ -40,6 +40,7 @@ module formal_clint_smp #(
       .MTIME_DIV(MTIME_DIV),
       .NHARTS(NHARTS)
   ) dut (
+      .stop_time_i(1'b0),
       .clock(clock),
       .reset(reset),
       .clint_bus(bus),

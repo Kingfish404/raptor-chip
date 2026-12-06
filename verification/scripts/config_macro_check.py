@@ -39,12 +39,20 @@ def read_manifest(path, columns):
     return rows
 
 
+def _source_files(root):
+    roots = ("rtl", "sim", "verification", "synth", "layout", "tools", "fpga")
+    git = subprocess.run(
+        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--", *roots],
+        cwd=root, capture_output=True, text=True, check=False)
+    if git.returncode == 0:
+        return git.stdout.splitlines()
+    return [str(p.relative_to(root)) for top in roots if (root / top).exists()
+            for p in sorted((root / top).rglob("*")) if p.is_file()]
+
+
 def audit(root):
     # git ls-files honors ignored build directories and includes new, untracked sources.
-    names = subprocess.check_output(
-        ["git", "ls-files", "--cached", "--others", "--exclude-standard", "--",
-         "rtl", "sim", "verification", "synth", "layout", "tools", "fpga"],
-        cwd=root, text=True).splitlines()
+    names = _source_files(root)
     texts = {}
     uses = set()
     for name in names:

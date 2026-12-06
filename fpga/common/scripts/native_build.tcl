@@ -55,6 +55,12 @@ if {$action eq "peripheral-synth"} {
 read_verilog -sv [file join $sources board_sources.sv]
 set_property top $top [current_fileset]
 read_xdc [file join $sources board.xdc]
+if {[info exists with_jtag_debug] && $with_jtag_debug} {
+    read_xdc [file join $sources debug_tck.xdc]
+}
+if {[info exists with_jtag_pins] && $with_jtag_pins} {
+    read_xdc [file join $sources jtag.xdc]
+}
 if {$with_ethernet} {read_xdc [file join $sources ethernet.xdc]}
 if {$with_cm005_bridge} {read_xdc [file join $sources cm005_pins.xdc]}
 if {$with_ddr} {

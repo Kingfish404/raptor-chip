@@ -18,17 +18,24 @@ interface ifu_bpu_if #(
 
   logic [PcBits-1:0] npc;
   logic taken;
+  rapt_pkg::tage_meta_t tage_meta, aux_meta;
+  logic [PcBits-1:0] aux_pc;
+  logic [PcBits-1:0] pair_pc;
+  logic [15:1] first_pc;
+  logic pair_ok, pair_taken;
+  rapt_pkg::tage_meta_t pair_meta;
+  logic prior_valid, prior_pc_bit, hold_aux;
   // Accepted conditional (primary or auxiliary), never a raw predictor query.
   logic history_valid, history_taken, history_pc_bit;
   logic [15:1] history_pc;
   // Fetch-stage speculative RAS actions (accepted packet) and top read.
-  logic ras_push, ras_pop, ras_valid;
+  logic ras_push, ras_pop, ras_valid, ras_full;
   logic [PcBits-1:0] ras_push_addr, ras_addr;
 `ifdef RAPT_FETCH_LOOKAHEAD
   // Auxiliary conditional prediction uses a small independent combinational
   // direction table. Its target is derived statically by IFU.
+  logic [PcBits-1:0] aux_exact_pc;
   logic            aux_query;
-  logic [PcBits-1:0] aux_pc;
   // With positional lookup, aux_pc is the fetch-block PC and the branch sits
   // at aux_pc + 2 * (aux_position + 1); otherwise aux_pc is the branch PC.
   logic [3:0]      aux_position;
@@ -43,33 +50,45 @@ interface ifu_bpu_if #(
   modport out(
       output nextpc, pc_update,
       output history_valid, history_taken, history_pc_bit, history_pc,
+      output pair_pc, first_pc, prior_valid, prior_pc_bit, hold_aux,
+      input pair_ok, pair_taken, pair_meta,
       output ras_push, ras_pop, ras_push_addr,
-      output aux_query, aux_pc, aux_position, request_aux_position,
-      input aux_taken, aux_index, request_aux_taken,
-      input ras_valid, ras_addr,
-      input npc, taken
+      output aux_query, aux_pc, aux_exact_pc, aux_position, request_aux_position,
+      input aux_taken, aux_index, request_aux_taken, aux_meta,
+      input ras_valid, ras_addr, ras_full,
+      input npc, taken, tage_meta
   );
   modport in(
       input nextpc, pc_update,
       input history_valid, history_taken, history_pc_bit, history_pc,
+      input pair_pc, first_pc, prior_valid, prior_pc_bit, hold_aux,
+      output pair_ok, pair_taken, pair_meta,
       input ras_push, ras_pop, ras_push_addr,
-      input aux_query, aux_pc, aux_position, request_aux_position,
-      output aux_taken, aux_index, request_aux_taken,
-      output ras_valid, ras_addr,
-      output npc, taken
+      input aux_query, aux_pc, aux_exact_pc, aux_position, request_aux_position,
+      output aux_taken, aux_index, request_aux_taken, aux_meta,
+      output ras_valid, ras_addr, ras_full,
+      output npc, taken, tage_meta
   );
 `else
   modport out(
       output nextpc, pc_update, history_valid, history_taken, history_pc_bit, history_pc,
+      output pair_pc, first_pc, prior_valid, prior_pc_bit, hold_aux,
+      input pair_ok, pair_taken, pair_meta,
       output ras_push, ras_pop, ras_push_addr,
-      input ras_valid, ras_addr,
-      input npc, taken
+      output aux_pc,
+      input aux_meta,
+      input ras_valid, ras_addr, ras_full,
+      input npc, taken, tage_meta
   );
   modport in(
       input nextpc, pc_update, history_valid, history_taken, history_pc_bit, history_pc,
+      input pair_pc, first_pc, prior_valid, prior_pc_bit, hold_aux,
+      output pair_ok, pair_taken, pair_meta,
       input ras_push, ras_pop, ras_push_addr,
-      output ras_valid, ras_addr,
-      output npc, taken
+      input aux_pc,
+      output aux_meta,
+      output ras_valid, ras_addr, ras_full,
+      output npc, taken, tage_meta
   );
 `endif
 endinterface
@@ -107,17 +126,20 @@ interface idu_bpu_if #(
   logic [PcBits-1:0] push_addr;
   logic [PcBits-1:0] ras_addr;
   logic history_valid, history_taken, history_pc_bit, history_recover;
+  logic prior_valid, prior_pc_bit, prior_ghr_msb, prior_phr_msb;
 
   modport out(
       output train_en, invalidate_en, train_pc, train_target, train_type,
       output push_en, pop_en, push_addr,
-      output history_valid, history_taken, history_pc_bit, history_recover,
+      output history_valid, history_taken, history_pc_bit, history_recover, prior_valid, prior_pc_bit,
+      input prior_ghr_msb, prior_phr_msb,
       input ras_valid, ras_addr, ras_restore_hit
   );
   modport in(
       input train_en, invalidate_en, train_pc, train_target, train_type,
       input push_en, pop_en, push_addr,
-      input history_valid, history_taken, history_pc_bit, history_recover,
+      input history_valid, history_taken, history_pc_bit, history_recover, prior_valid, prior_pc_bit,
+      output prior_ghr_msb, prior_phr_msb,
       output ras_valid, ras_addr, ras_restore_hit
   );
 endinterface
@@ -137,6 +159,10 @@ interface ifu_l1i_if #(
   // request, so incorrect predictions remain architecturally harmless.
   logic [PcBits-1:0] prefetch_pc;
   logic            prefetch_valid;
+  // The refill walker borrows otherwise idle predictor cycles. These hints
+  // enter the virtual target queue without steering the demand SRAM banks.
+  logic fdip_ready, fdip_valid;
+  logic [PcBits-1:0] fdip_pc;
 
   logic [31:0] inst_n0;
 `ifdef RAPT_FETCH_LOOKAHEAD
@@ -164,26 +190,30 @@ interface ifu_l1i_if #(
 `ifdef RAPT_FETCH_WIDE
 `ifdef RAPT_H_EXTENSION
   modport master(
-      output pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid,
+      output pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid, fdip_valid, fdip_pc,
+      input fdip_ready,
       input inst_n0, inst_n1, inst_n1_valid, inst_n2, inst_n2_valid,
       input inst_n3, inst_n3_valid, inst_n4, inst_n4_valid,
       input gpf_gpa, gpf_ptw, trap, cause, tval, valid
   );
   modport slave(
-      input pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid,
+      input pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid, fdip_valid, fdip_pc,
+      output fdip_ready,
       output inst_n0, inst_n1, inst_n1_valid, inst_n2, inst_n2_valid,
       output inst_n3, inst_n3_valid, inst_n4, inst_n4_valid,
       output gpf_gpa, gpf_ptw, trap, cause, tval, valid
   );
 `else
   modport master(
-      output pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid,
+      output pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid, fdip_valid, fdip_pc,
+      input fdip_ready,
       input inst_n0, inst_n1, inst_n1_valid, inst_n2, inst_n2_valid,
       input inst_n3, inst_n3_valid, inst_n4, inst_n4_valid,
       input trap, cause, tval, valid
   );
   modport slave(
-      input pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid,
+      input pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid, fdip_valid, fdip_pc,
+      output fdip_ready,
       output inst_n0, inst_n1, inst_n1_valid, inst_n2, inst_n2_valid,
       output inst_n3, inst_n3_valid, inst_n4, inst_n4_valid,
       output trap, cause, tval, valid
@@ -192,23 +222,27 @@ interface ifu_l1i_if #(
 `else
 `ifdef RAPT_H_EXTENSION
   modport master(
-      output pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid,
+      output pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid, fdip_valid, fdip_pc,
+      input fdip_ready,
       input inst_n0, inst_n1, inst_n1_valid, inst_n2, inst_n2_valid,
       input gpf_gpa, gpf_ptw, trap, cause, tval, valid
   );
   modport slave(
-      input pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid,
+      input pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid, fdip_valid, fdip_pc,
+      output fdip_ready,
       output inst_n0, inst_n1, inst_n1_valid, inst_n2, inst_n2_valid,
       output gpf_gpa, gpf_ptw, trap, cause, tval, valid
   );
 `else
   modport master(
-      output pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid,
+      output pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid, fdip_valid, fdip_pc,
+      input fdip_ready,
       input inst_n0, inst_n1, inst_n1_valid, inst_n2, inst_n2_valid,
       input trap, cause, tval, valid
   );
   modport slave(
-      input pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid,
+      input pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid, fdip_valid, fdip_pc,
+      output fdip_ready,
       output inst_n0, inst_n1, inst_n1_valid, inst_n2, inst_n2_valid,
       output trap, cause, tval, valid
   );
@@ -217,20 +251,24 @@ interface ifu_l1i_if #(
 `else
 `ifdef RAPT_H_EXTENSION
   modport master(
-      output pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid,
+      output pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid, fdip_valid, fdip_pc,
+      input fdip_ready,
       input gpf_gpa, gpf_ptw, inst_n0, trap, cause, tval, valid
   );
   modport slave(
-      input pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid,
+      input pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid, fdip_valid, fdip_pc,
+      output fdip_ready,
       output gpf_gpa, gpf_ptw, inst_n0, trap, cause, tval, valid
   );
 `else
   modport master(
-      output pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid,
+      output pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid, fdip_valid, fdip_pc,
+      input fdip_ready,
       input inst_n0, trap, cause, tval, valid
   );
   modport slave(
-      input pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid,
+      input pc, invalid, consumed, cancel, prefetch_pc, prefetch_valid, fdip_valid, fdip_pc,
+      output fdip_ready,
       output inst_n0, trap, cause, tval, valid
   );
 `endif

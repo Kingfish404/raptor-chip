@@ -82,7 +82,7 @@ module rapt_lsu_sq #(
   //  Entry lifecycle (payload is written exactly ONCE, at allocation):
   //    alloc  : exu_ioq_bcast store writeback -- vaddr(tval), paddr(sq_waddr),
   //             wdata, alu, dest are all available here; tail++
-  //    commit : ROB retires the store IN ORDER -> committed[cmt] <= 1, cmt++
+  //    commit : mark one or two consecutive residents in ROB retirement order
   //             (no CAM, no payload copy, never blocks: rou_lsu.sq_ready == 1)
   //    drain  : head entry, when committed, through the state_store FSM; head++
   //    flush  : clear valid on [cmt, tail), tail <= cmt; committed entries
@@ -127,14 +127,16 @@ module rapt_lsu_sq #(
   logic [4:0] sq_alu[SQ_SIZE];
   logic [ROBLen-1:0] sq_dest[SQ_SIZE];
   logic [XLEN-1:0] sq_vaddr[SQ_SIZE];  // virtual: retirement/exception identity
-  logic [XLEN-1:0] sq_compare_addr[SQ_SIZE];
+  logic [XLEN-1:0] sq_forward_addr[SQ_SIZE];
   logic [XLEN-1:0] alloc_compare_addr;
   assign alloc_compare_addr = sq_context.mmu_en ? exu_ioq_bcast.tval : rapt_pkg::canonical_paddr(
       exu_ioq_bcast.tval
   );
-  // Neighbouring CAM block numbers, computed once when the store enters.
-  localparam int SqBlockLsb = $clog2(XLEN / 8) + 2;
-  logic [XLEN-SqBlockLsb-1:0] sq_next_block[SQ_SIZE], sq_prev_block[SQ_SIZE];
+  // Center the alias window on each store before writing the queue. Its
+  // original word offset and the upper tag identify the full or page address.
+  localparam int ForwardGroupLsb = $clog2(XLEN / 8) + 4;
+  wire [XLEN-ForwardGroupLsb-1:0] alloc_group = alloc_compare_addr[XLEN-1:ForwardGroupLsb]
+      + (XLEN-ForwardGroupLsb)'(&alloc_compare_addr[ForwardGroupLsb-1-:2]);
   logic [XLEN-1:0] sq_paddr[SQ_SIZE];  // physical: bus write-through
   // IOQ supplies word-aligned later beats, including across page boundaries.
   // Store only their word addresses; reconstruct constant byte-offset bits
@@ -194,6 +196,7 @@ module rapt_lsu_sq #(
   end
   assign rou_lsu.sq_empty = sq_empty_q;
   assign exu_lsu.sq_busy  = !sq_empty_q;
+  assign exu_lsu.sq_drain = sq_drain_fire;
   `RAPT_SVA(clock, reset, SQ_EMPTY_BOUNDARY_EQUIVALENT, sq_empty_q == sq_all_empty)
 
   // Predict the resident head after this edge. The SQ keeps ownership until
@@ -218,36 +221,36 @@ module rapt_lsu_sq #(
   assign waddr  = sq_paddr[sq_head_next];
   assign walu   = sq_alu[sq_head_next];
 
-  logic [XLEN-1:0] difftest_store_addr;
-  logic [XLEN-1:0] difftest_store_data;
-  logic [7:0]      difftest_store_wstrb;
-  // Observe the retiring resident, not the drain head or transient completion.
-  // sq_cmt still names this owner when commit and flush share a clock edge.
-`ifdef RAPT_RV64
-  assign difftest_store_addr  = sq_paddr[sq_cmt];
-  assign difftest_store_data  = sq_wdata[sq_cmt];
-  assign difftest_store_wstrb = {3'b0, sq_alu[sq_cmt]};
-`else
-  // NEMU records the second 32-bit write of RV32 FSD, which is its final
-  // vaddr_write() call for the instruction.
-  assign difftest_store_addr  = sq_fp64[sq_cmt] ? {sq_paddr_hi[sq_cmt], {WordOffBits{1'b0}}}
-                                  + XLEN'(sq_paddr[sq_cmt][1:0])
-                                              : sq_paddr[sq_cmt];
-  assign difftest_store_data  = sq_fp64[sq_cmt] ? sq_wdata64[sq_cmt][63:32]
-                                              : sq_wdata[sq_cmt];
-  assign difftest_store_wstrb = sq_fp64[sq_cmt] ? 8'h0f : {3'b0, sq_alu[sq_cmt]};
+  // Report the SQ resident and its one-based position in the retirement group.
+  // The reference can then check the first write before executing the second.
+  task automatic report_store_diff(input logic [SQLen-1:0] idx);
+`ifdef USE_DPI_C
+    logic [XLEN-1:0] addr, data;
+    logic [7:0] strb;
+    int unsigned prefix;
+    logic [4:0] alu;
+    alu = sq_alu[idx];
+    addr = sq_paddr[idx];
+    data = sq_wdata[idx];
+    strb = {3'b0, alu};
+    prefix = 1 + (int'(sq_dest[idx]) + ROB_SIZE - int'(cmu_bcast.rob_head)) % ROB_SIZE;
+`ifndef RAPT_RV64
+    // NEMU exposes the last 32-bit write of an RV32 FSD.
+    if (sq_fp64[idx]) begin
+      addr = {sq_paddr_hi[idx], {WordOffBits{1'b0}}} + XLEN'(sq_paddr[idx][1:0]);
+      data = sq_wdata64[idx][63:32];
+      strb = 8'h0f;
+    end
 `endif
-
-  task automatic report_store_diff(input logic [XLEN-1:0] addr, input logic [XLEN-1:0] data,
-                                   input logic [7:0] strb, input logic [4:0] alu);
     if (alu == `RAPT_CBO_ZERO_WALU) begin
       for (int beat = 0; beat < CboBeats; beat++) begin
         `RAPT_DPI_C_NPC_DIFFTEST_MEM_DIFF({addr[XLEN-1:6], 6'b0} + XLEN'(beat) * XLEN'(XLEN / 8),
-                                          '0, CboBusWstrb)
+                                          '0, CboBusWstrb, prefix)
       end
     end else begin
-      `RAPT_DPI_C_NPC_DIFFTEST_MEM_DIFF(addr, data, strb)
+      `RAPT_DPI_C_NPC_DIFFTEST_MEM_DIFF(addr, data, strb, prefix)
     end
+`endif
   endtask
 
   assign raddr = exu_lsu.raddr;
@@ -272,7 +275,10 @@ module rapt_lsu_sq #(
   logic [SQ_SIZE-1:0] sq_cancel_eligible;
   logic [SQ_SIZE-1:0] sq_cancel_oh;
   logic [SQLen-1:0] sq_cancel_tail;
-  wire [SQLen-1:0] sq_rollback_tail = sq_cmt + SQLen'(sq_commit_fire);
+  wire [SQLen-1:0] sq_cmt_second = sq_cmt + 1'b1;
+  wire sq_pair = sq_commit_fire && rou_lsu.second_store;
+  wire [SQLen-1:0] sq_rollback_tail = sq_commit_fire
+      ? (sq_pair ? sq_cmt + SQLen'(2) : sq_cmt_second) : sq_cmt;
   wire [SQ_SIZE-1:0] sq_rollback_oh = SQ_SIZE'(1) << sq_rollback_tail;
   assign alloc_cancelled = cancel_valid && `RAPT_ROB_YOUNGER(
           exu_ioq_bcast.dest, cancel_owner, cancel_head);
@@ -285,6 +291,7 @@ module rapt_lsu_sq #(
     sq_cancel_any = 1'b0;
     sq_cancel_tail = sq_tail;
     if (sq_commit_fire) sq_commit_oh[sq_cmt] = 1'b1;
+    if (sq_pair) sq_commit_oh[sq_cmt_second] = 1'b1;
     if (sq_drain_fire) sq_drain_oh[sq_head] = 1'b1;
     // Compute per-entry ROB age at fixed index i to avoid barrel-shifting
     // sq_dest across the ring before age comparison.
@@ -345,9 +352,7 @@ module rapt_lsu_sq #(
     always_ff @(posedge clock) begin
       if (sq_tail_va_oh[i] && !sq_valid[i]) begin
         sq_vaddr[i]        <= exu_ioq_bcast.tval;
-        sq_compare_addr[i] <= alloc_compare_addr;
-        sq_next_block[i]   <= alloc_compare_addr[XLEN-1:SqBlockLsb] + 1'b1;
-        sq_prev_block[i]   <= alloc_compare_addr[XLEN-1:SqBlockLsb] - 1'b1;
+        sq_forward_addr[i] <= {alloc_group, alloc_compare_addr[ForwardGroupLsb-1:0]};
       end
       if (sq_tail_pa_oh[i] && !sq_valid[i]) begin
         sq_alu[i]           <= exu_ioq_bcast.alu[4:0];
@@ -413,21 +418,11 @@ module rapt_lsu_sq #(
         sq_tail_va_oh <= sq_rollback_oh;
         sq_tail_pa_oh <= sq_rollback_oh;
         sq_tail_wd_oh <= sq_rollback_oh;
-        if (sq_commit_fire) begin
-          sq_cmt <= sq_cmt + 1'b1;
-          report_store_diff(difftest_store_addr, difftest_store_data, difftest_store_wstrb,
-                            sq_alu[sq_cmt]);
-        end
       end else if (sq_cancel_any) begin
         sq_tail       <= sq_cancel_tail;
         sq_tail_va_oh <= sq_cancel_tail_oh;
         sq_tail_pa_oh <= sq_cancel_tail_oh;
         sq_tail_wd_oh <= sq_cancel_tail_oh;
-        if (sq_commit_fire) begin
-          sq_cmt <= sq_cmt + 1'b1;
-          report_store_diff(difftest_store_addr, difftest_store_data, difftest_store_wstrb,
-                            sq_alu[sq_cmt]);
-        end
       end else begin
         if (sq_alloc_fire && !alloc_cancelled) begin
           sq_tail       <= sq_tail + 1'b1;
@@ -435,11 +430,12 @@ module rapt_lsu_sq #(
           sq_tail_pa_oh <= {sq_tail_pa_oh[SQ_SIZE-2:0], sq_tail_pa_oh[SQ_SIZE-1]};
           sq_tail_wd_oh <= {sq_tail_wd_oh[SQ_SIZE-2:0], sq_tail_wd_oh[SQ_SIZE-1]};
         end
-        if (sq_commit_fire) begin
-          sq_cmt <= sq_cmt + 1'b1;
-          report_store_diff(difftest_store_addr, difftest_store_data, difftest_store_wstrb,
-                            sq_alu[sq_cmt]);
-        end
+      end
+
+      if (sq_commit_fire) begin
+        sq_cmt <= sq_rollback_tail;
+        report_store_diff(sq_cmt);
+        if (sq_pair) report_store_diff(sq_cmt_second);
       end
 
       // ---- Drain release (committed side; independent of flush) ----
@@ -510,18 +506,20 @@ module rapt_lsu_sq #(
   wire handoff_is_cbo_zero = (sq_handoff_alu == `RAPT_CBO_ZERO_WALU);
   wire sq_alloc_alias_pending = sq_forward_pending
       && (handoff_is_cbo_zero || (|handoff_last_byte[3:WordOffBits]) || (|handoff_alias));
+  wire [XLEN-WordOffBits-3:0] no_neighbor_block[SQ_SIZE];
+  assign no_neighbor_block = '{default: '0};
   rapt_sq_forward #(
       .Xlen(XLEN),
       .Entries(SQ_SIZE),
       .ReadPorts(ForwardPorts),
-      .PrecomputedBlocks(1'b1)
+      .CenteredAddress(1'b1)
   ) u_forward (
       .head(sq_head),
       .valid(sq_valid),
       .stale_context(sq_stale_context),
-      .store_addr(sq_compare_addr),
-      .store_next_block(sq_next_block),
-      .store_prev_block(sq_prev_block),
+      .store_addr(sq_forward_addr),
+      .store_next_block(no_neighbor_block),
+      .store_prev_block(no_neighbor_block),
       .store_data(sq_wdata),
       .store_alu(sq_alu),
       .full_store_mask(FullStoreWstrb),
@@ -1201,22 +1199,30 @@ module rapt_lsu_sq #(
   `RAPT_SVA_IMPLY(clock, reset, LSU_SQ_COMMIT_ENTRY_MATCH, (sq_commit_fire),
                   sq_commit_owner_matches)
 
+  wire sq_second_owner_matches = sq_valid[sq_cmt_second] && !sq_committed[sq_cmt_second]
+      && sq_dest[sq_cmt_second] == rou_lsu.second_dest;
+  `RAPT_SVA_IMPLY(clock, reset, LSU_SQ_SECOND_COMMIT_OWNER, rou_lsu.second_store,
+                  sq_commit_fire && sq_second_owner_matches)
+
   // COMMIT_ORDER: the alloc-time vaddr of the entry being committed must
   // describe the same word as the ROB's durable copy.  With DMMU enabled
   // only the page offset is invariant across translation.
   // Consequent extracted so the SVA macro argument stays short and the
   // formatter cannot rejoin it past the column limit.
-  logic sq_commit_addr_page_offset_ok;
-  assign sq_commit_addr_page_offset_ok = sq_entry_context[sq_cmt].mmu_en
-      ? (sq_vaddr[sq_cmt][PageOffBits-1:WordOffBits]
-          == rou_lsu.sq_vaddr[PageOffBits-1:WordOffBits])
-      : (sq_vaddr[sq_cmt][XLEN-1:WordOffBits]
-          == rou_lsu.sq_vaddr[XLEN-1:WordOffBits]);
+  function automatic logic commit_addr_matches(input logic [SQLen-1:0] idx,
+                                               input logic [XLEN-1:WordOffBits] word_addr);
+    return sq_entry_context[idx].mmu_en
+        ? sq_vaddr[idx][PageOffBits-1:WordOffBits] == word_addr[PageOffBits-1:WordOffBits]
+        : sq_vaddr[idx][XLEN-1:WordOffBits] == word_addr;
+  endfunction
 `ifdef RAPT_SVA_ACTIVE
-  wire sq_commit_addresses_known = ((^rou_lsu.sq_vaddr) !== 1'bx) && ((^sq_vaddr[sq_cmt]) !== 1'bx);
+  wire first_addr_known = !$isunknown({rou_lsu.sq_vaddr, sq_vaddr[sq_cmt]});
+  wire second_addr_known = !$isunknown({rou_lsu.second_sq_vaddr, sq_vaddr[sq_cmt_second]});
 `endif
-  `RAPT_SVA_IMPLY(clock, reset, LSU_SQ_COMMIT_ADDR_PAGE_OFFSET,
-                  sq_commit_fire && sq_commit_addresses_known, sq_commit_addr_page_offset_ok)
+  `RAPT_SVA_IMPLY(clock, reset, LSU_SQ_COMMIT_ADDR_PAGE_OFFSET, sq_commit_fire && first_addr_known,
+                  commit_addr_matches(sq_cmt, rou_lsu.sq_vaddr[XLEN-1:WordOffBits]))
+  `RAPT_SVA_IMPLY(clock, reset, LSU_SQ_SECOND_COMMIT_ADDR, sq_pair && second_addr_known,
+                  commit_addr_matches(sq_cmt_second, rou_lsu.second_sq_vaddr[XLEN-1:WordOffBits]))
 
   // HANDSHAKE: the SQ drain target slot must be a valid committed entry.
   `RAPT_SVA_IMPLY(clock, reset, LSU_RETRY_NOT_COMPLETION, exu_lsu.rretry,
@@ -1250,9 +1256,9 @@ module rapt_lsu_sq #(
   // HANDSHAKE: alloc/commit/drain must target distinct entries whenever two
   // of them fire in the same cycle (single-writer-per-array discipline).
   `RAPT_SVA_IMPLY(clock, reset, LSU_SQ_ALLOC_COMMIT_DISTINCT, (sq_alloc_fire && sq_commit_fire),
-                  (sq_tail != sq_cmt))
+                  !sq_commit_oh[sq_tail])
   `RAPT_SVA_IMPLY(clock, reset, LSU_SQ_COMMIT_DRAIN_DISTINCT, (sq_commit_fire && sq_drain_fire),
-                  (sq_cmt != sq_head))
+                  !sq_commit_oh[sq_head])
 
   // FLUSH_ROLLBACK: the cycle after a flush there are no speculative entries;
   // committed entries (still draining) are untouched.

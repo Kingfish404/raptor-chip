@@ -1,0 +1,52 @@
+[tasks]
+rv32 prove w4
+rv64 prove w4
+bmc32 rv32 bounded w4
+bmc64 rv64 bounded w4
+cover32 rv32 cover w4
+cover64 rv64 cover w4
+default64 rv64 prove w2
+default64_bmc rv64 bounded w2
+default64_cover rv64 cover w2
+
+[options]
+prove: mode prove
+bounded: mode bmc
+cover: mode cover
+depth 8
+
+[engines]
+prove: abc pdr
+bounded: smtbmc bitwuzla
+cover: smtbmc bitwuzla
+
+[script]
+plugin -i slang
+rv32: read_slang --single-unit -DSYNTHESIS -DRAPT_FPGA_LUTRAM=1 -I. rapt_pkg.sv rapt_i*.sv rapt_r*.sv formal*.sv
+rv64: read_slang --single-unit -DSYNTHESIS -DRAPT_FPGA_LUTRAM=1 -DRAPT_RV64 -I. rapt_pkg.sv rapt_i*.sv rapt_r*.sv formal*.sv
+prep -top formal_iq_vector_head
+
+[files]
+../../rtl/include/rapt.svh
+../../rtl/include/rapt_types.svh
+../../rtl/include/rapt_fp_ops.svh
+../../rtl/include/rapt_soc_if.svh
+../../rtl/include/npc/rapt_soc.svh
+w4: ../../rtl/configs/default-w4-l2/rapt_config.svh
+w2: ../../rtl/configs/default/rapt_config.svh
+../../rtl/include/rapt_if.svh
+../../rtl/include/rapt_ifu_if.svh
+../../rtl/include/rapt_idu_if.svh
+../../rtl/include/rapt_rnu_if.svh
+../../rtl/include/rapt_recovery_if.svh
+../../rtl/include/rapt_debug_if.svh
+../../rtl/include/rapt_rou_if.svh
+../../rtl/include/rapt_dpu_if.svh
+../../rtl/include/rapt_eu_if.svh
+../../rtl/include/rapt_lsu_if.svh
+rapt_sva.svh formal_sva.svh
+../../rtl/rapt_pkg.sv
+../../rtl/common/rapt_rank_select.sv
+../../rtl/common/rapt_issue_select.sv
+../../rtl/core/backend/issue/rapt_iq.sv
+formal_iq_vector_head.sv

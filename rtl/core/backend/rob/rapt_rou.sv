@@ -52,6 +52,8 @@ module rapt_rou #(
     // Completion ports that can write an FPR. The core passes its memory and
     // FEU ports so the FP result file and resolve bypass ignore the others.
     parameter logic [31:0] FpWritePorts = '1,
+    // The core serializes vector moves at the head, so they can use the FEU data bank.
+    parameter bit ShareVectorFpPort = 1'b0,
     // Zero-tag operands arrive as rapt_pkg::derive_op* selectors.
     parameter bit DerivedConstants = 1'b0,
     // Omit 64-bit operand spill storage and dispatch-lane PRF value muxes
@@ -74,17 +76,10 @@ module rapt_rou #(
     input logic [4:0] fp_scalar_rs1_addr,
     output logic [63:0] fp_scalar_rs1_data,
 `endif
-    input UopT fp_queue_read_uop,
-    input logic [2:0][$clog2(ROB_SIZE):0] fp_queue_read_tag,
+    input rapt_pkg::fp_sources_t fp_read_source,
     output logic [2:0][63:0] operand_read_value,
-    output logic [2:0][$clog2(ROB_SIZE):0] fp_queue_ready_tag,
-    output logic [2:0][Cfg.rob_generation_bits-1:0] fp_queue_read_generation,
-    output logic [2:0][$clog2(ROB_SIZE):0] fp_queue_dispatch_tag[NumSlots],
-    output logic [2:0][Cfg.rob_generation_bits-1:0] fp_queue_dispatch_generation[NumSlots],
-    output logic fp_retire_valid[CommitWidth],
-    output logic [63:0] fp_retire_value[CommitWidth],
-    output logic [$clog2(ROB_SIZE)-1:0] fp_retire_owner[CommitWidth],
-    output logic [Cfg.rob_generation_bits-1:0] fp_retire_generation[CommitWidth],
+    output logic [2:0] fp_read_ready,
+    output rapt_pkg::fp_sources_t fp_dispatch_source[NumSlots],
     input CompletionT completion[NumCompletions],
     input CompletionT operand_wake[NumCompletions],
     /* verilator lint_off UNUSEDSIGNAL */
@@ -228,6 +223,7 @@ module rapt_rou #(
     logic conditional;
     logic jump;
     logic indirect;
+    rapt_pkg::tage_meta_t tage_meta;
     rapt_pkg::ras_action_t ras;
   } retire_branch_t;
   typedef struct packed {
@@ -248,6 +244,9 @@ module rapt_rou #(
   typedef struct packed {
     retire_schedule_t schedule;
     retire_execute_t execute;
+`ifdef RAPT_V_EXTENSION
+    logic vset;
+`endif
     logic fetch_csr_change;
     logic c;
 `ifdef RAPT_UOP_HAS_INST
@@ -436,8 +435,6 @@ module rapt_rou #(
   logic rob_cbo_inval[ROB_SIZE];
   logic rob_fence_i_kind[ROB_SIZE];
   logic rob_atomic[ROB_SIZE];
-  logic rob_fp_valid[ROB_SIZE];
-  logic rob_fp_writer[ROB_SIZE];
   logic [ROB_SIZE-1:0] rob_dispatch_pending, rob_dispatch_eligible;
   logic [SpillBits-1:0] rob_dp_spill[ROB_SIZE];
   logic [GenerationBits-1:0] rob_next_generation[ROB_SIZE];
@@ -445,7 +442,7 @@ module rapt_rou #(
   logic rob_checkpoint_valid[ROB_SIZE];
   logic [CheckpointBits-1:0] rob_checkpoint[ROB_SIZE];
   logic [ROB_SIZE-1:0] rob_bpu_mispredict;
-  logic [ROB_SIZE-1:0] rob_younger, rob_younger_fp;
+  logic [ROB_SIZE-1:0] rob_younger;
   logic fast_rewind_fire;
   // A checkpoint is live only until its control-flow instruction resolves.
   // Keep predicted targets in this small shared file instead of the UOQ and
@@ -479,7 +476,9 @@ module rapt_rou #(
   logic [PcW:0] recovery_candidate_payload[NumCompletions];
   logic pmu_enqueue_ready;
   assign pmu_enqueue_ready = rnu_rou.ready[0];
-  logic [RBits-1:0] youngest_commit, store_commit, branch_commit;
+  localparam int StoreMarks = CommitWidth >= 4 ? 2 : 1;
+  logic [RBits-1:0] youngest_commit, store_commit, second_store_commit, branch_commit;
+  logic second_store_valid;
   logic store_commit_valid, branch_commit_valid, commit_branch_mispredict;
   localparam int NWB = NumCompletions;
   localparam int SpillXlen = TagOnlyDispatch ? 2 : XLEN;
@@ -495,8 +494,10 @@ module rapt_rou #(
   localparam int ValueReadPorts = NumSlots + (RegisteredDispatchPayload ? WindowResident : 0);
   UopT spill_allocate_uop[NumSlots], spill_read_uop[ValueReadPorts];
   logic [SpillBits-1:0] spill_allocate_index[NumSlots];
+  /* verilator lint_off UNUSEDSIGNAL */
   logic spill_release_valid[NumSlots];
   logic [SpillBits-1:0] spill_release_index[NumSlots];
+  /* verilator lint_on UNUSEDSIGNAL */
   logic [SpillBits-1:0] spill_read_index[ValueReadPorts];
   logic spill_read_valid[ValueReadPorts];
   logic [SpillXlen-1:0] spill_read_op1[ValueReadPorts], spill_read_op2[ValueReadPorts];
@@ -589,6 +590,9 @@ module rapt_rou #(
   assign debug_ebreak_enabled = debug.enable && (csr_bcast.priv ==
       `RAPT_PRIV_M
       ? debug.ebreak[2] : csr_bcast.priv == `RAPT_PRIV_S ? debug.ebreak[1] : debug.ebreak[0]);
+  wire debug_trigger = commit_fire[0] && head_trap_q[0] && oldest_exception_valid
+      && oldest_exception_cause == 6'(`RAPT_CAUSE_BREAKPOINT) && debug.enable;
+  wire debug_break_entry = debug_ebreak || debug_trigger;
   assign debug_ebreak = commit_fire[0] && !head_trap_q[0]
       && commit_uop[0].execute.sys.ebreak && debug_ebreak_enabled;
   // Give a retiring non-clean ordering point a request-low cycle before the
@@ -619,16 +623,16 @@ module rapt_rou #(
         // Only lane zero is accepted. AMOs (including their internal work) and
         // expanded compressed instructions each have one architectural owner.
         if (debug.step && enq_fire[0]) debug_step_issued_q <= 1'b1;
-        if (debug_ebreak || (debug.step && head0_valid)) begin
+        if (debug_break_entry || (debug.step && head0_valid)) begin
           debug_stop_q  <= 1'b1;
-          debug_cause_q <= debug_ebreak ? 3'd1 : dm_haltreq_i ? 3'd3 : 3'd4;
+          debug_cause_q <= debug_trigger ? 3'd2 : debug_ebreak ? 3'd1 : dm_haltreq_i ? 3'd3 : 3'd4;
         end
       end
     end
   end
   assign halted_o = debug_halt && rob_empty && debug_halt_flushed;
   assign halt_pc_o = commit_npc_q;
-  assign commit_fire_o = commit_count != 0 && !debug_ebreak;
+  assign commit_fire_o = commit_count != 0 && !debug_break_entry;
   assign async_trap_pending = !debug_halt && (!debug.step || debug.stepie)
       && (csr_bcast.bus_error_int || clint_sw_trap || clint_timer_trap
           || clint_ext_trap || s_int_pending);
@@ -676,7 +680,8 @@ module rapt_rou #(
     `RAPT_CSR_PMPCFG3
     || (addr >= `RAPT_CSR_PMPADDR0 && addr <= `RAPT_CSR_PMPADDR15);
   endfunction
-  function automatic retire_uop_t compact_retire_uop(input UopT u);
+  function automatic retire_uop_t compact_retire_uop(input UopT u,
+                                                     input rapt_pkg::tage_meta_t meta);
     retire_uop_t result;
     result = '0;
     result.schedule.domain = u.schedule.domain;
@@ -685,6 +690,7 @@ module rapt_rou #(
     result.execute.branch.jump = u.execute.branch.jump;
     result.execute.branch.indirect = u.execute.branch.indirect;
     result.execute.branch.ras = u.execute.branch.ras;
+    result.execute.branch.tage_meta = meta;
     result.execute.sys.valid = u.execute.sys.valid;
     result.execute.sys.ecall = u.execute.sys.ecall;
     result.execute.sys.ebreak = u.execute.sys.ebreak;
@@ -693,6 +699,15 @@ module rapt_rou #(
     result.execute.sys.mret = u.execute.sys.mret;
     result.execute.sys.sret = u.execute.sys.sret;
     result.execute.sys.kind = u.execute.sys.kind;
+`ifdef RAPT_V_EXTENSION
+    begin
+      // Custom ROU harnesses may supply a scalar-only uop type.
+      /* verilator lint_off UNUSEDSIGNAL */
+      automatic rapt_pkg::uop_t v = rapt_pkg::uop_t'(u);
+      /* verilator lint_on UNUSEDSIGNAL */
+      result.vset = ($bits(UopT) == $bits(v)) && v.execute.vset;
+    end
+`endif
     result.fetch_csr_change = fetch_csr_changes(u.imm[11:0]);
     result.c = u.c;
 `ifdef RAPT_UOP_HAS_INST
@@ -868,8 +883,8 @@ module rapt_rou #(
       wire has_target = int'(owner) < ROB_SIZE && rob_checkpoint_valid[owner]
           && int'(checkpoint) < CheckpointEntries;
       assign prediction_index[p] = checkpoint;
-      // The fallback serves standalone/hostile-input harnesses. Normal rename
-      // allocates a checkpoint for every control-flow instruction.
+      // Decode has already corrected direct jumps. Only conditional and
+      // indirect branches carry a checkpoint prediction into execution.
       assign completion_mispredict[p] = has_target
           ? (completion[p].npc[PcW-1:1] != prediction[p][PcW-1:1]
               || (rob_conditional[owner]
@@ -956,7 +971,7 @@ module rapt_rou #(
   // target stream across precise cleanup. An older exception, interrupt,
   // serializing operation or a newly superseding recovery still flushes it.
   assign recovery.preserve_fetch = flush_pipe && commit_branch_mispredict
-      && !recieved_trap && !debug_halt_flush && !debug.step && !debug_ebreak && !head_trap_q[0]
+      && !recieved_trap && !debug_halt_flush && !debug.step && !debug_break_entry && !head_trap_q[0]
       && !serialize_in_flight && !rob_atomic[h0]
       && recovery_pending && recovery_owner_current && recovery_announced
       && !recovery.redirect_valid && branch_commit == recovery_owner;
@@ -980,9 +995,7 @@ module rapt_rou #(
       .eligible(rob_older_mask)
   );
   for (genvar e = 0; e < ROB_SIZE; e++) begin : g_rob_younger
-    assign rob_younger[e] = rob_entry_busy[e] && !rob_older_mask[e]
-        && RBits'(e) != recovery_owner;
-    assign rob_younger_fp[e] = rob_younger[e] && rob_fp_valid[e];
+    assign rob_younger[e] = rob_entry_busy[e] && !rob_older_mask[e] && RBits'(e) != recovery_owner;
   end
   logic any_recovery_candidate;
   always_comb begin
@@ -998,7 +1011,7 @@ module rapt_rou #(
       && recovery_pending && recovery_owner_current && recovery_owner_wb_or_completing
       && !debug_resume_flush && !debug_halt && !debug.step && !recieved_trap
       && !flush_pipe && !reset && !any_recovery_candidate && !serialize_in_flight
-      && !(|rob_younger_fp) && !lsu_younger_busy_i
+      && !lsu_younger_busy_i
       && (recovery.redirect_valid
           ? (recovery.checkpoint_valid && checkpoint_restore_hit_i)
           : (recovery_announced && checkpoint_restore_hit_i));
@@ -1293,17 +1306,26 @@ module rapt_rou #(
   // Compute allocation operands/dependencies once per physical allocation port.
   // ROB, spill, and FP source writes consume this record.
   SlotT allocation[NumSlots];
+  rapt_pkg::tage_meta_t uoq_tage_meta[IIQ_SIZE];
+  retire_data_t allocation_retire_data[NumSlots];
   UopT fp_allocate_uop[NumSlots];
-  CompletionT fp_operand_wake[NumCompletions];
+  CompletionT fp_operand_wake[NumCompletions], fp_file_wake[NumCompletions];
+  localparam int VectorFpPort = Cfg.integer_system_port;
+  localparam int ScalarFpPort = rapt_pkg::completion_fpu_port(Cfg);
+  localparam logic [31:0] FpFilePorts = ShareVectorFpPort
+      ? FpWritePorts & ~(32'd1 << VectorFpPort) : FpWritePorts;
   logic [GenerationBits-1:0] fp_allocate_generation[NumSlots];
-  logic [2:0][RBits:0] fp_allocate_tag[NumSlots], fp_read_tag[NumSlots];
-  UopT fp_resolve_uop[NumSlots];
-  logic [2:0][RBits:0] fp_resolve_tag[NumSlots], fp_resolve_ready_tag[NumSlots];
-  logic [2:0][63:0] fp_resolve_value[NumSlots];
-  logic [RBits-1:0] fp_read_index[NumSlots];
-  logic fp_operand_read_valid[NumSlots];
-  logic [SpillBits-1:0] fp_operand_read_index[NumSlots];
-  logic fp_commit_valid[CommitWidth];
+  localparam int FpSourceEntries = CompactFpOperands ? OperandSpillEntries : ROB_SIZE;
+  localparam int FpSourceBits = rapt_pkg::index_bits(FpSourceEntries);
+  logic fp_allocate_ready[NumSlots], fp_checkpoint_valid[NumSlots];
+  logic [CheckpointBits-1:0] fp_checkpoint[NumSlots];
+  logic [FpSourceBits-1:0] fp_source_write_index[NumSlots], fp_source_read_index[NumSlots];
+  rapt_pkg::fp_sources_t fp_alloc_source[NumSlots], fp_resident_source[NumSlots];
+  rapt_pkg::fp_sources_t fp_source[NumSlots+1];
+  logic [2:0] fp_used[NumSlots+1];
+  logic [2:0][63:0] fp_value[NumSlots+1];
+  rapt_pkg::fp_wait_t [2:0] fp_wait[NumSlots+1];
+  logic fp_commit_valid[CommitWidth], fp_retire_valid[CommitWidth];
   // Ports outside FpWritePorts never set fp_wen; make that structural so the
   // FP result file and resolve bypass do not compare those ports.
   for (genvar p = 0; p < NumCompletions; p++) begin : g_fp_wake
@@ -1312,15 +1334,29 @@ module rapt_rou #(
       if (!SeparateOperandWake) fp_operand_wake[p].valid = completion_valid[p];
       if (!FpWritePorts[p]) fp_operand_wake[p].fp_wen = 1'b0;
     end
+    if (ShareVectorFpPort && p == ScalarFpPort) begin : g_vector_move
+      wire vector_write = fp_operand_wake[VectorFpPort].valid
+          && fp_operand_wake[VectorFpPort].fp_wen && !fp_operand_wake[VectorFpPort].trap;
+      assign fp_file_wake[p] = vector_write ? fp_operand_wake[VectorFpPort] : fp_operand_wake[p];
+      `RAPT_SVA_IMPLY(clock, reset, FP_SERIAL_VECTOR_WRITE, vector_write,
+                      !(fp_operand_wake[p].valid && fp_operand_wake[p].fp_wen))
+    end else begin : g_scalar
+      assign fp_file_wake[p] = fp_operand_wake[p];
+    end
     `RAPT_SVA_IMPLY(clock, reset, FP_WRITER_PORT, completion_valid[p] && completion[p].fp_wen,
                     FpWritePorts[p])
   end
   for (genvar s = 0; s < NumSlots; s++) begin : g_fp_rename_ports
     assign fp_allocate_uop[s] = uoq_uops[deq_index[s]];
     assign fp_allocate_generation[s] = rob_next_generation[rob_alloc[s]];
-    assign fp_read_index[s] = active_dispatch_index[active_slot[s]];
-    assign fp_operand_read_index[s] = spill_read_index[s];
-    assign fp_operand_read_valid[s] = !DirectDispatch && selected_active[s];
+    assign fp_source_write_index[s] = CompactFpOperands
+        ? FpSourceBits'(spill_allocate_index[s]) : FpSourceBits'(rob_alloc[s]);
+    assign fp_source_read_index[s] = CompactFpOperands
+        ? FpSourceBits'(spill_read_index[s]) : FpSourceBits'(active_dispatch_index[active_slot[s]]);
+    assign fp_source[s] = DirectDispatch ? fp_alloc_source[s] : fp_resident_source[s];
+    assign fp_dispatch_source[s] = fp_source[s];
+    assign fp_checkpoint_valid[s] = uoq_checkpoint_valid[deq_index[s]];
+    assign fp_checkpoint[s] = uoq_checkpoint[deq_index[s]];
   end
   for (genvar c = 0; c < CommitWidth; c++) begin : g_fp_commit_ports
     assign fp_commit_valid[c] = commit_fire[c] && !head_trap_q[c];
@@ -1330,50 +1366,19 @@ module rapt_rou #(
 `else
   localparam bit ScalarRs1Port = 0;
 `endif
-  localparam int FpValuePorts = NumSlots + 1 + int'(ScalarRs1Port);
-  UopT fp_queue_resolve_uop[FpValuePorts];
-  logic [2:0][RBits:0] fp_queue_resolve_tag[NumSlots+1], fp_queue_resolve_ready[NumSlots+1];
-  logic [2:0][GenerationBits-1:0] fp_queue_resolve_generation[NumSlots+1];
-  logic [2:0][63:0] fp_queue_resolve_value[FpValuePorts];
-  logic [RBits-1:0] fp_queue_source_index[NumSlots+1];
-  logic [2:0][RBits:0] fp_queue_source_tag[NumSlots+1];
-  logic fp_queue_release_valid[NumSlots+1], fp_queue_source_valid[NumSlots+1];
-  logic [SpillBits-1:0] fp_queue_release_index[NumSlots+1], fp_queue_source_slot[NumSlots+1];
-  for (genvar s = 0; s < NumSlots; s++) begin : g_operand_dispatch
-    assign fp_queue_resolve_uop[s] = fp_resolve_uop[s];
-    assign fp_queue_resolve_tag[s] = fp_resolve_tag[s];
-    assign fp_resolve_ready_tag[s] = fp_queue_resolve_ready[s];
-    assign fp_resolve_value[s] = fp_queue_resolve_value[s];
-    assign fp_queue_dispatch_tag[s] = fp_resolve_tag[s];
-    assign fp_queue_dispatch_generation[s] = fp_queue_resolve_generation[s];
-    assign fp_queue_source_index[s] = fp_read_index[s];
-    assign fp_read_tag[s] = fp_queue_source_tag[s];
-    assign fp_queue_release_valid[s] = spill_release_valid[s];
-    assign fp_queue_release_index[s] = spill_release_index[s];
-    assign fp_queue_source_valid[s] = fp_operand_read_valid[s];
-    assign fp_queue_source_slot[s] = fp_operand_read_index[s];
-  end
+  logic [4:0] fp_scalar_address;
+  logic [63:0] fp_scalar_value;
 `ifdef RAPT_V_EXTENSION
-  // Vector issue is serialized at admission. Older FP producers have retired
-  // before this read and only the committed bank can supply the scalar.
-  always_comb begin
-    fp_queue_resolve_uop[NumSlots+1] = '0;
-    fp_queue_resolve_uop[NumSlots+1].execute.fp.rs1 = fp_scalar_rs1_addr;
-  end
-  assign fp_scalar_rs1_data = fp_queue_resolve_value[NumSlots+1][0];
+  assign fp_scalar_address = fp_scalar_rs1_addr;
+  assign fp_scalar_rs1_data = fp_scalar_value;
+`else
+  assign fp_scalar_address = '0;
 `endif
-  assign fp_queue_resolve_uop[NumSlots] = fp_queue_read_uop;
-  assign fp_queue_resolve_tag[NumSlots] = fp_queue_read_tag;
-  assign operand_read_value = fp_queue_resolve_value[NumSlots];
-  assign fp_queue_ready_tag = fp_queue_resolve_ready[NumSlots];
-  assign fp_queue_read_generation = fp_queue_resolve_generation[NumSlots];
-  assign fp_queue_source_index[NumSlots] = '0;
-  assign fp_queue_release_valid[NumSlots] = 1'b0;
-  assign fp_queue_release_index[NumSlots] = '0;
-  assign fp_queue_source_valid[NumSlots] = 1'b0;
-  assign fp_queue_source_slot[NumSlots] = '0;
-  for (genvar c = 0; c < CommitWidth; c++) begin : g_operand_commit
-    assign fp_retire_owner[c] = commit_index[c];
+  assign fp_source[NumSlots] = fp_read_source;
+  assign fp_used[NumSlots] = '1;
+  assign operand_read_value = fp_value[NumSlots];
+  for (genvar k = 0; k < 3; k++) begin : g_fp_read_ready
+    assign fp_read_ready[k] = fp_wait[NumSlots][k] == '0;
   end
   rapt_fp_registers #(
       .UopT(UopT),
@@ -1381,19 +1386,23 @@ module rapt_rou #(
       .Entries(ROB_SIZE),
       .AllocateWidth(NumSlots),
       .ReadPorts(NumSlots + 1),
+      .StoreDataPorts(TagOnlyDispatch ? NumSlots : 0),
       .ScalarRs1Port(ScalarRs1Port),
       .CommitWidth(CommitWidth),
       .CompletionPorts(NumCompletions),
       .GenerationBits(GenerationBits),
-      .CompactSourceOperands(CompactFpOperands && !DirectDispatch),
-      .OperandEntries(OperandSpillEntries),
-      .OperandBits(SpillBits),
-      .WritePorts(FpWritePorts)
+      .SourceEntries(FpSourceEntries),
+      .StoreSources(!DirectDispatch),
+      .AcceptedWake(SeparateOperandWake),
+      .FastRewind(DirectDispatch && DirectRenameInput && FastBranchRewind),
+      .Checkpoints(CheckpointEntries),
+      .WritePorts(FpFilePorts)
   ) fp_registers (
-      .resolve_generation(fp_queue_resolve_generation),
-      .retire_fp(fp_retire_valid),
-      .retire_value(fp_retire_value),
-      .retire_generation(fp_retire_generation),
+      .dbg_sel(debug.fpr_sel),
+      .dbg_we(debug.fpr_we),
+      .dbg_addr(debug.reg_addr[4:0]),
+      .dbg_wdata(debug.reg_wdata),
+      .dbg_rdata(debug.fpr_rdata),
       .clock,
       .reset,
       .flush(flush_pipe),
@@ -1401,24 +1410,33 @@ module rapt_rou #(
       .allocate_uop(fp_allocate_uop),
       .allocate_index(rob_alloc),
       .allocate_generation(fp_allocate_generation),
-      .allocate_tag(fp_allocate_tag),
-      .operand_allocate_index(spill_allocate_index),
-      .operand_release_valid(fp_queue_release_valid),
-      .operand_release_index(fp_queue_release_index),
-      .operand_read_valid(fp_queue_source_valid),
-      .operand_read_index(fp_queue_source_slot),
-      .read_index(fp_queue_source_index),
-      .read_tag(fp_queue_source_tag),
-      .resolve_uop(fp_queue_resolve_uop),
-      .resolve_tag(fp_queue_resolve_tag),
-      .resolve_value(fp_queue_resolve_value),
-      .resolve_ready_tag(fp_queue_resolve_ready),
-      .completion(fp_operand_wake),
+      .allocate_ready(fp_allocate_ready),
+      .allocate_source(fp_alloc_source),
+      .source_allocate_index(fp_source_write_index),
+      .source_read_index(fp_source_read_index),
+      .resident_source(fp_resident_source),
+      .checkpoint_valid(fp_checkpoint_valid),
+      .checkpoint_id(fp_checkpoint),
+      .rewind(fast_rewind_fire),
+      .restore_id(recovery.checkpoint),
+      .younger(rob_younger),
+      .read_source(fp_source),
+      .read_used(fp_used),
+      .read_wait(fp_wait),
+      .owner_pr(completion_owner.fp_prd),
+      .read_value(fp_value),
+      .scalar_address(fp_scalar_address),
+      .scalar_value(fp_scalar_value),
+      .completion(fp_file_wake),
       .commit_valid(fp_commit_valid),
-      .commit_index
+      .commit_index,
+      .commit_writer(fp_retire_valid)
   );
   for (genvar s = 0; s < NumSlots; s++) begin : g_allocation_payload
     wire [QBits-1:0] source_index = deq_index[s];
+    assign allocation_retire_data[s] = RetireDataBits'(compact_retire_uop(
+        allocation[s].uop, uoq_tage_meta[source_index]
+    ));
     always_comb begin
       allocation[s] = '0;
       allocation[s].uop = uoq_uops[source_index];
@@ -1430,7 +1448,6 @@ module rapt_rou #(
       allocation[s].prs = uoq_prs[source_index];
       allocation[s].dest = rob_alloc[s];
       allocation[s].generation = rob_next_generation[rob_alloc[s]];
-      allocation[s].fp_tag = fp_allocate_tag[s];
       // Register renaming carries FP data dependencies; no serialization-only
       // completion dependency is needed by arithmetic or floating-point stores.
       for (int d = 0; d < NumDependencies; d++) begin
@@ -1475,7 +1492,7 @@ module rapt_rou #(
           // qualifies the write without entering its address or data mux.
           if (int'(rob_alloc[s]) % RetireBanks == b) begin
             write_row   = RowBits'(int'(rob_alloc[s]) / RetireBanks);
-            write_data  = RetireDataBits'(compact_retire_uop(allocation[s].uop));
+            write_data  = allocation_retire_data[s];
             write_valid = deq_fire[s];
           end
         end
@@ -1504,10 +1521,9 @@ module rapt_rou #(
   end
   // Serial admission gives the vector instruction exclusive ownership until commit.
   // Its register/CSR results are visible before the next allocation.
-  localparam bit StandardUop = ($bits(UopT) == $bits(rapt_pkg::uop_t));
   logic serial_vector_q;
-  logic [NumSlots-1:0] allocation_vector_writes_fpr;
 `ifdef RAPT_V_EXTENSION
+  localparam bit StandardUop = ($bits(UopT) == $bits(rapt_pkg::uop_t));
   if (StandardUop) begin : g_serial_vector
     always_ff @(posedge clock) begin
       if (deq_fire[0] && admission_serial[0]) serial_vector_q <= allocation[0].uop.execute.vector;
@@ -1518,13 +1534,6 @@ module rapt_rou #(
 `else
   assign serial_vector_q = 1'b0;
 `endif
-  if (StandardUop) begin : g_alloc_vec_fpr
-    for (genvar s = 0; s < NumSlots; s++) begin : g_lane
-      assign allocation_vector_writes_fpr[s] = rapt_pkg::vector_writes_fpr(allocation[s].uop);
-    end
-  end else begin : g_no_alloc_vec_fpr
-    assign allocation_vector_writes_fpr = '0;
-  end
   wire serial_restart = debug.step || !(serial_vector_q || serial_keep_fetch_q);
   for (genvar e = 0; e < ROB_SIZE; e++) begin : g_serial_imm_contract
 `ifdef RAPT_SVA_ACTIVE
@@ -1565,7 +1574,6 @@ module rapt_rou #(
         dispatch_raw[s].prs = active_meta[active_slot[s]].prs;
         dispatch_raw[s].dest = active_dispatch_index[active_slot[s]];
         dispatch_raw[s].generation = active_meta[active_slot[s]].generation;
-        dispatch_raw[s].fp_tag = fp_read_tag[s];
         for (int d = 0; d < NumDependencies; d++) begin
           dispatch_raw[s].dep_valid[d] = 1'b0;
           dispatch_raw[s].dep_tag[d] = '0;
@@ -1582,8 +1590,14 @@ module rapt_rou #(
     // are captured by the destination queue's resident snoop.
     assign exu_prf.pr1[s] = dispatch_raw[s].pr1;
     assign exu_prf.pr2[s] = dispatch_raw[s].pr2;
-    assign fp_resolve_uop[s] = dispatch_raw[s].uop;
-    assign fp_resolve_tag[s] = dispatch_raw[s].fp_tag;
+    wire [31:0] fp_inst = rapt_pkg::fp_instruction(
+        dispatch_raw[s].uop.execute.memory.load,
+        dispatch_raw[s].uop.execute.memory.store,
+        dispatch_raw[s].uop.imm
+    );
+    assign fp_used[s] = rapt_pkg::fp_sources(
+        dispatch_raw[s].uop.execute.fp.valid, dispatch_raw[s].uop.execute.fp.op, fp_inst
+    );
     always_comb begin
       automatic logic [PLEN-1:0] pr1, pr2;
       pr1 = dispatch_raw[s].pr1;
@@ -1594,8 +1608,10 @@ module rapt_rou #(
         // constant operands from the 2-bit/1-bit selector carried in op1/op2.
         dispatch[s].op1 = XLEN'(dispatch_raw[s].op1[1:0]);
         dispatch[s].op2 = XLEN'(dispatch_raw[s].op2[0]);
-        dispatch[s].fp_value = fp_resolve_value[s];
-        dispatch[s].fp_tag = fp_resolve_ready_tag[s];
+        // The FEU reads all three physical sources after issue. Only the IOQ
+        // captures FLEN data at dispatch, for its rs2 store operand.
+        dispatch[s].fp_value = {64'd0, fp_value[s][1], 64'd0};
+        dispatch[s].fp_tag = fp_wait[s];
         dispatch[s].stable_op1 = '0;
         dispatch[s].stable_op1_valid = 1'b0;
         if (pr1 != '0 && (wb_hit(pr1) || exu_prf.pv1_valid[s])) dispatch[s].pr1 = '0;
@@ -1610,8 +1626,8 @@ module rapt_rou #(
           );
           dispatch[s].op2 = rapt_pkg::derive_op2(dispatch_raw[s].op2, dispatch_raw[s].uop.imm);
         end
-        dispatch[s].fp_value = fp_resolve_value[s];
-        dispatch[s].fp_tag = fp_resolve_ready_tag[s];
+        dispatch[s].fp_value = fp_value[s];
+        dispatch[s].fp_tag = fp_wait[s];
         dispatch[s].stable_op1 = pr1 == '0 ? dispatch[s].op1 : exu_prf.pv1[s];
         dispatch[s].stable_op1_valid = pr1 == '0 || exu_prf.pv1_valid[s];
         if (pr1 != '0) begin
@@ -1643,7 +1659,7 @@ module rapt_rou #(
     assign deq_index[s] = QBits'(s);
     assign rob_alloc[s] = RBits'((int'(rob_tail) + s) % ROB_SIZE);
     assign admission_present[s] = uoq_valid[deq_index[s]];
-    assign admission_rob_available[s] = !rob_entry_busy[rob_alloc[s]];
+    assign admission_rob_available[s] = !rob_entry_busy[rob_alloc[s]] && fp_allocate_ready[s];
     assign admission_serial[s] = serializing(uoq_uops[deq_index[s]]);
     assign spill_allocate_valid[s] = !DirectDispatch && admission_eligible[s]
         && spill_allocate_ready[s];
@@ -1960,6 +1976,7 @@ module rapt_rou #(
         assign uoq_valid[s] = rnu_rou.valid[s] && !debug_step_issued_q
             && (s == 0 || !debug.step);
         assign uoq_uops[s] = without_prediction(rnu_rou.slot[s].uop);
+        assign uoq_tage_meta[s] = rnu_rou.slot[s].tage_meta;
         assign uoq_pr1[s] = rnu_rou.slot[s].pr1;
         assign uoq_pr2[s] = rnu_rou.slot[s].pr2;
         assign uoq_prd[s] = rnu_rou.slot[s].prd;
@@ -1971,6 +1988,7 @@ module rapt_rou #(
       end else begin : g_unused
         assign uoq_valid[s] = 1'b0;
         assign uoq_uops[s] = '0;
+        assign uoq_tage_meta[s] = '0;
         assign uoq_pr1[s] = '0;
         assign uoq_pr2[s] = '0;
         assign uoq_prd[s] = '0;
@@ -2001,6 +2019,7 @@ module rapt_rou #(
         `RAPT_SVA(clock, reset || flush_pipe, ROU_SKID_VALID_COUNT,
                   skid_valid[s] == (int'(skid_count) > s))
         assign uoq_uops[s] = without_prediction(skid_slot[held_index].uop);
+        assign uoq_tage_meta[s] = skid_slot[held_index].tage_meta;
         assign uoq_pr1[s] = skid_slot[held_index].pr1;
         assign uoq_pr2[s] = skid_slot[held_index].pr2;
         assign uoq_prd[s] = skid_slot[held_index].prd;
@@ -2012,6 +2031,7 @@ module rapt_rou #(
       end else begin : g_unused
         assign uoq_valid[s] = 1'b0;
         assign uoq_uops[s] = '0;
+        assign uoq_tage_meta[s] = '0;
         assign uoq_pr1[s] = '0;
         assign uoq_pr2[s] = '0;
         assign uoq_prd[s] = '0;
@@ -2155,9 +2175,10 @@ module rapt_rou #(
           || next_head[c].atomic || (next_head[c].serializing && serial_restart);
       assign window_eligible[c] = window_wb[c];
     end else begin : g_later
+      wire earlier_stores_full = $countones(window_store[c-1:0]) >= StoreMarks;
       assign window_flush[c] = retiring_branch;
       assign window_eligible[c] = window_wb[c] && !window_special[c] && !window_special[c-1]
-          && !window_mispredict[c-1] && !(window_store[c] && (|window_store[c-1:0]))
+          && !window_mispredict[c-1] && !(window_store[c] && earlier_stores_full)
           && !(window_branch[c] && (|window_branch[c-1:0]));
     end
     // Grants can arrive late from the store queue. Register the owner's
@@ -2253,8 +2274,7 @@ module rapt_rou #(
   `RAPT_SVA(clock, reset, ROB_HEAD_DRAIN_EQUIVALENT, head_drain_matches)
   // A registered completion already includes the SQ ordering point. Admission
   // serializes its owner, so no younger store can appear before retirement.
-  // Special operations retire alone; ordinary groups may contain one store and
-  // one control-flow instruction, matching the physical LSU/BPU interfaces.
+  // Special operations retire alone. The registered prefix limits SQ marks and BPU updates.
   logic [CommitWidth-1:0] retiring_mispredict;
   wire drain_ready = writeback_done && (RegisteredDrainCompletion || rou_lsu.sq_empty);
   for (genvar c = 0; c < CommitWidth; c++) begin : g_commit_index
@@ -2268,17 +2288,18 @@ module rapt_rou #(
     // Compare the grant-independent decision with a scan of the registered owners.
     logic expected_fire;
     always_comb begin
-      automatic logic store_seen = 0;
+      automatic int stores = 0;
       automatic logic branch_seen = 0;
       expected_fire = !reset && !recieved_trap;
       for (int i = 0; i <= c; i++) begin
         automatic
         logic
         special = head_trap_q[i] || head_special_non_trap_q[i] || (i == 0 && serialize_in_flight);
-        expected_fire &= head_wb_q[i] && (!head_wen_q[i] || (rou_lsu.sq_ready && !store_seen))
+        automatic logic store_ok = !head_wen_q[i] || (rou_lsu.sq_ready && stores < StoreMarks);
+        expected_fire &= head_wb_q[i] && store_ok
             && (!head_drains_sq_q[i] || drain_ready) && (!head_control_flow_q[i] || !branch_seen)
             && (!special || (i == 0 && c == 0)) && (i == c || !head_mispredict_q[i]);
-        store_seen |= head_wen_q[i];
+        stores += int'(head_wen_q[i]);
         branch_seen |= head_control_flow_q[i];
       end
     end
@@ -2291,6 +2312,8 @@ module rapt_rou #(
     commit_count = 0;
     youngest_commit = h0;
     store_commit = h0;
+    second_store_commit = h0;
+    second_store_valid = 1'b0;
     branch_commit = h0;
     branch_commit_slot = '0;
     store_commit_slot = '0;
@@ -2301,9 +2324,14 @@ module rapt_rou #(
         commit_count = c + 1;
         youngest_commit = commit_index[c];
         if (head_wen_q[c]) begin
-          store_commit = commit_index[c];
-          store_commit_slot = CommitSlotBits'(c);
-          store_commit_valid = 1'b1;
+          if (StoreMarks == 2 && store_commit_valid) begin
+            second_store_commit = commit_index[c];
+            second_store_valid = 1'b1;
+          end else begin
+            store_commit = commit_index[c];
+            store_commit_slot = CommitSlotBits'(c);
+            store_commit_valid = 1'b1;
+          end
         end
         if (head_control_flow_q[c]) begin
           branch_commit = commit_index[c];
@@ -2328,7 +2356,7 @@ module rapt_rou #(
   // consume the prefetch started on this flush. Privilege, page-table, PMP,
   // fence.i, and sfence updates are visible only after this edge.
   wire fetch_context_changes = debug_halt_flush || debug_resume_flush || recieved_trap
-      || debug.step || debug_ebreak
+      || debug.step || debug_break_entry
       || (commit_fire[0] && fetch_uop_changes(
       h0
   ));
@@ -2346,7 +2374,7 @@ module rapt_rou #(
     end
   end
   assign rou_cmu.next_pc = debug_resume_flush ? debug.resume_pc
-      : debug_ebreak ? {commit_uop[0].pc, 1'b0} : debug_halt_flush ? commit_npc_q :
+      : debug_break_entry ? {commit_uop[0].pc, 1'b0} : debug_halt_flush ? commit_npc_q :
       recieved_trap || rob_entry[youngest_commit].trap
       || youngest_uop.execute.sys.ecall || youngest_uop.execute.sys.ebreak
       ? trap_vector : commit_npc[commit_count != 0 ? commit_count-1 : 0];
@@ -2381,7 +2409,9 @@ module rapt_rou #(
     for (int s = 0; s < NumSlots; s++) begin
       if (deq_fire[s]) begin
         // The checkpoint target was captured when this registered group was accepted.
-        if (uoq_checkpoint_valid[deq_index[s]] && control_flow(allocation[s].uop)) begin
+        if (allocation[s].uop.execute.branch.jump && !allocation[s].uop.execute.branch.indirect)
+          youngest_npc <= allocation[s].uop.pc + PcW'($signed(allocation[s].uop.imm));
+        else if (uoq_checkpoint_valid[deq_index[s]] && control_flow(allocation[s].uop)) begin
           if (DirectRenameInput && RenameWidth == NumSlots)
             youngest_npc <= {rnu_rou.slot[s].pnpc[PcW-1:1], 1'b0};
           else youngest_npc <= {prediction[NumCompletions+s][PcW-1:1], 1'b0};
@@ -2571,15 +2601,6 @@ module rapt_rou #(
         rob_cbo[entry] <= allocation_flags[allocate_lane].cbo;
         rob_cbo_inval[entry] <= allocation_flags[allocate_lane].cbo_inval;
         rob_fence_i_kind[entry] <= allocation_flags[allocate_lane].fence_i_kind;
-        rob_fp_valid[entry] <= allocation[allocate_lane].uop.execute.fp.valid;
-        rob_fp_writer[entry] <= rapt_pkg::fp_writes_register(
-            allocation[allocate_lane].uop.execute.fp.valid,
-            allocation[allocate_lane].uop.execute.fp.op,
-            rapt_pkg::fp_instruction(
-                allocation[allocate_lane].uop.execute.memory.load,
-                allocation[allocate_lane].uop.execute.memory.store,
-                allocation[allocate_lane].uop.imm)
-        ) || allocation_vector_writes_fpr[allocate_lane];
         rob_entry[entry].rd <= allocation[allocate_lane].uop.rd;
         rob_entry[entry].btaken <= 1'b0;
         rob_bpu_mispredict[entry] <= 1'b0;
@@ -2593,8 +2614,7 @@ module rapt_rou #(
 
         // Immutable metadata belongs to the ROB, not execution-unit ports.
         retire_schedule[entry].domain <= allocation[allocate_lane].uop.schedule.domain;
-        if (RetireShadow)
-          retire_data[entry] <= RetireDataBits'(compact_retire_uop(allocation[allocate_lane].uop));
+        if (RetireShadow) retire_data[entry] <= allocation_retire_data[allocate_lane];
 `ifdef RAPT_SVA_ACTIVE
         retire_imm_shadow[entry] <= allocation[allocate_lane].uop.imm[11:0];
 `endif
@@ -2664,7 +2684,7 @@ module rapt_rou #(
   for (genvar c = 0; c < CommitWidth; c++) begin : g_commit_event
     always_comb begin
       rou_cmu.slot[c] = '0;
-      rou_cmu.slot[c].valid = commit_fire[c] && !debug_ebreak;
+      rou_cmu.slot[c].valid = commit_fire[c] && !debug_break_entry;
       rou_cmu.slot[c].rd = rob_entry[commit_index[c]].rd;
       rou_cmu.slot[c].prd = rob_entry[commit_index[c]].prd;
       rou_cmu.slot[c].prs = rob_entry[commit_index[c]].prs;
@@ -2678,7 +2698,10 @@ module rapt_rou #(
       rou_cmu.slot[c].c = commit_uop[c].c;
       rou_cmu.slot[c].trap = rob_entry[commit_index[c]].trap;
       rou_cmu.slot[c].atomic = rob_atomic[commit_index[c]];
-      rou_cmu.slot[c].npc = debug_ebreak ? {commit_uop[0].pc, 1'b0}
+`ifdef RAPT_V_EXTENSION
+      rou_cmu.slot[c].vset = commit_uop[c].vset;
+`endif
+      rou_cmu.slot[c].npc = debug_break_entry ? {commit_uop[0].pc, 1'b0}
           : rob_entry[commit_index[c]].trap
           || commit_uop[c].execute.sys.ecall || commit_uop[c].execute.sys.ebreak
           ? trap_vector : commit_npc[c];
@@ -2706,10 +2729,11 @@ module rapt_rou #(
     wire [PcW-1:0] shadow_npc = rob_entry[owner].trap
         || commit_uop[c].execute.sys.ecall || commit_uop[c].execute.sys.ebreak
         ? trap_vector : {rob_entry[owner].npc, 1'b0};
-    `RAPT_SVA_IMPLY(clock, reset, ROB_NPC_MATCHES_SHADOW, commit_fire[c] && !debug_ebreak,
+    `RAPT_SVA_IMPLY(clock, reset, ROB_NPC_MATCHES_SHADOW, commit_fire[c] && !debug_break_entry,
                     rou_cmu.slot[c].npc == shadow_npc)
   end
 `endif
+  assign rou_cmu.tage_meta = branch_uop.execute.branch.tage_meta;
   assign rou_cmu.branch_target_pc = commit_npc[branch_commit_slot];
   assign rou_cmu.ben = branch_commit_valid && branch_uop.execute.branch.conditional;
   assign rou_cmu.jen = branch_commit_valid && branch_uop.execute.branch.jump;
@@ -2825,7 +2849,7 @@ module rapt_rou #(
         fp_commit_flags_valid |= rob_entry[commit_index[c]].fp_flags_valid;
         if (rob_entry[commit_index[c]].fp_flags_valid)
           fp_commit_flags |= rob_entry[commit_index[c]].fp_flags;
-        fp_commit_dirty |= rob_fp_writer[commit_index[c]]
+        fp_commit_dirty |= fp_retire_valid[c]
             || (rob_entry[commit_index[c]].fp_flags_valid
                 && |rob_entry[commit_index[c]].fp_flags);
       end
@@ -2838,15 +2862,21 @@ module rapt_rou #(
   `RAPT_SVA_IMPLY(clock, reset, ROB_TRAP_HAS_OLDEST_CAUSE, commit_fire[0] && commit_trap,
                   oldest_exception_valid && oldest_exception_owner == h0)
   assign rou_csr.pc = recieved_trap ? trap_pc : {commit_uop[0].pc, 1'b0};
-  assign rou_csr.csr_wen = !recieved_trap && !commit_trap && commit_uop[0].execute.sys.valid
+  assign rou_csr.debug_access = debug.csr_sel;
+  assign rou_csr.debug_enable = debug.enable;
+  assign rou_csr.debug_resume = debug_resume_flush;
+  assign rou_csr.resume_prv = debug.resume_prv;
+  assign rou_csr.stopcount = debug.stopcount;
+  wire commit_csr_write = !recieved_trap && !commit_trap && commit_uop[0].execute.sys.valid
       && rob_entry[h0].csr_wen;
-  assign rou_csr.csr_wdata = csr_wdata_q;
-  assign rou_csr.csr_addr = serial_imm;
+  assign rou_csr.csr_wen = debug.csr_sel ? debug.csr_we : commit_csr_write;
+  assign rou_csr.csr_wdata = debug.csr_sel ? XLEN'(debug.reg_wdata) : csr_wdata_q;
+  assign rou_csr.csr_addr = debug.csr_sel ? debug.reg_addr : serial_imm;
   assign rou_csr.fp_flags_valid = fp_commit_flags_valid;
   assign rou_csr.fp_flags = fp_commit_flags;
   assign rou_csr.fp_dirty = fp_commit_dirty;
   assign rou_csr.ecall = !recieved_trap && !commit_trap && commit_uop[0].execute.sys.ecall;
-  assign rou_csr.ebreak = !recieved_trap && !commit_trap && !debug_ebreak
+  assign rou_csr.ebreak = !recieved_trap && !commit_trap && !debug_break_entry
       && commit_uop[0].execute.sys.ebreak;
   assign rou_csr.mret = !recieved_trap && !commit_trap && commit_uop[0].execute.sys.mret;
   assign rou_csr.sret = !recieved_trap && !commit_trap && commit_uop[0].execute.sys.sret;
@@ -2871,7 +2901,7 @@ module rapt_rou #(
 `endif
   assign rou_csr.cause = recieved_trap ? trap_cause
       : oldest_exception_valid ? {oldest_exception_cause[5], {(XLEN-6){1'b0}}, oldest_exception_cause[4:0]} : '0;
-  assign rou_csr.valid = recieved_trap || (commit_fire[0] && !debug_ebreak
+  assign rou_csr.valid = recieved_trap || (commit_fire[0] && !debug_break_entry
       && (commit_uop[0].execute.sys.valid || commit_trap))
       || fp_commit_flags_valid || fp_commit_dirty;
   // Faulting instructions still leave the ROB and deliver their exception,
@@ -2880,14 +2910,20 @@ module rapt_rou #(
   assign rou_csr.retire_count = (commit_fire[0] && (commit_trap
       || commit_uop[0].execute.sys.ecall || commit_uop[0].execute.sys.ebreak))
       ? '0 : RetireBits'(commit_count);
-  assign rou_csr.fence_retired = commit_fire[0] && !recieved_trap && !commit_trap && !debug_ebreak
-      && commit_uop[0].execute.sys.kind == rapt_pkg::SYS_FENCE && !serial_imm[0];
+  wire head_fence = commit_uop[0].execute.sys.kind == rapt_pkg::SYS_FENCE && !serial_imm[0];
+  assign rou_csr.fence_retired = commit_fire[0] && !recieved_trap && !commit_trap
+      && !debug_break_entry && head_fence;
   assign rou_lsu.store = store_commit_valid && !rob_entry[store_commit].trap;
   assign rou_lsu.dest = store_commit;
+  // A trapping instruction is confined to slot zero and never forms a pair.
+  assign rou_lsu.second_store = second_store_valid;
+  assign rou_lsu.second_dest = second_store_commit;
 `ifndef SYNTHESIS
   assign rou_lsu.sq_vaddr = store_addr_witness[store_commit];
+  assign rou_lsu.second_sq_vaddr = store_addr_witness[second_store_commit];
 `else
   assign rou_lsu.sq_vaddr = '0;
+  assign rou_lsu.second_sq_vaddr = '0;
 `endif
   assign rou_lsu.pc = {store_uop.pc, 1'b0};
   assign rou_lsu.valid = store_commit_valid;
@@ -3006,8 +3042,12 @@ module rapt_rou #(
                       uoq_uops[deq_index[s]].execute.sys.sret
                     }
                     ))
+`ifdef RAPT_SVA_ACTIVE
+    wire needs_checkpoint = allocation[s].uop.execute.branch.conditional
+        || allocation[s].uop.execute.branch.indirect;
     `RAPT_SVA_IMPLY(clock, reset || flush_pipe, ROB_CHECKPOINT_MATCHES_CONTROL_FLOW, deq_fire[s],
-                    uoq_checkpoint_valid[deq_index[s]] == control_flow(uoq_uops[deq_index[s]]))
+                    uoq_checkpoint_valid[deq_index[s]] == needs_checkpoint)
+`endif
     for (genvar p = 0; p < NumCompletions; p++) begin : g_no_alias
       `RAPT_SVA_IMPLY(clock, reset || flush_pipe, ROB_DISPATCH_WB_NO_ALIAS,
                       deq_fire[s] && completion_valid[p], rob_alloc[s] != completion[p].dest)
@@ -3050,8 +3090,7 @@ module rapt_rou #(
                  !serialize_in_flight)
   `RAPT_SVA_IMPLY(clock, reset, ROB_REDIRECT_FOLLOWS_FLUSH, rou_cmu.flush_redirect, flush_apply)
   `RAPT_SVA_IMPLY(clock, reset, ROB_VECTOR_FP_COMMIT_BEFORE_ALLOCATE,
-                  sva_vector_commit && !head_trap_q[0] && rob_fp_writer[h0],
-                  fp_commit_valid[0] && fp_retire_valid[0] && dispatch_count == 0)
+                  sva_vector_commit && fp_retire_valid[0], fp_commit_dirty && dispatch_count == 0)
   `RAPT_SVA_NEXT(clock, reset, ROB_VECTOR_COMMIT_BOUNDARY, sva_vector_commit && !flush_pipe,
                  rob_empty && commit_npc_q == $past(youngest_npc))
   `RAPT_SVA_NEXT(clock, reset, ROB_VECTOR_INTERRUPT_PC,

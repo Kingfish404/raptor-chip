@@ -15,7 +15,7 @@ class RaptorHart(targets.Hart):
     ram = 0x80000000
     ram_size = 0x100000
     reset_vectors = [0x20000000]
-    instruction_hardware_breakpoint_count = 0
+    instruction_hardware_breakpoint_count = 2
     progbufsize = 0
 
 
@@ -52,7 +52,7 @@ class Raptor(targets.Target):
     support_manual_hwbp = False
     support_memory_sampling = False
     support_mcontrol = False
-    support_mcontrol6 = False
+    support_mcontrol6 = True
     support_icount = False
     support_itrigger = False
     support_etrigger = False

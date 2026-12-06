@@ -1,7 +1,7 @@
 // OASIS VirtIO 1.2 Modern (VERSION=2, DEVICE_ID=1) virtio-mmio NIC with
 // hardware Split-Virtqueue AXI4-DMA engine. Advertises VIRTIO_F_VERSION_1 (32),
 // VIRTIO_F_ACCESS_PLATFORM (33, enabling unmodified Linux non-coherent Zicbom
-// DMA sync), VIRTIO_NET_F_MAC (5), and VIRTIO_NET_F_STATUS (16).
+// DMA sync), VIRTIO_NET_F_MTU (3), VIRTIO_NET_F_MAC (5), and VIRTIO_NET_F_STATUS (16).
 module rapt_virtio_mmio_net #(
     parameter int XLEN = `RAPT_XLEN,
     parameter logic [47:0] LocalMac = 48'h0105_5041_5202,  // 02:52:41:50:05:01 LE
@@ -21,7 +21,7 @@ module rapt_virtio_mmio_net #(
     output logic [63:0] resp_rdata_o,
     output logic resp_err_o,
     output logic irq_o,
-    // AXI4 non-coherent DMA master toward system RAM / DDR
+    // AXI4 DMA master toward system RAM / DDR
     axi4_if.master dma,
     // Ethernet frame RX/TX byte streams (no FCS, raw L2 frame)
     input logic [7:0] rx_axis_tdata_i,
@@ -40,13 +40,12 @@ module rapt_virtio_mmio_net #(
   localparam int QueueNumMax = 256;
 
   // VirtIO feature bits
-  localparam logic [31:0] FeatWord0 = (32'd1 << 5) | (32'd1 << 16);
+  localparam logic [31:0] FeatWord0 = (32'd1 << 3) | (32'd1 << 5) | (32'd1 << 16);
   localparam logic [31:0] FeatWord1 = (32'd1 << 0) | (32'd1 << 1);
 
   // VirtIO status & descriptor flags
-  localparam logic [7:0] StatusDriverOk = 8'h04;
+  localparam logic [15:0] NetMtu = 1500;
   localparam logic [15:0] DescFlagNext = 16'h0001;
-  localparam logic [15:0] DescFlagWrite = 16'h0002;
 
   // Per-queue state: queue 0 = RX, queue 1 = TX
   logic [31:0] dev_feat_sel_q, drv_feat_sel_q;
@@ -56,7 +55,10 @@ module rapt_virtio_mmio_net #(
   logic q_ready_q[2];
   logic [63:0] q_desc_q[2], q_driver_q[2], q_device_q[2];
   logic [15:0] q_last_avail_q[2], q_used_idx_q[2];
-  logic q_kick_q[2];
+  logic tx_kick_q;
+  logic reset_pending_q, stop_queue_pending_q;
+  logic link_up_q;
+  logic [31:0] config_generation_q;
   logic [7:0] status_q;
   logic [1:0] int_status_q;
   logic resp_valid_q;
@@ -67,29 +69,17 @@ module rapt_virtio_mmio_net #(
   assign resp_err_o   = 1'b0;
   assign irq_o        = |int_status_q;
 
-  // Internal 2 KiB RX & TX frame buffers
+  // Internal 2 KiB RX & TX frame buffers (synchronous SDP BRAM18)
   logic [7:0] rx_pkt_buf [0:2047];
   logic [7:0] tx_pkt_buf [0:2047];
+  logic [7:0] rx_buf_rdata_q, tx_buf_rdata_q;
+  logic [7:0] rx_dst_mac_q [0:4];
 
   logic rx_pkt_ready_q;
   logic [11:0] rx_cap_len_q, rx_pkt_len_q;
   logic rx_drop_q;
 
   assign rx_axis_tready_o = !reset && !rx_pkt_ready_q;
-
-  // Config-space byte lookup (0x100..0x107: MAC[0..5] + uint16 status)
-  function automatic logic [7:0] cfg_byte(input logic [2:0] idx, input logic link_up);
-    case (idx)
-      3'd0: return LocalMac[7:0];
-      3'd1: return LocalMac[15:8];
-      3'd2: return LocalMac[23:16];
-      3'd3: return LocalMac[31:24];
-      3'd4: return LocalMac[39:32];
-      3'd5: return LocalMac[47:40];
-      3'd6: return {7'b0, link_up};
-      default: return 8'h00;
-    endcase
-  endfunction
 
   // Extract 32-bit aligned MMIO write value from 64-bit bus lane
   wire [11:0] reg_aligned = {req_addr_i[11:2], 2'b00};
@@ -100,12 +90,11 @@ module rapt_virtio_mmio_net #(
   logic [63:0] mmio_read_val;
   always_comb begin
     mmio_read_val = 64'd0;
-    if (req_addr_i >= 12'h100 && req_addr_i < 12'h108) begin
-      for (int b = 0; b < 8; b++) begin
-        automatic logic [11:0] baddr = {req_addr_i[11:3], 3'b000} + 12'(b);
-        if (baddr >= 12'h100 && baddr < 12'h108)
-          mmio_read_val[b*8+:8] = cfg_byte(baddr[2:0], link_up_i);
-      end
+    // The native bus extracts the addressed byte lanes on both RV32 and RV64.
+    if (req_addr_i[11:3] == 9'h020) begin
+      mmio_read_val = {15'd0, link_up_q, LocalMac};
+    end else if (req_addr_i[11:3] == 9'h021) begin
+      mmio_read_val = {32'd0, NetMtu, 16'd0};
     end else begin
       automatic logic [31:0] r32 = 32'd0;
       case (reg_aligned)
@@ -119,7 +108,7 @@ module rapt_virtio_mmio_net #(
         12'h044: r32 = qsel_valid ? {31'b0, q_ready_q[qsel_bit]} : 32'd0;
         12'h060: r32 = {30'b0, int_status_q};
         12'h070: r32 = {24'b0, status_q};
-        12'h0fc: r32 = 32'd0;
+        12'h0fc: r32 = config_generation_q;
         default: r32 = 32'd0;
       endcase
       mmio_read_val = req_addr_i[2] ? {r32, 32'd0} : {32'd0, r32};
@@ -129,9 +118,9 @@ module rapt_virtio_mmio_net #(
   // Split-Virtqueue DMA engine FSM
   typedef enum logic [4:0] {
     DmaIdle,
-    // Read avail.flags (2B) + avail.idx (2B)
-    DmaReadAvailHdr,
-    DmaWaitAvailHdr,
+    // The avail ring only requires two-byte alignment.
+    DmaReadAvailIdx,
+    DmaWaitAvailIdx,
     // Read avail.ring[slot] (2B)
     DmaReadAvailRing,
     DmaWaitAvailRing,
@@ -146,6 +135,7 @@ module rapt_virtio_mmio_net #(
     DmaRxWriteAw,
     DmaRxWriteW,
     DmaRxWriteB,
+    DmaDropRx,
     // Used ring update: write used.ring[slot].{id,len}, then used.idx
     DmaUsedElem,
     DmaWriteUsedElemAw,
@@ -153,20 +143,23 @@ module rapt_virtio_mmio_net #(
     DmaWriteUsedElemB,
     DmaWriteUsedIdxAw,
     DmaWriteUsedIdxW,
-    DmaWriteUsedIdxB
+    DmaWriteUsedIdxB,
+    DmaReadAvailFlags,
+    DmaWaitAvailFlags
   } dma_state_t;
 
   dma_state_t st_q;
   logic active_tx_q;  // 1 = TX queue (1), 0 = RX queue (0)
   logic [15:0] head_idx_q;
-  logic [15:0] avail_flags_q;
+  logic [15:0] descs_left_q;
   logic [1:0] desc_word_idx_q;
   logic [31:0] desc_words_q[4];
   logic [63:0] cur_buf_addr_q;
   logic [31:0] cur_buf_rem_q;
   logic [15:0] cur_desc_flags_q, cur_desc_next_q;
   logic [15:0] tx_skip_hdr_q;
-  logic [11:0] tx_frame_len_q, tx_stream_pos_q;
+  logic [11:0] tx_frame_len_q, tx_stream_pos_q, tx_stream_len_q;
+  logic tx_streaming_q;
   logic [12:0] rx_total_len_q, rx_copied_q;
   logic [1:0] used_step_q;
   logic [63:0] dma_addr_q;
@@ -174,9 +167,11 @@ module rapt_virtio_mmio_net #(
   logic [XLEN-1:0] dma_wdata_q;
   logic [Bytes-1:0] dma_wstrb_q;
 
-  wire driver_ok = (status_q & StatusDriverOk) != 8'd0;
+  wire driver_ok = status_q[2] && status_q[3] && !status_q[6] && !status_q[7];
+  wire features_valid = drv_feat_q[1][0] && ((drv_feat_q[0] & ~FeatWord0) == 0)
+                     && ((drv_feat_q[1] & ~FeatWord1) == 0);
   wire rx_live = driver_ok && q_ready_q[0] && q_num_q[0] != 16'd0;
-  wire tx_can_run = driver_ok && q_ready_q[1] && q_num_q[1] != 16'd0 && q_kick_q[1];
+  wire tx_can_run = driver_ok && q_ready_q[1] && tx_kick_q && !tx_streaming_q;
   wire rx_can_run = rx_live && rx_pkt_ready_q;
 
   wire [15:0] active_qnum = q_num_q[active_tx_q];
@@ -206,15 +201,18 @@ module rapt_virtio_mmio_net #(
     return pkt_b;
   endfunction
 
-  wire [11:0] rx_pkt_read_idx = (rx_copied_q >= 13'(VirtioHdrBytes))
-      ? 12'(rx_copied_q - 13'(VirtioHdrBytes)) : 12'd0;
-  wire [7:0] rx_pkt_byte_cur = rx_pkt_buf[rx_pkt_read_idx[10:0]];
+  wire [12:0] rx_prefetch_pos =
+      (st_q == DmaRxWriteAw || st_q == DmaRxWriteW || st_q == DmaRxWriteB)
+      ? (rx_copied_q + 13'd1) : rx_copied_q;
+  wire [10:0] rx_buf_raddr = (rx_prefetch_pos >= 13'(VirtioHdrBytes))
+      ? 11'(rx_prefetch_pos - 13'(VirtioHdrBytes)) : 11'd0;
+  wire [7:0] rx_pkt_byte_cur = rx_buf_rdata_q;
 
   // Drive AXI4 DMA master signals strictly from registered transaction state
-  wire ar_state = (st_q == DmaReadAvailHdr) || (st_q == DmaReadAvailRing)
-               || (st_q == DmaReadDesc) || (st_q == DmaTxReadMem);
-  wire r_state  = (st_q == DmaWaitAvailHdr) || (st_q == DmaWaitAvailRing)
-               || (st_q == DmaWaitDesc) || (st_q == DmaTxWaitMem);
+  wire ar_state = (st_q == DmaReadAvailIdx) || (st_q == DmaReadAvailRing)
+               || (st_q == DmaReadDesc) || (st_q == DmaTxReadMem) || (st_q == DmaReadAvailFlags);
+  wire r_state  = (st_q == DmaWaitAvailIdx) || (st_q == DmaWaitAvailRing)
+               || (st_q == DmaWaitDesc) || (st_q == DmaTxWaitMem) || (st_q == DmaWaitAvailFlags);
   wire aw_state = (st_q == DmaRxWriteAw) || (st_q == DmaWriteUsedElemAw)
                || (st_q == DmaWriteUsedIdxAw);
   wire w_state  = (st_q == DmaRxWriteW) || (st_q == DmaWriteUsedElemW)
@@ -245,11 +243,56 @@ module rapt_virtio_mmio_net #(
   assign dma.wlast   = 1'b1;
   assign dma.bready  = !reset && b_state;
 
-  // TX stream output
-  assign tx_axis_tvalid_o = !reset && (st_q == DmaTxStreamOut);
-  assign tx_axis_tdata_o  = tx_pkt_buf[tx_stream_pos_q[10:0]];
-  assign tx_axis_tlast_o  = (st_q == DmaTxStreamOut)
-                         && (tx_stream_pos_q + 12'd1 >= tx_frame_len_q);
+  wire reg_write = req_valid_i && req_write_i && req_size_i == 2'd2 &&
+                   (req_addr_i[1:0] == 0) &&
+                   ((req_addr_i[2] ? req_wstrb_i[7:4] : req_wstrb_i[3:0]) == 4'hf);
+  wire resetting = reset_pending_q || (reg_write && reg_aligned == 12'h070 && wdata32 == 0);
+  wire stop_queue = stop_queue_pending_q ||
+                    (reg_write && reg_aligned == 12'h044 && qsel_valid && !wdata32[0]);
+  // Finish the already presented AXI transaction before acknowledging a stop.
+  // In particular, an accepted AW still needs its original W and B handshakes.
+  wire dma_boundary = !(ar_state || aw_state || w_state) &&
+                      (!r_state || dma.rvalid) && (!b_state || dma.bvalid);
+  wire reset_done = resetting && dma_boundary;
+  wire stop_active = stop_queue && qsel_bit == active_tx_q;
+  wire stop_done = stop_queue && (!stop_active || dma_boundary);
+
+  // The complete frame is local before transmission. A guest reset can return
+  // while the MAC is stalled and the frame can still finish on the shared mux.
+  assign tx_axis_tvalid_o = !reset && tx_streaming_q;
+  assign tx_axis_tdata_o = tx_buf_rdata_q;
+  assign tx_axis_tlast_o = tx_stream_pos_q + 12'd1 == tx_stream_len_q;
+  wire [10:0] tx_buf_raddr = (st_q == DmaTxStreamOut) ? 11'd0
+      : (tx_axis_tvalid_o && tx_axis_tready_i) ? 11'(tx_stream_pos_q + 12'd1)
+      : tx_stream_pos_q[10:0];
+  wire tx_buf_we = !reset && !reset_done && !(stop_active && stop_done)
+      && st_q == DmaTxWaitMem && dma.rvalid && dma.rresp == 2'd0;
+  wire [7:0] tx_buf_wdata = 8'(dma.rdata >> (int'(dma_addr_q[ByteBits-1:0]) * 8));
+  always_ff @(posedge clk) begin
+    if (tx_buf_we) tx_pkt_buf[tx_frame_len_q[10:0]] <= tx_buf_wdata;
+    tx_buf_rdata_q <= tx_pkt_buf[tx_buf_raddr];
+  end
+  wire rx_buf_we = !reset && !(resetting || !rx_live || (stop_queue && !qsel_bit))
+      && !rx_pkt_ready_q && rx_axis_tvalid_i && rx_axis_tready_o
+      && !rx_drop_q && rx_cap_len_q < 12'(MaxFrame);
+  always_ff @(posedge clk) begin
+    if (rx_buf_we) rx_pkt_buf[rx_cap_len_q[10:0]] <= rx_axis_tdata_i;
+    rx_buf_rdata_q <= rx_pkt_buf[rx_buf_raddr];
+  end
+  always_ff @(posedge clk) begin
+    if (reset) begin
+      tx_streaming_q <= 1'b0;
+      tx_stream_len_q <= '0;
+      tx_stream_pos_q <= '0;
+    end else if (st_q == DmaTxStreamOut && !resetting && !stop_active) begin
+      tx_streaming_q <= 1'b1;
+      tx_stream_len_q <= tx_frame_len_q;
+      tx_stream_pos_q <= '0;
+    end else if (tx_axis_tvalid_o && tx_axis_tready_i) begin
+      tx_stream_pos_q <= tx_stream_pos_q + 12'd1;
+      if (tx_axis_tlast_o) tx_streaming_q <= 1'b0;
+    end
+  end
 
   // RX packet capture into rx_pkt_buf
   always_ff @(posedge clk) begin
@@ -259,13 +302,18 @@ module rapt_virtio_mmio_net #(
       rx_pkt_len_q <= '0;
       rx_drop_q <= 1'b0;
     end else begin
-      if (!rx_pkt_ready_q && rx_axis_tvalid_i && rx_axis_tready_o) begin
+      if (resetting || !rx_live || (stop_queue && !qsel_bit)) begin
+        rx_pkt_ready_q <= 1'b0;
+        rx_cap_len_q <= '0;
+        if (rx_axis_tvalid_i && rx_axis_tready_o) rx_drop_q <= !rx_axis_tlast_i;
+        else if (rx_cap_len_q != 0) rx_drop_q <= 1'b1;
+      end else if (!rx_pkt_ready_q && rx_axis_tvalid_i && rx_axis_tready_o) begin
         if (!rx_drop_q && rx_cap_len_q < 12'(MaxFrame)) begin
-          rx_pkt_buf[rx_cap_len_q[10:0]] <= rx_axis_tdata_i;
+          if (rx_cap_len_q < 12'd5) rx_dst_mac_q[rx_cap_len_q[2:0]] <= rx_axis_tdata_i;
           rx_cap_len_q <= rx_cap_len_q + 12'd1;
-          if (FilterUnicast && rx_cap_len_q == 12'd5 && !rx_pkt_buf[0][0]
-              && {rx_axis_tdata_i, rx_pkt_buf[4], rx_pkt_buf[3],
-                  rx_pkt_buf[2], rx_pkt_buf[1], rx_pkt_buf[0]} != LocalMac) begin
+          if (FilterUnicast && rx_cap_len_q == 12'd5 && !rx_dst_mac_q[0][0]
+              && {rx_axis_tdata_i, rx_dst_mac_q[4], rx_dst_mac_q[3],
+                  rx_dst_mac_q[2], rx_dst_mac_q[1], rx_dst_mac_q[0]} != LocalMac) begin
             rx_drop_q <= 1'b1;
           end
         end else begin
@@ -280,25 +328,28 @@ module rapt_virtio_mmio_net #(
           rx_cap_len_q <= '0;
           rx_drop_q <= 1'b0;
         end
+      end else if (st_q == DmaDropRx) begin
+        rx_pkt_ready_q <= 1'b0;
       end else if (rx_pkt_ready_q && st_q == DmaWriteUsedIdxB && dma.bvalid && dma.bready
                    && !active_tx_q) begin
         rx_pkt_ready_q <= 1'b0;
-      end else if (rx_pkt_ready_q && st_q == DmaWaitAvailHdr && dma.rvalid && dma.rready
+      end else if (rx_pkt_ready_q && st_q == DmaWaitAvailIdx && dma.rvalid && dma.rready
                    && !active_tx_q) begin
         automatic logic [31:0] hdr32 = shift_rdata32(dma.rdata, dma_addr_q);
         // If guest RX ring has no available buffers yet, drop packet so MAC RX does not wedge
-        if (hdr32[31:16] == q_last_avail_q[0]) rx_pkt_ready_q <= 1'b0;
-      end else if (rx_pkt_ready_q && !rx_live && st_q == DmaIdle) begin
-        // Drop frames while the RX queue is down; the shared MAC RX path (and the
-        // QEMU bridge frames behind it) must not wait for the guest driver.
-        rx_pkt_ready_q <= 1'b0;
+        if (hdr32[15:0] == q_last_avail_q[0]) rx_pkt_ready_q <= 1'b0;
       end
     end
   end
 
   // Unified MMIO + Virtqueue DMA state machine (single procedural writer per state reg)
   always_ff @(posedge clk) begin
-    if (reset) begin
+    if (reset || reset_done) begin
+      reset_pending_q <= 1'b0;
+      stop_queue_pending_q <= 1'b0;
+      link_up_q <= link_up_i;
+      config_generation_q <= '0;
+      tx_kick_q <= 1'b0;
       dev_feat_sel_q <= '0;
       drv_feat_sel_q <= '0;
       drv_feat_q[0] <= '0;
@@ -312,16 +363,15 @@ module rapt_virtio_mmio_net #(
         q_device_q[q] <= '0;
         q_last_avail_q[q] <= '0;
         q_used_idx_q[q] <= '0;
-        q_kick_q[q] <= 1'b0;
       end
       status_q <= '0;
       int_status_q <= '0;
-      resp_valid_q <= 1'b0;
+      resp_valid_q <= !reset;
       resp_rdata_q <= '0;
       st_q <= DmaIdle;
       active_tx_q <= 1'b0;
       head_idx_q <= '0;
-      avail_flags_q <= '0;
+      descs_left_q <= '0;
       desc_word_idx_q <= '0;
       for (int i = 0; i < 4; i++) desc_words_q[i] <= '0;
       cur_buf_addr_q <= '0;
@@ -330,7 +380,6 @@ module rapt_virtio_mmio_net #(
       cur_desc_next_q <= '0;
       tx_skip_hdr_q <= '0;
       tx_frame_len_q <= '0;
-      tx_stream_pos_q <= '0;
       rx_total_len_q <= '0;
       rx_copied_q <= '0;
       used_step_q <= '0;
@@ -339,315 +388,326 @@ module rapt_virtio_mmio_net #(
       dma_wdata_q <= '0;
       dma_wstrb_q <= '0;
     end else begin
-      resp_valid_q <= req_valid_i;
+      reset_pending_q <= resetting;
+      stop_queue_pending_q <= stop_queue && !stop_done;
+      resp_valid_q <= (req_valid_i && !resetting && !stop_queue) || stop_done;
+      link_up_q <= link_up_i;
+      if (link_up_i != link_up_q) config_generation_q <= config_generation_q + 32'd1;
       if (req_valid_i && !req_write_i) begin
         resp_rdata_q <= mmio_read_val;
       end
 
       // MMIO register writes
-      if (req_valid_i && req_write_i) begin
+      if (reg_write) begin
         case (reg_aligned)
           12'h014: dev_feat_sel_q <= wdata32;
           12'h020: if (drv_feat_sel_q < 32'd2) drv_feat_q[drv_feat_sel_q[0]] <= wdata32;
           12'h024: drv_feat_sel_q <= wdata32;
           12'h030: queue_sel_q <= wdata32;
-          12'h038: if (qsel_valid && wdata32 <= 32'(QueueNumMax)
+          12'h038: if (qsel_valid && !q_ready_q[qsel_bit] && wdata32 != 0 && wdata32 <= 32'(QueueNumMax)
                        && (wdata32 & (wdata32 - 32'd1)) == 32'd0)
             q_num_q[qsel_bit] <= wdata32[15:0];
-          12'h044: if (qsel_valid) begin
-            q_ready_q[qsel_bit] <= wdata32[0];
-            if (!wdata32[0]) begin
-              q_last_avail_q[qsel_bit] <= '0;
-              q_used_idx_q[qsel_bit] <= '0;
-              q_kick_q[qsel_bit] <= 1'b0;
-            end
-          end
-          12'h050: if (wdata32 < 32'd2) q_kick_q[wdata32[0]] <= 1'b1;
+          12'h044: if (qsel_valid && wdata32[0] && q_num_q[qsel_bit] != 0)
+            q_ready_q[qsel_bit] <= 1'b1;
+          12'h050: if (wdata32 == 1 && q_ready_q[1]) tx_kick_q <= 1'b1;
           12'h064: int_status_q <= int_status_q & ~wdata32[1:0];
-          12'h070: begin
-            if (wdata32[7:0] == 8'd0) begin
-              status_q <= 8'd0;
-              int_status_q <= 2'b00;
-              for (int q = 0; q < 2; q++) begin
-                q_ready_q[q] <= 1'b0;
-                q_last_avail_q[q] <= '0;
-                q_used_idx_q[q] <= '0;
-                q_kick_q[q] <= 1'b0;
-              end
-            end else begin
-              status_q <= wdata32[7:0];
-            end
+          12'h070: if (wdata32 != 0) begin
+            status_q <= wdata32[7:0];
+            if (wdata32[3] && !features_valid) status_q[3:2] <= 2'b00;
           end
-          12'h080: if (qsel_valid) q_desc_q[qsel_bit][31:0]    <= wdata32;
-          12'h084: if (qsel_valid) q_desc_q[qsel_bit][63:32]   <= wdata32;
-          12'h090: if (qsel_valid) q_driver_q[qsel_bit][31:0]  <= wdata32;
-          12'h094: if (qsel_valid) q_driver_q[qsel_bit][63:32] <= wdata32;
-          12'h0a0: if (qsel_valid) q_device_q[qsel_bit][31:0]  <= wdata32;
-          12'h0a4: if (qsel_valid) q_device_q[qsel_bit][63:32] <= wdata32;
+          12'h080: if (qsel_valid && !q_ready_q[qsel_bit]) q_desc_q[qsel_bit][31:0]    <= wdata32;
+          12'h084: if (qsel_valid && !q_ready_q[qsel_bit]) q_desc_q[qsel_bit][63:32]   <= wdata32;
+          12'h090: if (qsel_valid && !q_ready_q[qsel_bit]) q_driver_q[qsel_bit][31:0]  <= wdata32;
+          12'h094: if (qsel_valid && !q_ready_q[qsel_bit]) q_driver_q[qsel_bit][63:32] <= wdata32;
+          12'h0a0: if (qsel_valid && !q_ready_q[qsel_bit]) q_device_q[qsel_bit][31:0]  <= wdata32;
+          12'h0a4: if (qsel_valid && !q_ready_q[qsel_bit]) q_device_q[qsel_bit][63:32] <= wdata32;
           default: ;
         endcase
       end
 
-      // Virtqueue DMA engine transitions
-      case (st_q)
-        DmaIdle: begin
-          if (tx_can_run) begin
-            active_tx_q <= 1'b1;
-            dma_addr_q <= q_driver_q[1];
-            dma_size_q <= 3'd2;
-            st_q <= DmaReadAvailHdr;
-          end else if (rx_can_run) begin
-            active_tx_q <= 1'b0;
-            dma_addr_q <= q_driver_q[0];
-            dma_size_q <= 3'd2;
-            st_q <= DmaReadAvailHdr;
-          end
-        end
+      if (link_up_i != link_up_q && driver_ok && drv_feat_q[0][16]) int_status_q[1] <= 1'b1;
+      if (stop_done) begin
+        q_ready_q[qsel_bit] <= 1'b0;
+        q_last_avail_q[qsel_bit] <= '0;
+        q_used_idx_q[qsel_bit] <= '0;
+        if (qsel_bit) tx_kick_q <= 1'b0;
+      end
 
-        DmaReadAvailHdr: begin
-          if (dma.arready) st_q <= DmaWaitAvailHdr;
-        end
-
-        DmaWaitAvailHdr: begin
-          if (dma.rvalid) begin
-            automatic logic [31:0] hdr32 = shift_rdata32(dma.rdata, dma_addr_q);
-            avail_flags_q <= hdr32[15:0];
-            if (hdr32[31:16] == active_last_avail) begin
-              if (active_tx_q) q_kick_q[1] <= 1'b0;
-              st_q <= DmaIdle;
-            end else begin
-              dma_addr_q <= active_drv_base + 64'd4 + {47'b0, avail_slot, 1'b0};
+      if (stop_active && stop_done) begin
+        st_q <= DmaIdle;
+      end else if ((r_state && dma.rvalid && dma.rresp != 0) ||
+                   (b_state && dma.bvalid && dma.bresp != 0)) begin
+        status_q[6] <= 1'b1;  // DEVICE_NEEDS_RESET
+        int_status_q[1] <= 1'b1;
+        st_q <= DmaIdle;
+      end else
+        case (st_q)
+          DmaIdle: begin
+            if (tx_can_run && !(stop_queue && qsel_bit) && (!rx_can_run || !active_tx_q)) begin
+              tx_kick_q <= 1'b0;
+              active_tx_q <= 1'b1;
+              dma_addr_q <= q_driver_q[1] + 64'd2;
               dma_size_q <= 3'd1;
-              st_q <= DmaReadAvailRing;
+              st_q <= DmaReadAvailIdx;
+            end else if (rx_can_run && !(stop_queue && !qsel_bit)) begin
+              active_tx_q <= 1'b0;
+              dma_addr_q <= q_driver_q[0] + 64'd2;
+              dma_size_q <= 3'd1;
+              st_q <= DmaReadAvailIdx;
             end
           end
-        end
 
-        DmaReadAvailRing: begin
-          if (dma.arready) st_q <= DmaWaitAvailRing;
-        end
-
-        DmaWaitAvailRing: begin
-          if (dma.rvalid) begin
-            automatic logic [31:0] ring32 = shift_rdata32(dma.rdata, dma_addr_q);
-            head_idx_q <= ring32[15:0];
-            desc_word_idx_q <= 2'd0;
-            tx_skip_hdr_q <= 16'(VirtioHdrBytes);
-            tx_frame_len_q <= '0;
-            rx_total_len_q <= 13'(VirtioHdrBytes) + {1'b0, rx_pkt_len_q};
-            rx_copied_q <= '0;
-            dma_addr_q <= active_desc_base + {44'b0, ring32[15:0], 4'b0000};
-            dma_size_q <= 3'd2;
-            st_q <= DmaReadDesc;
+          DmaReadAvailIdx: begin
+            if (dma.arready) st_q <= DmaWaitAvailIdx;
           end
-        end
 
-        DmaReadDesc: begin
-          if (dma.arready) st_q <= DmaWaitDesc;
-        end
+          DmaWaitAvailIdx: begin
+            if (dma.rvalid) begin
+              automatic logic [31:0] hdr32 = shift_rdata32(dma.rdata, dma_addr_q);
+              if (hdr32[15:0] == active_last_avail) begin
+                st_q <= DmaIdle;
+              end else begin
+                dma_addr_q <= active_drv_base + 64'd4 + {47'b0, avail_slot, 1'b0};
+                dma_size_q <= 3'd1;
+                st_q <= DmaReadAvailRing;
+              end
+            end
+          end
 
-        DmaWaitDesc: begin
-          if (dma.rvalid) begin
-            automatic logic [31:0] w32 = shift_rdata32(dma.rdata, dma_addr_q);
-            desc_words_q[desc_word_idx_q] <= w32;
-            if (desc_word_idx_q == 2'd3) begin
-              automatic logic [63:0] d_addr = {desc_words_q[1], desc_words_q[0]};
-              automatic logic [31:0] d_len  = desc_words_q[2];
-              automatic logic [15:0] d_flg  = w32[15:0];
-              automatic logic [15:0] d_nxt  = w32[31:16];
-              cur_buf_addr_q <= d_addr;
-              cur_buf_rem_q <= d_len;
-              cur_desc_flags_q <= d_flg;
-              cur_desc_next_q <= d_nxt;
-              if (active_tx_q) begin
-                if (d_len <= {16'b0, tx_skip_hdr_q}) begin
-                  tx_skip_hdr_q <= tx_skip_hdr_q - d_len[15:0];
-                  if ((d_flg & DescFlagNext) != 16'd0) begin
-                    desc_word_idx_q <= 2'd0;
-                    dma_addr_q <= active_desc_base + {44'b0, d_nxt, 4'b0000};
-                    dma_size_q <= 3'd2;
-                    st_q <= DmaReadDesc;
-                  end else begin
+          DmaReadAvailRing: begin
+            if (dma.arready) st_q <= DmaWaitAvailRing;
+          end
+
+          DmaWaitAvailRing: begin
+            if (dma.rvalid) begin
+              automatic logic [31:0] ring32 = shift_rdata32(dma.rdata, dma_addr_q);
+              head_idx_q <= ring32[15:0];
+              descs_left_q <= active_qnum;
+              desc_word_idx_q <= 2'd0;
+              tx_skip_hdr_q <= 16'(VirtioHdrBytes);
+              tx_frame_len_q <= '0;
+              rx_total_len_q <= 13'(VirtioHdrBytes) + {1'b0, rx_pkt_len_q};
+              rx_copied_q <= '0;
+              dma_addr_q <= active_desc_base + {44'b0, ring32[15:0], 4'b0000};
+              dma_size_q <= 3'd2;
+              st_q <= ring32[15:0] < active_qnum ? DmaReadDesc : DmaUsedElem;
+            end
+          end
+
+          DmaReadDesc: begin
+            if (dma.arready) st_q <= DmaWaitDesc;
+          end
+
+          DmaWaitDesc: begin
+            if (dma.rvalid) begin
+              automatic logic [31:0] w32 = shift_rdata32(dma.rdata, dma_addr_q);
+              desc_words_q[desc_word_idx_q] <= w32;
+              if (desc_word_idx_q == 2'd3) begin
+                automatic logic [63:0] d_addr = {desc_words_q[1], desc_words_q[0]};
+                automatic logic [31:0] d_len  = desc_words_q[2];
+                automatic logic [15:0] d_flg  = w32[15:0];
+                automatic logic [15:0] d_nxt  = w32[31:16];
+                cur_buf_addr_q <= d_addr;
+                cur_buf_rem_q <= d_len;
+                cur_desc_flags_q <= d_flg;
+                cur_desc_next_q <= d_nxt;
+                descs_left_q <= descs_left_q - 16'd1;
+                if (d_flg[1] == active_tx_q || d_flg[2] ||
+                  (d_flg[0] && (d_nxt >= active_qnum || descs_left_q == 1))) begin
+                  st_q <= DmaUsedElem;
+                end else if (active_tx_q) begin
+                  if (d_len <= {16'b0, tx_skip_hdr_q}) begin
+                    tx_skip_hdr_q <= tx_skip_hdr_q - d_len[15:0];
+                    if ((d_flg & DescFlagNext) != 16'd0) begin
+                      desc_word_idx_q <= 2'd0;
+                      dma_addr_q <= active_desc_base + {44'b0, d_nxt, 4'b0000};
+                      dma_size_q <= 3'd2;
+                      st_q <= DmaReadDesc;
+                    end else begin
+                      st_q <= tx_frame_len_q != 0 ? DmaTxStreamOut : DmaUsedElem;
+                    end
+                  end else if (d_len - 32'(tx_skip_hdr_q) > 32'(MaxFrame) - 32'(tx_frame_len_q)) begin
                     st_q <= DmaUsedElem;
+                  end else begin
+                    automatic logic [63:0] start_addr = d_addr + {48'b0, tx_skip_hdr_q};
+                    cur_buf_addr_q <= start_addr;
+                    cur_buf_rem_q <= d_len - {16'b0, tx_skip_hdr_q};
+                    tx_skip_hdr_q <= 16'd0;
+                    dma_addr_q <= start_addr;
+                    dma_size_q <= 3'd0;
+                    st_q <= DmaTxReadMem;
                   end
                 end else begin
-                  automatic logic [63:0] start_addr = d_addr + {48'b0, tx_skip_hdr_q};
-                  cur_buf_addr_q <= start_addr;
-                  cur_buf_rem_q <= d_len - {16'b0, tx_skip_hdr_q};
-                  tx_skip_hdr_q <= 16'd0;
-                  dma_addr_q <= start_addr;
-                  dma_size_q <= 3'd0;
-                  st_q <= DmaTxReadMem;
+                  if (d_len == 0) begin
+                    desc_word_idx_q <= '0;
+                    dma_addr_q <= active_desc_base + {44'b0, d_nxt, 4'b0000};
+                    st_q <= d_flg[0] ? DmaReadDesc : DmaDropRx;
+                  end else begin
+                    automatic logic [7:0] src_b = rx_source_byte(rx_copied_q, rx_pkt_byte_cur);
+                    automatic logic [ByteBits-1:0] lane = d_addr[ByteBits-1:0];
+                    dma_addr_q <= d_addr;
+                    dma_size_q <= 3'd0;
+                    dma_wdata_q <= XLEN'(src_b) << (int'(lane) * 8);
+                    dma_wstrb_q <= Bytes'(1) << lane;
+                    st_q <= DmaRxWriteAw;
+                  end
                 end
               end else begin
-                // RX descriptor must have VRING_DESC_F_WRITE and non-zero len
-                if ((d_flg & DescFlagWrite) == 16'd0 || d_len == 32'd0) begin
-                  st_q <= DmaUsedElem;
-                end else begin
-                  automatic logic [7:0] src_b = rx_source_byte(rx_copied_q, rx_pkt_byte_cur);
-                  automatic logic [ByteBits-1:0] lane = d_addr[ByteBits-1:0];
-                  dma_addr_q <= d_addr;
-                  dma_size_q <= 3'd0;
-                  dma_wdata_q <= XLEN'(src_b) << (int'(lane) * 8);
-                  dma_wstrb_q <= Bytes'(1) << lane;
-                  st_q <= DmaRxWriteAw;
-                end
+                desc_word_idx_q <= desc_word_idx_q + 2'd1;
+                dma_addr_q <= dma_addr_q + 64'd4;
+                dma_size_q <= 3'd2;
+                st_q <= DmaReadDesc;
               end
-            end else begin
-              desc_word_idx_q <= desc_word_idx_q + 2'd1;
-              dma_addr_q <= dma_addr_q + 64'd4;
-              dma_size_q <= 3'd2;
-              st_q <= DmaReadDesc;
             end
           end
-        end
 
-        DmaTxReadMem: begin
-          if (dma.arready) st_q <= DmaTxWaitMem;
-        end
+          DmaTxReadMem: begin
+            if (dma.arready) st_q <= DmaTxWaitMem;
+          end
 
-        DmaTxWaitMem: begin
-          if (dma.rvalid) begin
-            automatic logic [ByteBits-1:0] lane = dma_addr_q[ByteBits-1:0];
-            automatic logic [7:0] bval = 8'(dma.rdata >> (int'(lane) * 8));
-            if (tx_frame_len_q < 12'(MaxFrame)) begin
-              tx_pkt_buf[tx_frame_len_q[10:0]] <= bval;
+          DmaTxWaitMem: begin
+            if (dma.rvalid) begin
               tx_frame_len_q <= tx_frame_len_q + 12'd1;
-            end
-            if (cur_buf_rem_q <= 32'd1) begin
-              if ((cur_desc_flags_q & DescFlagNext) != 16'd0) begin
-                desc_word_idx_q <= 2'd0;
-                dma_addr_q <= active_desc_base + {44'b0, cur_desc_next_q, 4'b0000};
-                dma_size_q <= 3'd2;
-                st_q <= DmaReadDesc;
+              if (cur_buf_rem_q <= 32'd1) begin
+                if ((cur_desc_flags_q & DescFlagNext) != 16'd0) begin
+                  desc_word_idx_q <= 2'd0;
+                  dma_addr_q <= active_desc_base + {44'b0, cur_desc_next_q, 4'b0000};
+                  dma_size_q <= 3'd2;
+                  st_q <= DmaReadDesc;
+                end else begin
+                  // At least the byte just read is buffered, so the frame is never empty.
+                  st_q <= DmaTxStreamOut;
+                end
               end else begin
-                // At least the byte just read is buffered, so the frame is never empty.
-                tx_stream_pos_q <= '0;
-                st_q <= DmaTxStreamOut;
+                cur_buf_addr_q <= cur_buf_addr_q + 64'd1;
+                cur_buf_rem_q <= cur_buf_rem_q - 32'd1;
+                dma_addr_q <= cur_buf_addr_q + 64'd1;
+                dma_size_q <= 3'd0;
+                st_q <= DmaTxReadMem;
               end
-            end else begin
-              cur_buf_addr_q <= cur_buf_addr_q + 64'd1;
-              cur_buf_rem_q <= cur_buf_rem_q - 32'd1;
-              dma_addr_q <= cur_buf_addr_q + 64'd1;
-              dma_size_q <= 3'd0;
-              st_q <= DmaTxReadMem;
             end
           end
-        end
 
-        DmaTxStreamOut: begin
-          if (tx_axis_tready_i) begin
-            if (tx_stream_pos_q + 12'd1 >= tx_frame_len_q) begin
-              st_q <= DmaUsedElem;
-            end else begin
-              tx_stream_pos_q <= tx_stream_pos_q + 12'd1;
-            end
+          DmaTxStreamOut: st_q <= DmaUsedElem;
+
+          DmaRxWriteAw: begin
+            if (dma.awready) st_q <= DmaRxWriteW;
           end
-        end
 
-        DmaRxWriteAw: begin
-          if (dma.awready) st_q <= DmaRxWriteW;
-        end
+          DmaRxWriteW: begin
+            if (dma.wready) st_q <= DmaRxWriteB;
+          end
 
-        DmaRxWriteW: begin
-          if (dma.wready) st_q <= DmaRxWriteB;
-        end
-
-        DmaRxWriteB: begin
-          if (dma.bvalid) begin
-            automatic logic [12:0] next_copied = rx_copied_q + 13'd1;
-            rx_copied_q <= next_copied;
-            if (next_copied >= rx_total_len_q) begin
-              st_q <= DmaUsedElem;
-            end else if (cur_buf_rem_q <= 32'd1) begin
-              if ((cur_desc_flags_q & DescFlagNext) != 16'd0) begin
-                desc_word_idx_q <= 2'd0;
-                dma_addr_q <= active_desc_base + {44'b0, cur_desc_next_q, 4'b0000};
-                dma_size_q <= 3'd2;
-                st_q <= DmaReadDesc;
-              end else begin
+          DmaRxWriteB: begin
+            if (dma.bvalid) begin
+              automatic logic [12:0] next_copied = rx_copied_q + 13'd1;
+              rx_copied_q <= next_copied;
+              if (next_copied >= rx_total_len_q) begin
                 st_q <= DmaUsedElem;
+              end else if (cur_buf_rem_q <= 32'd1) begin
+                if ((cur_desc_flags_q & DescFlagNext) != 16'd0) begin
+                  desc_word_idx_q <= 2'd0;
+                  dma_addr_q <= active_desc_base + {44'b0, cur_desc_next_q, 4'b0000};
+                  dma_size_q <= 3'd2;
+                  st_q <= DmaReadDesc;
+                end else begin
+                  // The next, smaller packet may reuse this available buffer.
+                  // Publishing a short header here would underflow polling drivers.
+                  st_q <= DmaDropRx;
+                end
+              end else begin
+                automatic logic [63:0] naddr = cur_buf_addr_q + 64'd1;
+                automatic logic [7:0] nb = rx_source_byte(next_copied, rx_buf_rdata_q);
+                automatic logic [ByteBits-1:0] lane = naddr[ByteBits-1:0];
+                cur_buf_addr_q <= naddr;
+                cur_buf_rem_q <= cur_buf_rem_q - 32'd1;
+                dma_addr_q <= naddr;
+                dma_size_q <= 3'd0;
+                dma_wdata_q <= XLEN'(nb) << (int'(lane) * 8);
+                dma_wstrb_q <= Bytes'(1) << lane;
+                st_q <= DmaRxWriteAw;
               end
-            end else begin
-              automatic logic [63:0] naddr = cur_buf_addr_q + 64'd1;
-              automatic logic [11:0] npkt_idx = (next_copied >= 13'(VirtioHdrBytes))
-                  ? 12'(next_copied - 13'(VirtioHdrBytes)) : 12'd0;
-              automatic logic [7:0] nb = rx_source_byte(next_copied, rx_pkt_buf[npkt_idx[10:0]]);
-              automatic logic [ByteBits-1:0] lane = naddr[ByteBits-1:0];
-              cur_buf_addr_q <= naddr;
-              cur_buf_rem_q <= cur_buf_rem_q - 32'd1;
-              dma_addr_q <= naddr;
-              dma_size_q <= 3'd0;
-              dma_wdata_q <= XLEN'(nb) << (int'(lane) * 8);
-              dma_wstrb_q <= Bytes'(1) << lane;
-              st_q <= DmaRxWriteAw;
             end
           end
-        end
 
-        DmaUsedElem: begin
-          automatic logic [63:0] elem_addr = active_dev_base + 64'd4 + {45'b0, used_slot, 3'b000};
-          automatic logic [ByteBits-1:0] lane = elem_addr[ByteBits-1:0];
-          used_step_q <= 2'd0;
-          dma_addr_q <= elem_addr;
-          dma_size_q <= 3'd2;
-          dma_wdata_q <= XLEN'({16'b0, head_idx_q}) << (int'(lane) * 8);
-          dma_wstrb_q <= Bytes'(4'hf) << lane;
-          st_q <= DmaWriteUsedElemAw;
-        end
+          DmaDropRx: st_q <= DmaIdle;
 
-        DmaWriteUsedElemAw: begin
-          if (dma.awready) st_q <= DmaWriteUsedElemW;
-        end
+          DmaUsedElem: begin
+            automatic logic [63:0] elem_addr = active_dev_base + 64'd4 + {45'b0, used_slot, 3'b000};
+            automatic logic [ByteBits-1:0] lane = elem_addr[ByteBits-1:0];
+            used_step_q <= 2'd0;
+            dma_addr_q <= elem_addr;
+            dma_size_q <= 3'd2;
+            dma_wdata_q <= XLEN'({16'b0, head_idx_q}) << (int'(lane) * 8);
+            dma_wstrb_q <= Bytes'(4'hf) << lane;
+            st_q <= DmaWriteUsedElemAw;
+          end
 
-        DmaWriteUsedElemW: begin
-          if (dma.wready) st_q <= DmaWriteUsedElemB;
-        end
+          DmaWriteUsedElemAw: begin
+            if (dma.awready) st_q <= DmaWriteUsedElemW;
+          end
 
-        DmaWriteUsedElemB: begin
-          if (dma.bvalid) begin
-            if (used_step_q == 2'd0) begin
-              automatic logic [63:0] len_addr = dma_addr_q + 64'd4;
-              automatic logic [31:0] ulen = active_tx_q ? 32'd0 : {19'b0, rx_copied_q};
-              automatic logic [ByteBits-1:0] lane = len_addr[ByteBits-1:0];
-              used_step_q <= 2'd1;
-              dma_addr_q <= len_addr;
-              dma_size_q <= 3'd2;
-              dma_wdata_q <= XLEN'(ulen) << (int'(lane) * 8);
-              dma_wstrb_q <= Bytes'(4'hf) << lane;
-              st_q <= DmaWriteUsedElemAw;
-            end else begin
-              automatic logic [63:0] idx_addr = active_dev_base + 64'd2;
-              automatic logic [15:0] next_used = active_used_idx + 16'd1;
-              automatic logic [ByteBits-1:0] lane = idx_addr[ByteBits-1:0];
-              dma_addr_q <= idx_addr;
+          DmaWriteUsedElemW: begin
+            if (dma.wready) st_q <= DmaWriteUsedElemB;
+          end
+
+          DmaWriteUsedElemB: begin
+            if (dma.bvalid) begin
+              if (used_step_q == 2'd0) begin
+                automatic logic [63:0] len_addr = dma_addr_q + 64'd4;
+                automatic logic [31:0] ulen = (!active_tx_q && rx_copied_q == rx_total_len_q)
+                                           ? 32'(rx_copied_q) : 32'd0;
+                automatic logic [ByteBits-1:0] lane = len_addr[ByteBits-1:0];
+                used_step_q <= 2'd1;
+                dma_addr_q <= len_addr;
+                dma_size_q <= 3'd2;
+                dma_wdata_q <= XLEN'(ulen) << (int'(lane) * 8);
+                dma_wstrb_q <= Bytes'(4'hf) << lane;
+                st_q <= DmaWriteUsedElemAw;
+              end else begin
+                automatic logic [63:0] idx_addr = active_dev_base + 64'd2;
+                automatic logic [15:0] next_used = active_used_idx + 16'd1;
+                automatic logic [ByteBits-1:0] lane = idx_addr[ByteBits-1:0];
+                dma_addr_q <= idx_addr;
+                dma_size_q <= 3'd1;
+                dma_wdata_q <= XLEN'(next_used) << (int'(lane) * 8);
+                dma_wstrb_q <= Bytes'(2'b11) << lane;
+                st_q <= DmaWriteUsedIdxAw;
+              end
+            end
+          end
+
+          DmaWriteUsedIdxAw: begin
+            if (dma.awready) st_q <= DmaWriteUsedIdxW;
+          end
+
+          DmaWriteUsedIdxW: begin
+            if (dma.wready) st_q <= DmaWriteUsedIdxB;
+          end
+
+          DmaWriteUsedIdxB: begin
+            if (dma.bvalid) begin
+              q_last_avail_q[active_tx_q] <= active_last_avail + 16'd1;
+              q_used_idx_q[active_tx_q] <= active_used_idx + 16'd1;
+              // Publish used.idx before checking whether Linux has enabled callbacks.
+              dma_addr_q <= active_drv_base;
               dma_size_q <= 3'd1;
-              dma_wdata_q <= XLEN'(next_used) << (int'(lane) * 8);
-              dma_wstrb_q <= Bytes'(2'b11) << lane;
-              st_q <= DmaWriteUsedIdxAw;
+              st_q <= DmaReadAvailFlags;
             end
           end
-        end
 
-        DmaWriteUsedIdxAw: begin
-          if (dma.awready) st_q <= DmaWriteUsedIdxW;
-        end
-
-        DmaWriteUsedIdxW: begin
-          if (dma.wready) st_q <= DmaWriteUsedIdxB;
-        end
-
-        DmaWriteUsedIdxB: begin
-          if (dma.bvalid) begin
-            q_last_avail_q[active_tx_q] <= active_last_avail + 16'd1;
-            q_used_idx_q[active_tx_q] <= active_used_idx + 16'd1;
-            if (!avail_flags_q[0]) int_status_q[0] <= 1'b1;
-            st_q <= DmaIdle;
+          DmaReadAvailFlags: if (dma.arready) st_q <= DmaWaitAvailFlags;
+          DmaWaitAvailFlags: begin
+            if (dma.rvalid) begin
+              automatic logic [31:0] flags = shift_rdata32(dma.rdata, dma_addr_q);
+              if (!flags[0]) int_status_q[0] <= 1'b1;
+              if (active_tx_q) tx_kick_q <= 1'b1;  // Drain the entire notified ring.
+              st_q <= DmaIdle;
+            end
           end
-        end
 
-        default: st_q <= DmaIdle;
-      endcase
+          default: st_q <= DmaIdle;
+        endcase
     end
   end
 endmodule

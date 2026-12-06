@@ -16,6 +16,8 @@ module rapt_decode_slot #(
   logic [31:0] inst;
   logic [5:0] ifu_cause;
   logic ifu_trap;
+  // These fetch annotations are consumed by the packet/decode arbiter.
+  wire unused_fetch_annotations = ^{fetched.pair_head, fetched.auxiliary, fetched.auxiliary_index};
   assign inst = fetched.inst;
   assign ifu_trap = fetched.trap;
   assign ifu_cause = fetched.cause;
@@ -35,7 +37,7 @@ module rapt_decode_slot #(
   logic [31:0] inst_idu;
   logic vector_dec;
   // V scalar dependencies come from the generated decoder. FP scalar
-  // operands use the architectural FP read port after ROB serialization.
+  // operands use the architectural FP read port while the VPU owns the ROB head.
   assign vector_valid = rapt_pkg::VectorEnable && !is_c && vector_dec;
 
   logic fp_valid;
@@ -123,7 +125,8 @@ module rapt_decode_slot #(
 
 
 `ifdef RAPT_V_EXTENSION
-  assign decoded.uop.execute.vector = vector_valid;
+  assign decoded.uop.execute.vector = vector_valid && !ifu_trap && !decode_trap;
+  assign decoded.uop.execute.vset = 1'b0;
 `endif
   assign dec_imm = dec_imm_u ? {dec_imm_low[19:0], 12'b0}
       : {{11{dec_imm_low[20]}}, dec_imm_low};
@@ -212,9 +215,16 @@ module rapt_decode_slot #(
   wire fast_read = csr_op && !csr_write && !ifu_trap && !decode_trap && rapt_pkg::fast_read_csr(
       csr
   );
-  assign decoded.uop.execute.sys.valid = (sys_valid_dec && !fast_read) || vector_valid;
+  // The VPU executes at the head. Only memory, CSRs and vector-to-FPR moves
+  // require exclusive access to the scalar memory or FP write port.
+  wire vector_fp_move = inst_idu[14:12] == 1 && inst_idu[31:26] == 6'h10
+      && inst_idu[25] && inst_idu[19:15] == 0;
+  wire vector_arithmetic = inst_idu[6:0] == 7'h57 && (inst_idu[14:12] == 7
+      || (1'(`RAPT_VECTOR_COMPUTE_OVERLAP) && !vector_fp_move));
+  assign decoded.uop.execute.sys.valid = vector_valid ? !vector_arithmetic
+      : (sys_valid_dec && !fast_read);
   assign csr_priv = csr[9:8];
-  assign csr_exists = csr_addr_valid(csr);
+  assign csr_exists = rapt_pkg::csr_addr_valid(csr, XLEN);
   assign csr_ro_violation = csr[11:10] == 2'b11 && csr_write;
   assign csr_mstateen_ok = stateen_m_allows_s(csr);
   wire is_any_stimecmp = csr == `RAPT_CSR_STIMECMP || csr == `RAPT_CSR_STIMECMPH
@@ -405,6 +415,7 @@ module rapt_decode_slot #(
       || zkn_ks1_illegal);
 
   assign is_illegal = (illegal_inst && !fp_valid) || illegal_csr
+      || (vector_valid && csr_bcast.vs == 0)
       || shift_imm_xlen_illegal || rev8_xlen_illegal || zexth_xlen_illegal || zkn_illegal
       || (XLEN == 32 && integer_rv64_only)
       || wfi_illegal || wrs_illegal || mret_illegal || sret_illegal || sfence_vma_illegal
@@ -445,81 +456,6 @@ module rapt_decode_slot #(
     return 1'b1;
   endfunction
 
-  // CSR address validity check - returns 1 if the CSR address is legal.
-  // Extend this function when adding new CSR registers.
-  function automatic logic csr_addr_valid(input logic [11:0] addr);
-    // RV64 packs eight PMP entries per even pmpcfg CSR; odd encodings do
-    // not exist. All sixteen implemented pmpaddr CSRs exist at either XLEN.
-    if (addr >= `RAPT_CSR_PMPCFG0 && addr <= `RAPT_CSR_PMPCFG3) return XLEN == 32 || !addr[0];
-    if (addr >= `RAPT_CSR_PMPADDR0 && addr <= `RAPT_CSR_PMPADDR15) return 1'b1;
-    if (addr == `RAPT_CSR_MSTATUSH || addr == (`RAPT_CSR_MENVCFGH) || addr == `RAPT_CSR_STIMECMPH)
-      return XLEN == 32;
-    if (rapt_pkg::SscofpmfEnable) begin
-      if (addr == `RAPT_CSR_SCOUNTOVF) return 1'b1;
-      if (XLEN == 32 && addr >= `RAPT_CSR_MHPMEVENT3H && addr <= `RAPT_CSR_MHPMEVENT31H)
-        return 1'b1;
-    end
-    if (rapt_pkg::SmstateenEnable) begin
-      if (addr >= `RAPT_CSR_SSTATEEN0 && addr <= `RAPT_CSR_SSTATEEN3) return 1'b1;
-      if (addr >= `RAPT_CSR_MSTATEEN0 && addr <= `RAPT_CSR_MSTATEEN3) return 1'b1;
-      if (XLEN == 32 && addr >= `RAPT_CSR_MSTATEEN0H && addr <= `RAPT_CSR_MSTATEEN3H) return 1'b1;
-      if (rapt_pkg::HypervisorEnable && XLEN == 64
-          && addr >= `RAPT_CSR_HSTATEEN0 && addr <= `RAPT_CSR_HSTATEEN3)
-        return 1'b1;
-    end
-    if (rapt_pkg::HypervisorEnable && XLEN == 64) begin
-      case (addr)
-        `RAPT_CSR_VSSTATUS, `RAPT_CSR_VSIE_____, `RAPT_CSR_VSTVEC___, `RAPT_CSR_VSSCRATCH,
-        `RAPT_CSR_VSEPC____, `RAPT_CSR_VSCAUSE__, `RAPT_CSR_VSTVAL___, `RAPT_CSR_VSIP_____,
-        `RAPT_CSR_VSTIMECMP, `RAPT_CSR_VSATP____, `RAPT_CSR_HSTATUS, `RAPT_CSR_HEDELEG,
-        `RAPT_CSR_HIDELEG, `RAPT_CSR_HIE____, `RAPT_CSR_HTIMEDELTA, `RAPT_CSR_HCOUNTEREN,
-        `RAPT_CSR_HGEIE, `RAPT_CSR_HENVCFG, `RAPT_CSR_HTVAL, `RAPT_CSR_HIP____,
-        `RAPT_CSR_HVIP___, `RAPT_CSR_HTINST, `RAPT_CSR_HGATP, `RAPT_CSR_HGEIP,
-        `RAPT_CSR_MTINST, `RAPT_CSR_MTVAL2:
-          return 1'b1;
-        default: begin
-        end
-      endcase
-    end
-    // Zihpm zero-counter implementation: all standard machine/user counter
-    // and event-selector CSRs exist and read zero.  RV32 additionally exposes
-    // the high-half aliases; those encodings remain illegal in RV64.
-    if (addr >= `RAPT_CSR_MHPMCOUNTER3 && addr <= `RAPT_CSR_MHPMCOUNTER31) return 1'b1;
-    if (addr >= `RAPT_CSR_MHPMEVENT3 && addr <= `RAPT_CSR_MHPMEVENT31) return 1'b1;
-    if (addr >= `RAPT_CSR_HPMCOUNTER3 && addr <= `RAPT_CSR_HPMCOUNTER31) return 1'b1;
-    if (XLEN == 32 && addr >= (`RAPT_CSR_MHPMCOUNTER3H) && addr <= `RAPT_CSR_MHPMCOUNTER31H)
-      return 1'b1;
-    if (XLEN == 32 && addr >= (`RAPT_CSR_HPMCOUNTER3H) && addr <= `RAPT_CSR_HPMCOUNTER31H)
-      return 1'b1;
-    if (XLEN == 32 && (addr == `RAPT_CSR_MCYCLEH || addr == (`RAPT_CSR_CYCLEH_)
-        || addr == `RAPT_CSR_TIMEH__ || addr == (`RAPT_CSR_MINSTRETH)
-        || addr == `RAPT_CSR_INSTRETH))
-      return 1'b1;
-    case (addr)
-      `RAPT_CSR_FFLAGS, `RAPT_CSR_FRM, `RAPT_CSR_FCSR,
-      // Supervisor-level CSRs
-      `RAPT_CSR_SSTATUS,  `RAPT_CSR_SIE____,  `RAPT_CSR_STVEC__,  `RAPT_CSR_SCOUNTE,
-      `RAPT_CSR_SENVCFG,
-      `RAPT_CSR_SSCRATC,  `RAPT_CSR_SEPC___,  `RAPT_CSR_SCAUSE_,  `RAPT_CSR_STVAL__,
-      `RAPT_CSR_SIP____,  `RAPT_CSR_STIMECMP, `RAPT_CSR_SATP___,
-      // Machine Trap Setup
-      `RAPT_CSR_MSTATUS,  `RAPT_CSR_MISA___,  `RAPT_CSR_MEDELEG,  `RAPT_CSR_MIDELEG,
-      `RAPT_CSR_MIE____,  `RAPT_CSR_MTVEC__,  `RAPT_CSR_MCOUNTE,
-      `RAPT_CSR_MENVCFG,
-      `RAPT_CSR_MBERR_STATUS, `RAPT_CSR_MBERR_ADDR,
-      // Machine Trap Handling
-      `RAPT_CSR_MSCRATCH, `RAPT_CSR_MEPC___,  `RAPT_CSR_MCAUSE_,  `RAPT_CSR_MTVAL__,
-      `RAPT_CSR_MIP____,
-      // Machine Counters
-      `RAPT_CSR_MCYCLE_, `RAPT_CSR_CYCLE__, `RAPT_CSR_TIME___,
-      `RAPT_CSR_MINSTRET, `RAPT_CSR_INSTRET_,
-      // Machine Information
-      `RAPT_CSR_MVENDORID, `RAPT_CSR_MARCHID__, `RAPT_CSR_IMPID____,
-      `RAPT_CSR_MHARTID__, `RAPT_CSR_MCONFIGPTR:
-      return 1'b1;
-      default: return 1'b0;
-    endcase
-  endfunction
 
   assign decoded.uop.schedule = rapt_pkg::schedule_uop(decoded.uop);
   assign decoded.uop.c = is_c;
@@ -596,5 +532,6 @@ module rapt_decode_slot #(
       : fp_valid ? fp_rs2[RLEN-1:0] : rs2[RLEN-1:0];
 
   assign decoded.pnpc = fetched.pnpc;
+  assign decoded.tage_meta = fetched.tage_meta;
   assign decoded.uop.execute.branch.predicted_taken = fetched.predicted_taken;
 endmodule

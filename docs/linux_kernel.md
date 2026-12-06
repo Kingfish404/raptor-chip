@@ -194,7 +194,7 @@ fetches the firmware and DTB over TFTP, and Linux mounts its root over
 persistent NFS, DDR4 `ramroot`/`squashfs`, or VirtIO/NVMe/SDHCI block storage.
 [FPGA Linux distribution workflow](https://github.com/Kingfish404/raptor-chip/blob/master/fpga/common/DISTRO.md)
 
-The FPGA I/O options provide a VirtIO-MMIO NIC with non-coherent DMA
+The FPGA I/O options provide a VirtIO-MMIO NIC with cache-coherent DMA
 and a bridge to host-backed VirtIO block, SDHCI and PCIe/NVMe devices.
 Use the Ethernet transport on the board. NPC can connect to the same host
 bridge through a local Unix socket.

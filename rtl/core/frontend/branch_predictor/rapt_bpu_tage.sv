@@ -4,10 +4,10 @@
 // TAGE direction predictor: bimodal base + 3 tagged tables with geometric
 // history lengths. Replaces the gshare PHT for branch direction prediction.
 //
-// Reference: ChampSim/gem5-style TAGE (Seznec & Michaud, JILP 2006) scaled
-// down to the default config budget (~6 kbit). Parameters are loosely
-// aligned with `sim/gsim/dse-config.json` branch_predictor.tage section,
-// scaled down from gem5's reference (5 tables, 9/8/8/8/8 log sizes).
+// The preset selects the base and tagged table depths. Positional queries
+// share banked tag/counter storage. The retiring branch supplies the row
+// observations saved at prediction. Writes by intervening older branches
+// take priority over those observations when training the same row.
 //
 // Entry per tagged table: { tag, ctr (signed 3-bit), u (1-bit) }.
 // Provider = longest-history tagged table whose tag matches; else bimodal.
@@ -35,17 +35,27 @@ module rapt_bpu_tage #(
     // position 1..AuxPositions is looked up; the late decoded aux_position
     // selects the direction instead of steering a table address.
     parameter int AuxPositions = 0,
+    parameter bit PairRead = 1'b0,
     parameter bit PcIsolation = (`RAPT_BPU_PC_ISOLATION != 0)
 ) (
     `RAPT_BPU_DIRP_PORTS,
     input logic [`RAPT_PC_BITS_OF(XLEN)-1:0] aux_pc,
+    input logic [`RAPT_PC_BITS_OF(XLEN)-1:0] pair_pc,
+    input logic first_pc_bit,
+    hold_aux,
+    output rapt_pkg::tage_meta_t pair_meta,
+    output logic pair_taken,
     input logic [3:0] aux_position,
     input logic [3:0] request_aux_position,
     input logic [GHR_LEN-1:0] aux_ghr,
     input logic [PHR_LEN-1:0] aux_phr,
+    output rapt_pkg::tage_meta_t rd_meta,
+    aux_meta,
+    input rapt_pkg::tage_meta_t update_meta,
     output logic aux_taken,
     output logic request_aux_taken
 );
+  wire unused_pair_request = ^{pair_pc, first_pc_bit};
   localparam int PcW = `RAPT_PC_BITS_OF(XLEN);
   /* verilator lint_off UNUSEDSIGNAL */
   /* verilator lint_off UNUSEDPARAM */
@@ -53,8 +63,8 @@ module rapt_bpu_tage #(
   // valid on the next cycle, combinational on the registered state.
   // Commit-time update (one branch per cycle).
   // ---------------- Parameters ----------------
-  localparam int BimSize = 1 << BIM_LEN;  // 256
-  localparam int TabSize = 1 << IDX_LEN;  // 128
+  localparam int BimSize = 1 << BIM_LEN;
+  localparam int TabSize = 1 << IDX_LEN;
 
   // Tagged tables: hash widths, stored tag widths (with optional un-hashed
   // pc[PcW-1] MSB for User/Kernel isolation), and geometric history lengths.
@@ -88,36 +98,32 @@ module rapt_bpu_tage #(
   localparam logic signed [UseAltBits-1:0] UseAltMax = 4'sd7;
   localparam logic signed [UseAltBits-1:0] UseAltMin = -4'sd8;
 
+  // Bound older conditionals in the ROB, rename queues, fetch/decode buffers
+  // and the two held response packets. Count retirements, never elapsed cycles.
+  localparam int InFlight = rapt_pkg::ROBEntries + rapt_pkg::CoreConfig.rename_entries
+      + 3 * rapt_pkg::RenameWidth + 4 * rapt_pkg::DecodeWidth + 3;
+  localparam int SlotBits = $clog2(InFlight + 1);
+  // Slot zero is reused only after every older observation has retired. One
+  // epoch bit suffices because this window is shorter than the aging period.
+  logic [SlotBits-1:0] slot;
+  logic full, epoch;
+
   // ---------------- Storage ----------------
   // Bimodal base (2-bit saturating counter; MSB = taken)
   logic [1:0] bim_data[BimSize];
   // Valid and useful bits need a bulk clear (reset, fence, u aging). They
   // live in grouped LUTRAM words with one flop per group instead of one flop
   // per entry; each consumer below has its own read port.
-  localparam int AuxPorts = AuxPositions > 0 ? AuxPositions : 1;
+  localparam int Positions = AuxPositions > 0 ? AuxPositions : 1;
+  localparam int AuxPorts = Positions + int'(PairRead);
   localparam int AuxPortBits = AuxPorts > 1 ? $clog2(AuxPorts) : 1;
-  localparam int ValidReads = 2 + AuxPorts;
-  logic bim_valid_rd, bim_valid_aux[AuxPorts], bim_valid_up;
-  logic t1_valid_rd, t1_valid_aux[AuxPorts], t1_valid_up, t1_u_up;
-  logic t1_u_read[ValidReads];
-  logic t2_valid_rd, t2_valid_aux[AuxPorts], t2_valid_up, t2_u_up;
-  logic t2_u_read[ValidReads];
-  logic t3_valid_rd, t3_valid_aux[AuxPorts], t3_valid_up, t3_u_up;
-  logic t3_u_read[ValidReads];
+  localparam int ValidReads = 1 + AuxPorts;
+  logic bim_valid_rd, bim_valid_aux[AuxPorts];
+  logic tagged_valid[3][ValidReads], useful[3][ValidReads];
+  logic [TagLen3-1:0] read_tag[3][ValidReads];
+  logic signed [CtrBits-1:0] read_ctr[3][ValidReads];
   logic [BIM_LEN-1:0] aux_bim_index[AuxPorts];
   logic [IDX_LEN-1:0] aux_t1_index[AuxPorts], aux_t2_index[AuxPorts], aux_t3_index[AuxPorts];
-
-  // Tagged table 1
-  logic [TagLen1-1:0] t1_tag  [TabSize];
-  logic signed [CtrBits-1:0] t1_ctr  [TabSize];
-
-  // Tagged table 2
-  logic [TagLen2-1:0] t2_tag  [TabSize];
-  logic signed [CtrBits-1:0] t2_ctr  [TabSize];
-
-  // Tagged table 3
-  logic [TagLen3-1:0] t3_tag  [TabSize];
-  logic signed [CtrBits-1:0] t3_ctr  [TabSize];
 
   // ---------------- Folded-history helpers ----------------
   // Combinationally fold the low `HIST` bits of `ghr` into `W` bits via XOR,
@@ -305,14 +311,20 @@ module rapt_bpu_tage #(
   assign rd_t2_tag = t2_tag_of(r_pc_q, r_ghr_q, r_phr_q);
   assign rd_t3_tag = t3_tag_of(r_pc_q, r_ghr_q, r_phr_q);
 
-  assign hit1 = t1_valid_rd && (t1_tag[rd_t1_idx] == rd_t1_tag);
-  assign hit2 = t2_valid_rd && (t2_tag[rd_t2_idx] == rd_t2_tag);
-  assign hit3 = t3_valid_rd && (t3_tag[rd_t3_idx] == rd_t3_tag);
+  assign hit1 = tagged_valid[0][0] && (read_tag[0][0] == TagLen3'(rd_t1_tag));
+  assign hit2 = tagged_valid[1][0] && (read_tag[1][0] == TagLen3'(rd_t2_tag));
+  assign hit3 = tagged_valid[2][0] && (read_tag[2][0] == TagLen3'(rd_t3_tag));
 
   assign bim_taken = bim_valid_rd && bim_data[rd_bim_idx][1];
-  assign t1_taken = ~t1_ctr[rd_t1_idx][CtrBits-1];  // sign bit 0 => >=0 => taken
-  assign t2_taken = ~t2_ctr[rd_t2_idx][CtrBits-1];
-  assign t3_taken = ~t3_ctr[rd_t3_idx][CtrBits-1];
+  assign t1_taken = ~read_ctr[0][0][CtrBits-1];  // sign bit 0 => >=0 => taken
+  assign t2_taken = ~read_ctr[1][0][CtrBits-1];
+  assign t3_taken = ~read_ctr[2][0][CtrBits-1];
+
+  assign rd_meta.epoch = epoch;
+  assign rd_meta.hit = {hit3, hit2, hit1};
+  assign rd_meta.ctr = {read_ctr[2][0], read_ctr[1][0], read_ctr[0][0]};
+  assign rd_meta.useful = {useful[2][0], useful[1][0], useful[0][0]};
+  assign rd_meta.base = bim_valid_rd ? bim_data[rd_bim_idx] : 2'b01;
 
   // Provider = longest matching table; else bimodal.
   // use_alt_on_na: when provider ctr is weakly correct (|ctr| <= 1, i.e. ctr
@@ -326,15 +338,15 @@ module rapt_bpu_tage #(
 
   always_comb begin : provider_select
     if (hit3) begin
-      prov_ctr      = t3_ctr[rd_t3_idx];
+      prov_ctr      = read_ctr[2][0];
       provider_pred = t3_taken;
       alt_pred      = hit2 ? t2_taken : hit1 ? t1_taken : bim_taken;
     end else if (hit2) begin
-      prov_ctr      = t2_ctr[rd_t2_idx];
+      prov_ctr      = read_ctr[1][0];
       provider_pred = t2_taken;
       alt_pred      = hit1 ? t1_taken : bim_taken;
     end else if (hit1) begin
-      prov_ctr      = t1_ctr[rd_t1_idx];
+      prov_ctr      = read_ctr[0][0];
       provider_pred = t1_taken;
       alt_pred      = bim_taken;
     end else begin
@@ -349,12 +361,13 @@ module rapt_bpu_tage #(
 
   logic any_tagged_hit;
   assign any_tagged_hit = hit1 || hit2 || hit3;
-  wire provider_useful = hit3 ? t3_u_read[0] : hit2 ? t2_u_read[0] : t1_u_read[0];
+  wire provider_useful = hit3 ? useful[2][0] : hit2 ? useful[1][0] : useful[0][0];
   assign rd_taken = (any_tagged_hit && !provider_useful && provider_weak && (use_alt_ctr >= 0))
                   ? alt_pred : provider_pred;
 
   if (AuxRead) begin : g_auxiliary_read
     logic port_taken[AuxPorts], saved_taken[AuxPorts];
+    rapt_pkg::tage_meta_t port_meta[AuxPorts], saved_meta[AuxPorts];
     // The primary request already carries the predicted packet PC and its
     // post-event history. Prepare each positional PC on that edge and use
     // the existing registered query history. No translation, hit, instruction
@@ -368,17 +381,26 @@ module rapt_bpu_tage #(
       // The IFU checks the full PC; this port only identifies table aliases.
       wire unused_aux_pc_bits = ^aux_pc;
       always_ff @(posedge clock) begin
-        if (aux_query_match) saved_taken <= port_taken;
+        if (aux_query_match && !hold_aux) begin
+          saved_taken <= port_taken;
+          saved_meta <= port_meta;
+        end
         if (reset || init) saved_taken <= '{default: 1'b0};
       end
     end else begin : g_no_saved_query
       assign saved_taken = port_taken;
+      assign saved_meta = port_meta;
     end
     for (genvar k = 0; k < AuxPorts; k++) begin : g_port
       wire [PcW-1:0] port_pc;
-      wire [GHR_LEN-1:0] port_ghr = AuxPositions > 0 ? r_ghr_q : aux_ghr;
-      wire [PHR_LEN-1:0] port_phr = AuxPositions > 0 ? r_phr_q : aux_phr;
-      if (AuxPositions > 0) begin : g_query_pc
+      localparam bit AfterFirst = PairRead && k == Positions;
+      wire [GHR_LEN-1:0] port_ghr = AfterFirst ? {aux_ghr[GHR_LEN-2:0], 1'b0}
+          : AuxPositions > 0 ? r_ghr_q : aux_ghr;
+      wire [PHR_LEN-1:0] port_phr = AfterFirst ? {aux_phr[PHR_LEN-2:0], first_pc_bit}
+          : AuxPositions > 0 ? r_phr_q : aux_phr;
+      if (AfterFirst) begin : g_pair_pc
+        assign port_pc = pair_pc;
+      end else if (AuxPositions > 0) begin : g_query_pc
         logic [ReadPcMsb:1] pc_bits_q;
         logic [PcW-1:0] query_port_pc;
         wire [ReadPcMsb:0] next_pc = {raddr[ReadPcMsb:1], 1'b0}
@@ -395,8 +417,7 @@ module rapt_bpu_tage #(
       end else begin : g_response_pc
         assign port_pc = aux_pc;
       end
-      // A packet contains at most one conditional branch. The auxiliary
-      // position uses the pre-packet fetch history and the same trained tables.
+      // The independent tail reads the rows after the older not-taken edge.
       logic [BIM_LEN-1:0] aux_rd_bim_idx;
       logic [IDX_LEN-1:0] aux_rd_t1_idx, aux_rd_t2_idx, aux_rd_t3_idx;
       logic [TagLen1-1:0] aux_rd_t1_tag;
@@ -417,14 +438,19 @@ module rapt_bpu_tage #(
       assign aux_t2_index[k] = aux_rd_t2_idx;
       assign aux_t3_index[k] = aux_rd_t3_idx;
 
-      assign aux_hit1 = t1_valid_aux[k] && (t1_tag[aux_rd_t1_idx] == aux_rd_t1_tag);
-      assign aux_hit2 = t2_valid_aux[k] && (t2_tag[aux_rd_t2_idx] == aux_rd_t2_tag);
-      assign aux_hit3 = t3_valid_aux[k] && (t3_tag[aux_rd_t3_idx] == aux_rd_t3_tag);
+      assign aux_hit1 = tagged_valid[0][k+1] && (read_tag[0][k+1] == TagLen3'(aux_rd_t1_tag));
+      assign aux_hit2 = tagged_valid[1][k+1] && (read_tag[1][k+1] == TagLen3'(aux_rd_t2_tag));
+      assign aux_hit3 = tagged_valid[2][k+1] && (read_tag[2][k+1] == TagLen3'(aux_rd_t3_tag));
 
+      assign port_meta[k].epoch = epoch;
+      assign port_meta[k].hit = {aux_hit3, aux_hit2, aux_hit1};
+      assign port_meta[k].ctr = {read_ctr[2][k+1], read_ctr[1][k+1], read_ctr[0][k+1]};
+      assign port_meta[k].useful = {useful[2][k+1], useful[1][k+1], useful[0][k+1]};
+      assign port_meta[k].base = bim_valid_aux[k] ? bim_data[aux_rd_bim_idx] : 2'b01;
       assign aux_bim_taken = bim_valid_aux[k] && bim_data[aux_rd_bim_idx][1];
-      assign aux_t1_taken = ~t1_ctr[aux_rd_t1_idx][CtrBits-1];  // sign bit 0 => >=0 => taken
-      assign aux_t2_taken = ~t2_ctr[aux_rd_t2_idx][CtrBits-1];
-      assign aux_t3_taken = ~t3_ctr[aux_rd_t3_idx][CtrBits-1];
+      assign aux_t1_taken = ~read_ctr[0][k+1][CtrBits-1];  // sign bit 0 => >=0 => taken
+      assign aux_t2_taken = ~read_ctr[1][k+1][CtrBits-1];
+      assign aux_t3_taken = ~read_ctr[2][k+1][CtrBits-1];
 
       // Provider = longest matching table; else bimodal.
       // use_alt_on_na: when provider ctr is weakly correct (|ctr| <= 1, i.e. ctr
@@ -437,15 +463,15 @@ module rapt_bpu_tage #(
 
       always_comb begin : aux_provider_select
         if (aux_hit3) begin
-          aux_prov_ctr      = t3_ctr[aux_rd_t3_idx];
+          aux_prov_ctr      = read_ctr[2][k+1];
           aux_provider_pred = aux_t3_taken;
           aux_alt_pred      = aux_hit2 ? aux_t2_taken : aux_hit1 ? aux_t1_taken : aux_bim_taken;
         end else if (aux_hit2) begin
-          aux_prov_ctr      = t2_ctr[aux_rd_t2_idx];
+          aux_prov_ctr      = read_ctr[1][k+1];
           aux_provider_pred = aux_t2_taken;
           aux_alt_pred      = aux_hit1 ? aux_t1_taken : aux_bim_taken;
         end else if (aux_hit1) begin
-          aux_prov_ctr      = t1_ctr[aux_rd_t1_idx];
+          aux_prov_ctr      = read_ctr[0][k+1];
           aux_provider_pred = aux_t1_taken;
           aux_alt_pred      = aux_bim_taken;
         end else begin
@@ -456,8 +482,8 @@ module rapt_bpu_tage #(
       end
       // "Weak" = ctr in {-1, 0}. With CtrBits=3 signed, those are the two
       // values closest to the decision boundary (sign bit flip).
-      wire aux_useful = aux_hit3 ? t3_u_read[k+1] : aux_hit2 ? t2_u_read[k+1] : t1_u_read[k+1];
-      assign aux_provider_weak = !aux_useful && ( (aux_prov_ctr == 3'sd0) || (aux_prov_ctr == -3'sd1));
+      wire aux_useful = aux_hit3 ? useful[2][k+1] : aux_hit2 ? useful[1][k+1] : useful[0][k+1];
+      assign aux_provider_weak = !aux_useful && (aux_prov_ctr == 3'sd0 || aux_prov_ctr == -3'sd1);
 
       logic aux_any_tagged_hit;
       assign aux_any_tagged_hit = aux_hit1 || aux_hit2 || aux_hit3;
@@ -465,15 +491,31 @@ module rapt_bpu_tage #(
                     ? aux_alt_pred : aux_provider_pred;
     end
     logic selected_taken[AuxPorts];
+    rapt_pkg::tage_meta_t selected_meta[AuxPorts];
     for (genvar k = 0; k < AuxPorts; k++) begin : g_select_query
-      assign selected_taken[k] = AuxPositions > 0 && !aux_query_match
+      assign selected_meta[k] = AuxPositions > 0 && (hold_aux || !aux_query_match) ? saved_meta[k] : port_meta[k];
+      assign selected_taken[k] = AuxPositions > 0 && (hold_aux || !aux_query_match)
           ? saved_taken[k] : port_taken[k];
     end
-    assign request_aux_taken = AuxPositions > 0 && int'(request_aux_position) < AuxPorts
-        ? selected_taken[AuxPortBits'(request_aux_position)] : selected_taken[0];
-    assign aux_taken = AuxPositions > 0 && int'(aux_position) < AuxPorts
+    if (PairRead) begin : g_pair_direction
+      assign pair_meta = port_meta[Positions];
+      assign pair_taken = port_taken[Positions];
+    end else begin : g_single_direction
+      assign pair_meta = '0;
+      assign pair_taken = 1'b0;
+    end
+    assign request_aux_taken = AuxPositions > 0 && int'(request_aux_position) < Positions
+        ? (hold_aux ? port_taken[AuxPortBits'(request_aux_position)]
+                  : selected_taken[AuxPortBits'(request_aux_position)])
+        : (hold_aux ? port_taken[0] : selected_taken[0]);
+    assign aux_meta = AuxPositions > 0 && int'(aux_position) < Positions
+        ? selected_meta[AuxPortBits'(aux_position)] : selected_meta[0];
+    assign aux_taken = AuxPositions > 0 && int'(aux_position) < Positions
         ? selected_taken[AuxPortBits'(aux_position)] : selected_taken[0];
   end else begin : g_no_auxiliary_read
+    assign pair_meta = '0;
+    assign pair_taken = 1'b0;
+    assign aux_meta = '0;
     assign aux_taken = 1'b0;
     assign request_aux_taken = 1'b0;
     for (genvar k = 0; k < AuxPorts; k++) begin : g_port
@@ -500,42 +542,21 @@ module rapt_bpu_tage #(
   assign up_t2_tag = t2_tag_of(update_pc, update_ghr, update_phr);
   assign up_t3_tag = t3_tag_of(update_pc, update_ghr, update_phr);
 
-  assign up_hit1 = t1_valid_up && (t1_tag[up_t1_idx] == up_t1_tag);
-  assign up_hit2 = t2_valid_up && (t2_tag[up_t2_idx] == up_t2_tag);
-  assign up_hit3 = t3_valid_up && (t3_tag[up_t3_idx] == up_t3_tag);
-
+  // Training uses the observation that produced this branch's prediction.
+  // The architectural PC and pre-branch histories still name the write row.
+  rapt_pkg::tage_meta_t train_meta;
+  assign train_meta.epoch = epoch;
+  assign {up_hit3, up_hit2, up_hit1} = train_meta.hit;
   assign up_provider = up_hit3 ? 2'd3 : up_hit2 ? 2'd2 : up_hit1 ? 2'd1 : 2'd0;
-
-  // Provider / alt predictions at update side (re-derived; latency-free since
-  // it's just XOR + array read with the registered commit signals).
-  logic                      up_provider_taken;
-  logic                      up_alt_taken;
-  logic signed [CtrBits-1:0] up_prov_ctr;
-  logic                      up_provider_weak;
-  always_comb begin : up_provider_select
-    if (up_hit3) begin
-      up_prov_ctr = t3_ctr[up_t3_idx];
-      up_provider_taken = ~t3_ctr[up_t3_idx][CtrBits-1];
-      up_alt_taken      = up_hit2 ? ~t2_ctr[up_t2_idx][CtrBits-1]
-                        : up_hit1 ? ~t1_ctr[up_t1_idx][CtrBits-1]
-                                  : bim_taken_at_update();
-    end else if (up_hit2) begin
-      up_prov_ctr       = t2_ctr[up_t2_idx];
-      up_provider_taken = ~t2_ctr[up_t2_idx][CtrBits-1];
-      up_alt_taken      = up_hit1 ? ~t1_ctr[up_t1_idx][CtrBits-1] : bim_taken_at_update();
-    end else if (up_hit1) begin
-      up_prov_ctr       = t1_ctr[up_t1_idx];
-      up_provider_taken = ~t1_ctr[up_t1_idx][CtrBits-1];
-      up_alt_taken      = bim_taken_at_update();
-    end else begin
-      up_prov_ctr       = '0;
-      up_provider_taken = bim_taken_at_update();
-      up_alt_taken      = bim_taken_at_update();
-    end
-  end
-  assign up_provider_weak = (up_prov_ctr == 3'sd0) || (up_prov_ctr == -3'sd1);
-
-  wire up_provider_useful = up_hit3 ? t3_u_up : up_hit2 ? t2_u_up : t1_u_up;
+  wire [2:0] up_taken = {~train_meta.ctr[2][2], ~train_meta.ctr[1][2], ~train_meta.ctr[0][2]};
+  wire [2:0] up_prov_ctr = up_hit3 ? train_meta.ctr[2]
+      : up_hit2 ? train_meta.ctr[1] : train_meta.ctr[0];
+  wire up_provider_taken = up_provider == 0 ? train_meta.base[1] : !up_prov_ctr[2];
+  wire up_alt_taken = up_hit3 && up_hit2 ? up_taken[1]
+      : (up_hit3 || up_hit2) && up_hit1 ? up_taken[0] : train_meta.base[1];
+  wire up_provider_weak = up_prov_ctr == 3'b000 || up_prov_ctr == 3'b111;
+  wire up_provider_useful = up_hit3 ? train_meta.useful[2]
+      : up_hit2 ? train_meta.useful[1] : train_meta.useful[0];
 
   // u-bit aging counter (graceful aging fires periodically AND when allocation
   // fails). Use the unused low bits as a free-running counter.
@@ -562,9 +583,9 @@ module rapt_bpu_tage #(
   // policy: ideally random, but smallest-rank works well empirically).
   logic alloc_t1_ok, alloc_t2_ok, alloc_t3_ok;
   logic do_alloc;
-  assign alloc_t1_ok = (up_provider < 2'd1) && (t1_u_up == 1'b0);
-  assign alloc_t2_ok = (up_provider < 2'd2) && (t2_u_up == 1'b0);
-  assign alloc_t3_ok = (up_provider < 2'd3) && (t3_u_up == 1'b0);
+  assign alloc_t1_ok = (up_provider < 2'd1) && !train_meta.useful[0];
+  assign alloc_t2_ok = (up_provider < 2'd2) && !train_meta.useful[1];
+  assign alloc_t3_ok = (up_provider < 2'd3) && !train_meta.useful[2];
   assign do_alloc    = update_en && update_mispred;
 
   // Keep each table payload on one unreset write port. Valid bits supply
@@ -576,37 +597,55 @@ module rapt_bpu_tage #(
   assign alloc_t2 = do_alloc && alloc_t2_ok && !alloc_t1
       && !(!alloc_t1_ok && alloc_skip_first && alloc_t3_ok);
   assign alloc_t3 = do_alloc && alloc_t3_ok && !alloc_t1 && !alloc_t2;
+  wire advance = update_en && !(reset || init);
+  always_ff @(posedge clock) begin
+    if (reset || init) begin
+      slot <= '0;
+      full <= 1'b0;
+      epoch <= 1'b0;
+    end else if (update_en) begin
+      slot <= slot + 1'b1;
+      if (&slot) full <= 1'b1;
+      if (u_clear_pulse) epoch <= !epoch;
+    end
+  end
+  wire base_forward, unused_base_u_hit, unused_base_u;
+  logic [1:0] forwarded_base;
+  wire [1:0] next_base = bim_update(train_meta.base, update_taken);
+  rapt_tage_forward #(
+      .IndexBits(BIM_LEN),
+      .DataBits(2),
+      .SlotBits(SlotBits)
+  ) u_base_forward (
+      .clock,
+      .advance,
+      .slot,
+      .full,
+      .epoch,
+      .index(up_bim_idx),
+      .write_data_valid(1'b1),
+      .write_data(next_base),
+      .data_hit(base_forward),
+      .data(forwarded_base),
+      .write_u_valid(1'b0),
+      .write_u(1'b0),
+      .u_hit(unused_base_u_hit),
+      .u(unused_base_u)
+  );
+  assign train_meta.base = base_forward ? forwarded_base : update_meta.base;
+
   always_ff @(posedge clock) begin
     if (!(reset || init) && update_en) begin
-      bim_data[up_bim_idx] <= bim_update(bim_valid_up ? bim_data[up_bim_idx] : 2'b01, update_taken);
-      if (alloc_t1) t1_tag[up_t1_idx] <= up_t1_tag;
-      // During cold fill, train all matching counters to seed the alternates.
-      // After the first useful-bit aging sweep, preserve shorter histories
-      // when a more specific tagged table provides the prediction.
-      if (alloc_t1 || (up_hit1 && !tables_warm) || up_provider == 2'd1)
-        t1_ctr[up_t1_idx] <= alloc_t1 ? (update_taken ? CtrInitT : CtrInitN) : ctr_update(
-            t1_ctr[up_t1_idx], update_taken
-        );
-      if (alloc_t2) t2_tag[up_t2_idx] <= up_t2_tag;
-      if (alloc_t2 || (up_hit2 && !tables_warm) || up_provider == 2'd2)
-        t2_ctr[up_t2_idx] <= alloc_t2 ? (update_taken ? CtrInitT : CtrInitN) : ctr_update(
-            t2_ctr[up_t2_idx], update_taken
-        );
-      if (alloc_t3) t3_tag[up_t3_idx] <= up_t3_tag;
-      if (alloc_t3 || up_hit3)
-        t3_ctr[up_t3_idx] <= alloc_t3 ? (update_taken ? CtrInitT : CtrInitN) : ctr_update(
-            t3_ctr[up_t3_idx], update_taken
-        );
+      bim_data[up_bim_idx] <= next_base;
     end
   end
 
   // Resettable table metadata has fixed physical destinations. Decode a
   // single addressed update per table before the per-entry write enables.
-  // Read ports: primary, auxiliary position(s), update.
+  // Only prediction needs externally addressed metadata reads.
   logic bim_read[ValidReads];
   logic [BIM_LEN-1:0] bim_read_index[ValidReads];
   assign bim_read_index[0] = rd_bim_idx;
-  assign bim_read_index[ValidReads-1] = up_bim_idx;
   for (genvar k = 0; k < AuxPorts; k++) begin : g_bim_aux
     assign bim_read_index[1+k] = aux_bim_index[k];
     assign bim_valid_aux[k] = bim_read[1+k];
@@ -624,122 +663,110 @@ module rapt_bpu_tage #(
       .write_bit(1'b1)
   );
   assign bim_valid_rd = bim_read[0];
-  assign bim_valid_up = bim_read[ValidReads-1];
   logic no_allocation;
   assign no_allocation = do_alloc && !(alloc_t1_ok || alloc_t2_ok || alloc_t3_ok);
   // A provider earns usefulness only by beating its actual alternate on a
   // disagreement. A loss makes the entry replaceable again.
-  wire train_u1 = up_provider == 2'd1 && up_provider_taken != up_alt_taken;
-  wire clear_u1 = alloc_t1 || (no_allocation && up_provider < 2'd1);
-  logic t1_valid_read[ValidReads];
-  logic [IDX_LEN-1:0] t1_read_index[ValidReads];
-  assign t1_read_index[0] = rd_t1_idx;
-  assign t1_read_index[ValidReads-1] = up_t1_idx;
-  for (genvar k = 0; k < AuxPorts; k++) begin : g_t1_aux
-    assign t1_read_index[1+k] = aux_t1_index[k];
-    assign t1_valid_aux[k] = t1_valid_read[1+k];
+  // A branch reads one row in each bank at prediction. Retirement uses that
+  // observation, bypassing any writes from older branches to the same row.
+  wire [2:0] allocate = {alloc_t3, alloc_t2, alloc_t1};
+  logic [IDX_LEN-1:0] write_index[3], query_index[3][ValidReads];
+  logic [TagLen3-1:0] write_tag[3];
+  assign write_index = '{up_t1_idx, up_t2_idx, up_t3_idx};
+  assign write_tag = '{TagLen3'(up_t1_tag), TagLen3'(up_t2_tag), up_t3_tag};
+  assign {query_index[2][0], query_index[1][0], query_index[0][0]} =
+      {rd_t3_idx, rd_t2_idx, rd_t1_idx};
+  for (genvar p = 0; p < AuxPorts; p++) begin : g_aux_index
+    assign {query_index[2][p+1], query_index[1][p+1], query_index[0][p+1]} = {
+      aux_t3_index[p], aux_t2_index[p], aux_t1_index[p]
+    };
   end
-  rapt_bulk_clear_bits #(
-      .Entries(TabSize),
-      .ReadPorts(ValidReads)
-  ) u_t1_valid (
-      .clock,
-      .clear(reset || init),
-      .read_index(t1_read_index),
-      .read_bit(t1_valid_read),
-      .write_valid(update_en && alloc_t1),
-      .write_index(up_t1_idx),
-      .write_bit(1'b1)
-  );
-  rapt_bulk_clear_bits #(
-      .Entries(TabSize),
-      .ReadPorts(ValidReads)
-  ) u_t1_useful (
-      .clock,
-      .clear(reset || init || (update_en && u_clear_pulse)),
-      .read_index(t1_read_index),
-      .read_bit(t1_u_read),
-      .write_valid(update_en && (train_u1 || clear_u1)),
-      .write_index(up_t1_idx),
-      .write_bit(!clear_u1 && up_provider_taken == update_taken)
-  );
-  assign t1_valid_rd = t1_valid_read[0];
-  assign t1_valid_up = t1_valid_read[ValidReads-1];
-  assign t1_u_up = t1_u_read[ValidReads-1];
-  wire train_u2 = up_provider == 2'd2 && up_provider_taken != up_alt_taken;
-  wire clear_u2 = alloc_t2 || (no_allocation && up_provider < 2'd2);
-  logic t2_valid_read[ValidReads];
-  logic [IDX_LEN-1:0] t2_read_index[ValidReads];
-  assign t2_read_index[0] = rd_t2_idx;
-  assign t2_read_index[ValidReads-1] = up_t2_idx;
-  for (genvar k = 0; k < AuxPorts; k++) begin : g_t2_aux
-    assign t2_read_index[1+k] = aux_t2_index[k];
-    assign t2_valid_aux[k] = t2_valid_read[1+k];
+  for (genvar b = 0; b < 3; b++) begin : g_tagged
+    localparam int TagBits = b == 0 ? TagLen1 : b == 1 ? TagLen2 : TagLen3;
+    localparam int PayloadBits = TagBits + CtrBits;
+    localparam int RankBits = $bits(up_provider);
+    localparam logic [RankBits-1:0] Rank = RankBits'(b + 1);
+    wire provider = up_provider == Rank;
+    wire train_row = allocate[b] || provider || (!tables_warm && train_meta.hit[b]);
+    wire train_useful = provider && up_provider_taken != up_alt_taken;
+    wire clear_useful = allocate[b] || (no_allocation && up_provider < Rank);
+    wire write_useful = train_useful || clear_useful;
+    wire new_useful = !clear_useful && up_provider_taken == update_taken;
+    wire [CtrBits-1:0] next_ctr = allocate[b] ? (update_taken ? CtrInitT : CtrInitN)
+        : ctr_update(train_meta.ctr[b], update_taken);
+    wire [TagBits-1:0] key = TagBits'(write_tag[b]);
+    wire [PayloadBits-1:0] new_payload = {key, next_ctr};
+    logic [PayloadBits-1:0] payload[ValidReads];
+    logic [TagBits-1:0] recent_tag;
+    logic [CtrBits-1:0] recent_ctr;
+    logic row_hit, useful_hit, recent_useful;
+    rapt_tage_forward #(
+        .IndexBits(IDX_LEN),
+        .DataBits(PayloadBits),
+        .SlotBits(SlotBits)
+    ) recent (
+        .clock,
+        .advance,
+        .slot,
+        .full,
+        .epoch,
+        .index(write_index[b]),
+        .write_data_valid(train_row),
+        .write_data(new_payload),
+        .data_hit(row_hit),
+        .data({recent_tag, recent_ctr}),
+        .write_u_valid(write_useful),
+        .write_u(new_useful),
+        .u_hit(useful_hit),
+        .u(recent_useful)
+    );
+    assign train_meta.hit[b] = row_hit ? recent_tag == key : update_meta.hit[b];
+    assign train_meta.ctr[b] = row_hit ? recent_ctr : update_meta.ctr[b];
+    assign train_meta.useful[b] = useful_hit ? recent_useful
+        : update_meta.useful[b] && update_meta.epoch == epoch;
+    rapt_tage_table #(
+        .IndexBits(IDX_LEN),
+        .DataBits(PayloadBits),
+        .ReadPorts(ValidReads),
+        .Positional(AuxPositions > 0 && !PairRead)
+    ) rows (
+        .clock,
+        .read_pc(r_pc_q[IDX_LEN:1]),
+        .read_index(query_index[b]),
+        .read_data(payload),
+        .write_valid(advance && train_row),
+        .write_index(write_index[b]),
+        .write_data(new_payload)
+    );
+    for (genvar r = 0; r < ValidReads; r++) begin : g_unpack
+      assign read_tag[b][r] = TagLen3'(payload[r][PayloadBits-1:CtrBits]);
+      assign read_ctr[b][r] = payload[r][CtrBits-1:0];
+    end
+    rapt_bulk_clear_bits #(
+        .Entries(TabSize),
+        .ReadPorts(ValidReads)
+    ) valid_bits (
+        .clock,
+        .clear(reset || init),
+        .read_index(query_index[b]),
+        .read_bit(tagged_valid[b]),
+        .write_valid(update_en && allocate[b]),
+        .write_index(write_index[b]),
+        .write_bit(1'b1)
+    );
+    rapt_bulk_clear_bits #(
+        .Entries(TabSize),
+        .ReadPorts(ValidReads)
+    ) useful_bits (
+        .clock,
+        .clear(reset || init || (update_en && u_clear_pulse)),
+        .read_index(query_index[b]),
+        .read_bit(useful[b]),
+        .write_index(write_index[b]),
+        .write_valid(update_en && write_useful),
+        .write_bit(new_useful)
+    );
   end
-  rapt_bulk_clear_bits #(
-      .Entries(TabSize),
-      .ReadPorts(ValidReads)
-  ) u_t2_valid (
-      .clock,
-      .clear(reset || init),
-      .read_index(t2_read_index),
-      .read_bit(t2_valid_read),
-      .write_valid(update_en && alloc_t2),
-      .write_index(up_t2_idx),
-      .write_bit(1'b1)
-  );
-  rapt_bulk_clear_bits #(
-      .Entries(TabSize),
-      .ReadPorts(ValidReads)
-  ) u_t2_useful (
-      .clock,
-      .clear(reset || init || (update_en && u_clear_pulse)),
-      .read_index(t2_read_index),
-      .read_bit(t2_u_read),
-      .write_valid(update_en && (train_u2 || clear_u2)),
-      .write_index(up_t2_idx),
-      .write_bit(!clear_u2 && up_provider_taken == update_taken)
-  );
-  assign t2_valid_rd = t2_valid_read[0];
-  assign t2_valid_up = t2_valid_read[ValidReads-1];
-  assign t2_u_up = t2_u_read[ValidReads-1];
-  wire train_u3 = up_provider == 2'd3 && up_provider_taken != up_alt_taken;
-  wire clear_u3 = alloc_t3 || (no_allocation && up_provider < 2'd3);
-  logic t3_valid_read[ValidReads];
-  logic [IDX_LEN-1:0] t3_read_index[ValidReads];
-  assign t3_read_index[0] = rd_t3_idx;
-  assign t3_read_index[ValidReads-1] = up_t3_idx;
-  for (genvar k = 0; k < AuxPorts; k++) begin : g_t3_aux
-    assign t3_read_index[1+k] = aux_t3_index[k];
-    assign t3_valid_aux[k] = t3_valid_read[1+k];
-  end
-  rapt_bulk_clear_bits #(
-      .Entries(TabSize),
-      .ReadPorts(ValidReads)
-  ) u_t3_valid (
-      .clock,
-      .clear(reset || init),
-      .read_index(t3_read_index),
-      .read_bit(t3_valid_read),
-      .write_valid(update_en && alloc_t3),
-      .write_index(up_t3_idx),
-      .write_bit(1'b1)
-  );
-  rapt_bulk_clear_bits #(
-      .Entries(TabSize),
-      .ReadPorts(ValidReads)
-  ) u_t3_useful (
-      .clock,
-      .clear(reset || init || (update_en && u_clear_pulse)),
-      .read_index(t3_read_index),
-      .read_bit(t3_u_read),
-      .write_valid(update_en && (train_u3 || clear_u3)),
-      .write_index(up_t3_idx),
-      .write_bit(!clear_u3 && up_provider_taken == update_taken)
-  );
-  assign t3_valid_rd = t3_valid_read[0];
-  assign t3_valid_up = t3_valid_read[ValidReads-1];
-  assign t3_u_up = t3_u_read[ValidReads-1];
   always_ff @(posedge clock) begin
     if (reset || init) begin
       u_age_cnt <= '0;
@@ -756,10 +783,6 @@ module rapt_bpu_tage #(
       end
     end
   end
-
-  function automatic logic bim_taken_at_update();
-    return bim_valid_up && bim_data[up_bim_idx][1];
-  endfunction
 
   /* verilator lint_on UNUSEDSIGNAL */
   /* verilator lint_on UNUSEDPARAM */

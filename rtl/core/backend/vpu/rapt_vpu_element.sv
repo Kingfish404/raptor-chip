@@ -14,6 +14,7 @@ module rapt_vpu_element #(
     reset,
     input logic req_valid,
     output logic req_ready,
+    output logic idle,
     input logic req_write,
     input logic [AddrBits-1:0] req_addr,
     input logic [1:0] req_size,
@@ -52,7 +53,8 @@ module rapt_vpu_element #(
   end
   assign selected_bank = BankIndexBits'((int'(req_addr) / (BankBits/8)) % Banks);
   assign byte_offset = ByteBits'(req_addr);
-  wire slot_available = state == IDLE || (state == WRITE_ACK && rsp_ready);
+  assign idle = state == IDLE;
+  wire slot_available = idle || (state == WRITE_ACK && rsp_ready);
   assign req_ready = !reset && slot_available && bank_ready[selected_bank];
   assign rsp_valid = !reset && (state == WRITE_ACK || (state == READ && bank_rsp_valid[bank_q]));
   always_comb begin

@@ -32,6 +32,8 @@ make llm-bench-report-rv32 # RLLMBench: LLM operator/infer/train benchmark + rep
 make llm-native-test       # RLLMBench host-native build/run/report smoke test
 make agent-bench-report-rv32 # RAgentBench: agentic-workload CPU benchmark + report
 make agent-native-test     # RAgentBench host-native build/run/report smoke test
+make richos-build          # Rich-OS Linux suites: byte-unixbench + sysio (RV64 static)
+make richos-test           # Rich-OS native host smoke + report normalization tests
 
 # Run on NEMU
 make isa-tests-nemu
@@ -65,13 +67,17 @@ app/
 │   ├── zbb/          #   Bare-metal bit-manipulation payloads
 │   └── hello/        #   Minimal hello world
 ├── demos/            # Interactive demo programs
-├── benchmarks/       # Performance benchmarks
+├── benchmarks/       # Performance benchmarks (see benchmarks/README.md for cross-chip reference)
+│   ├── README.md     #   Suite overview, frequency normalization & cross-chip reference tables
 │   ├── agent/        #   RAgentBench agentic/tool-use kernel benchmarks
 │   ├── coremark/     #   CoreMark (sources from AM am-kernels; prepare with root setup)
 │   ├── coremark-pro/ #   Pinned upstream suite, Raptor MITH port, workload reports
 │   ├── embench/      #   Embench-IoT (auto-cloned)
 │   ├── llm/          #   Fixed-point LLM operator/infer/train benchmarks
-│   └── pipeline/     #   Focused pipeline microbenchmarks
+│   ├── pipeline/     #   Focused pipeline microbenchmarks
+│   ├── richos/       #   Frequency-normalized rich-OS scorecard & report aggregator
+│   ├── sysio/        #   Rich-OS Linux STREAM, file/VFS I/O, TCP/UDP net & IPC suite
+│   └── unixbench/    #   Pinned upstream kdlucas/byte-unixbench v6.0.1 (RV64 + native)
 ├── lib/              # Picolibc I/O stubs (Linux toolchain only)
 ├── pk/               # riscv-pk proxy kernel (for running on NPC)
 └── build/            # Build outputs (rv32/ or rv64/)

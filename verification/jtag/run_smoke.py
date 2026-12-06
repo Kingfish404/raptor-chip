@@ -48,7 +48,7 @@ def require(text, patterns):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('mode', choices=['scan', 'halt', 'gdb', 'sba', 'reset'])
+    ap.add_argument('mode', choices=['scan', 'halt', 'gdb', 'sba', 'reset', 'trigger'])
     ap.add_argument('--npc', required=True)
     ap.add_argument('--config', type=Path, required=True)
     ap.add_argument('--openocd', default='openocd')
@@ -63,10 +63,10 @@ def main():
     for port in (args.port, args.gdb_port):
         if not 1 <= port <= 65535:
             ap.error('ports must be between 1 and 65535')
-    cfg = parse_rapt_config(args.config, False)
+    cfg = parse_rapt_config(args.config, args.xlen == 64)
     misa = int(cfg['RAPT_MISA'])
-    if args.mode in ('halt', 'gdb') and args.xlen != 32:
-        ap.error('abstract-register smoke tests require RV32')
+    first = 'cafef00d' if args.xlen == 32 else '12345678cafef00d'
+    second = '12345678' if args.xlen == 32 else 'a5a5a5a512345678'
     args.log_root.mkdir(parents=True, exist_ok=True)
     logs = Path(tempfile.mkdtemp(prefix=args.mode + '-', dir=args.log_root))
     print(f'[jtag] logs: {logs}', flush=True)
@@ -83,21 +83,27 @@ def main():
         server, server_log = launch(server_cmd, 'server.log')
         ready(server, server_log, 'waiting for OpenOCD', args.timeout)
         ocd = [args.openocd, '-c', f'set RAPT_JTAG_PORT {args.port}',
-               '-c', f'set RAPT_BOOT_BRIDGE {int(args.mode in ("sba", "reset"))}',
+               '-c', f'set RAPT_BOOT_BRIDGE {int(args.mode in ("sba", "reset", "trigger"))}',
                '-c', f'set RAPT_GDB_PORT {args.gdb_port if args.mode == "gdb" else "disabled"}',
                '-f', str(args.openocd_config)]
         if args.mode == 'gdb':
             debugger, debugger_log = launch(ocd, 'openocd.log')
             ready(debugger, debugger_log, f'Listening on port {args.gdb_port}', args.timeout)
-            commands = ['set arch riscv:rv32', 'set confirm off',
+            commands = [f'set arch riscv:rv{args.xlen}', 'set confirm off',
                         f'target extended-remote 127.0.0.1:{args.gdb_port}',
-                        'info reg misa pc t0', 'set $t0 = 0xDEADBEEF', 'info reg t0',
-                        'set $t1 = 0x12345678', 'info reg t0 t1', 'kill']
+                        'info reg misa pc t0', f'set $t0 = 0x{first}', 'info reg t0',
+                        f'set $t1 = 0x{second}', 'info reg t0 t1', 'kill']
             command = [args.gdb, '--batch']
             for c in commands:
                 command += ['-ex', c]
             child, log = launch(command, 'gdb.log')
-            patterns = [r'RV32', r't0\s+0xdeadbeef', r't1\s+0x12345678']
+            patterns = [rf'RV{args.xlen}', rf't0\s+0x{first}\b', rf't1\s+0x{second}\b']
+        elif args.mode == 'trigger':
+            child, log = launch(ocd + ['-f', str(Path(__file__).with_name('trigger.tcl'))],
+                                'openocd.log')
+            patterns = [r'tap/device found: 0x10001913', rf'XLEN={args.xlen}\b',
+                        'PASS: two hardware execute triggers',
+                        'PASS: abstract patch of a previously fetched instruction']
         elif args.mode in ('sba', 'reset'):
             image = logs / 'program.bin'
             image.write_bytes(struct.pack('<6I', 0x001002b7, 0x00005337, 0x55530313,
@@ -111,20 +117,28 @@ def main():
                         'PASS: SBA' if args.mode == 'sba' else 'PASS: reset halt and SBA boot']
         else:
             commands = ['scan_chain'] if args.mode == 'scan' else [
-                'halt', 'reg t0 0xCAFEF00D', 'reg t0 -force',
-                'reg t0 0x12345678', 'reg t0 -force', 'resume']
+                'halt', f'reg t0 0x{first}', 'reg t0 -force',
+                f'reg t0 0x{second}', 'reg t0 -force',
+                f'reg mscratch 0x{first}', 'reg mscratch -force', 'resume']
             for c in commands + ['exit']:
                 ocd += ['-c', c]
             child, log = launch(ocd, 'openocd.log')
             patterns = [r'tap/device found: 0x10001913'] if args.mode == 'scan' else [
-                r'Examined RISC-V core', rf'misa=0x{misa:x}\b',
-                r't0 \(/32\): 0xcafef00d', r't0 \(/32\): 0x12345678']
+                r'Examined RISC-V core', rf't0 \(/{args.xlen}\): 0x{first}\b',
+                rf't0 \(/{args.xlen}\): 0x{second}\b', rf'mscratch \(/{args.xlen}\): 0x{first}\b']
         rc = child.wait(timeout=args.timeout)
         output = log.read_text(errors='replace')
         print(output, end='')
         if rc:
             raise RuntimeError(f'client exited with {rc}: {log}')
         require(output, patterns)
+        if args.mode == 'halt':
+            match = re.search(r'\bmisa=(0x[0-9a-f]+)\b', output, re.IGNORECASE)
+            # The package adds enabled H and V to the preset's base ISA mask.
+            optional = (1 << 21) | ((1 << 7) if args.xlen == 64 else 0)
+            actual = int(match[1], 16) if match else 0
+            if (actual & misa) != misa or (actual & ~(misa | optional)):
+                raise RuntimeError(f'MISA {actual:#x} differs from preset {misa:#x}')
         if args.mode in ('sba', 'reset'):
             if (logs / 'dump.bin').read_bytes() != (logs / 'program.bin').read_bytes():
                 raise RuntimeError('dump_image differs from program loaded through SBA')

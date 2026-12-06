@@ -22,7 +22,7 @@
       "register_file_size": 64,
       "rob_size": 32,
       "lq_size": 8,
-      "sq_size": 16,
+      "sq_size": 8,
       "fetch_width": 2,
       "decode_width": 2,
       "rename_width": 2,
@@ -76,7 +76,7 @@
     "counter_bits": 2
   },
   "RAS": {
-    "entries": 16,
+    "entries": 8,
     "enabled": true
   },
   "indirect_branch_predictor": {
@@ -102,7 +102,7 @@
       "counter_bits": 2
     },
     "ras": {
-      "entries": 16,
+      "entries": 8,
       "enabled": true
     },
     "capacity": {

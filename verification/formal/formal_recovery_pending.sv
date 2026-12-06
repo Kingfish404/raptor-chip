@@ -1,7 +1,7 @@
 // Independent reference for the registered oldest recovery request. Simulation
 // walks the ring entry-by-entry; formal uses an equivalent head-segment order
 // comparator so the proof size scales with Ports rather than Entries * Ports.
-// Neither model uses the DUT's subtract-and-wrap age calculation.
+// Both models scan candidate ports in priority order.
 module formal_recovery_pending #(
     parameter int Entries = 7,
     parameter int Ports = 3,

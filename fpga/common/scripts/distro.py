@@ -22,6 +22,8 @@ import time
 import urllib.parse
 import zlib
 
+from native_build import upgrade_rqio_dts
+
 COMMON = Path(__file__).resolve().parents[1]
 REPO = COMMON.parents[1]
 sys.path.insert(0, str(REPO / "linux"))
@@ -64,7 +66,7 @@ def network_profile(board_cfg=None):
     driver = PROFILE["ubuntu"]["network_driver"]
     if driver == "native":
         driver = "raptor"
-    if board_cfg and (board_cfg.get("virtio_net") or board_cfg.get("qemu_bridge")):
+    if board_cfg is None or board_cfg.get("virtio_net") or board_cfg.get("qemu_bridge"):
         mac = (PROFILE["cm005_cpu_ethernet"]["mac"]
                if driver == "liteeth" else "02:52:41:50:05:01")
         return {"driver": "virtio_net", "mac": mac, "virtio_base": "0x10002000"}
@@ -124,14 +126,28 @@ def verify(directory):
     return manifest
 
 
+def kernel_nic(args):
+    if getattr(args, "eth_dma", 0):
+        return "raptor"
+    if getattr(args, "virtio_net", 1) or getattr(args, "qemu_bridge", 0):
+        return "virtio_net"
+    return network_profile({})["driver"]
+
+
 def kernel_inputs(args):
+    driver = kernel_nic(args)
+    files = ["distro.config"]
+    if driver == "raptor":
+        files += ["raptor_eth.c", "Kconfig", "Makefile"]
+    elif driver == "liteeth":
+        files.append("liteeth-native-pio.patch")
     return {
         "kernel": json.loads((COMMON / "linux/kernel-source.json").read_text()),
-        "driver": {p.name: sha(p) for p in sorted((COMMON / "linux").iterdir()) if p.is_file()},
+        "nic": driver, "driver": {name: sha(COMMON / "linux" / name) for name in files},
         "compiler": subprocess.check_output([args.cross + "gcc", "--version"], text=True),
         "opensbi": opensbi_fingerprint(),
         "builder": digest([inspect.getsource(function) for function in
-                           (kernel_inputs, configure_kernel, kernel)] +
+                           (kernel_nic, kernel_inputs, configure_kernel, install_kernel_driver, kernel)] +
                           [sha(REPO / "linux/build_linux.py")]),
         "base_config": "upstream riscv defconfig",
     }
@@ -143,11 +159,15 @@ def configure_kernel(tree, obj, args):
             "KBUILD_BUILD_TIMESTAMP=1970-01-01 00:00:00 +0000", "KBUILD_BUILD_VERSION=1"]
     run(make + ["defconfig"])
     command = [tree / "scripts/config", "--file", obj / ".config"]
+    driver = kernel_nic(args)
+    private_nics = {"RAPTOR_ETH": "raptor", "LITEX_LITEETH": "liteeth"}
     for line in (COMMON / "linux/distro.config").read_text().splitlines():
         setting = re.fullmatch(r"CONFIG_(\w+)=(.*)", line)
         disabled = re.fullmatch(r"# CONFIG_(\w+) is not set", line)
         if setting:
             name, value = setting.groups()
+            if name in private_nics and driver != private_nics[name]:
+                continue
             if value == "y":
                 command += ["-e", name]
             elif value.startswith('"'):
@@ -162,7 +182,6 @@ def configure_kernel(tree, obj, args):
     for name in ("64BIT", "FPU", "RISCV_SBI", "RISCV_ISA_V", "RISCV_ISA_V_DEFAULT_ENABLE",
                  "RISCV_ISA_SUPM", "RISCV_ISA_SVNAPOT", "RISCV_ISA_SVPBMT", "RISCV_ISA_ZAWRS",
                  "RISCV_ISA_ZICBOM", "RISCV_ISA_ZICBOP", "RISCV_ISA_ZICBOZ", "KVM",
-                 "RAPTOR_ETH", "LITEX_LITEETH", "REALTEK_PHY", "MDIO_BITBANG",
                  "VIRTIO_MMIO", "VIRTIO_BLK", "VIRTIO_NET", "EXT4_FS",
                  "PCI", "PCI_HOST_GENERIC", "NVME_CORE", "BLK_DEV_NVME",
                  "MMC", "MMC_BLOCK", "MMC_SDHCI", "MMC_SDHCI_PLTFM",
@@ -173,12 +192,38 @@ def configure_kernel(tree, obj, args):
                  "OVERLAY_FS", "SQUASHFS", "SQUASHFS_LZ4", "MTD", "MTD_BLOCK", "MTD_PHRAM",
                  "BLK_DEV_INITRD", "POWER_RESET_SYSCON_POWEROFF"):
         require(f"CONFIG_{name}=y\n" in config, "resolved kernel lacks built-in " + name)
+    for name, nic in private_nics.items():
+        if nic == driver:
+            require(f"CONFIG_{name}=y\n" in config, "resolved kernel lacks built-in " + name)
     for name in ("VT", "BLK_DEV_LOOP"):
         require(f"CONFIG_{name}=y\n" not in config,
                 "serial/NFS kernel unexpectedly enables " + name)
     require('CONFIG_INITRAMFS_SOURCE=""\n' in config and "CONFIG_CMDLINE_FORCE=y\n" not in config,
             "NFS boot requires empty initramfs and DT-provided command line")
     return make
+
+
+def install_kernel_driver(tree, driver):
+    if driver == "raptor":
+        target = tree / "drivers/net/ethernet/raptor"
+        target.mkdir(exist_ok=True)
+        for name in ("raptor_eth.c", "Kconfig", "Makefile"):
+            shutil.copyfile(COMMON / "linux" / name, target / name)
+        for name, line in (("Makefile", "obj-$(CONFIG_RAPTOR_ETH) += raptor/"),
+                           ("Kconfig", 'source "drivers/net/ethernet/raptor/Kconfig"')):
+            path = tree / "drivers/net/ethernet" / name
+            text = path.read_text()
+            if line not in text:
+                path.write_text(text + "\n" + line + "\n")
+    elif driver == "liteeth":
+        patch = COMMON / "linux/liteeth-native-pio.patch"
+        # An interrupted build can leave an already patched, input-keyed tree.
+        probe = subprocess.run(["patch", "--dry-run", "--forward", "-p1", "-i", patch],
+                               cwd=tree, capture_output=True)
+        if probe.returncode == 0:
+            run(["patch", "--forward", "-p1", "-i", patch], cwd=tree)
+        else:
+            run(["patch", "--dry-run", "--reverse", "-p1", "-i", patch], cwd=tree)
 
 
 def kernel(args):
@@ -188,8 +233,17 @@ def kernel(args):
         require(record["schema"] in ("raptor-ubuntu-kernel-v1", "raptor-native-ubuntu-kernel-v1"),
                 "unknown kernel manifest")
         config = (directory / "kernel.config").read_text()
-        driver = PROFILE["ubuntu"]["network_driver"]
-        if getattr(args, "eth_dma", 0):
+        driver = kernel_nic(args)
+        if driver == "virtio_net":
+            # The manifest can wrap a distribution Image and its matching initrd.
+            modes = ("y", "m") if getattr(args, "initrd", None) else ("y",)
+            required = ["VIRTIO_MMIO", "VIRTIO_NET"]
+            if getattr(args, "qemu_bridge", 0):
+                required.append("VIRTIO_BLK")
+            for option in required:
+                require(any(f"CONFIG_{option}={mode}\n" in config for mode in modes),
+                        f"prebuilt kernel needs {option} built in or a matching --initrd for modules")
+        elif getattr(args, "eth_dma", 0):
             require("CONFIG_RAPTOR_ETH=y\n" in config, "prebuilt kernel lacks the ring DMA driver")
         elif driver == "liteeth":
             require("CONFIG_LITEX_LITEETH=y\n" in config, "prebuilt kernel lacks LITEX_LITEETH")
@@ -201,9 +255,13 @@ def kernel(args):
                              "MTD", "MTD_BLOCK", "MTD_PHRAM"):
                 require(f"CONFIG_{sqsh_req}=y\n" in config,
                         "prebuilt kernel lacks " + sqsh_req)
-        if driver == "liteeth" and not getattr(args, "eth_dma", 0):
+        if driver == "liteeth":
             patch = "liteeth-native-pio.patch"
-            require(record["inputs"]["driver"].get(patch) == sha(COMMON / "linux" / patch),
+            contents = (COMMON / "linux" / patch).read_bytes()
+            # Old manifests hash the identical diff without its deprecation preamble.
+            checksums = {hashlib.sha256(data).hexdigest()
+                         for data in (contents, contents[contents.index(b"--- a/"):])}
+            require(record["inputs"]["driver"].get(patch) in checksums,
                     "prebuilt LiteEth kernel lacks the 32-bit packet PIO patch")
         return directory
     inputs = kernel_inputs(args)
@@ -237,24 +295,7 @@ def kernel(args):
         if not (tree / "Makefile").exists():
             with tarfile.open(archive) as bundle:
                 bundle.extractall(directory, filter="data")
-        target = tree / "drivers/net/ethernet/raptor"
-        target.mkdir(exist_ok=True)
-        for name in ("raptor_eth.c", "Kconfig", "Makefile"):
-            shutil.copyfile(COMMON / "linux" / name, target / name)
-        for name, line in (("Makefile", "obj-$(CONFIG_RAPTOR_ETH) += raptor/"),
-                           ("Kconfig", 'source "drivers/net/ethernet/raptor/Kconfig"')):
-            path = tree / "drivers/net/ethernet" / name
-            text = path.read_text()
-            if line not in text:
-                path.write_text(text + "\n" + line + "\n")
-        patch = COMMON / "linux/liteeth-native-pio.patch"
-        # An interrupted build can leave an already patched, input-keyed tree.
-        probe = subprocess.run(["patch", "--dry-run", "--forward", "-p1", "-i", patch],
-                               cwd=tree, capture_output=True)
-        if probe.returncode == 0:
-            run(["patch", "--forward", "-p1", "-i", patch], cwd=tree)
-        else:
-            run(["patch", "--dry-run", "--reverse", "-p1", "-i", patch], cwd=tree)
+        install_kernel_driver(tree, inputs["nic"])
         obj.mkdir(exist_ok=True)
         make = configure_kernel(tree, obj, args)
         run(make + ["-j" + str(args.jobs), "Image"])
@@ -290,8 +331,9 @@ def board_directory(args):
             command += ["--cm005-bridge", "1", "--cm005-ethernet", "1"]
         else:
             command += ["--ethernet", "1"]
-        if getattr(args, "virtio_net", 0):
-            command += ["--virtio-net", "1"]
+        command += ["--virtio-net", str(args.virtio_net)]
+        if getattr(args, "coherent_dma", None) is not None:
+            command += ["--coherent-dma", str(args.coherent_dma)]
         if getattr(args, "qemu_bridge", 0):
             command += ["--qemu-bridge", "1"]
         info = json.loads(subprocess.check_output(list(map(str, command + ["info"])), text=True))
@@ -316,6 +358,11 @@ def board_directory(args):
     if getattr(args, "eth_dma", 0):
         require(config.get("eth_dma") == 1,
                 "requested Ethernet ring DMA is absent from board build")
+    for name in ("virtio_net", "qemu_bridge", "coherent_dma"):
+        requested = getattr(args, name, None)
+        if requested is not None:
+            require(config.get(name, 0) == requested,
+                    f"board build {name} differs from requested {requested}")
     if PROFILE["ubuntu"]["network_driver"] == "liteeth":
         require(config.get("cm005_bridge") == 1 and config.get("cm005_ethernet") == 1,
                 "Ubuntu requires the CM005 CPU NIC and A/B forwarding")
@@ -1106,25 +1153,25 @@ def bootargs(args):
             "unaligned_scalar_speed=fast unaligned_vector_speed=fast" + unit_arg)
 
 
-def prune_unused_io_dtb(dtb_path, root_dev):
+def prune_unused_io_dtb(dtb_path, root_dev, qemu_bridge=False):
     """Strip unmapped legacy rtc@101000 and unused RQIO nodes in standalone boots."""
     dts = subprocess.check_output(["dtc", "-I", "dtb", "-O", "dts", str(dtb_path)],
                                   text=True, stderr=subprocess.DEVNULL)
-    changed = False
+    original = dts
+    if qemu_bridge:
+        dts = upgrade_rqio_dts(dts, blk1=True)
     patterns = [r"\n\s*rtc@101000\s*\{.*?\n\s*\};"]
-    if root_dev in ("nfs", "ramroot", "squashfs"):
+    if not qemu_bridge and root_dev in ("nfs", "ramroot", "squashfs"):
         patterns += [
             r"\n\s*virtio_mmio@10001000\s*\{.*?\n\s*\};",
             r"\n\s*virtio_mmio@10003000\s*\{.*?\n\s*\};",
+            r"\n\s*virtio_mmio@10004000\s*\{.*?\n\s*\};",
             r"\n\s*sdhci@42000000\s*\{.*?\n\s*\};",
             r"\n\s*pci@41000000\s*\{.*?\n\s*\};",
         ]
     for pat in patterns:
-        new_dts, count = re.subn(pat, "", dts, flags=re.S)
-        if count:
-            dts = new_dts
-            changed = True
-    if changed:
+        dts = re.sub(pat, "", dts, flags=re.S)
+    if dts != original:
         with tempfile.TemporaryDirectory(prefix=".prune-dts-", dir=dtb_path.parent) as temp:
             dts_file = Path(temp) / "ubuntu.dts"
             dts_file.write_text(dts)
@@ -1140,10 +1187,19 @@ def bundle(args):
         for name in ("Image", "fw_payload.bin", "kernel.config"):
             shutil.copyfile(built / name, output / name)
         shutil.copyfile(board_dir / "native.dtb", output / "ubuntu.dtb")
-        prune_unused_io_dtb(output / "ubuntu.dtb", root_dev)
+        bridge = bool(manifest["configuration"].get("qemu_bridge"))
+        has_rqio_disk = bool(getattr(args, "blk1", None) or getattr(args, "cidata", None))
+        rqio_active = bridge and (
+            root_dev not in ("nfs", "ramroot", "squashfs") or has_rqio_disk
+        )
+        prune_unused_io_dtb(output / "ubuntu.dtb", root_dev, rqio_active)
         run(["fdtput", "-t", "s", output / "ubuntu.dtb", "/chosen", "bootargs", bootargs(args)])
         bundle_files = ["Image", "fw_payload.bin", "kernel.config", "ubuntu.dtb"]
         extra = {}
+        if getattr(args, "blk1", None) or getattr(args, "cidata", None):
+            # The image stays on the RQIO host. The DT describes only the slot.
+            extra["rqio_blk1_args"] = (["--cidata", str(args.cidata)] if args.cidata else
+                                       ["--blk1", str(args.blk1)])
         if root_dev == "squashfs":
             initrd_out = output / "initrd.img"
             if getattr(args, "initrd", None):
@@ -1182,7 +1238,7 @@ def bundle(args):
             extra["initrd_size"] = initrd_size
             extra["phram_address"] = hex(phram_addr)
             extra["squashfs_size"] = sqsh_size
-        elif root_dev == "ramroot":
+        elif root_dev == "ramroot" or getattr(args, "initrd", None):
             initrd_out = output / "initrd.img"
             if getattr(args, "initrd", None):
                 shutil.copyfile(args.initrd, initrd_out)
@@ -1627,8 +1683,21 @@ def check(args):
         if net["driver"] in ("raptor", "native") or (
                 net["driver"] in ("raptor_dma", "native_dma") and not net.get("fixed_link")):
             require(get(node, "phy-mode") == "rgmii-txid", "wrong PHY delay mode")
-    require(get("/chosen", "bootargs") == record["bootargs"], "bundle bootargs mismatch")
     root_dev = getattr(args, "root_device", "nfs") or "nfs"
+    has_rqio_disk = bool(
+        record.get("rqio_blk1_args") or getattr(args, "blk1", None) or getattr(args, "cidata", None)
+    )
+    rqio_active = bool(board_cfg.get("qemu_bridge")) and (
+        root_dev not in ("nfs", "ramroot", "squashfs") or has_rqio_disk
+    )
+    if rqio_active:
+        for addr, irq in ((0x10001000, 3), (0x10004000, 7)):
+            node = f"/soc/virtio_mmio@{addr:x}"
+            require(get(node, "compatible") == "virtio,mmio", f"missing block slot {node}")
+            actual = subprocess.check_output(
+                ["fdtget", "-t", "i", directory / "ubuntu.dtb", node, "interrupts"], text=True)
+            require(int(actual) == irq, f"wrong PLIC IRQ for {node}")
+    require(get("/chosen", "bootargs") == record["bootargs"], "bundle bootargs mismatch")
     require(root_dev in ("nfs", "ramroot", "squashfs") or board_cfg.get("qemu_bridge"),
             "block root devices are served through --qemu-bridge 1")
     if root_dev == "squashfs":
@@ -1852,19 +1921,24 @@ def boot(args):
                            wait_ready=args.wait_ready, console=args.console,
                            network=net, initrd=initrd)
             return
+        rom = [sys.executable, REPO / "fpga/common/scripts/upload.py", "--port", args.port]
+        wait_ready = ["--wait-ready"] if args.wait_ready else []
+        initrd_image = ["--image", f"{INITRD_ADDRESS:#x}:{initrd}"] if initrd else []
         if args.upload_baud != 115200:
             import fast_upload
             stage = fast_upload.build(args.output / "upload-stage",
                                       board_cfg["clock_mhz"] * 1_000_000,
                                       args.upload_baud)
+            if initrd_image:
+                # The fast loader accepts firmware and DTB. Stage the initrd
+                # through the ROM before handing the UART to that loader.
+                run(rom + initrd_image + wait_ready)
             fast_upload.upload(args.port, directory / "fw_payload.bin", dtb, stage, args.upload_baud,
-                               wait_ready=args.wait_ready, console=args.console)
+                               wait_ready=args.wait_ready and not initrd_image, console=args.console)
             return
-        command = [sys.executable, REPO / "fpga/common/scripts/upload.py", "--port", args.port,
-                   "--image", "0x80000000:" + str(directory / "fw_payload.bin"),
-                   "--image", "0x8fff0000:" + str(dtb), "--entry", "0x80000000", "--dtb", "0x8fff0000"]
-        if args.wait_ready:
-            command += ["--wait-ready"]
+        command = rom + initrd_image + wait_ready + [
+            "--image", "0x80000000:" + str(directory / "fw_payload.bin"),
+            "--image", "0x8fff0000:" + str(dtb), "--entry", "0x80000000", "--dtb", "0x8fff0000"]
         if args.console:
             command += ["--console"]
         run(command)
@@ -1914,9 +1988,14 @@ def main():
                         help="optional Ubuntu ports archive mirror URL injected at boot")
     parser.add_argument("--eth-dma", type=int, choices=(0, 1), default=0,
                         help="enable 64-bit AXI4-Master Ethernet Ring DMA (ABI v2)")
-    parser.add_argument("--virtio-net", type=int, choices=(0, 1), default=0,
-                        help="select standard OASIS VirtIO 1.2 virtio-mmio DMA NIC")
-    parser.add_argument("--qemu-bridge", type=int, choices=(0, 1), default=0,
+    parser.add_argument("--virtio-net", type=int, choices=(0, 1),
+                        help="select the standard RTL NIC (default 1, use 0 for legacy boards)")
+    parser.add_argument("--coherent-dma", type=int, choices=(0, 1),
+                        help="declare hardware I/O DMA coherency in DT (default follows the preset)")
+    disks = parser.add_mutually_exclusive_group()
+    disks.add_argument("--blk1", type=Path, help="second writable raw disk on the RQIO host")
+    disks.add_argument("--cidata", type=Path, help="read-only NoCloud seed on the RQIO host")
+    parser.add_argument("--qemu-bridge", type=int, choices=(0, 1),
                         help="enable FPGA-to-QEMU RQIO direct MMIO + AXI4-DMA bridge")
     parser.add_argument("--server", default="192.168.50.1")
     parser.add_argument("--client", default="192.168.50.0/24", help="NFS client subnet or single IPv4/32")
@@ -1933,6 +2012,15 @@ def main():
     parser.add_argument("--wait-ready", action="store_true")
     parser.add_argument("--console", action="store_true")
     args = parser.parse_args()
+    if args.virtio_net is None:
+        args.virtio_net = int(not args.eth_dma)
+    if args.eth_dma and (args.virtio_net or args.qemu_bridge):
+        parser.error("--eth-dma requires the legacy NIC")
+    if (args.cidata or args.blk1) and not args.qemu_bridge:
+        parser.error("the second disk requires --qemu-bridge 1")
+    if not (args.virtio_net or args.qemu_bridge):
+        print("DEPRECATED: private Ethernet drivers. Use --virtio-net 1 for mainline drivers.",
+              file=sys.stderr)
     require(1 <= args.jobs <= 32, "jobs must be between 1 and 32")
     args.output = (args.output or (BOARD / "build" / args.distro)).resolve()
     args.rootfs = args.rootfs.absolute() if args.rootfs else args.output / "rootfs"

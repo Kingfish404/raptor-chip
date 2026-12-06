@@ -1,14 +1,18 @@
 """Unit and integration tests for EBBR/UEFI DTB and zero-mod Ubuntu tooling."""
 import io
+import os
 import json
 from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
+import zlib
 import unittest
 from contextlib import redirect_stdout
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import uboot_efi
 from uboot_efi import (
     DEFAULT_DTS,
@@ -37,7 +41,9 @@ def make_synthetic_gpt_image(path, *, include_esp=True, include_ext4=True):
     total_sectors = 2048  # 1 MiB
     data = bytearray(total_sectors * SECTOR_SIZE)
 
-    # Protective MBR signature
+    # Protective MBR partition and signature
+    data[450] = 0xee
+    struct.pack_into('<II', data, 454, 1, total_sectors - 1)
     data[510:512] = b'\x55\xaa'
 
     # GPT Header at LBA 1
@@ -51,6 +57,7 @@ def make_synthetic_gpt_image(path, *, include_esp=True, include_ext4=True):
     data[header_off:header_off + 8] = b'EFI PART'
     struct.pack_into('<I', data, header_off + 8, 0x00010000)
     struct.pack_into('<I', data, header_off + 12, 92)
+    struct.pack_into('<4Q', data, header_off + 24, 1, total_sectors - 1, 34, total_sectors - 34)
     struct.pack_into('<QII', data, header_off + 72, 2, 128, 128)
 
     table_off = 2 * SECTOR_SIZE
@@ -69,86 +76,72 @@ def make_synthetic_gpt_image(path, *, include_esp=True, include_ext4=True):
         elif fs_kind == 'ext4':
             magic_pos = part_off + EXT4_MAGIC_OFFSET
             data[magic_pos:magic_pos + 2] = EXT4_MAGIC
+            struct.pack_into('<I', data, part_off + 1024 + 96, 0x40)
+    struct.pack_into('<I', data, header_off + 88, zlib.crc32(data[table_off:table_off + 16384]))
+    struct.pack_into('<I', data, header_off + 16, zlib.crc32(data[header_off:header_off + 92]))
 
     Path(path).write_bytes(data)
     return Path(path)
 
 
 class UefiDeviceTreeTest(unittest.TestCase):
-    def test_raptor_rva23_uefi_dts_compiles_and_has_expected_nodes(self):
+    def test_all_sources_compile_without_warnings(self):
+        for source in sorted(DEFAULT_DTS.parent.glob('*.dts')):
+            with self.subTest(source=source):
+                proc = subprocess.run(['dtc', '-I', 'dts', '-O', 'dtb', '-W',
+                                       'no-unit_address_vs_reg', '-o', os.devnull, source],
+                                      capture_output=True, check=True)
+                self.assertEqual(proc.stderr, b'')
+
+    def test_static_hardware_contract(self):
+        boards = {'raptor-rva23-uefi': '0 80000000', 'raptor-ku15p-ebbr': '1 0',
+                  'raptor-ku5p-ebbr': '0 80000000'}
         with tempfile.TemporaryDirectory() as tmp:
-            dtb = Path(tmp) / 'raptor-rva23-uefi.dtb'
-            proc = subprocess.run(
-                ['dtc', '-I', 'dts', '-O', 'dtb', '-i', str(DEFAULT_DTS.parent),
-                 '-o', str(dtb), str(DEFAULT_DTS)],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            self.assertEqual(proc.stderr.strip(), '')
-            self.assertTrue(dtb.is_file())
+            for board, size in boards.items():
+                with self.subTest(board=board):
+                    dtb = compile_dtb(DEFAULT_DTS.with_name(board + '.dts'), Path(tmp) / 'out.dtb')
 
-            def fdtget(node, prop, kind='s'):
-                return subprocess.check_output(
-                    ['fdtget', '-t', kind, str(dtb), node, prop], text=True
-                ).strip()
+                    def get(node, prop, kind='s'):
+                        return subprocess.check_output(
+                            ['fdtget', '-t', kind, dtb, node, prop], text=True).strip()
 
-            def fdtprops(node):
-                return subprocess.check_output(
-                    ['fdtget', '-p', str(dtb), node], text=True
-                ).split()
-
-            # Aliases and chosen
-            self.assertEqual(fdtget('/aliases', 'serial0'), '/soc/ns16550@10000000')
-            self.assertEqual(fdtget('/chosen', 'stdout-path'), 'serial0:115200n8')
-            bootargs = fdtget('/chosen', 'bootargs')
-            for token in (
-                'earlycon=sbi',
-                'console=ttyS0,115200n8',
-                'systemd.default_timeout_start_sec=600',
-                'systemd.default_device_timeout_sec=1800',
-            ):
-                self.assertIn(token, bootargs)
-            self.assertNotIn('rng-seed', fdtprops('/chosen'))
-
-            # RVA23U64 + RVA23S64 CPU extensions
-            isa_exts = set(fdtget('/cpus/cpu@0', 'riscv,isa-extensions').split())
-            for ext in (
-                'i', 'm', 'a', 'f', 'd', 'c', 'v', 'h',
-                'zicbom', 'zicbop', 'zicboz', 'svinval', 'svnapot',
-                'svpbmt', 'sstc', 'sscofpmf', 'supm', 'ssnpm', 'smnpm', 'smstateen',
-            ):
-                self.assertIn(ext, isa_exts)
-
-            # Standard UEFI/EBBR peripherals and dma-noncoherent
-            self.assertIn('dma-noncoherent', fdtprops('/soc'))
-            self.assertEqual(fdtget('/soc/rtc@101000', 'compatible'), 'google,goldfish-rtc')
-            self.assertEqual(fdtget('/soc/rtc@101000', 'interrupts', 'x'), '6')
-
-            self.assertEqual(fdtget('/soc/virtio_rng@10003000', 'compatible'), 'virtio,mmio')
-            self.assertEqual(fdtget('/soc/virtio_rng@10003000', 'interrupts', 'x'), '5')
-            self.assertIn('dma-noncoherent', fdtprops('/soc/virtio_rng@10003000'))
-
-            self.assertEqual(fdtget('/soc/virtio_blk@10001000', 'compatible'), 'virtio,mmio')
-            self.assertEqual(fdtget('/soc/virtio_blk@10001000', 'interrupts', 'x'), '1')
-            self.assertIn('dma-noncoherent', fdtprops('/soc/virtio_blk@10001000'))
-
-            self.assertEqual(fdtget('/soc/virtio_net@10002000', 'compatible'), 'virtio,mmio')
-            self.assertEqual(fdtget('/soc/virtio_net@10002000', 'interrupts', 'x'), '2')
-            self.assertIn('dma-noncoherent', fdtprops('/soc/virtio_net@10002000'))
-
-            self.assertIn('arasan,sdhci-8.9a', fdtget('/soc/sdhci@42000000', 'compatible'))
-            self.assertEqual(fdtget('/soc/sdhci@42000000', 'interrupts', 'x'), '4')
-            self.assertIn('dma-noncoherent', fdtprops('/soc/sdhci@42000000'))
-
-            self.assertEqual(fdtget('/soc/pci@41000000', 'compatible'), 'pci-host-ecam-generic')
-            self.assertIn('dma-noncoherent', fdtprops('/soc/pci@41000000'))
-            irq_map = fdtget('/soc/pci@41000000', 'interrupt-map', 'x').split()
-            for irq_hex in ('b', 'c', 'd', 'e'):
-                self.assertIn(irq_hex, irq_map)
-
-            self.assertEqual(fdtget('/poweroff', 'compatible'), 'syscon-poweroff')
-            self.assertEqual(fdtget('/reboot', 'compatible'), 'syscon-reboot')
+                    self.assertEqual(get('/aliases', 'serial0'), '/soc/serial@10000000')
+                    self.assertEqual(get('/chosen', 'stdout-path'), 'serial0:115200n8')
+                    self.assertEqual(get('/memory@80000000', 'reg', 'x'), '0 80000000 ' + size)
+                    self.assertEqual(get('/cpus', 'timebase-frequency', 'u'), '1000000')
+                    cpu = '/cpus/cpu@0'
+                    letters, *suffixes = get(cpu, 'riscv,isa').split('_')
+                    exts = set(get(cpu, 'riscv,isa-extensions').split())
+                    self.assertEqual(set(letters[4:]) | set(suffixes), exts)
+                    self.assertEqual(letters, 'rv64imafdcbvh')
+                    rows = DEFAULT_DTS.with_name('raptor-rva23.isa').read_text().splitlines()
+                    self.assertEqual(get(cpu, 'riscv,isa'), ''.join(rows))
+                    for ext in ('zicbom', 'zicbop', 'zicboz', 'svinval', 'svnapot', 'svpbmt',
+                                'sstc', 'sscofpmf', 'supm', 'ssnpm', 'smnpm', 'smstateen',
+                                'zihintntl', 'ss1p13', 'zvfhmin', 'zic64b', 'svvptc'):
+                        self.assertIn(ext, exts)
+                    plic = '/soc/interrupt-controller@c000000'
+                    self.assertEqual(get(plic, 'riscv,ndev', 'u'), '31')
+                    self.assertEqual(get('/soc/serial@10000000', 'interrupts', 'u'), '1')
+                    self.assertEqual(get('/soc/rtc@101000', 'compatible'), 'google,goldfish-rtc')
+                    self.assertEqual(get('/soc/rtc@101000', 'interrupts', 'u'), '6')
+                    for bus, irq in [('virtio_blk0@10001000', 3), ('virtio_net@10002000', 2),
+                                     ('virtio_rng@10003000', 5), ('virtio_blk1@10004000', 7),
+                                     ('sdhci@42000000', 4)]:
+                        node = '/soc/' + bus
+                        self.assertEqual(get(node, 'interrupts', 'u'), str(irq))
+                        self.assertEqual(get(node, 'dma-coherent', 'x'), '')
+                        if bus.startswith('virtio'):
+                            self.assertEqual(get(node, 'compatible'), 'virtio,mmio')
+                    pci = '/soc/pcie@41000000'
+                    self.assertEqual(get(pci, 'compatible'), 'pci-host-ecam-generic')
+                    self.assertEqual(get(pci, 'dma-coherent', 'x'), '')
+                    irqmap = get(pci, 'interrupt-map', 'u').split()
+                    self.assertEqual(irqmap[4::6], [get(plic, 'phandle', 'u')] * 4)
+                    self.assertEqual(irqmap[5::6], ['11', '12', '13', '14'])
+                    for reset, value in [('reboot', '7777'), ('poweroff', '5555')]:
+                        self.assertEqual(get('/' + reset, 'compatible'), 'syscon-' + reset)
+                        self.assertEqual(get('/' + reset, 'value', 'x'), value)
 
 
 class CidataTest(unittest.TestCase):
@@ -386,6 +379,259 @@ class UbootConfigAndBundleTest(unittest.TestCase):
                 ])
             parsed = json.loads(buf.getvalue())
             self.assertEqual(parsed['command'], cmd)
+
+
+class EbbrEvidenceTest(unittest.TestCase):
+    def test_rejects_seed_on_the_os_transport_and_incomplete_boot(self):
+        output = (
+            b'OpenSBI v1.8\nU-Boot 2025.10\nLinux version 7.0.0-generic Ubuntu\n'
+            b'efi: EFI v2.11 by Das U-Boot\nefi: INITRD=0xfde54040\n'
+            b'EBBR NoCloud root=ext4 os=/sys/10001000.virtio/block/vdb/vdb1 '
+            b'seed=/sys/10004000.virtio/block/vda\r\n'
+        )
+
+        def monitor(serial, grub=True):
+            emit = 'import sys; sys.stdout.buffer.write(' + repr(serial) + ')'
+            uboot_efi.monitor_boot([sys.executable, '-c', emit], 3, io.BytesIO(), grub)
+
+        monitor(output)
+        with self.assertRaisesRegex(RuntimeError, 'NoCloud'):
+            monitor(output.replace(b'10004000', b'10001000'))
+        with self.assertRaisesRegex(RuntimeError, 'GRUB'):
+            monitor(output, grub=False)
+        with self.assertRaisesRegex(RuntimeError, 'generic kernel'):
+            monitor(b'OpenSBI v1.8')
+
+    @unittest.skipUnless(shutil.which('mdir'), 'mtools is required to check a FAT seed')
+    def test_custom_cidata_requires_real_nocloud_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seed = Path(tmp) / 'seed.img'
+            create_cidata_image(seed, fmt='fat16')
+            uboot_efi.verify_cidata(seed)
+            subprocess.run(['mdel', '-i', seed, '::/meta-data'], check=True)
+            with self.assertRaisesRegex(ValueError, 'meta-data'):
+                uboot_efi.verify_cidata(seed)
+            create_cidata_image(seed, fmt='iso')
+            uboot_efi.verify_cidata(seed)
+
+
+class VerifiedImageTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('mcopy'), 'mtools is required for ESP verification')
+    def test_real_fat_fallback_and_unchanged_raw_and_qcow2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            disk = make_synthetic_gpt_image(work / 'ubuntu.img')
+            esp = work / 'esp.img'
+            esp.write_bytes(bytes(448 * SECTOR_SIZE))
+            subprocess.run(['mformat', '-i', esp, '-T', '448', '::'], check=True)
+            subprocess.run(['mmd', '-i', esp, '::/EFI', '::/EFI/BOOT'], check=True)
+
+            def install_esp():
+                with disk.open('r+b') as stream:
+                    stream.seek(64 * SECTOR_SIZE)
+                    stream.write(esp.read_bytes())
+
+            install_esp()
+            before = sha256_file(disk)
+            with self.assertRaisesRegex(ValueError, 'BOOTRISCV64.EFI'):
+                uboot_efi.verify_image(disk)
+            self.assertEqual(sha256_file(disk), before)
+            binary = bytearray(512)
+            binary[:2] = b'MZ'
+            struct.pack_into('<I', binary, 60, 128)
+            binary[128:132] = b'PE\0\0'
+            struct.pack_into('<H', binary, 128 + 20, 240)
+            struct.pack_into('<H', binary, 128 + 24, 0x20b)
+            struct.pack_into('<H', binary, 128 + 24 + 68, 10)
+            for machine in (0xaa64, 0x5064):
+                struct.pack_into('<H', binary, 132, machine)
+                app = work / 'app.efi'
+                app.write_bytes(binary)
+                subprocess.run(['mcopy', '-o', '-i', esp, app, '::/' + uboot_efi.EFI_FALLBACK],
+                               check=True)
+                install_esp()
+                if machine == 0xaa64:
+                    with self.assertRaisesRegex(ValueError, 'RV64 EFI'):
+                        uboot_efi.verify_image(disk)
+            disks = [disk]
+            if shutil.which('qemu-img'):
+                qcow = work / 'cloud.img'
+                subprocess.run(['qemu-img', 'convert', '-f', 'raw', '-O', 'qcow2', disk, qcow],
+                               check=True)
+                disks.append(qcow)
+            for image in disks:
+                digest = sha256_file(image)
+                report = uboot_efi.verify_image(image, digest)
+                self.assertEqual(report['efi']['sha256'], sha256_file(app))
+                self.assertEqual(report['sha256_before'], digest)
+                self.assertEqual(report['sha256_after'], digest)
+                self.assertEqual(report['ext4_partitions'], [2])
+
+            with disk.open('r+b') as stream:
+                stream.seek(SECTOR_SIZE + 16)
+                stream.write(bytes(4))
+            with self.assertRaisesRegex(ValueError, 'checksum'):
+                uboot_efi.verify_image(disk)
+
+
+@unittest.skipUnless(shutil.which('riscv64-unknown-elf-gcc'), 'bare-metal RV64 GCC is required')
+class BootromTest(unittest.TestCase):
+    def test_prepare_verified_slots_and_jtag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            bundle = work / 'firmware $[0]'
+            fw = work / 'fw'
+            fw.write_bytes(b'firmware')
+            ub = work / 'uboot'
+            ub.write_bytes(b'stock S-mode U-Boot')
+            pins = dict(opensbi_sha256=sha256_file(fw), uboot_sha256=sha256_file(ub))
+            with self.assertRaisesRegex(ValueError, 'SHA-256 mismatch'):
+                uboot_efi.prepare_ebbr(bundle, fw, ub)
+            self.assertFalse((bundle / 'manifest.json').exists())
+            manifest = uboot_efi.prepare_ebbr(bundle, fw, ub, flash_header=0x30000000, **pins)
+            uboot_efi.verify_bundle(bundle)
+            self.assertEqual((bundle / 'fw_dynamic.bin').read_bytes(), fw.read_bytes())
+            self.assertEqual((bundle / 'u-boot.bin').read_bytes(), ub.read_bytes())
+            self.assertEqual((bundle / 'ebbr.dtb').read_bytes(),
+                             compile_dtb(DEFAULT_DTS, work / 'static.dtb').read_bytes())
+            blobs = [(bundle / name).read_bytes() for name in uboot_efi.SLOTS]
+            hdr = struct.pack('<4sIIIQQ', b'EBBR', *map(len, blobs), 0, 0)
+            self.assertEqual(hdr, (bundle / 'ebbr.header').read_bytes())
+            flash = struct.pack('<4sIIIQQ', b'EBBR', *map(len, blobs), 0x30000020, 0)
+            self.assertEqual((bundle / 'ebbr.flash').read_bytes(), flash + b''.join(blobs))
+            self.assertEqual(manifest, uboot_efi.prepare_ebbr(
+                bundle, fw, ub, flash_header=0x30000000, **pins))
+            with self.assertRaisesRegex(ValueError, 'DDR slot'):
+                uboot_efi.boot_header([0x200001, 1, 1])
+            script = work / 'scripts/load.tcl'
+            uboot_efi.jtag_load_script(bundle, script)
+            lines = script.read_text().splitlines()
+            loads = [line.split()[-2] for line in lines if line.startswith('load_image')]
+            self.assertEqual(loads, ['0x80000000', '0x80200000', '0x82000000', '0x82200000'])
+            self.assertIn('riscv set_mem_access sysbus', lines)
+            self.assertLess(lines.index('reset halt'), lines.index('mww 0x82200000 0'))
+            self.assertEqual(lines[-2:], ['resume 0x20000000', 'shutdown'])
+            if shutil.which('tclsh'):
+                harness = ('proc unknown {args} {}\n'
+                           'proc load_image {path args} {if {![file isfile $path]} {exit 1}}\n'
+                           'source [lindex $argv 0]\n')
+                runner = work / 'mock.tcl'
+                runner.write_text(harness)
+                subprocess.run(['tclsh', runner, script], check=True)
+            uboot_efi.prepare_ebbr(bundle, fw, ub, **pins)
+            self.assertFalse((bundle / 'ebbr.flash').exists())
+            (bundle / 'u-boot.bin').write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'SHA-256'):
+                uboot_efi.jtag_load_script(bundle, script)
+
+    @unittest.skipUnless(shutil.which('qemu-system-riscv64'), 'QEMU virt is required')
+    def test_qemu_registers_and_all_three_loaders(self):
+        # This replaces OpenSBI at its entry PC. Compare live a0/a1/a2 and the pointed-to
+        # ROM words, then check the last byte of each odd-sized copied payload.
+        probe = """
+            .global _start
+        _start:
+            bnez a0, fail
+            li t0, 0x82000000
+            bne a1, t0, fail
+            lbu t0, 4(a1)
+            li t1, 0x99
+            bne t0, t1, fail
+            li t0, 0x80200000
+            lbu t0, 2(t0)
+            li t1, 0xff
+            bne t0, t1, fail
+            andi t0, a2, 7
+            bnez t0, fail
+            li t0, 0x20000000
+            sub t0, a2, t0
+            li t1, 512-48
+            bgtu t0, t1, fail
+            lla t0, expected
+            li t1, 6
+        next:
+            ld t2, 0(t0)
+            ld t3, 0(a2)
+            bne t2, t3, fail
+            addi t0, t0, 8
+            addi a2, a2, 8
+            addi t1, t1, -1
+            bnez t1, next
+            li t0, 0x10000000
+            li t1, 75
+            sb t1, 0(t0)
+            li t1, 0x5555
+            j finish
+        fail:
+            li t1, 0x13333
+        finish:
+            li t0, 0x100000
+            sw t1, 0(t0)
+            j finish
+            .balign 8
+        expected: .dword 0x4942534f, 2, 0x80200000, 1, 0, 0
+            .section .handoff,"ax"
+            li a1, 0x82000000
+            lla a2, expected
+            li t0, 0x20000000
+            jr t0
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source = work / 'probe.S'
+            source.write_text(probe)
+            elf = work / 'probe.elf'
+            subprocess.run(['riscv64-unknown-elf-gcc', '-march=rv64i', '-mabi=lp64', '-nostdlib',
+                            '-Wl,--build-id=none,--no-relax,-Ttext=0x80000000',
+                            '-Wl,--section-start=.handoff=0x82300000', source, '-o', elf],
+                           check=True)
+            fw = work / 'fw_dynamic.bin'
+            objcopy = ['riscv64-unknown-elf-objcopy', '-O', 'binary', '-j']
+            subprocess.run([*objcopy, '.text', elf, fw], check=True)
+            subprocess.run([*objcopy, '.handoff', elf, work / 'handoff'], check=True)
+            (work / 'u-boot.bin').write_bytes(b'UB\xff')
+            (work / 'ebbr.dtb').write_bytes(bytes.fromhex('d00dfeed99'))
+            blobs = [(work / name).read_bytes() for name in uboot_efi.SLOTS]
+            flash = 0x83000000
+            uboot_efi.build_bootrom(work, flash_header=flash)
+            rom = (work / 'ebbr_bootrom.bin').read_bytes()
+            words = (work / 'ebbr_bootrom.hex').read_text().splitlines()
+            self.assertLess(len(rom), 512)
+            self.assertEqual(b''.join(struct.pack('<Q', int(w, 16)) for w in words), rom)
+            for mode in ('preloaded', 'registers', 'flash', 'uart'):
+                with self.subTest(mode=mode):
+                    cmd = ['qemu-system-riscv64', '-M', 'virt', '-m', '64M', '-smp', '2',
+                           '-display', 'none', '-serial', 'stdio', '-monitor', 'none',
+                           '-bios', 'none', '-no-reboot']
+                    cmd += uboot_efi.qemu_loader(work / 'ebbr_bootrom.bin', 0x20000000,
+                                                 reset_pc=mode != 'registers')
+                    cmd += ['-device', 'loader,addr=0x20000000,cpu-num=1']
+                    sizes = list(map(len, blobs))
+                    header = uboot_efi.boot_header(sizes)
+                    stdin = b''
+                    if mode in ('preloaded', 'registers'):
+                        for name, addr in uboot_efi.SLOTS.items():
+                            cmd += uboot_efi.qemu_loader(work / name, addr)
+                        if mode == 'registers':
+                            cmd += uboot_efi.qemu_loader(
+                                work / 'handoff', 0x82300000, reset_pc=True)
+                        else:
+                            (work / 'header').write_bytes(header)
+                            cmd += uboot_efi.qemu_loader(work / 'header', 0x82200000)
+                    elif mode == 'flash':
+                        # A stale DDR header points at blank slots. Try the valid mapped image.
+                        (work / 'header').write_bytes(header)
+                        cmd += uboot_efi.qemu_loader(work / 'header', 0x82200000)
+                        header = uboot_efi.boot_header(sizes, flash + 32)
+                        (work / 'flash').write_bytes(header + b''.join(blobs))
+                        cmd += uboot_efi.qemu_loader(work / 'flash', flash)
+                    else:
+                        bad = struct.pack('<4sIIIQQ', b'EBBR', 0x200001, 1, 1, 0, 0)
+                        stdin = bad + header + b''.join(blobs)
+                    run = subprocess.run(cmd, input=stdin, capture_output=True, timeout=10)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    banner = b'EBBR\r\n' * 2 if mode == 'uart' else b''
+                    self.assertEqual(run.stdout, banner + b'K')
 
 
 if __name__ == '__main__':

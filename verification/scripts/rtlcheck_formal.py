@@ -29,11 +29,11 @@ OSS_CAD_BIN = ROOT / "third_party/oss-cad-suite/bin"
 
 MUTATIONS = {
     "drop-cbo-zero": (
-        "assign forward_valid[port_idx] = !zero_pending && !alloc_match && (|(winner & eligible));",
-        "assign forward_valid[port_idx] = !alloc_match && (|(winner & eligible));",
+        "assign forward_valid[port_idx] = !zero_pending && !alloc_valid && (|(winner & eligible));",
+        "assign forward_valid[port_idx] = !alloc_valid && (|(winner & eligible));",
     ),
     "drop-alloc-block": (
-        "assign forward_valid[port_idx] = !zero_pending && !alloc_match && (|(winner & eligible));",
+        "assign forward_valid[port_idx] = !zero_pending && !alloc_valid && (|(winner & eligible));",
         "assign forward_valid[port_idx] = !zero_pending && (|(winner & eligible));",
     ),
     "ignore-stale": (
@@ -169,7 +169,11 @@ def main(argv=None) -> int:
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--skip-mutations", action="store_true")
-    parser.add_argument("--matrix", action="store_true", help="Prove full geometry matrix (Entries=4/8 x Ports=1/2 x Narrow=0/1)")
+    parser.add_argument(
+        "--matrix",
+        action="store_true",
+        help="Prove full geometry matrix (Entries=4/8 x Ports=1/2 x Narrow=0/1)",
+    )
     args = parser.parse_args(argv)
 
     yosys = find_yosys(args.yosys)

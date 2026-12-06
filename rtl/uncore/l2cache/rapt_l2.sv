@@ -145,7 +145,6 @@ module rapt_l2 #(
 `else
   // Active L2 cache implementation.
   localparam int LineSize = 1 << L2_LINE_LEN;  // words per line
-  localparam int LineBits = LineSize * XLEN;
   localparam int NSets = 1 << L2_LEN;
   // Large directories clear one set per cycle to bound reset unrolling.
   localparam bit BulkSetClear = L2_N_WAYS * (NSets + 1) <= 4000;
@@ -249,7 +248,8 @@ module rapt_l2 #(
   assign release_ready_o = BoomBankedStore && release_buffer_push_ready;
   rapt_l2_release_buffer #(
       .Xlen(XLEN),
-      .LineBytes(LineSize * WordBytes)
+      .LineBytes(LineSize * WordBytes),
+      .BypassFirstBeat(1'b0)
   ) u_release_buffer (
       .clock,
       .reset,
@@ -274,7 +274,8 @@ module rapt_l2 #(
   // Block new requests through CBO clear so old fills cannot revive a line.
   localparam logic [11:0] CboIndexMask = 12'((NSets - 1) << OffsetBits) & 12'hfc0;
   logic [NSets-1:0] cbo_pending, cbo_mask;
-  logic [NSets-1:0] cbo_pending_broad;
+  logic cbo_broad[NSets];
+  logic cbo_pending_any, cbo_request_pending;
   logic [17:0] cbo_pending_tag[NSets];
   logic [XLEN-1:0] cbo_address;
   logic [IndexBits-1:0] cbo_request_set;
@@ -282,7 +283,7 @@ module rapt_l2 #(
   logic cbo_active_broad, cbo_active_requeue, cbo_match;
   logic cbo_probe_dirty;
   logic cbo_exact_invalidate;
-  logic cbo_busy, cbo_apply;
+  logic cbo_busy, cbo_apply, cbo_candidate;
   logic [IndexBits-1:0] cbo_clear_set, wipe_set;
   typedef enum logic [3:0] {
     C_IDLE,
@@ -295,7 +296,8 @@ module rapt_l2 #(
     C_W,
     C_B,
     C_CLEAR,
-    C_ERROR
+    C_ERROR,
+    C_SELECT
   } cbo_state_t;
   cbo_state_t cbo_state;
   logic [IndexBits-1:0] cbo_active_set;
@@ -348,20 +350,94 @@ module rapt_l2 #(
                             : (12'(s << OffsetBits) & CboIndexMask)
                                 == ({cbo_block_i[11:6], 6'b0} & CboIndexMask));
   end
-  assign cbo_busy = cbo_inval_i || |cbo_pending;
-  // A balanced tree bounds CBO clear selection to log2(NSets) levels.
-  logic [  2*NSets-1:1] cbo_tree_has;
-  logic [IndexBits-1:0] cbo_tree_idx [2*NSets];
-  for (genvar leaf = 0; leaf < NSets; leaf++) begin : g_cbo_leaf
-    assign cbo_tree_has[NSets+leaf] = cbo_pending[leaf] || cbo_mask[leaf];
-    assign cbo_tree_idx[NSets+leaf] = IndexBits'(leaf);
+  assign cbo_busy = cbo_inval_i || cbo_pending_any;
+  if (BoomBankedStore) begin : g_cbo_groups
+    // One input can arrive on the same edge that maintenance retires another
+    // set. Keep independently writable arrival and service bitmaps. A pending
+    // set has seen one more arrival than service, so its two bits differ.
+    localparam int GroupBits = IndexBits / 2;
+    localparam int MemberBits = IndexBits - GroupBits;
+    localparam int Groups = 1 << GroupBits;
+    localparam int Members = 1 << MemberBits;
+    logic [Members-1:0] arrivals[Groups], services[Groups];
+    logic [Groups-1:0] arrivals_valid, services_valid, nonempty;
+    logic [GroupBits-1:0] pick_group, pick_group_q;
+    wire [GroupBits-1:0] req_group = cbo_request_set[IndexBits-1:MemberBits];
+    wire [GroupBits-1:0] active_group = cbo_active_set[IndexBits-1:MemberBits];
+    wire [Members-1:0] req_bit = Members'(1) << cbo_request_set[MemberBits-1:0];
+    wire [Members-1:0] active_bit = Members'(1) << cbo_active_set[MemberBits-1:0];
+    wire [Members-1:0] req_arrivals = arrivals_valid[req_group] ? arrivals[req_group] : '0;
+    wire [Members-1:0] req_services = services_valid[req_group] ? services[req_group] : '0;
+    wire [Members-1:0] active_services = services_valid[active_group] ? services[active_group] : '0;
+    wire [Members-1:0] active_pending =
+        (arrivals_valid[active_group] ? arrivals[active_group] : '0) ^ active_services;
+    wire [Members-1:0] pick_pending =
+        (arrivals_valid[pick_group_q] ? arrivals[pick_group_q] : '0)
+        ^ (services_valid[pick_group_q] ? services[pick_group_q] : '0);
+    wire enqueue = cbo_inval_i && !cbo_request_pending;
+    wire retire = cbo_apply && !cbo_active_requeue
+        && !(cbo_inval_i && cbo_request_set == cbo_active_set);
+    assign cbo_request_pending =
+        req_arrivals[cbo_request_set[MemberBits-1:0]] ^ req_services[cbo_request_set[MemberBits-1:0]];
+    assign cbo_pending_any = |nonempty;
+    always_comb begin
+      pick_group = '0;
+      for (int g = Groups - 1; g >= 0; g--) if (nonempty[g]) pick_group = GroupBits'(g);
+      cbo_clear_set = {pick_group_q, {MemberBits{1'b0}}};
+      for (int i = Members - 1; i >= 0; i--)
+      if (pick_pending[i]) cbo_clear_set[MemberBits-1:0] = MemberBits'(i);
+    end
+    always_ff @(posedge clock) begin
+      if (reset) begin
+        nonempty <= '0;
+        arrivals_valid <= '0;
+        services_valid <= '0;
+      end else begin
+        if (cbo_candidate) pick_group_q <= pick_group;
+        if (retire) begin
+          services[active_group] <= active_services ^ active_bit;
+          services_valid[active_group] <= 1'b1;
+          if ((active_pending & ~active_bit) == '0) nonempty[active_group] <= 1'b0;
+        end
+        if (enqueue) begin
+          arrivals[req_group] <= req_arrivals ^ req_bit;
+          arrivals_valid[req_group] <= 1'b1;
+          nonempty[req_group] <= 1'b1;
+        end
+      end
+    end
+`ifndef SYNTHESIS
+    // Expanded bitmap for the simulator's CBO progress monitor.
+    for (genvar g = 0; g < Groups; g++) begin : g_observe
+      assign cbo_pending[g*Members+:Members] =
+          (arrivals_valid[g] ? arrivals[g] : '0) ^ (services_valid[g] ? services[g] : '0);
+    end
+`endif
+  end else begin : g_legacy_cbo
+    assign cbo_pending_any = |cbo_pending;
+    assign cbo_request_pending = 1'b0;
+    always_ff @(posedge clock) begin
+      if (reset) cbo_pending <= '0;
+      else if (BulkSetClear) cbo_pending <= cbo_apply ? '0 : cbo_pending | cbo_mask;
+      else begin
+        cbo_pending <= cbo_pending | cbo_mask;
+        if (cbo_apply) cbo_pending[cbo_clear_set] <= 1'b0;
+      end
+    end
+    // A balanced tree bounds CBO clear selection to log2(NSets) levels.
+    logic [  2*NSets-1:1] cbo_tree_has;
+    logic [IndexBits-1:0] cbo_tree_idx [2*NSets];
+    for (genvar leaf = 0; leaf < NSets; leaf++) begin : g_cbo_leaf
+      assign cbo_tree_has[NSets+leaf] = cbo_pending[leaf] || cbo_mask[leaf];
+      assign cbo_tree_idx[NSets+leaf] = IndexBits'(leaf);
+    end
+    for (genvar node = 1; node < NSets; node++) begin : g_cbo_node
+      assign cbo_tree_has[node] = cbo_tree_has[2*node] || cbo_tree_has[2*node+1];
+      assign cbo_tree_idx[node] = cbo_tree_has[2*node] ? cbo_tree_idx[2*node]
+                                                         : cbo_tree_idx[2*node+1];
+    end
+    assign cbo_clear_set = cbo_tree_idx[1];
   end
-  for (genvar node = 1; node < NSets; node++) begin : g_cbo_node
-    assign cbo_tree_has[node] = cbo_tree_has[2*node] || cbo_tree_has[2*node+1];
-    assign cbo_tree_idx[node] = cbo_tree_has[2*node] ? cbo_tree_idx[2*node]
-                                                       : cbo_tree_idx[2*node+1];
-  end
-  assign cbo_clear_set = cbo_tree_idx[1];
   assign cbo_entry = cbo_entries_q[cbo_way];
   assign cbo_scan_valid = BoomBankedStore && cbo_state == C_SCAN;
   // BOOM uses its SRAM directory; legacy caches retain flop tags.
@@ -397,7 +473,6 @@ module rapt_l2 #(
   logic [  TagBits-1:0] write_error_tag;
   logic dir_error_inv, dir_error_pending, dir_error_hit;
   logic [WayBits-1:0] dir_error_way;
-  logic cbo_candidate;
   logic w_hit_update;
   logic forward_scalar_pending, forward_scalar_head;
   logic forward_scalar_probe_request, forward_scalar_probe_done;
@@ -642,6 +717,7 @@ module rapt_l2 #(
   logic [1:0] dir_lookup_state;
   logic dir_lookup_clients;
   logic rs_rvalid, cache_install, any_write_in_flight;
+  logic local_writes_only, ar_write_conflict;
   logic [XLEN-1:0] rs_rdata;
   logic rs_rlast;
   logic [1:0] rs_rresp;
@@ -772,7 +848,7 @@ module rapt_l2 #(
   logic [2:0] ms_arsize;
   logic [1:0] ms_arburst;
   logic [3:0] ms_arcache;
-  logic [LineBits-1:0] ms_retire_line;
+  logic [XLEN-1:0] ms_retire_data;
   logic [1:0] ms_retire_resp;
   logic [XLEN-1:0] ms_retire_addr;
   logic [ID_W-1:0] ms_retire_id;
@@ -809,8 +885,9 @@ module rapt_l2 #(
       || (rs == R_HIT_PROBE && victim_clients_q && !release_pending)
       || (cbo_state == C_PROBE && cbo_entry.client && !release_pending)
       || forward_scalar_probe_request || forward_replay_probe_request;
-  assign probe_window_o = rs != R_IDLE || cbo_state != C_IDLE || ms_busy
-      || any_write_in_flight || cache_install || boom_bank_line_busy || release_pending;
+  // Only directory clients reserve the probe path before capturing a victim.
+  assign probe_window_o = Inclusive && (rs != R_IDLE || cbo_state != C_IDLE || ms_busy
+      || any_write_in_flight || cache_install || boom_bank_line_busy || release_pending);
   assign probe_addr_o = forward_scalar_probe_request
       ? XLEN'({write_error_tag, write_error_idx, {OffsetBits{1'b0}}})
       : forward_replay_state == F_PROBE
@@ -838,8 +915,8 @@ module rapt_l2 #(
     end else if (dir_demand_read_valid && dir_read_ready) begin
       dir_lookup_hold_valid <= 1'b0;
     end else if (dir_result_valid && !dir_result_for_aw_q && !dir_result_for_error_q
-                 && rs == R_HIT) begin
-      // Hold lookup metadata across competing directory writes.
+                 && !dir_result_for_burst_q && (rs == R_HIT || rs == R_HIT_DATA)) begin
+      // Hold lookup metadata across competing directory writes and aw_during_hit.
       dir_lookup_hold_valid <= 1'b1;
       dir_lookup_hold_hit <= dir_result_hit;
       dir_lookup_hold_way <= dir_result_way;
@@ -1004,7 +1081,8 @@ module rapt_l2 #(
       && |r_cache[3:2]
       && !dir_lookup_clients && !dir_lookup_dirty && (ms_replay_active || ms_free)
       && (!r_prefetch_q || (ms_free_two && !cbo_busy && !axi_s.awvalid))
-      && (!l2_sram_wblock || r_prefetch_q) && !any_write_in_flight && dir_write_ready
+      && (!l2_sram_wblock || r_prefetch_q) && (!any_write_in_flight || local_writes_only)
+      && dir_write_ready
       && !release_dir_write_fire && !cache_install && !dir_error_inv
       && !w_hit_update && !burst_hit_update && !cbo_exact_invalidate
       && !(axi_s.awvalid && axi_s.awready);
@@ -1099,7 +1177,7 @@ module rapt_l2 #(
       && (!release_pending
           || (release_head_valid && release_state == REL_DATA
               && ms_set[int'(ms_complete_slot)] != release_head_addr[IndexMsb:IndexLsb]))
-      && !any_write_in_flight
+      && (!any_write_in_flight || local_writes_only)
       && !ms_early_send && !ms_secondary_stage_valid
       && dir_write_ready;
   // SinkD's clean line may commit metadata during another blocking miss.
@@ -1517,7 +1595,9 @@ module rapt_l2 #(
         .retire_valid(ms_retire_valid),
         .retire_slot(ms_collector_slot),
         .retire_beat_valid(unused_retire_beat_valid),
-        .retire_line(ms_retire_line),
+        .retire_word(ms_early_send ? ms_word[int'(ms_early_slot)]
+                                  : ms_secondary_reload_addr[WordOffsetMsb:WordOffsetLsb]),
+        .retire_data(ms_retire_data),
         .retire_resp(ms_retire_resp),
         .retire_addr(ms_retire_addr),
         .retire_inner_id(ms_retire_id),
@@ -1547,7 +1627,7 @@ module rapt_l2 #(
     assign ms_arcache = '0;
     assign ms_rready = 1'b0;
     assign ms_rbeat = '0;
-    assign ms_retire_line = '0;
+    assign ms_retire_data = '0;
     assign ms_retire_resp = '0;
     assign ms_retire_addr = '0;
     assign ms_retire_id = '0;
@@ -1650,7 +1730,17 @@ module rapt_l2 #(
   // AR acceptance: only when read FSM idle.
   // An early-restarted refill can return to IDLE before its registered
   // install pulse writes SRAM. A new lookup needs a real read edge.
-  logic ms_ar_common_ready;
+  logic ms_ar_common_ready, ar_allocatable;
+  // AW cannot enter with live refill IDs. One disjoint read may bypass a
+  // waiting AW; then drain the existing IDs so continuous AR cannot starve it.
+  logic aw_bypassed_q;
+  always_ff @(posedge clock) begin
+    if (reset || !axi_s.awvalid || axi_s.awready) aw_bypassed_q <= 0;
+    else if (axi_s.arvalid && axi_s.arready) aw_bypassed_q <= 1;
+  end
+  wire ar_before_aw = !Inclusive && ms_busy && !aw_bypassed_q && ar_allocatable
+      && axi_s.awlen == 0 && axi_s.awcache[0] && |axi_s.awcache[3:2]
+      && axi_s.awaddr[IndexMsb:IndexLsb] != axi_s.araddr[IndexMsb:IndexLsb];
   // A secondary of an existing, different-set MSHR only writes its A queue.
   // It can enter while C owns the directory.
   assign ms_secondary_release_admit = BoomBankedStore && release_head_valid
@@ -1675,8 +1765,12 @@ module rapt_l2 #(
       && !cbo_busy && !burst_active && !(BoomBankedStore && dir_error_pending)
       && !forward_cache_pending
       && !forward_scalar_pending
-      && !(BoomBankedStore && l1d_writeback_pending_i)
-      && !(axi_s.awvalid && (BoomBankedStore || axi_s.awlen != 0))
+      && !(Inclusive && BoomBankedStore && l1d_writeback_pending_i)
+      && !(axi_s.awvalid && (BoomBankedStore ? !ar_before_aw : axi_s.awlen != 0))
+      && !(BoomBankedStore && ar_write_conflict)
+      && (!BoomBankedStore || Inclusive || !any_write_in_flight
+          || (ar_allocatable && local_writes_only && source_read_shape(
+              axi_s.araddr, axi_s.arlen, axi_s.arsize, axi_s.arburst)))
       && !(BoomBankedStore && boom_queued_miss_or_unknown);
   assign ms_secondary_request_valid = BoomBankedStore && axi_s.arvalid
       && ms_ar_common_ready && (!ms_done_any || ms_secondary_release_admit)
@@ -1687,7 +1781,6 @@ module rapt_l2 #(
   // Bypass and no-allocate reads may enter R_BYPASS_WAIT, which waits for
   // !ms_busy. Completed MSHRs require rs == R_IDLE to install/retire, so hold
   // non-allocating ARs in R_IDLE until all in-flight MSHRs have drained.
-  logic ar_allocatable;
   assign ar_allocatable = cacheable_line(axi_s.araddr) && |axi_s.arcache[3:2];
   assign axi_s.arready = ms_ar_common_ready && (!ms_done_any || ms_secondary_release_admit)
       && (ms_secondary_match ? ms_secondary_request_valid && ms_secondary_request_ready
@@ -1757,7 +1850,6 @@ module rapt_l2 #(
     logic [XLEN-1:0]     wdata;
     logic [XLEN/8-1:0]   wstrb;
     logic                wlast;
-    logic [WbufPtrW-1:0] put_list;
     logic                posted;
     logic                forward_scalar;
     logic                local_hit;
@@ -1776,15 +1868,11 @@ module rapt_l2 #(
   logic [WbufPtrW-1:0] w_wptr;   // next W capture slot
   logic [WbufPtrW-1:0] d_rptr;  // drain head slot
   logic put_push_ready, put_pop_valid, burst_put_pop_valid, burst_forward_pop_valid;
-  logic put_claim_fire;
-  logic put_list_free;
-  logic [WbufPtrW-1:0] put_list_alloc, put_push_list, put_pop_list, burst_put_list;
-  logic [WbufDepth-1:0] put_list_claimed;
+  logic put_head_valid;
   logic [XLEN-1:0] put_pop_data, drain_wdata;
   logic [XLEN/8-1:0] put_pop_mask, drain_wstrb;
   logic put_pop_last, drain_wlast;
-  logic [WbufDepth-1:0] put_list_valid;
-  logic [ WbufPtrW-1:0] dir_aw_slot_q;
+  logic [WbufPtrW-1:0] dir_aw_slot_q;
   logic w_lookup_now, w_lookup_ready, w_lookup_hit;
   logic [WayBits-1:0] w_lookup_way;
 
@@ -1810,56 +1898,47 @@ module rapt_l2 #(
   assign w_lookup_ready = wbuf[w_wptr].lookup_ready || w_lookup_now;
   assign w_lookup_hit = w_lookup_now ? dir_result_hit : wbuf[w_wptr].lookup_hit;
   assign w_lookup_way = w_lookup_now ? dir_result_way : wbuf[w_wptr].lookup_way;
-  // BOOM SinkA claims the lowest free list on the first data beat. AXI AW can
-  // precede W, so the descriptor does not claim a list until W is accepted.
-  always_comb begin
-    put_list_free  = 1'b0;
-    put_list_alloc = '0;
-    for (int list = WbufDepth - 1; list >= 0; list--) begin
-      if (!put_list_claimed[list]) begin
-        put_list_free  = 1'b1;
-        put_list_alloc = WbufPtrW'(list);
-      end
-    end
-  end
-  assign put_push_list = burst_active
-      ? (burst_input_started ? burst_put_list : put_list_alloc) : put_list_alloc;
-  assign put_claim_fire = BoomBankedStore && axi_s.wvalid && axi_s.wready
-      && (!burst_active || !burst_input_started);
-  always_ff @(posedge clock) begin
-    if (reset) put_list_claimed <= '0;
-    else if (BoomBankedStore) begin
-      if (put_pop_valid && put_pop_last) put_list_claimed[put_pop_list] <= 1'b0;
-      if (put_claim_fire) put_list_claimed[put_list_alloc] <= 1'b1;
-    end
-  end
+  // AXI W has no ID. Scalar writes drain in AW order, and a burst starts
+  // only after the scalar slots empty. Both use the same ordered beat FIFO.
   if (BoomBankedStore) begin : g_put_buffer
-    rapt_l2_put_buffer #(
-        .Xlen(XLEN),
-        .NumLists(WbufDepth),
-        .NumBeats(40)
+    typedef struct packed {
+      logic [XLEN-1:0] data;
+      logic [WordBytes-1:0] mask;
+      logic last;
+    } put_beat_t;
+    put_beat_t incoming[1], head[1];
+    wire push_valid[1], pop_ready[1];
+    wire push_ready[1], head_valid[1];
+    assign incoming[0] = {axi_s.wdata, axi_s.wstrb, axi_s.wlast};
+    assign push_valid[0] = axi_s.wvalid && axi_s.wready;
+    assign pop_ready[0] = put_pop_valid;
+    rapt_stream_queue #(
+        .ItemT(put_beat_t),
+        .Depth(WbufDepth),
+        .InWidth(1),
+        .OutWidth(1),
+        .ReclaimSameCycle(1'b0)
     ) u_put_buffer (
         .clock,
         .reset,
-        .push_valid(axi_s.wvalid && axi_s.wready),
-        .push_ready(put_push_ready),
-        .push_list (put_push_list),
-        .push_data (axi_s.wdata),
-        .push_mask (axi_s.wstrb),
-        .push_last (axi_s.wlast),
-        .pop_valid (put_pop_valid),
-        .pop_list  (put_pop_list),
-        .pop_data  (put_pop_data),
-        .pop_mask  (put_pop_mask),
-        .pop_last  (put_pop_last),
-        .list_valid(put_list_valid)
+        .flush(1'b0),
+        .in_valid(push_valid),
+        .in_data(incoming),
+        .in_ready(push_ready),
+        .out_valid(head_valid),
+        .out_ready(pop_ready),
+        .out_data(head),
+        .occupancy()
     );
+    assign put_push_ready = push_ready[0];
+    assign put_head_valid = head_valid[0];
+    assign {put_pop_data, put_pop_mask, put_pop_last} = head[0];
   end else begin : g_no_put_buffer
     assign put_push_ready = 1'b1;
     assign put_pop_data   = '0;
     assign put_pop_mask   = '0;
     assign put_pop_last   = 1'b0;
-    assign put_list_valid = '0;
+    assign put_head_valid = 1'b0;
   end
   assign drain_wdata = BoomBankedStore ? put_pop_data : wbuf[d_rptr].wdata;
   assign drain_wstrb = BoomBankedStore ? put_pop_mask : wbuf[d_rptr].wstrb;
@@ -2014,16 +2093,30 @@ module rapt_l2 #(
     end
   end
 `endif
-  // Any-busy: used to serialize reads vs all in-flight writes (AXI memory
-  // models may reorder AR vs same- or other-line AW).
-  logic read_bypass_in_progress;
+  // Compare sets once at AR admission. All accepted older addresses remain in
+  // the FIFO until their update commits. A later AW can enter a resident read
+  // only on a disjoint set, and cannot enter while any refill ID is live.
+  logic read_bypass_in_progress, wbuf_w_pending;
   logic [WbufDepth-1:0] wbuf_busy, wbuf_miss_or_unknown, wbuf_forward_scalar;
+  logic [WbufDepth-1:0] wbuf_ar_alias, wbuf_nonlocal;
   for (genvar slot = 0; slot < WbufDepth; slot++) begin : g_wbuf_status
+    assign wbuf_ar_alias[slot] = wbuf[slot].busy
+        && wbuf[slot].addr[IndexMsb:IndexLsb] == axi_s.araddr[IndexMsb:IndexLsb];
+    assign wbuf_nonlocal[slot] = wbuf[slot].busy && !wbuf[slot].posted;
+    `RAPT_SVA_IMPLY(clock, reset, L2_ALLOC_WRITE_SET,
+                    !Inclusive && ms_alloc_invalidate && wbuf[slot].busy,
+                    wbuf[slot].addr[IndexMsb:IndexLsb] != r_idx_q)
+    `RAPT_SVA_IMPLY(clock, reset, L2_INSTALL_WRITE_SET,
+                    !Inclusive && ms_complete_valid && wbuf[slot].busy,
+                    wbuf[slot].addr[IndexMsb:IndexLsb] != ms_set[int'(ms_complete_slot)])
     assign wbuf_busy[slot] = wbuf[slot].busy;
     assign wbuf_miss_or_unknown[slot] = wbuf[slot].busy
         && (!wbuf[slot].lookup_ready || !wbuf[slot].lookup_hit);
     assign wbuf_forward_scalar[slot] = wbuf[slot].busy && wbuf[slot].forward_scalar;
   end
+  assign ar_write_conflict = |wbuf_ar_alias;
+  assign local_writes_only = BoomBankedStore && !Inclusive && !burst_active
+      && !(|forward_b_pending) && !(|wbuf_nonlocal) && !boom_queued_miss_or_unknown;
   assign any_write_in_flight = burst_active || |wbuf_busy || |forward_b_pending;
   assign boom_queued_miss_or_unknown = |wbuf_miss_or_unknown;
   assign forward_scalar_pending = |wbuf_forward_scalar;
@@ -2136,9 +2229,15 @@ module rapt_l2 #(
   wire [2:0] bank_sinkd_chunk = 3'(int'(bank_sinkd_word) / (64 / XLEN));
   wire stream_sinkd_conflict = bank_sinkd_valid
       && bank_sinkd_chunk[1:0] == stream_next_chunk[1:0];
+  // Look ahead without feeding the selected read bank back into WREADY.
+  wire [2:0] w_chunk = 3'(int'(w_word_now) / (64 / XLEN));
+  wire stream_put_conflict = axi_s.wvalid && wbuf_w_pending
+      && w_chunk[1:0] == stream_next_chunk[1:0];
   wire stream_hit = BoomBankedStore && rs == R_HIT_DATA && r_selected_resident
       && (!rs_rvalid || axi_s.rready) && stream_next_word && stream_client_ready
-      && !any_write_in_flight && !axi_s.awvalid && !stream_sinkd_conflict && !ms_source_active
+      && (!any_write_in_flight || (!Inclusive && !burst_active && !(|forward_b_pending)
+          && !(|wbuf_nonlocal)))
+      && !stream_put_conflict && !stream_sinkd_conflict && !ms_source_active
       && !cache_install && !boom_bank_line_busy && !release_pending && release_state == REL_IDLE
       && cbo_state == C_IDLE && !cbo_busy;
   wire evict_next_read = BoomBankedStore && rs == R_EVICT_W && axi_m.wvalid && axi_m.wready
@@ -2185,11 +2284,11 @@ module rapt_l2 #(
       wire [XLEN-1:0] store_word = store_merge_word_valid ? r_store_merge_data
           : burst_put_word_valid ? burst_put_word
           : forward_replay_request ? forward_log_rdata.data
-          : forward_scalar_write_request ? wbuf[d_rptr].wdata
+          : forward_scalar_write_request ? drain_wdata
           : burst_direct_hit ? put_pop_data : axi_s.wdata;
       wire [WordBytes-1:0] store_strobe = store_merge_word_valid || burst_put_word_valid ? '1
           : forward_replay_request ? forward_log_rdata.mask
-          : forward_scalar_write_request ? wbuf[d_rptr].wstrb
+          : forward_scalar_write_request ? drain_wstrb
           : burst_direct_hit ? put_pop_mask : axi_s.wstrb;
       if (XLEN == 64) begin : g_64bit_store
         assign priority_data = release_word_fire ? release_head_data : probe_release_data_i;
@@ -2354,17 +2453,16 @@ module rapt_l2 #(
   assign burst_pop_next_addr = advance_read_addr(
       burst_pop_addr, burst_size, burst_kind, burst_wrap_mask
   );
-  // Hold a claimed Put list across W gaps and commit each line segment.
+  // Retain each burst beat across W gaps and commit each line segment.
   assign burst_put_pop_valid = BoomBankedStore && burst_active && burst_allocate
-      && burst_input_started && !burst_w_done && put_list_valid[burst_put_list]
+      && burst_input_started && !burst_w_done && put_head_valid
       && (rs == R_BURST_ERROR
           || (!burst_segment_ready && burst_lookup_ready
               && (!burst_direct_hit || bank_write_word_ready)));
   assign burst_direct_hit_pop = burst_put_pop_valid && burst_direct_hit && rs != R_BURST_ERROR;
   assign burst_forward_pop_valid = BoomBankedStore && burst_active && !burst_allocate
       && !burst_aw_pending && !burst_w_done && burst_input_started
-      && put_list_valid[burst_put_list] && axi_m.wvalid && axi_m.wready;
-  assign put_pop_list = burst_active ? burst_put_list : wbuf[d_rptr].put_list;
+      && put_head_valid && axi_m.wvalid && axi_m.wready;
   assign put_pop_valid = burst_put_pop_valid || burst_forward_pop_valid
       || (BoomBankedStore && !burst_active && wbuf[d_rptr].busy && wbuf[d_rptr].has_w
           && ((ws == W_IDLE && (rs == R_STORE_DONE || rs == R_STORE_ERROR
@@ -2642,7 +2740,7 @@ module rapt_l2 #(
       : dir_write_clients ? 2'b10 : 2'b11;
   // Only L1D is a probe-capable BOOM client. Its ordinary read ID is 2;
   // MSHR refills use IDs 8..15. Preserve ownership on local store hits.
-  assign dir_write_clients = release_dir_write_fire ? 1'b0
+  assign dir_write_clients = !Inclusive || release_dir_write_fire ? 1'b0
       : hit_probe_commit ? 1'b0
       : cache_install ? (!r_burst_fill && !r_prefetch_q && d_client_read_id(
       r_id
@@ -2985,7 +3083,7 @@ module rapt_l2 #(
     end else if (ms_early_send && (ms_early_overlap_state || rs == R_IDLE)) begin
       read_response_write = 1'b1;
       read_response = {
-        ms_retire_line[int'(ms_word[int'(ms_early_slot)])*XLEN+:XLEN],
+        ms_retire_data,
         ms_id[int'(ms_early_slot)],
         ms_retire_resp,
         1'b1
@@ -3001,7 +3099,7 @@ module rapt_l2 #(
                        && ms_secondary_reload_payload[SecondaryLenLsb+:8] != 8'd0)) begin
         read_response_write = 1'b1;
         read_response = {
-          ms_retire_line[int'(ms_secondary_reload_addr[WordOffsetMsb:WordOffsetLsb])*XLEN+:XLEN],
+          ms_retire_data,
           ms_secondary_reload_payload[0+:ID_W],
           ms_retire_resp,
           1'b1
@@ -3071,7 +3169,7 @@ module rapt_l2 #(
       .data_recheck_i(l2_sram_wblock || !r_selected_resident),
       .data_advance_i(!rs_rvalid || axi_s.rready),
       .lookup_next_i(r_len != 8'd0 && !stream_hit),
-      .install_ready_i(!l2_sram_wblock),
+      .install_ready_i(!l2_sram_wblock && dir_read_ready),
       .capture_addr_valid_i(hit_capture_addr_valid),
       .capture_addr_i(hit_capture_addr),
       .capture_word_valid_i(hit_capture_word_valid),
@@ -3103,8 +3201,7 @@ module rapt_l2 #(
   rapt_l2_refill_ctrl #(
       .XLEN(XLEN),
       .LINE_LEN(L2_LINE_LEN),
-      .LINE_SIZE(LineSize),
-      .LINE_BITS(LineBits)
+      .LINE_SIZE(LineSize)
   ) u_refill_ctrl (
       .clock,
       .reset,
@@ -3114,8 +3211,6 @@ module rapt_l2 #(
       .phase_o(refill_phase),
       .invalidate_ready_i(dir_write_ready),
       .ar_done_i(!m_arvalid),
-      .complete_valid_i(ms_complete_valid),
-      .complete_line_i(ms_retire_line),
       .merge_valid_i(rs == R_BURST_HIT_MERGE),
       .merge_word_i(r_fill_cnt),
       .merge_old_i(line_data_r[r_selected_way][r_fill_cnt]),
@@ -3205,10 +3300,10 @@ module rapt_l2 #(
                        && (dir_lookup_clients || dir_lookup_dirty)) begin
             end else if (!(|r_cache[3:2])) begin
               if (bypass_ready) rs_parent <= R_BYPASS_WAIT;
-            end else
-            if (any_write_in_flight || (axi_s.awvalid && axi_s.awready)) begin
-            end else if (BoomBankedStore && !dir_lookup_clients && !dir_lookup_dirty) begin
-              if (ms_alloc_invalidate) rs_parent <= R_IDLE;
+            end else if (ms_alloc_invalidate) rs_parent <= R_IDLE;
+            else
+            if (any_write_in_flight || (axi_s.awvalid && axi_s.awready)
+                     || (BoomBankedStore && !dir_lookup_clients && !dir_lookup_dirty)) begin
             end else if (BoomBankedStore && dir_lookup_clients && dir_lookup_state != 2'b00)
               rs_parent <= R_EVICT_PROBE;
             else if (BoomBankedStore && dir_lookup_dirty && dir_lookup_state != 2'b00) begin
@@ -3581,7 +3676,8 @@ module rapt_l2 #(
           cache_install_dirty <= r_store_fill || r_burst_fill;
         end
       end
-      if (rs == R_INSTALL_READ && BoomBankedStore && !l2_sram_wblock) r_selected_way <= install_way;
+      if (rs == R_INSTALL_READ && BoomBankedStore && !l2_sram_wblock && dir_read_ready)
+        r_selected_way <= install_way;
     end
   end
   // Legacy tag/valid arrays are shared by install, snoop, CBO, and reset wipe.
@@ -3681,8 +3777,16 @@ module rapt_l2 #(
   ) && cacheable_line(
       burst_aw_wrap_last
   )));
-  // A banked AW needs an idle read FSM and no live MSHRs. Those guards
-  // exclude install, crossing and replay lookups at the directory port.
+  // Within one resident line all remaining beats use the held directory
+  // result. A scalar AW for another set can use its unused directory port.
+  // A partially consumed WRAP retains the original mask and may revisit a set.
+  wire aw_during_hit = !Inclusive && rs == R_HIT_DATA && dir_lookup_hold_valid
+      && dir_aw_needs_read
+      && axi_s.awcache[0] && !cache_install
+      && axi_s.awaddr[IndexMsb:IndexLsb] != r_idx_q
+      && r_burst == 2'b01 && r_size == 3'(ByteOffsetBits)
+      && r_addr[ByteOffsetBits-1:0] == 0
+      && int'(r_addr[WordOffsetMsb:WordOffsetLsb]) + int'(r_len) < LineSize;
   wire aw_lookup = dir_aw_needs_read || burst_alloc_needs_read;
   `RAPT_SVA_IMPLY(clock, reset, L2_AW_DIRECTORY_CONTENDERS, aw_lookup && axi_s.awready,
                   !dir_demand_read_valid)
@@ -3692,7 +3796,8 @@ module rapt_l2 #(
       && !forward_scalar_pending
       && (!cbo_busy || (cbo_state == C_IDLE && l1d_writeback_pending_i)) && !burst_active
       && !(rs_parent == R_EVICT_PROBE || evict_valid)
-      && !(BoomBankedStore && (boom_queued_miss_or_unknown || rs_parent != R_IDLE || rs_rvalid))
+      && !(BoomBankedStore && (boom_queued_miss_or_unknown
+          || !aw_during_hit && (rs_parent != R_IDLE || rs_rvalid)))
       && !(BoomBankedStore && dir_error_pending)
       && (!aw_lookup || dir_read_ready)
       && (axi_s.awlen != 0
@@ -3706,7 +3811,6 @@ module rapt_l2 #(
   assign dir_burst_alloc_read_fire = burst_alloc_needs_read && axi_s.awready;
   // W: accept when the W-target slot has an AW captured but no W yet.
   // (For single-beat stores w_wptr always points at the right slot.)
-  logic wbuf_w_pending;
   assign wbuf_w_pending = wbuf[w_wptr].busy && !wbuf[w_wptr].has_w;
   assign burst_lookup_required = BoomBankedStore && burst_active && !burst_allocate
       && cacheable_line(
@@ -3725,13 +3829,12 @@ module rapt_l2 #(
       ? (!bq_full && !boom_bank_line_busy && (burst_allocate || !release_pending)
          && (BoomBankedStore
              ? !burst_input_done && put_push_ready
-                 && (burst_input_started || put_list_free)
                  && (burst_allocate ? burst_lookup_ready
                      : burst_forward_ready
                          && (!burst_lookup_required || !burst_lookup_hit
                              || bank_write_word_ready))
              : !burst_aw_pending && !burst_w_done && axi_m.wready && burst_forward_ready))
-      : wbuf_w_pending && !bq_full && put_push_ready && (!BoomBankedStore || put_list_free)
+      : wbuf_w_pending && !bq_full && put_push_ready
           && !forward_scalar_head
           && !cache_install && !boom_bank_line_busy
           && (!BoomBankedStore || w_lookup_ready)
@@ -3776,7 +3879,7 @@ module rapt_l2 #(
   // Smaller legacy configurations retain direct AXI W streaming.
   assign axi_m.wvalid = cbo_state == C_W || rs == R_EVICT_W || (burst_active
       ? (!burst_allocate && !burst_aw_pending && !burst_w_done
-          && (BoomBankedStore ? burst_input_started && put_list_valid[burst_put_list]
+          && (BoomBankedStore ? burst_input_started && put_head_valid
                               : axi_s.wvalid && burst_forward_ready)) : ws == W_W);
   assign axi_m.wdata = cbo_state == C_W ? line_data_r[cbo_way][cbo_word]
       : rs == R_EVICT_W ? (BoomBankedStore ? boom_bank_sourcec_word
@@ -3806,7 +3909,7 @@ module rapt_l2 #(
       && burst_lookup_required && burst_lookup_hit;
   assign forward_log_push = burst_hit_update;
 
-  assign cbo_candidate = (BoomBankedStore ? |cbo_pending : cbo_busy)
+  assign cbo_candidate = (BoomBankedStore ? cbo_pending_any : cbo_busy)
       && cbo_state == C_IDLE && rs == R_IDLE
       && !ms_busy && !rs_rvalid && !cache_install
       && !release_pending
@@ -3818,8 +3921,6 @@ module rapt_l2 #(
       : cbo_candidate && dir_clear_ready;
   always_ff @(posedge clock) begin
     if (reset) begin
-      cbo_pending <= '0;
-      cbo_pending_broad <= '0;
       cbo_state <= C_IDLE;
       cbo_active_set <= '0;
       cbo_active_tag <= '0;
@@ -3853,30 +3954,24 @@ module rapt_l2 #(
         // request for the same set coalesces conservatively into a set scan;
         // a request arriving during the active scan is replayed afterward.
         if (cbo_inval_i) begin
-          if (!cbo_pending[cbo_request_set]) begin
-            cbo_pending[cbo_request_set] <= 1'b1;
+          if (!cbo_request_pending) begin
             cbo_pending_tag[cbo_request_set] <= cbo_request_tag;
-            cbo_pending_broad[cbo_request_set] <= 1'b0;
-          end else if (cbo_pending_tag[cbo_request_set] != cbo_request_tag)
-            cbo_pending_broad[cbo_request_set] <= 1'b1;
-          if (cbo_state != C_IDLE && cbo_request_set == cbo_active_set) cbo_active_requeue <= 1'b1;
+            cbo_broad[cbo_request_set] <= 1'b0;
+          end else if (cbo_pending_tag[cbo_request_set] != cbo_request_tag
+                       || (cbo_state == C_SELECT && cbo_request_set == cbo_clear_set)
+                       || (cbo_state != C_IDLE && cbo_state != C_SELECT
+                           && cbo_request_set == cbo_active_set))
+            cbo_broad[cbo_request_set] <= 1'b1;
+          if (cbo_state != C_IDLE && cbo_state != C_SELECT && cbo_request_set == cbo_active_set)
+            cbo_active_requeue <= 1'b1;
         end
-        if (cbo_apply) begin
-          cbo_active_requeue <= 1'b0;
-          if (cbo_active_requeue || cbo_mask[cbo_active_set]) begin
-            cbo_pending[cbo_active_set] <= 1'b1;
-            cbo_pending_broad[cbo_active_set] <= 1'b1;
-          end else begin
-            cbo_pending[cbo_active_set] <= 1'b0;
-            cbo_pending_broad[cbo_active_set] <= 1'b0;
-          end
-        end
+        if (cbo_apply) cbo_active_requeue <= 1'b0;
         unique case (cbo_state)
-          C_IDLE:
-          if (cbo_candidate) begin
+          C_IDLE: if (cbo_candidate) cbo_state <= C_SELECT;
+          C_SELECT: begin
             cbo_active_set   <= cbo_clear_set;
             cbo_active_tag   <= cbo_pending_tag[cbo_clear_set];
-            cbo_active_broad <= cbo_pending_broad[cbo_clear_set];
+            cbo_active_broad <= cbo_broad[cbo_clear_set];
             if (cbo_inval_i && cbo_request_set == cbo_clear_set) cbo_active_requeue <= 1'b1;
             cbo_match <= 1'b0;
             cbo_state <= C_SCAN;
@@ -3957,10 +4052,6 @@ module rapt_l2 #(
             end
           end
         end
-      end else if (BulkSetClear) cbo_pending <= cbo_apply ? '0 : cbo_pending | cbo_mask;
-      else begin
-        cbo_pending <= cbo_pending | cbo_mask;
-        if (cbo_apply) cbo_pending[cbo_clear_set] <= 1'b0;
       end
       if (axi_s.awvalid && axi_s.awready && axi_s.awlen != 0) begin
         burst_active <= 1;
@@ -4002,10 +4093,7 @@ module rapt_l2 #(
       end
       if (burst_active && axi_m.awvalid && axi_m.awready) burst_aw_pending <= 0;
       if (burst_write_fire) begin
-        if (BoomBankedStore && !burst_input_started) begin
-          burst_put_list <= put_list_alloc;
-          burst_input_started <= 1'b1;
-        end
+        if (BoomBankedStore) burst_input_started <= 1'b1;
         if (!burst_allocate) burst_lookup_ready <= 1'b0;
         if (axi_s.wlast) begin
           if (BoomBankedStore) burst_input_done <= 1'b1;
@@ -4106,6 +4194,8 @@ module rapt_l2 #(
       // AW can precede W by many cycles. A fill may replace the saved way,
       // or an earlier store/error may invalidate the saved line. Apply this
       // after result capture so a same-cycle stale result cannot revive it.
+      // Both directory updates name the physical set and way. An older hit
+      // naming that way cannot survive an intervening replacement.
       if (BoomBankedStore) begin
         for (int i = 0; i < WbufDepth; i++) begin
           automatic logic [WayBits-1:0] saved_way;
@@ -4114,7 +4204,8 @@ module rapt_l2 #(
               ? dir_result_way : wbuf[i].lookup_way;
           replaced = cache_install && wbuf[i].addr[IndexMsb:IndexLsb] == install_idx
               && saved_way == install_way;
-          invalidated = dir_error_inv && same_line(wbuf[i].addr, wbuf[d_rptr].addr);
+          invalidated = dir_error_inv && wbuf[i].addr[IndexMsb:IndexLsb] == write_error_idx
+              && saved_way == dir_error_way;
           if (wbuf[i].busy && !wbuf[i].has_w && (replaced || invalidated))
             wbuf[i].lookup_hit <= 1'b0;
         end
@@ -4179,11 +4270,8 @@ module rapt_l2 #(
         wbuf[aw_wptr].local_miss <= 1'b0;
         wbuf[aw_wptr].lookup_ready <= !dir_aw_read_fire;
         wbuf[aw_wptr].lookup_hit <= 1'b0;
-        wbuf[aw_wptr].lookup_way <= '0;
-        wbuf[aw_wptr].lookup_tag <= '0;
-        wbuf[aw_wptr].lookup_state <= '0;
-        wbuf[aw_wptr].lookup_dirty <= 1'b0;
-        wbuf[aw_wptr].lookup_clients <= 1'b0;
+        // Only a cacheable directory lookup consumes the saved victim
+        // payload. Its single writer is the directory result above.
         // TODO(coalesce): if wbuf[*] has a busy entry to the same line
         // with !has_drained_yet, we could merge wstrb into it and skip
         // the enqueue. Saves a downstream beat for adjacent stores.
@@ -4191,7 +4279,6 @@ module rapt_l2 #(
       end
       // ---- W capture (slave) ----
       if (!burst_active && axi_s.wvalid && axi_s.wready) begin
-        if (BoomBankedStore) wbuf[w_wptr].put_list <= put_list_alloc;
         wbuf[w_wptr].wdata <= axi_s.wdata;
         wbuf[w_wptr].wstrb <= axi_s.wstrb;
         wbuf[w_wptr].wlast <= axi_s.wlast;

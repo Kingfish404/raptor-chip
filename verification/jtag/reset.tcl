@@ -1,3 +1,5 @@
+# Keep the independent system bus available while the harts are in reset.
+riscv set_mem_access sysbus
 set sram_reset [lindex [read_memory 0x00100804 32 1] 0]
 mww 0x00100804 0x1234
 reset halt

@@ -87,7 +87,7 @@ jobs:
             vflags: "-DRAPT_RV64"
             clk_freq_mhz: 25
     name: sta-${{ matrix.xlen }}-${{ matrix.platform }}
-    timeout-minutes: 180
+    timeout-minutes: 300
     env:
       STA_LOG: /tmp/sta-${{ matrix.xlen }}-${{ matrix.platform }}.log
     steps:
@@ -104,6 +104,7 @@ jobs:
       - name: Run STA (${{ matrix.xlen }}, ${{ matrix.platform }})
         run: |
           make sta STA_PLATFORM=${{ matrix.platform }} CLK_FREQ_MHZ=${{ matrix.clk_freq_mhz }} \
+            STA_REPORT_ONLY=1 SYNTH_GENERIC_ABC=0 SYNTH_ABC_SCRIPT=fast \
             VFLAGS="${{ matrix.vflags }}" 2>&1 | tee "$STA_LOG" | tail -256
 
       - name: STA summary (${{ matrix.xlen }}, ${{ matrix.platform }})

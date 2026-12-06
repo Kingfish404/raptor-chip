@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Raptor Ethernet driver supporting both:
+/* DEPRECATED. New KU5P and KU15P bitstreams use the upstream virtio-net driver.
+ * Raptor Ethernet driver supporting both:
  * - ABI v1: 32-bit packet SRAM PIO (no DMA required)
  * - ABI v2: 64-bit AXI4-Master RX/TX Ring DMA (uses standard Linux DMA API;
  *           set dma-noncoherent in DT when the SoC relies on Zicbom CMO)
@@ -612,6 +613,7 @@ static int rn_probe(struct platform_device *pdev)
 	phy_interface_t interface;
 	int ret;
 
+	dev_warn_once(dev, "DEPRECATED private Ethernet ABI, use the RTL virtio-mmio NIC on new bitstreams\n");
 	ndev = devm_alloc_etherdev(dev, sizeof(*p));
 	if (!ndev)
 		return -ENOMEM;

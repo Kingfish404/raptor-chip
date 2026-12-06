@@ -9,21 +9,10 @@ module rapt_feu_syn_top #(
     parameter int unsigned FPQ_SIZE = rapt_pkg::CoreConfig.iq_entries
 ) (
     input logic [1:0][rapt_pkg::PLENPkg-1:0] int_source_regs[NumSlots],
-    input logic [2:0][rapt_pkg::index_bits(rapt_pkg::CoreConfig.rob_entries):0]
-        fp_dispatch_tag[NumSlots],
-    input logic [2:0][rapt_pkg::CoreConfig.rob_generation_bits-1:0]
-        fp_dispatch_generation[NumSlots],
-    input logic fp_retire_valid[rapt_pkg::CommitWidth],
-    input logic [63:0] fp_retire_value[rapt_pkg::CommitWidth],
-    input logic [rapt_pkg::index_bits(rapt_pkg::CoreConfig.rob_entries)-1:0]
-        fp_retire_owner[rapt_pkg::CommitWidth],
-    input logic [rapt_pkg::CoreConfig.rob_generation_bits-1:0]
-        fp_retire_generation[rapt_pkg::CommitWidth],
-    output rapt_pkg::uop_t fp_queue_read_uop,
-    output logic [2:0][rapt_pkg::index_bits(rapt_pkg::CoreConfig.rob_entries):0] fp_queue_read_tag,
+    input rapt_pkg::fp_sources_t fp_dispatch_source[NumSlots],
+    output rapt_pkg::fp_sources_t fp_read_source,
     input logic [2:0][63:0] operand_read_value,
-    input logic [2:0][rapt_pkg::index_bits(rapt_pkg::CoreConfig.rob_entries):0] fp_queue_ready_tag,
-    input logic [2:0][rapt_pkg::CoreConfig.rob_generation_bits-1:0] fp_queue_read_generation,
+    input logic [2:0] fp_read_ready,
     output logic [rapt_pkg::PLENPkg-1:0] int_operand_address,
     input logic [`RAPT_XLEN-1:0] int_operand_value,
     input logic int_operand_valid,
@@ -66,17 +55,10 @@ module rapt_feu_syn_top #(
   ) dut (
       .early_completion,
       .int_source_regs,
-      .fp_dispatch_tag,
-      .fp_dispatch_generation,
-      .fp_retire_valid,
-      .fp_retire_value,
-      .fp_retire_owner,
-      .fp_retire_generation,
-      .fp_queue_read_uop,
-      .fp_queue_read_tag,
+      .fp_dispatch_source,
+      .fp_read_source,
       .operand_read_value,
-      .fp_queue_ready_tag,
-      .fp_queue_read_generation,
+      .fp_read_ready,
       .int_operand_address,
       .int_operand_value,
       .int_operand_valid,

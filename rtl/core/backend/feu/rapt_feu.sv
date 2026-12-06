@@ -22,19 +22,10 @@ module rapt_feu #(
     parameter bit TagOnly = 1'b0
 ) (
     input logic [1:0][PLEN-1:0] int_source_regs[NumSlots],
-    input logic [2:0][$clog2(ROB_SIZE):0] fp_dispatch_tag[NumSlots],
-    input logic [2:0][Cfg.rob_generation_bits-1:0] fp_dispatch_generation[NumSlots],
-    input logic fp_retire_valid[Cfg.commit_width],
-    /* verilator lint_off UNUSEDSIGNAL */
-    input logic [63:0] fp_retire_value[Cfg.commit_width],
-    /* verilator lint_on UNUSEDSIGNAL */
-    input logic [$clog2(ROB_SIZE)-1:0] fp_retire_owner[Cfg.commit_width],
-    input logic [Cfg.rob_generation_bits-1:0] fp_retire_generation[Cfg.commit_width],
-    output UopT fp_queue_read_uop,
-    output logic [2:0][$clog2(ROB_SIZE):0] fp_queue_read_tag,
+    input rapt_pkg::fp_sources_t fp_dispatch_source[NumSlots],
+    output rapt_pkg::fp_sources_t fp_read_source,
     input logic [2:0][63:0] operand_read_value,
-    input logic [2:0][$clog2(ROB_SIZE):0] fp_queue_ready_tag,
-    input logic [2:0][Cfg.rob_generation_bits-1:0] fp_queue_read_generation,
+    input logic [2:0] fp_read_ready,
     output logic [PLEN-1:0] int_operand_address,
     input logic [XLEN-1:0] int_operand_value,
     input logic int_operand_valid,
@@ -58,7 +49,8 @@ module rapt_feu #(
 );
   localparam int RobBits = $clog2(ROB_SIZE);
   localparam int GenerationBits = $bits(dispatch[0].generation);
-  localparam int OperandTagBits = (PLEN > RobBits + 1 ? PLEN : RobBits + 1) + 1;
+  localparam int FpBits = $bits(rapt_pkg::fp_phys_t);
+  localparam int OperandTagBits = (PLEN > FpBits ? PLEN : FpBits) + 1;
   typedef logic [63:0] fp_word_t;
   typedef logic [OperandTagBits-1:0] operand_tag_t;
   typedef logic [RobBits-1:0] owner_t;
@@ -124,8 +116,9 @@ module rapt_feu #(
   function automatic logic cancelled_now(input logic [$clog2(ROB_SIZE)-1:0] owner);
     return cancel_valid && `RAPT_ROB_YOUNGER(owner, cancel_owner, cancel_head);
   endfunction
-  function automatic operand_tag_t float_tag(input logic [RobBits:0] tag);
-    return tag == '0 ? '0 : (operand_tag_t'(1) << (OperandTagBits - 1)) | operand_tag_t'(tag);
+  function automatic operand_tag_t float_tag(input rapt_pkg::fp_wait_t tag);
+    return tag == '0 ? '0 : (operand_tag_t'(1) << (OperandTagBits - 1))
+        | operand_tag_t'(rapt_pkg::fp_phys_t'(tag));
   endfunction
   function automatic int execution_unit(input UopT uop);
     int unit_id;
@@ -188,8 +181,7 @@ module rapt_feu #(
   endfunction
 
   // Adapt both register classes to the generic value-capturing issue queue.
-  // A tagged ROB result is a floating-point physical identity; GPR tags occupy
-  // the other namespace. Both wake from the same accepted completion event.
+  // The high tag bit separates FPR and GPR physical names on the same wake ports.
   for (genvar s = 0; s < NumSlots; s++) begin : g_dispatch
     always_comb begin
       fp_dispatch[s] = '0;
@@ -228,7 +220,7 @@ module rapt_feu #(
   function automatic fp_wake_t fp_wake_view(input CompletionT packet);
     fp_wake_view = '0;
     fp_wake_view.valid = packet.valid && !packet.trap && (packet.fp_wen || packet.rd != '0);
-    fp_wake_view.prd = packet.fp_wen ? float_tag((RobBits+1)'(packet.dest) + (RobBits+1)'(1))
+    fp_wake_view.prd = packet.fp_wen ? float_tag(rapt_pkg::fp_wait_tag(packet.fp_prd))
         : operand_tag_t'(packet.prd);
     fp_wake_view.result = packet.fp_wen ? packet.fp_result : 64'(packet.result);
     fp_wake_view.dest = packet.dest;
@@ -253,8 +245,7 @@ module rapt_feu #(
   // One elastic register-read ticket. Queue payload/data remains the
   // simulation oracle and is dead in synthesis.
   fp_issue_t fpq_selected[1], read_ticket, read_ticket_incoming;
-  logic [2:0][RobBits:0] fp_queue_source_tag[FPQ_SIZE], read_ticket_tag;
-  logic [2:0][GenerationBits-1:0] fp_queue_source_generation[FPQ_SIZE], read_ticket_generation;
+  rapt_pkg::fp_sources_t fp_queue_source[FPQ_SIZE], read_ticket_source;
   logic [PLEN-1:0] fp_queue_source_int[FPQ_SIZE], read_ticket_int;
   logic [FPQ_SIZE-1:0] fp_queue_source_valid;
   owner_t fp_queue_source_owner[FPQ_SIZE];
@@ -269,28 +260,13 @@ module rapt_feu #(
       && fp_queue_source_owner[fpq_selected_index] == fpq_selected[0].dest
       && fp_queue_source_owner_generation[fpq_selected_index] == fpq_selected[0].generation;
   logic [Units-1:0] fpq_resource_ready;
-  logic [2:0] fp_sources_used, source_retire_hit;
+  logic [2:0] fp_sources_used;
   logic [2:0][63:0] read_operands;
   logic fp_from_int;
   int read_ticket_unit;
-  function automatic logic [2:0][RobBits:0] retag_retired_sources(
-      input logic [2:0][RobBits:0] tags, input logic [2:0][GenerationBits-1:0] generations);
-    logic [2:0][RobBits:0] migrated;
-    migrated = tags;
-    for (int k = 0; k < 3; k++) begin
-      for (int c = 0; c < Cfg.commit_width; c++) begin
-        if (tags[k] != '0 && fp_retire_valid[c]
-            && tags[k] == (RobBits+1)'(fp_retire_owner[c]) + (RobBits+1)'(1)
-            && generations[k] == fp_retire_generation[c])
-          migrated[k] = '0;
-      end
-    end
-    return migrated;
-  endfunction
-  assign fp_queue_read_uop = read_ticket.uop;
-  // An invalidated ticket may retain tags whose owners were flushed or reused.
-  // Only a live ticket requests producer resolution from the ROB result bank.
-  assign fp_queue_read_tag = read_ticket.valid ? read_ticket_tag : '0;
+  // A source remains allocated until a later writer to that FPR retires.
+  // In-order retirement keeps it readable for the lifetime of this consumer.
+  assign fp_read_source = read_ticket.valid ? read_ticket_source : '0;
   assign int_operand_address = read_ticket_int;
   assign read_ticket_unit = execution_unit(read_ticket.uop);
   assign fp_sources_used = rapt_pkg::fp_sources(read_ticket.uop.execute.fp.valid,
@@ -302,25 +278,8 @@ module rapt_feu #(
           read_ticket.uop.execute.memory.store, read_ticket.uop.imm));
   always_comb begin
     read_ticket_ready = !fp_from_int || int_operand_valid;
-    source_retire_hit = '0;
     read_operands = operand_read_value;
-    for (int k = 0; k < 3; k++) begin
-      for (int c = 0; c < Cfg.commit_width; c++) begin
-        if (read_ticket_tag[k] != '0 && fp_retire_valid[c]
-            && read_ticket_tag[k] == (RobBits+1)'(fp_retire_owner[c]) + (RobBits+1)'(1)
-            && read_ticket_generation[k] == fp_retire_generation[c]) begin
-          source_retire_hit[k] = 1'b1;
-          // The ticket retags to the architectural bank on the retirement edge.
-          // Before that edge the producer result is still readable by its tag.
-        end
-      end
-    end
-    for (int k = 0; k < 3; k++) begin
-      if (fp_sources_used[k])
-        read_ticket_ready &= source_retire_hit[k] || (fp_queue_ready_tag[k] == '0
-          && (read_ticket_tag[k] == '0
-              || fp_queue_read_generation[k] == read_ticket_generation[k]));
-    end
+    read_ticket_ready &= (fp_sources_used & ~fp_read_ready) == '0;
     for (int u = 0; u < Units; u++) begin
       fpq_resource_ready[u] = (unit_credit[u]
           || (unit_completion[u].valid && unit_accept[u]))
@@ -365,10 +324,6 @@ module rapt_feu #(
     fp_issue[0].op3 = read_operands[2];
   end
   always_ff @(posedge clock) begin
-    for (int e = 0; e < FPQ_SIZE; e++)
-    fp_queue_source_tag[e] <= retag_retired_sources(
-        fp_queue_source_tag[e], fp_queue_source_generation[e]
-    );
     for (int e = 0; e < FPQ_SIZE; e++) begin
       if (cancelled_now(fp_queue_source_owner[e])) fp_queue_source_valid[e] <= 1'b0;
     end
@@ -378,25 +333,18 @@ module rapt_feu #(
         fp_queue_source_valid[disp_fpq.rs_idx[s]] <= 1'b1;
         fp_queue_source_owner[disp_fpq.rs_idx[s]] <= dispatch[s].dest;
         fp_queue_source_owner_generation[disp_fpq.rs_idx[s]] <= dispatch[s].generation;
-        fp_queue_source_tag[disp_fpq.rs_idx[s]] <= retag_retired_sources(
-            fp_dispatch_tag[s], fp_dispatch_generation[s]);
-        fp_queue_source_generation[disp_fpq.rs_idx[s]] <= fp_dispatch_generation[s];
+        fp_queue_source[disp_fpq.rs_idx[s]] <= fp_dispatch_source[s];
         fp_queue_source_int[disp_fpq.rs_idx[s]] <= int_source_regs[s][0];
       end
     end
-    read_ticket_tag <= retag_retired_sources(read_ticket_tag, read_ticket_generation);
     if (read_ticket_fire) read_ticket.valid <= 1'b0;
     if (read_ticket_incoming.valid) begin
       read_ticket <= read_ticket_incoming;
       if (dispatch_bypass_choice >= 0) begin
-        read_ticket_tag <= retag_retired_sources(fp_dispatch_tag[dispatch_bypass_choice],
-            fp_dispatch_generation[dispatch_bypass_choice]);
-        read_ticket_generation <= fp_dispatch_generation[dispatch_bypass_choice];
+        read_ticket_source <= fp_dispatch_source[dispatch_bypass_choice];
         read_ticket_int <= int_source_regs[dispatch_bypass_choice][0];
       end else begin
-        read_ticket_tag <= retag_retired_sources(fp_queue_source_tag[fpq_selected_index],
-            fp_queue_source_generation[fpq_selected_index]);
-        read_ticket_generation <= fp_queue_source_generation[fpq_selected_index];
+        read_ticket_source <= fp_queue_source[fpq_selected_index];
         read_ticket_int <= fp_queue_source_int[fpq_selected_index];
       end
     end

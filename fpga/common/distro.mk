@@ -2,6 +2,9 @@
 # Include after board.mk; the board Makefile selects the NIC by overriding its
 # options on UBUNTU_BITSTREAM_TARGETS. Values left empty fall back to board.json.
 
+CIDATA ?= ## Read-only RQIO NoCloud seed image for the second disk
+BLK1 ?= ## Writable image for the second RQIO disk
+UBUNTU_INITRD ?= ## Matching initramfs for a prebuilt distribution kernel
 UBUNTU_OUTPUT ?= $(BOARD_DIR)/build/ubuntu ## Ubuntu kernel, bundle and server state directory
 UBUNTU_ROOTFS ?= $(UBUNTU_OUTPUT)/rootfs ## Persistent Ubuntu NFS root filesystem
 DEBIAN_OUTPUT ?= $(BOARD_DIR)/build/debian ## Debian kernel, bundle and server state directory
@@ -32,10 +35,10 @@ DISTRO_HTTP_PROXY ?= $(UBUNTU_HTTP_PROXY) ## Alias for UBUNTU_HTTP_PROXY
 DISTRO_APT_MIRROR ?= $(UBUNTU_APT_MIRROR) ## Alias for UBUNTU_APT_MIRROR
 UART_PORT ?= ## Board UART for *-boot, preferably /dev/serial/by-id/...
 SUDO ?= sudo ## Command that gives *-rootfs root access
-$(foreach v,UBUNTU_OUTPUT UBUNTU_ROOTFS DEBIAN_OUTPUT DEBIAN_ROOTFS ALPINE_OUTPUT ALPINE_ROOTFS \
+$(foreach v,CIDATA BLK1 UBUNTU_OUTPUT UBUNTU_ROOTFS DEBIAN_OUTPUT DEBIAN_ROOTFS ALPINE_OUTPUT ALPINE_ROOTFS \
 	ALPINE_SMP_OUTPUT SMP_RAPT_CONFIG SMP_ROOT_DEVICE \
 	UBUNTU_SERVER UBUNTU_CLIENT UBUNTU_SSH_KEY DEBIAN_SSH_KEY ALPINE_SSH_KEY UBUNTU_CROSS \
-	UBUNTU_KERNEL_DIR UBUNTU_BOARD_BUILD UBUNTU_TRANSPORT UBUNTU_BOOT_IP UBUNTU_MAC \
+	UBUNTU_KERNEL_DIR UBUNTU_INITRD UBUNTU_BOARD_BUILD UBUNTU_TRANSPORT UBUNTU_BOOT_IP UBUNTU_MAC \
 	UBUNTU_TFTP_PORT UBUNTU_UPLOAD_BAUD UBUNTU_ROOT_DEVICE UBUNTU_SYSTEMD_TARGET \
 	UBUNTU_HTTP_PROXY UBUNTU_APT_MIRROR DISTRO_HTTP_PROXY DISTRO_APT_MIRROR UART_PORT SUDO,\
 	$(eval $(v) := $(strip $($(v)))))
@@ -47,9 +50,11 @@ $(PYTHON) $(COMMON_DIR)/scripts/distro.py --board '$(BOARD_DIR)' --distro '$(1)'
 	--jobs $(JOBS) --preset '$(RAPT_CONFIG)' --nharts '$(NHARTS)' --vector '$(VECTOR)' \
 	--clock-mhz $(CLOCK_MHZ) \
 	--root-device '$(UBUNTU_ROOT_DEVICE)' --systemd-target '$(UBUNTU_SYSTEMD_TARGET)' \
-	--board-build-root '$(BUILD_ROOT)' \
+	--board-build-root '$(BUILD_ROOT)' $(IO_OPTIONS) \
+	$(if $(CIDATA),--cidata '$(CIDATA)') $(if $(BLK1),--blk1 '$(BLK1)') \
 	$(if $(filter 1,$(ETH_DMA)),--eth-dma 1) \
 	$(if $(UBUNTU_KERNEL_DIR),--kernel-dir '$(UBUNTU_KERNEL_DIR)') \
+	$(if $(UBUNTU_INITRD),--initrd '$(UBUNTU_INITRD)') \
 	$(if $(UBUNTU_BOARD_BUILD),--board-build '$(UBUNTU_BOARD_BUILD)') \
 	$(if $(4),--ssh-key '$(4)')
 endef

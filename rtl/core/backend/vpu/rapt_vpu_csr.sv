@@ -14,6 +14,8 @@ module rapt_vpu_csr #(
     input logic reset,
     input logic vector_enabled,
 
+    input logic retire_cfg_valid,
+    input logic [$clog2(VLEN)+9:0] retire_cfg,
     input logic cfg_valid,
     input logic [XLEN-1:0] cfg_vtype,
     input logic [XLEN-1:0] cfg_avl,
@@ -115,6 +117,10 @@ module rapt_vpu_csr #(
       vxrm <= '0;
       vxsat <= 1'b0;
     end else begin
+      if (retire_cfg_valid) begin
+        {vill_q, vtype_low_q, vl_q} <= retire_cfg;
+        vstart <= '0;
+      end
       if (cfg_fire) begin
         vill_q <= next_vtype[XLEN-1];
         vtype_low_q <= next_vtype[7:0];
@@ -138,7 +144,8 @@ module rapt_vpu_csr #(
     end
   end
 
-  `RAPT_SVA(clock, reset, VPU_CSR_SINGLE_OWNER, $onehot0({cfg_valid, csr_valid, exec_valid}))
+  `RAPT_SVA(clock, reset, VPU_CSR_SINGLE_OWNER, $onehot0({retire_cfg_valid, cfg_valid, csr_valid,
+                                                          exec_valid}))
   `RAPT_SVA_IMPLY(clock, reset, VPU_CSR_EXEC_ENABLED, exec_valid, vector_enabled)
   `RAPT_SVA_IMPLY(clock, reset, VPU_CSR_FOF_UPDATE, exec_valid && exec_fof,
                   !exec_fault && exec_vl <= vl)

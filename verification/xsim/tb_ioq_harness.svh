@@ -1,6 +1,8 @@
 logic clock = 1'b0;
 logic reset = 1'b1;
 logic pmu_ioq_full;
+logic cancel_pending = 0, cancel_valid = 0, lsu_younger_busy;
+rapt_pkg::rob_index_t cancel_head = '0, cancel_owner = '0;
 logic [`RAPT_XLEN-1:0] sq_waddr_hi, sq_waddr_third;
 logic [2:0][1:0] sq_wpbmt;
 logic sq_acquire;
@@ -62,11 +64,11 @@ rapt_lsu_ioq #(
     .cmu_bcast(cmu_bcast),
     .csr_bcast(csr_bcast),
     .pmp_state(pmp_state),
-    .cancel_pending(1'b0),
-    .cancel_valid(1'b0),
-    .cancel_head('0),
-    .cancel_owner('0),
-    .lsu_younger_busy(),
+    .cancel_pending,
+    .cancel_valid,
+    .cancel_head,
+    .cancel_owner,
+    .lsu_younger_busy,
     .dispatch(dispatch),
     .disp(disp),
 

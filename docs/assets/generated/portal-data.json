@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-01T15:24:37Z",
+  "generated_at": "2026-12-06T14:21:01Z",
   "sources": {
     "rtl": "rtl/",
     "config": "rtl/configs/default/rapt_config.svh",
@@ -303,6 +303,10 @@
       "RAPT_F5_AMO_LR": "5'b00010",
       "RAPT_F5_AMO_SC": "5'b00011",
       "RAPT_F7_SFENCE_VMA": "7'b0001001",
+      "RAPT_FDIP_OVERLAP": "1",
+      "RAPT_FDIP_RUNAHEAD": "1",
+      "RAPT_FETCH_DUAL_BRANCH": "1",
+      "RAPT_FETCH_DUAL_COND": "1",
       "RAPT_FETCH_LOOKAHEAD": "1",
       "RAPT_FETCH_RESPONSE_STAGE": "0",
       "RAPT_FPGA_DSP": "0",
@@ -317,6 +321,8 @@
       "RAPT_IOQ_SIZE": "8",
       "RAPT_ITLB_ENTRIES": "16",
       "RAPT_ITLB_POLICY": "(`RAPT_TLB_PLRU ? 2 : (`RAPT_TLB_LRU ? 1 : 0))",
+      "RAPT_L1D_BOP": "1",
+      "RAPT_L1D_CROSS_PAGE_PF": "1",
       "RAPT_L1D_DIRTY_SKIP": "`RAPT_L1D_WRITEBACK",
       "RAPT_L1D_LEN": "6",
       "RAPT_L1D_MSHRS": "4",
@@ -333,9 +339,11 @@
       "RAPT_L1I_REFILL_WORDS": "8",
       "RAPT_L2TLB_ENTRIES": "512",
       "RAPT_L2TLB_WAYS": "4",
+      "RAPT_L2_INCLUSIVE": "1",
       "RAPT_L2_LEN": "8",
       "RAPT_L2_N_WAYS": "1",
       "RAPT_LSU_HUM": "1",
+      "RAPT_MDQ_SIZE": "4",
       "RAPT_MISA": "'h4034112f",
       "RAPT_M_EXTENSION": "'h1",
       "RAPT_M_FAST": "'h1",
@@ -384,14 +392,14 @@
       "RAPT_RIQ_SIZE": "8",
       "RAPT_ROB_GENERATION_BITS": "4",
       "RAPT_ROB_SIZE": "32",
-      "RAPT_RSB_SIZE": "16",
+      "RAPT_RSB_SIZE": "8",
       "RAPT_RS_SIZE": "8",
       "RAPT_SB_WSTRB": "'b00001",
       "RAPT_SD_WSTRB": "'b11111",
       "RAPT_SFENCE_KEEP_STATE": "3",
       "RAPT_SFENCE_SELECTIVE": "1",
       "RAPT_SH_WSTRB": "'b00011",
-      "RAPT_SQ_SIZE": "16",
+      "RAPT_SQ_SIZE": "8",
       "RAPT_SRAM_CTRL_RESET": "'0",
       "RAPT_STEER_SCAN_ENTRIES": "(2 * `RAPT_DISPATCH_WIDTH + ((`RAPT_ROB_SIZE < 8) ? `RAPT_ROB_SIZE : 8))",
       "RAPT_SVH": "1",
@@ -403,6 +411,7 @@
       "RAPT_TVEC_MODE_DIRECT": "2'b00",
       "RAPT_TVEC_MODE_VECTORED": "2'b01",
       "RAPT_UOP_HAS_INST": "1",
+      "RAPT_VECTOR_COMPUTE_OVERLAP": "1",
       "RAPT_VLEN": "128",
       "RAPT_VRF_BANKS": "2",
       "RAPT_VRF_BANK_BITS": "64",
@@ -421,7 +430,7 @@
       "fpq_entries": 8,
       "vector_vlen": 128,
       "ioq_entries": 8,
-      "sq_entries": 16,
+      "sq_entries": 8,
       "phys_regs": 64,
       "arch_regs": 32,
       "paddr_bits": 32,
@@ -431,7 +440,7 @@
       "tage_tagged_entries": 1024,
       "btb_entries": 512,
       "btb_ways": 4,
-      "rsb_entries": 16,
+      "rsb_entries": 8,
       "itlb_entries": 16,
       "l2tlb_ways": 4,
       "l2tlb_entries": 512,
@@ -527,13 +536,14 @@
       "file": "rtl/common/rapt_stream_queue.sv",
       "domain": "common",
       "stage": null,
-      "summary": "Ordered instruction stream, not a queue of indivisible fetch/rename groups. Valid inputs and accepted outputs are contiguous prefixes. No fall-through: storage decouples producer data from consumer selection. Flush cancels both.",
+      "summary": "Ordered instruction stream, not a queue of indivisible fetch/rename groups. Valid inputs and accepted outputs are contiguous prefixes. Flush cancels both.",
       "params": {
         "ItemT": "logic [31:0]",
         "Depth": "8",
         "InWidth": "2",
         "OutWidth": "2",
-        "ReclaimSameCycle": "1'b1"
+        "ReclaimSameCycle": "1'b1",
+        "FallThrough": "1'b0"
       },
       "instances": []
     },
@@ -1457,7 +1467,7 @@
         "CompletionT": "rapt_pkg::completion_t",
         "ALQ_SIZE": "Cfg.iq_entries",
         "BRQ_SIZE": "rapt_pkg::BranchQueueEntries",
-        "MDQ_SIZE": "4",
+        "MDQ_SIZE": "rapt_pkg::MulDivQueueEntries",
         "ROB_SIZE": "Cfg.rob_entries",
         "PLEN": "rapt_pkg::index_bits(Cfg.phys_regs",
         "RLEN": "rapt_pkg::index_bits(Cfg.arch_regs",
@@ -1486,6 +1496,7 @@
             "issue",
             "occ_o",
             "pmu_iq_full",
+            "resource_ready",
             "resource_ready"
           ]
         },
@@ -1728,6 +1739,7 @@
         "ExposeEntryIndex": "1'b0",
         "LocalOperandWake": "1'b0",
         "TagOnly": "1'b0",
+        "HeadVectorIssue": "1'b0",
         "ROB_SIZE": "Cfg.rob_entries",
         "PLEN": "rapt_pkg::index_bits(Cfg.phys_regs",
         "RLEN": "rapt_pkg::index_bits(Cfg.arch_regs",
@@ -1794,7 +1806,7 @@
       "file": "rtl/core/backend/lsu/rapt_ioq_overlap.sv",
       "domain": "lsu",
       "stage": null,
-      "summary": "Overlap of short, circular word ranges. Each access spans at most four words. Split each word index into a two-bit offset and an upper chunk. A short range can cross at most one chunk boundary; share that successor across comparisons instead of building full-width successors for ",
+      "summary": "Each range touches at most four consecutive words. Within an eight-word period it touches each parity of four-word chunk at most once. Decode the word lanes and both period tags once per entry for the entire matrix.",
       "params": {
         "Xlen": "32",
         "Entries": "8",
@@ -1883,7 +1895,8 @@
         "RLEN": "rapt_pkg::index_bits(Cfg.arch_regs",
         "XLEN": "Cfg.xlen",
         "LateOperands": "1'b0",
-        "IntegerReadPorts": "1"
+        "IntegerReadPorts": "1",
+        "WithCoherentDma": "0"
       },
       "instances": [
         {
@@ -1907,6 +1920,11 @@
             "cmu_bcast",
             "csr_bcast",
             "pmp_state",
+            "cancel_pending",
+            "cancel_valid",
+            "cancel_head",
+            "cancel_owner",
+            "lsu_younger_busy",
             "dispatch",
             "disp",
             "exu_lsu",
@@ -1918,11 +1936,7 @@
             "sq_forward_pending",
             "sq_handoff_alu",
             "sq_waddr_hi",
-            "sq_waddr_third",
-            "sq_wpbmt",
-            "sq_context",
-            "sq_acquire",
-            "pmu_ioq_full"
+            "sq_waddr_third"
           ]
         },
         {
@@ -1931,6 +1945,9 @@
           "ports": [
             "clock",
             "cmu_bcast",
+            "cancel_valid",
+            "cancel_head",
+            "cancel_owner",
             "lsu_l1d",
             "exu_lsu",
             "exu_ioq_bcast",
@@ -1970,7 +1987,8 @@
         "XLEN": "Cfg.xlen",
         "RegisterAddresses": "1'b1",
         "LateOperands": "1'b0",
-        "IntegerReadPorts": "1"
+        "IntegerReadPorts": "1",
+        "WithCoherentDma": "0"
       },
       "instances": [
         {
@@ -2017,6 +2035,7 @@
           "name": "operands",
           "ports": [
             "flush",
+            "cancel_mask",
             "entry_valid",
             "is_store",
             "head",
@@ -2038,8 +2057,7 @@
             "read_address",
             "read_value",
             "read_valid",
-            "addr_storage",
-            "stored_prepared_o"
+            "agu_valid"
           ]
         }
       ]
@@ -2053,6 +2071,7 @@
       "params": {
         "CompletionT": "rapt_pkg::completion_t",
         "SQ_SIZE": "`RAPT_SQ_SIZE",
+        "ROB_SIZE": "`RAPT_ROB_SIZE",
         "XLEN": "`RAPT_XLEN"
       },
       "instances": [
@@ -2143,7 +2162,8 @@
         "ReadPorts": "2",
         "NarrowForward": "1'b1",
         "IndexBits": "$clog2(Entries",
-        "PrecomputedBlocks": "1'b0"
+        "PrecomputedBlocks": "1'b0",
+        "CenteredAddress": "1'b0"
       },
       "instances": []
     },
@@ -2172,7 +2192,8 @@
         "DerivedConstants": "1'b0",
         "LocalIntegerWake": "1'b0",
         "LocalMemoryWake": "1'b0",
-        "LocalFpWake": "1'b0"
+        "LocalFpWake": "1'b0",
+        "WithCoherentDma": "0"
       },
       "instances": [
         {
@@ -2188,6 +2209,7 @@
             "authorized",
             "response_dropped",
             "vector_enabled",
+            "retire_cfg_valid",
             "cmd_valid",
             "cmd_ready",
             "cmd_tag",
@@ -2201,8 +2223,7 @@
             "authorize_ready",
             "authorize_tag",
             "kill_valid",
-            "kill_tag",
-            "cancelled"
+            "kill_tag"
           ]
         },
         {
@@ -2330,6 +2351,7 @@
           "type": "rapt_rnu",
           "name": "rnu",
           "ports": [
+            "committed_vector_config",
             "clock",
             "rou_cmu",
             "cmu_bcast",
@@ -2339,9 +2361,13 @@
             "checkpoint_release",
             "snapshot_ghr",
             "snapshot_phr",
+            "snapshot_ras_ckpt",
             "history_restore",
             "restore_ghr",
             "restore_phr",
+            "restore_ras_ckpt",
+            "checkpoint_restored",
+            "prf_reclaim_mask",
             "map_snapshot",
             "rat_snapshot",
             "reset"
@@ -2360,6 +2386,7 @@
             "prf_rd",
             "rou_cmu",
             "cmu_bcast",
+            "reclaim_mask",
             "map_snapshot",
             "rat_snapshot",
             "rf",
@@ -2466,11 +2493,7 @@
           "name": "feu",
           "ports": [
             "early_completion",
-            "fp_queue_read_uop",
-            "fp_queue_read_tag",
             "operand_read_value",
-            "fp_queue_ready_tag",
-            "fp_queue_read_generation",
             "int_operand_address",
             "int_operand_value",
             "int_operand_valid",
@@ -2539,6 +2562,11 @@
             "clock",
             "reset",
             "cmu_bcast",
+            "cancel_pending",
+            "cancel_valid",
+            "cancel_head",
+            "cancel_owner",
+            "lsu_younger_busy",
             "lsu_l1d",
             "exu_l1d",
             "lsu_l1d",
@@ -2549,8 +2577,7 @@
             "wb_accept",
             "rou_lsu",
             "csr_bcast",
-            "pmp_update",
-            "pmu_sq_full"
+            "pmp_update"
           ]
         },
         {
@@ -2590,7 +2617,7 @@
       "file": "rtl/core/backend/regfile/rapt_fp_registers.sv",
       "domain": "backend",
       "stage": 3,
-      "summary": "Implicit physical-register renaming: each live ROB owner has one FLEN=64 result slot. The speculative map names that owner, while the architectural bank changes only at retirement. Allocation records only source tags (zero names the architectural bank); a producer's retirement re",
+      "summary": "The speculative and retirement RATs name the same FLEN=64 physical file. Only narrow retirement metadata and completion identity are indexed by ROB.",
       "params": {
         "UopT": "rapt_pkg::uop_t",
         "CompletionT": "rapt_pkg::completion_t",
@@ -2600,37 +2627,18 @@
         "CommitWidth": "rapt_pkg::CommitWidth",
         "CompletionPorts": "rapt_pkg::CompletionPorts",
         "IndexBits": "rapt_pkg::index_bits(Entries",
-        "TagBits": "IndexBits + 1",
         "GenerationBits": "rapt_pkg::CoreConfig.rob_generation_bits",
-        "CompactSourceOperands": "1'b0",
-        "OperandEntries": "rapt_pkg::CoreConfig.operand_spill_entries",
-        "OperandBits": "rapt_pkg::index_bits(OperandEntries",
-        "ScalarRs1Port": "0"
+        "SourceEntries": "Entries",
+        "SourceBits": "rapt_pkg::index_bits(SourceEntries",
+        "StoreSources": "1'b1",
+        "Checkpoints": "rapt_pkg::CoreConfig.branch_checkpoints",
+        "CheckpointBits": "rapt_pkg::index_bits(Checkpoints",
+        "FastRewind": "1'b1",
+        "AcceptedWake": "1'b0",
+        "ScalarRs1Port": "0",
+        "StoreDataPorts": "0"
       },
-      "instances": [
-        {
-          "type": "rapt_operand_spill",
-          "name": "sva_storage",
-          "ports": [
-            "clock",
-            "reset",
-            "flush",
-            "allocate_valid",
-            "allocate_payload",
-            "allocate_ready",
-            "allocate_index",
-            "release_valid",
-            "release_index",
-            "read_index",
-            "read_valid",
-            "read_payload",
-            "update_valid",
-            "update_payload",
-            "entry_valid",
-            "entry_payload"
-          ]
-        }
-      ]
+      "instances": []
     },
     {
       "id": "rapt_fpr",
@@ -2716,7 +2724,9 @@
         "CheckpointBits": "rapt_pkg::index_bits(Entries",
         "GhrBits": "64",
         "PhrBits": "8",
-        "MapBits": "(rapt_pkg::RNUMPkg - 1"
+        "RasBits": "16",
+        "MapBits": "(rapt_pkg::RNUMPkg - 1",
+        "FreeBits": "rapt_pkg::PNUMPkg"
       },
       "instances": []
     },
@@ -2761,6 +2771,15 @@
           ]
         },
         {
+          "type": "rapt_vset_rename",
+          "name": "vset",
+          "ports": [
+            "insn",
+            "is_vector",
+            "prior"
+          ]
+        },
+        {
           "type": "rapt_rename_checkpoint",
           "name": "checkpoints",
           "ports": [
@@ -2775,8 +2794,11 @@
             "allocate_id",
             "allocate_ghr",
             "allocate_map",
+            "allocate_free",
             "allocate_phr",
+            "allocate_ras",
             "allocate_conditional",
+            "commit_free_mask",
             "release_valid",
             "release_id",
             "restore_valid",
@@ -2784,9 +2806,7 @@
             "restore_hit",
             "restore_ghr",
             "restore_map",
-            "restore_phr",
-            "restore_conditional",
-            "live"
+            "restore_free"
           ]
         },
         {
@@ -2833,6 +2853,31 @@
             "ready",
             "fire",
             "checkpoint_stall"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rapt_vset_rename",
+      "file": "rtl/core/backend/rename/rapt_vset_rename.sv",
+      "domain": "backend",
+      "stage": null,
+      "summary": "Absolute vset operations can start a new known configuration even after a fault-only-first load or a register-sourced vtype. A keep-VL operation with an unresolved predecessor uses the architectural VPU path at the ROB head.",
+      "params": {},
+      "instances": [
+        {
+          "type": "rapt_vpu_vtype",
+          "name": "vtype_calc",
+          "ports": [
+            "requested_vtype",
+            "avl",
+            "avl_max",
+            "keep_vl",
+            "current_vtype",
+            "current_vl",
+            "next_vtype",
+            "next_vl",
+            "vlmax"
           ]
         }
       ]
@@ -2966,10 +3011,13 @@
         "RegisteredDrainCompletion": "1'b0",
         "CompactFpOperands": "1'b0",
         "RegisteredDispatchPayload": "1'b0",
+        "ShareVectorFpPort": "1'b0",
         "DerivedConstants": "1'b0",
         "TagOnlyDispatch": "1'b0",
         "DirectRenameInput": "1'b0",
-        "DirectDispatch": "1'b0"
+        "DirectDispatch": "1'b0",
+        "EarlyBranchRecovery": "1'b0",
+        "FastBranchRewind": "1'b0"
       },
       "instances": [
         {
@@ -3050,6 +3098,17 @@
           ]
         },
         {
+          "type": "rapt_rob_age_mask",
+          "name": "recovery_younger_mask",
+          "ports": [
+            "pending",
+            "fence",
+            "head",
+            "owner",
+            "eligible"
+          ]
+        },
+        {
           "type": "rapt_dispatch_admit",
           "name": "admission",
           "ports": [
@@ -3102,29 +3161,30 @@
           "type": "rapt_fp_registers",
           "name": "fp_registers",
           "ports": [
-            "resolve_generation",
-            "retire_fp",
-            "retire_value",
-            "retire_generation",
+            "dbg_sel",
+            "dbg_we",
+            "dbg_addr",
+            "dbg_wdata",
+            "dbg_rdata",
             "flush",
             "allocate_valid",
             "allocate_uop",
             "allocate_index",
             "allocate_generation",
-            "allocate_tag",
-            "operand_allocate_index",
-            "operand_release_valid",
-            "operand_release_index",
-            "operand_read_valid",
-            "operand_read_index",
-            "read_index",
-            "read_tag",
-            "resolve_uop",
-            "resolve_tag",
-            "resolve_value",
-            "resolve_ready_tag",
-            "completion",
-            "commit_valid"
+            "allocate_ready",
+            "allocate_source",
+            "source_allocate_index",
+            "source_read_index",
+            "resident_source",
+            "checkpoint_valid",
+            "checkpoint_id",
+            "rewind",
+            "restore_id",
+            "younger",
+            "read_source",
+            "read_used",
+            "read_wait",
+            "owner_pr"
           ]
         }
       ]
@@ -3149,8 +3209,9 @@
       "file": "rtl/core/backend/vpu/rapt_vpu.sv",
       "domain": "vpu",
       "stage": null,
-      "summary": "Standalone, head-authorized vector engine. Elementwise execution uses one natural-aligned element at a time. Host register access is an idle-only debug/context interface, not an ISA bypass available during execution.",
+      "summary": "Standalone, head-authorized vector engine. Host register access is an idle-only debug/context interface, not an ISA bypass available during execution.",
       "params": {
+        "ScalarFpAtHead": "0",
         "XLEN": "64",
         "VLEN": "128",
         "ELEN": "64",
@@ -3629,6 +3690,34 @@
           ]
         },
         {
+          "type": "rapt_vpu_resize_row",
+          "name": "u_resize_row",
+          "ports": [
+            "clock",
+            "reset",
+            "issue",
+            "narrow",
+            "narrow_vs2",
+            "high_source_half",
+            "high_dest_half",
+            "vs2_size",
+            "vs1_size",
+            "dest_size",
+            "vs2_lo",
+            "vs2_hi",
+            "vs1_half",
+            "active_lo",
+            "active_hi",
+            "last",
+            "lane_a",
+            "lane_b",
+            "result",
+            "saturated",
+            "active_saturation",
+            "row_data"
+          ]
+        },
+        {
           "type": "rapt_vpu_divsqrt",
           "name": "u_fp_divsqrt",
           "ports": [
@@ -3691,7 +3780,7 @@
           ]
         },
         {
-          "type": "rapt_vpu_muldiv",
+          "type": "rapt_vpu_muldiv_core",
           "name": "u_muldiv",
           "ports": [
             "clock",
@@ -3705,7 +3794,18 @@
             "rsp_valid",
             "rsp_ready",
             "result",
-            "full_product"
+            "full_product",
+            "simd_valid",
+            "simd_op",
+            "simd_sew",
+            "simd_widen",
+            "simd_mac",
+            "simd_sub",
+            "simd_a",
+            "simd_b",
+            "simd_addend",
+            "simd_rsp_valid",
+            "simd_result"
           ]
         },
         {
@@ -3871,6 +3971,7 @@
             "reset",
             "req_valid",
             "req_ready",
+            "idle",
             "req_write",
             "req_addr",
             "req_size",
@@ -3888,6 +3989,48 @@
             "bank_rsp_valid",
             "bank_rsp_ready",
             "bank_rdata"
+          ]
+        },
+        {
+          "type": "rapt_vpu_mask_scan_row",
+          "name": "u_row_scan",
+          "ports": [
+            "source",
+            "predicate",
+            "vl",
+            "first",
+            "value",
+            "missing"
+          ]
+        },
+        {
+          "type": "rapt_vpu_fp_stream",
+          "name": "u_stream",
+          "ports": [
+            "clock",
+            "reset",
+            "start",
+            "active",
+            "double_precision",
+            "masked",
+            "vector_vs1",
+            "uses_vd",
+            "vs2",
+            "vs1",
+            "vd",
+            "vstart",
+            "vl",
+            "row_valid",
+            "row_write",
+            "row_ready",
+            "row_rsp_valid",
+            "row_addr",
+            "row_rdata",
+            "row_wdata",
+            "row_be",
+            "load_operands",
+            "vs2_data",
+            "vs1_data"
           ]
         },
         {
@@ -3928,6 +4071,7 @@
       "stage": 4,
       "summary": "Core-facing composition with immutable retirement metadata. authorize_tag names the current ROB head; head_safe supplies its irrevocability/ordering guarantee. Tags pack generation above slot. Neither memory ordering nor the scalar ROB/CSR update implementation is hidden inside t",
       "params": {
+        "ScalarFpAtHead": "0",
         "RobBits": "6",
         "GenerationBits": "4",
         "MetadataBits": "64",
@@ -4129,7 +4273,9 @@
       "domain": "vpu",
       "stage": null,
       "summary": "",
-      "params": {},
+      "params": {
+        "Pipelined": "0"
+      },
       "instances": [
         {
           "type": "rapt_fpu_fma_pipeline",
@@ -4154,6 +4300,26 @@
             "product_valid",
             "product"
           ]
+        },
+        {
+          "type": "rapt_vpu_fma_fifo",
+          "name": "u_fifo",
+          "ports": [
+            "clock",
+            "reset",
+            "req_valid",
+            "req_ready",
+            "pipe_ready",
+            "bad_rm",
+            "pipe_valid",
+            "pipe_result",
+            "pipe_flags",
+            "rsp_valid",
+            "rsp_ready",
+            "result",
+            "flags",
+            "illegal"
+          ]
         }
       ]
     },
@@ -4164,7 +4330,8 @@
       "stage": null,
       "summary": "",
       "params": {
-        "Double": "1"
+        "Double": "1",
+        "Pipelined": "0"
       },
       "instances": [
         {
@@ -4185,8 +4352,39 @@
             "flags",
             "result_valid"
           ]
+        },
+        {
+          "type": "rapt_vpu_fma_fifo",
+          "name": "u_fifo",
+          "ports": [
+            "clock",
+            "reset",
+            "req_valid",
+            "req_ready",
+            "pipe_ready",
+            "bad_rm",
+            "pipe_valid",
+            "pipe_result",
+            "pipe_flags",
+            "rsp_valid",
+            "rsp_ready",
+            "result",
+            "flags",
+            "illegal"
+          ]
         }
       ]
+    },
+    {
+      "id": "rapt_vpu_fma_fifo",
+      "file": "rtl/core/backend/vpu/rapt_vpu_fma.sv",
+      "domain": "vpu",
+      "stage": null,
+      "summary": "",
+      "params": {
+        "Width": "64"
+      },
+      "instances": []
     },
     {
       "id": "rapt_vpu_fp_arith_multi",
@@ -4194,7 +4392,9 @@
       "domain": "vpu",
       "stage": null,
       "summary": "",
-      "params": {},
+      "params": {
+        "Pipelined": "0"
+      },
       "instances": [
         {
           "type": "rapt_vpu_fma_multi",
@@ -4227,7 +4427,8 @@
       "stage": null,
       "summary": "",
       "params": {
-        "Double": "1"
+        "Double": "1",
+        "Pipelined": "0"
       },
       "instances": [
         {
@@ -4588,6 +4789,19 @@
       ]
     },
     {
+      "id": "rapt_vpu_fp_stream",
+      "file": "rtl/core/backend/vpu/rapt_vpu_fp_stream.sv",
+      "domain": "vpu",
+      "stage": null,
+      "summary": "One 128-bit VRF port feeds the existing element FMA. Prefetch, issue and in-order retirement have independent cursors. A completed row has priority over the next read.",
+      "params": {
+        "VLEN": "128",
+        "RowBits": "$clog2(32 * VLEN / 128",
+        "IndexBits": "$clog2(VLEN / 4"
+      },
+      "instances": []
+    },
+    {
       "id": "rapt_vpu_fp_transfer",
       "file": "rtl/core/backend/vpu/rapt_vpu_fp_transfer.sv",
       "domain": "vpu",
@@ -4857,6 +5071,15 @@
       "instances": []
     },
     {
+      "id": "rapt_vpu_mask_scan_row",
+      "file": "rtl/core/backend/vpu/rapt_vpu_mask_scan.sv",
+      "domain": "vpu",
+      "stage": null,
+      "summary": "Read-only mask scan, independent of vector element width and scalar ROB. Caller owns exclusive VRF access and has validated the raw instruction. One source byte (and at most one predicate byte) is fetched per eight bits.",
+      "params": {},
+      "instances": []
+    },
+    {
       "id": "rapt_vpu_mask_write",
       "file": "rtl/core/backend/vpu/rapt_vpu_mask_write.sv",
       "domain": "vpu",
@@ -4900,16 +5123,58 @@
       "instances": []
     },
     {
-      "id": "rapt_vpu_muldiv",
+      "id": "rapt_vpu_muldiv_core",
       "file": "rtl/core/backend/vpu/rapt_vpu_muldiv.sv",
       "domain": "vpu",
       "stage": null,
-      "summary": "Independent, single-element RVV integer multiply/divide engine. op is the low three funct6 bits for OPMVV/OPMVX 100xxx. Radix-2 shift/add and restoring division avoid technology-dependent combinational multipliers/dividers. Requests are already authorized; reset is not an archite",
+      "summary": "",
       "params": {
         "EarlyOut": "1",
         "MultiplyEarlyOut": "EarlyOut"
       },
       "instances": []
+    },
+    {
+      "id": "rapt_vpu_muldiv",
+      "file": "rtl/core/backend/vpu/rapt_vpu_muldiv.sv",
+      "domain": "vpu",
+      "stage": null,
+      "summary": "",
+      "params": {
+        "EarlyOut": "1",
+        "MultiplyEarlyOut": "EarlyOut"
+      },
+      "instances": [
+        {
+          "type": "rapt_vpu_muldiv_core",
+          "name": "u_core",
+          "ports": [
+            "clock",
+            "reset",
+            "req_valid",
+            "req_ready",
+            "op",
+            "sew",
+            "a",
+            "b",
+            "rsp_valid",
+            "rsp_ready",
+            "result",
+            "full_product",
+            "simd_valid",
+            "simd_op",
+            "simd_sew",
+            "simd_widen",
+            "simd_mac",
+            "simd_sub",
+            "simd_a",
+            "simd_b",
+            "simd_addend",
+            "simd_rsp_valid",
+            "simd_result"
+          ]
+        }
+      ]
     },
     {
       "id": "rapt_vpu_owner",
@@ -4961,6 +5226,15 @@
         "AddrBits": "$clog2(32 * VLEN / 8",
         "IndexBits": "$clog2(VLEN"
       },
+      "instances": []
+    },
+    {
+      "id": "rapt_vpu_resize_row",
+      "file": "rtl/core/backend/vpu/rapt_vpu_resize_row.sv",
+      "domain": "vpu",
+      "stage": null,
+      "summary": "Stream one element per clock through the existing scalar ALU / fixed-point unit. A widening destination row consumes half a narrow source row. A narrowing destination row consumes two wide source rows, one per destination bank.",
+      "params": {},
       "instances": []
     },
     {
@@ -5036,6 +5310,10 @@
             "execute_recover",
             "execute_ghr",
             "execute_phr",
+            "fetch_prior_valid",
+            "fetch_prior_pc_bit",
+            "decode_prior_valid",
+            "decode_prior_pc_bit",
             "fetch_valid",
             "fetch_taken",
             "fetch_pc_bit",
@@ -5045,13 +5323,9 @@
             "commit_valid",
             "commit_taken",
             "commit_pc_bit",
-            "fetch_ghr",
-            "fetch_phr",
-            "decode_ghr",
-            "decode_phr",
-            "commit_ghr",
-            "commit_phr",
-            "query_ghr"
+            "query_fold",
+            "commit_fold",
+            "fetch_ghr"
           ]
         },
         {
@@ -5077,21 +5351,31 @@
           ]
         },
         {
-          "type": "rapt_ras",
+          "type": "rapt_ras_spec",
           "name": "u_ras",
           "ports": [
             "clock",
             "reset",
             "clear",
             "flush",
+            "decode_recover",
+            "execute_recover",
+            "execute_ckpt",
+            "fetch_push",
+            "fetch_pop",
+            "fetch_addr",
             "spec_push",
             "spec_pop",
             "spec_addr",
             "commit_push",
             "commit_pop",
             "commit_addr",
+            "fetch_full",
+            "fetch_top_valid",
+            "fetch_top_addr",
             "top_valid",
-            "top_addr"
+            "top_addr",
+            "snapshot_ckpt"
           ]
         }
       ]
@@ -5192,7 +5476,7 @@
       "file": "rtl/core/frontend/branch_predictor/rapt_bpu_tage.sv",
       "domain": "bpu",
       "stage": 0,
-      "summary": "TAGE direction predictor: bimodal base + 3 tagged tables with geometric history lengths. Replaces the gshare PHT for branch direction prediction. Reference: ChampSim/gem5-style TAGE (Seznec & Michaud, JILP 2006) scaled down to the default config budget (~6 kbit). Parameters are l",
+      "summary": "TAGE direction predictor: bimodal base + 3 tagged tables with geometric history lengths. Replaces the gshare PHT for branch direction prediction. The preset selects the base and tagged table depths. Positional queries share banked tag/counter storage. The retiring branch supplies",
       "params": {
         "XLEN": "`RAPT_XLEN",
         "GHR_LEN": "64",
@@ -5202,9 +5486,25 @@
         "IDX_LEN": "`RAPT_TAGE_INDEX_BITS",
         "AuxRead": "1'b1",
         "AuxPositions": "0",
+        "PairRead": "1'b0",
         "PcIsolation": "(`RAPT_BPU_PC_ISOLATION != 0"
       },
       "instances": [
+        {
+          "type": "rapt_tage_forward",
+          "name": "u_base_forward",
+          "ports": [
+            "index",
+            "write_data_valid",
+            "write_data",
+            "data_hit",
+            "data",
+            "write_u_valid",
+            "write_u",
+            "u_hit",
+            "u"
+          ]
+        },
         {
           "type": "rapt_bulk_clear_bits",
           "name": "u_bim_valid",
@@ -5218,8 +5518,35 @@
           ]
         },
         {
+          "type": "rapt_tage_forward",
+          "name": "recent",
+          "ports": [
+            "index",
+            "write_data_valid",
+            "write_data",
+            "data_hit",
+            "data",
+            "write_u_valid",
+            "write_u",
+            "u_hit",
+            "u"
+          ]
+        },
+        {
+          "type": "rapt_tage_table",
+          "name": "rows",
+          "ports": [
+            "read_pc",
+            "read_index",
+            "read_data",
+            "write_valid",
+            "write_index",
+            "write_data"
+          ]
+        },
+        {
           "type": "rapt_bulk_clear_bits",
-          "name": "u_t1_valid",
+          "name": "valid_bits",
           "ports": [
             "clear",
             "read_index",
@@ -5231,61 +5558,13 @@
         },
         {
           "type": "rapt_bulk_clear_bits",
-          "name": "u_t1_useful",
+          "name": "useful_bits",
           "ports": [
             "clear",
             "read_index",
             "read_bit",
-            "write_valid",
             "write_index",
-            "write_bit"
-          ]
-        },
-        {
-          "type": "rapt_bulk_clear_bits",
-          "name": "u_t2_valid",
-          "ports": [
-            "clear",
-            "read_index",
-            "read_bit",
             "write_valid",
-            "write_index",
-            "write_bit"
-          ]
-        },
-        {
-          "type": "rapt_bulk_clear_bits",
-          "name": "u_t2_useful",
-          "ports": [
-            "clear",
-            "read_index",
-            "read_bit",
-            "write_valid",
-            "write_index",
-            "write_bit"
-          ]
-        },
-        {
-          "type": "rapt_bulk_clear_bits",
-          "name": "u_t3_valid",
-          "ports": [
-            "clear",
-            "read_index",
-            "read_bit",
-            "write_valid",
-            "write_index",
-            "write_bit"
-          ]
-        },
-        {
-          "type": "rapt_bulk_clear_bits",
-          "name": "u_t3_useful",
-          "ports": [
-            "clear",
-            "read_index",
-            "read_bit",
-            "write_valid",
-            "write_index",
             "write_bit"
           ]
         }
@@ -5296,10 +5575,11 @@
       "file": "rtl/core/frontend/branch_predictor/rapt_predict_history.sv",
       "domain": "bpu",
       "stage": 0,
-      "summary": "Histories belong to instruction-stream boundaries, not prediction queries. Decode is a recovery watermark for IDU resteers; retirement is the watermark for full flush. Each boundary currently accepts at most one conditional/edge.",
+      "summary": "Histories belong to instruction-stream boundaries, not prediction queries. Decode is a recovery watermark for IDU resteers; retirement is the watermark for full flush. A paired conditional follows an older not-taken edge.",
       "params": {
         "GhrBits": "64",
-        "PhrBits": "8"
+        "PhrBits": "8",
+        "FoldBits": "14"
       },
       "instances": []
     },
@@ -5314,6 +5594,52 @@
         "Xlen": "32",
         "IndexBits": "(Depth > 1 ? $clog2(Depth",
         "CountBits": "$clog2(Depth + 1"
+      },
+      "instances": []
+    },
+    {
+      "id": "rapt_ras_spec",
+      "file": "rtl/core/frontend/branch_predictor/rapt_ras_spec.sv",
+      "domain": "bpu",
+      "stage": null,
+      "summary": "Fetch/decode/commit speculative return address stack with O(1) branch checkpoint recovery via a committed-ring + retagged speculative NOS queue. Three ordered views share one architectural ring stack (`commit_data`): - committed: exact Depth-entry ring buffer, never overwritten b",
+      "params": {
+        "Depth": "16",
+        "Xlen": "32",
+        "SpecDepth": "1 << $clog2(Depth > 1 ? Depth : 1",
+        "FetchBufDepth": "(SpecDepth < 4",
+        "IndexBits": "(Depth > 1 ? $clog2(Depth",
+        "SpecBits": "(SpecDepth > 1 ? $clog2(SpecDepth",
+        "FetchBufBits": "(FetchBufDepth > 1 ? $clog2(FetchBufDepth",
+        "CountBits": "$clog2(Depth + 1",
+        "CheckpointBits": "1 + 2 * SpecBits + CountBits"
+      },
+      "instances": []
+    },
+    {
+      "id": "rapt_tage_forward",
+      "file": "rtl/core/frontend/branch_predictor/rapt_tage_forward.sv",
+      "domain": "bpu",
+      "stage": null,
+      "summary": "The index directory names the last write to a row. The circular history holds one slot per retirement, long enough for every older branch to retire. An expired pointer can only forward a record with the same full row key.",
+      "params": {
+        "IndexBits": "10",
+        "DataBits": "3",
+        "SlotBits": "6"
+      },
+      "instances": []
+    },
+    {
+      "id": "rapt_tage_table",
+      "file": "rtl/core/frontend/branch_predictor/rapt_tage_table.sv",
+      "domain": "bpu",
+      "stage": null,
+      "summary": "Positional queries use consecutive halfword PCs XORed with one history hash. Their low index bits therefore name distinct banks, even across a row boundary.",
+      "params": {
+        "IndexBits": "10",
+        "DataBits": "11",
+        "ReadPorts": "3",
+        "Positional": "1'b1"
       },
       "instances": []
     },
@@ -5437,8 +5763,10 @@
             "preserve_fetch",
             "execute_ghr",
             "execute_phr",
+            "execute_ras_ckpt",
             "snapshot_ghr",
             "snapshot_phr",
+            "snapshot_ras_ckpt",
             "reset"
           ]
         },
@@ -5515,11 +5843,13 @@
       "file": "rtl/core/frontend/rapt_ifu.sv",
       "domain": "frontend",
       "stage": 0,
-      "summary": "The cache owns cross-word/page assembly of the first instruction. Its fixed lookahead window is an input bandwidth limit, NOT a decode/rename slot count. This stage walks complete 16/32-bit instructions and holds any unconsumed suffix. A control instruction terminates the fetched",
+      "summary": "The cache owns cross-word/page assembly of the first instruction. Its fixed lookahead window is an input bandwidth limit, NOT a decode/rename slot count. This stage walks complete 16/32-bit instructions and holds any unconsumed suffix. The first predicted-taken instruction termin",
       "params": {
         "XLEN": "`RAPT_XLEN",
         "Width": "rapt_pkg::DecodeWidth",
-        "ResponseStage": "`RAPT_FETCH_RESPONSE_STAGE"
+        "ResponseStage": "`RAPT_FETCH_RESPONSE_STAGE",
+        "PcIsolation": "(`RAPT_BPU_PC_ISOLATION != 0",
+        "WholePacket": "1'b0"
       },
       "instances": [
         {
@@ -5568,6 +5898,8 @@
         "WriteBack": "`RAPT_L1D_WRITEBACK",
         "TargetedCoherence": "`RAPT_L1D_TARGETED_COHERENCE",
         "LineRefill": "1",
+        "BestOffset": "`RAPT_L1D_BOP",
+        "CrossPage": "`RAPT_L1D_CROSS_PAGE_PF",
         "StoreMerge": "`RAPT_L1D_STORE_MERGE",
         "DirtySkip": "0",
         "L1D_LINE_LEN": "`RAPT_L1D_LINE_LEN",
@@ -5581,7 +5913,8 @@
         "L2Cache": "rapt_pkg::L2LinkConfig.cache",
         "L2Inclusive": "rapt_pkg::L2LinkConfig.inclusive",
         "L2Release": "rapt_pkg::L2LinkConfig.victim_release",
-        "L2LineOffset": "rapt_pkg::L2LinkConfig.line_offset"
+        "L2LineOffset": "rapt_pkg::L2LinkConfig.line_offset",
+        "DebugPort": "1'b0"
       },
       "instances": [
         {
@@ -5591,6 +5924,9 @@
             "invalidate",
             "invalidate_line",
             "invalidate_addr",
+            "invalidate_range",
+            "invalidate_first_line",
+            "invalidate_last_line",
             "fill_valid",
             "fill_ready",
             "fill_addr",
@@ -5608,10 +5944,7 @@
             "lookup_buffered",
             "lookup_wait",
             "lookup_data",
-            "busy",
-            "wake",
-            "req_valid",
-            "req_id"
+            "busy"
           ]
         },
         {
@@ -5654,9 +5987,13 @@
             "write_ready",
             "write_error",
             "read_addr",
-            "miss_addr",
-            "read_match",
-            "miss_match"
+            "store_line",
+            "fill_line",
+            "target_line",
+            "store_match",
+            "fill_match",
+            "target_match",
+            "miss_addr"
           ]
         },
         {
@@ -5741,6 +6078,7 @@
             "lookup_mode",
             "g_perm",
             "hit",
+            "superpage",
             "ptag",
             "pte_flags",
             "pbmt",
@@ -5749,8 +6087,7 @@
             "lookup_b_valid",
             "lookup_b_asid",
             "lookup_b_mode",
-            "g_perm_b",
-            "hit_b"
+            "g_perm_b"
           ]
         },
         {
@@ -5790,6 +6127,24 @@
             "addr",
             "state",
             "uniform_o"
+          ]
+        },
+        {
+          "type": "rapt_l1d_bop",
+          "name": "u_bop",
+          "ports": [
+            "clock",
+            "reset",
+            "flush",
+            "train_valid",
+            "train_line",
+            "train_version",
+            "train_superpage",
+            "pf_valid",
+            "pf_addr",
+            "pf_version",
+            "pf_cross_page",
+            "pf_consume"
           ]
         },
         {
@@ -5919,6 +6274,19 @@
           ]
         }
       ]
+    },
+    {
+      "id": "rapt_l1d_bop",
+      "file": "rtl/core/memory/dcache/rapt_l1d_bop.sv",
+      "domain": "memory",
+      "stage": null,
+      "summary": "Score one candidate per distinct demand line against a direct-mapped recent requests table. Tags may alias: only the prediction, never its authorization, depends on the table. Favor four lines of lead when scores tie.",
+      "params": {
+        "XLEN": "`RAPT_XLEN",
+        "LineOffset": "6",
+        "GuardOffset": "LineOffset"
+      },
+      "instances": []
     },
     {
       "id": "rapt_l1d_data",
@@ -6440,6 +6808,32 @@
             "state",
             "uniform_o"
           ]
+        },
+        {
+          "type": "rapt_pmp_check",
+          "name": "u_fdip_pmp",
+          "ports": [
+            "addr",
+            "size_m1",
+            "priv",
+            "op_r",
+            "op_w",
+            "op_x",
+            "state",
+            "fault",
+            "fault_lo_o",
+            "fault_read_o",
+            "fault_write_o"
+          ]
+        },
+        {
+          "type": "rapt_pmp_line_uniform",
+          "name": "u_uniform",
+          "ports": [
+            "addr",
+            "state",
+            "uniform_o"
+          ]
         }
       ]
     },
@@ -6605,13 +6999,15 @@
         "ENTRIES": "4",
         "TlbLru": "`RAPT_TLB_LRU != 0",
         "TlbPlru": "`RAPT_TLB_PLRU != 0",
-        "ExclusiveGlobal": "0"
+        "ExclusiveGlobal": "0",
+        "ReadPorts": "1"
       },
       "instances": [
         {
           "type": "rapt_tlb_lru",
           "name": "u_lru",
           "ports": [
+            "match_vec",
             "lookup_valid",
             "fill_valid",
             "victim"
@@ -6695,6 +7091,17 @@
       "instances": []
     },
     {
+      "id": "rapt_debug_l1d",
+      "file": "rtl/core/memory/rapt_debug_l1d.sv",
+      "domain": "memory",
+      "stage": null,
+      "summary": "Access Memory uses the selected hart's physical L1D port after its ROB and stores have drained. The DM holds the descriptor until the final response.",
+      "params": {
+        "XLEN": "`RAPT_XLEN"
+      },
+      "instances": []
+    },
+    {
       "id": "rapt_memory",
       "file": "rtl/core/memory/rapt_memory.sv",
       "domain": "memory",
@@ -6703,7 +7110,9 @@
       "params": {
         "XLEN": "`RAPT_XLEN",
         "L1dWriteBack": "`RAPT_L1D_WRITEBACK",
-        "TargetedCoherence": "`RAPT_L1D_TARGETED_COHERENCE"
+        "TargetedCoherence": "`RAPT_L1D_TARGETED_COHERENCE",
+        "DebugPort": "1'b0",
+        "WithCoherentDma": "0"
       },
       "instances": [
         {
@@ -7020,7 +7429,8 @@
       "summary": "Single-hart composition of frontend, backend and the private L1 memory block. A cluster (`rapt.sv`) instantiates cores alongside the L2 subsystem and the shared CLINT/PLIC devices. Every memory and MMIO access, including cluster-local CLINT or PLIC register windows, leaves throug",
       "params": {
         "XLEN": "`RAPT_XLEN",
-        "L1dWriteBack": "`RAPT_L1D_WRITEBACK"
+        "L1dWriteBack": "`RAPT_L1D_WRITEBACK",
+        "WithCoherentDma": "0"
       },
       "instances": [
         {
@@ -7042,9 +7452,11 @@
             "empty_o",
             "snapshot_ghr",
             "snapshot_phr",
+            "snapshot_ras_ckpt",
             "history_restore",
             "restore_ghr",
-            "restore_phr"
+            "restore_phr",
+            "restore_ras_ckpt"
           ]
         },
         {
@@ -7061,6 +7473,17 @@
             "memory_idle",
             "io_start",
             "authorized"
+          ]
+        },
+        {
+          "type": "rapt_debug_l1d",
+          "name": "debug_memory",
+          "ports": [
+            "clock",
+            "reset",
+            "debug",
+            "core",
+            "cache"
           ]
         },
         {
@@ -7129,12 +7552,13 @@
       "file": "rtl/rapt.sv",
       "domain": "core",
       "stage": 4,
-      "summary": "rapt: cluster-level top. Aggregates one or more `rapt_core` instances and the cluster-shared peripherals that, per the RISC-V platform spec, must be shared across all harts (CLINT and PLIC today; IMSIC in the future). The external port set is identical to the historical single-co",
+      "summary": "rapt: cluster-level top. Aggregates one or more `rapt_core` instances and the cluster-shared peripherals. An optional AXI4 DMA slave shares the L2 link through the coherence hub. Single-hart CPU-only builds use the direct L2 client connection. core(s) ---- coherence hub ---- L2 -",
       "params": {
         "XLEN": "`RAPT_XLEN",
         "MemoryReadCredits": "8",
         "L1dWriteBack": "`RAPT_L1D_WRITEBACK",
-        "NHARTS": "`RAPT_NHARTS"
+        "NHARTS": "`RAPT_NHARTS",
+        "WithCoherentDma": "0"
       },
       "instances": [
         {
@@ -7146,6 +7570,7 @@
           "type": "rapt_clint",
           "name": "clint_inst",
           "ports": [
+            "stop_time_i",
             "clock",
             "clint_bus",
             "reset"
@@ -7272,6 +7697,17 @@
           "ports": [
             "clock",
             "reset",
+            "dma_block_i",
+            "dma_idle_o",
+            "dma_hold_o",
+            "dma_busy_i",
+            "dma_probe_o",
+            "dma_release_valid_i",
+            "dma_release_addr_i",
+            "dma_release_data_i",
+            "dma_release_ready_o",
+            "dma_writeback_error_o",
+            "l2_probe_window_i",
             "rd_req_valid_i",
             "rd_req_ready_o",
             "rd_req_id_i",
@@ -7282,18 +7718,7 @@
             "rd_req_pbmt_i",
             "rd_req_noallocate_i",
             "rd_req_cacheable_i",
-            "rd_rsp_valid_o",
-            "rd_rsp_ready_i",
-            "rd_rsp_id_o",
-            "rd_rsp_data_o",
-            "rd_rsp_last_o",
-            "rd_rsp_error_o",
-            "wr_req_valid_i",
-            "wr_req_zero_i",
-            "wr_req_ready_o",
-            "wr_req_id_i",
-            "wr_req_addr_i",
-            "wr_req_size_i"
+            "rd_rsp_valid_o"
           ]
         },
         {
@@ -7307,6 +7732,7 @@
             "tms",
             "tdi",
             "tdo",
+            "tdo_oe",
             "dmi_req",
             "dmi_wr",
             "dmi_addr",
@@ -7632,11 +8058,12 @@
       "file": "rtl/uncore/debug/rapt_dm.sv",
       "domain": "cluster",
       "stage": 9,
-      "summary": "rapt_dm: single-hart RISC-V Debug Module with independent AXI4 SBA. SBA (Debug Specification 1.0): sbcs (0x38), sbaddress0 (0x39), sbaddress1 (0x3a, PA > 32), sbdata0 (0x3c), sbdata1 (0x3d, RV64). Supports naturally aligned 8/16/32-bit and RV64 64-bit physical accesses, one trans",
+      "summary": "External debug module. Per-hart control and debug CSRs survive hart selection. SBA and halted physical Access Memory share one single-beat AXI master. The non-debug reset controller drains the fabric, so outstanding AXI offers must survive ndmreset. Reset cancels abstract results",
       "params": {
         "XLEN": "`RAPT_XLEN",
         "PAddrBits": "`RAPT_PADDR_BITS",
-        "NHARTS": "1"
+        "NHARTS": "1",
+        "HartMemory": "1'b0"
       },
       "instances": []
     },
@@ -7806,21 +8233,17 @@
           ]
         },
         {
-          "type": "rapt_l2_put_buffer",
+          "type": "rapt_stream_queue",
           "name": "u_put_buffer",
           "ports": [
-            "push_valid",
-            "push_ready",
-            "push_list",
-            "push_data",
-            "push_mask",
-            "push_last",
-            "pop_valid",
-            "pop_list",
-            "pop_data",
-            "pop_mask",
-            "pop_last",
-            "list_valid"
+            "flush",
+            "in_valid",
+            "in_data",
+            "in_ready",
+            "out_valid",
+            "out_ready",
+            "out_data",
+            "occupancy"
           ]
         },
         {
@@ -7864,6 +8287,7 @@
             "aw_fire_i",
             "read_ready_i",
             "w_fire_i",
+            "w_stream_ready_i",
             "b_fire_i",
             "done_valid_o",
             "done_ready_i",
@@ -7879,8 +8303,7 @@
             "nested_dirty_i",
             "nested_state_i",
             "victim_way_o",
-            "victim_tag_o",
-            "victim_state_o"
+            "victim_tag_o"
           ]
         },
         {
@@ -7953,8 +8376,6 @@
             "phase_o",
             "invalidate_ready_i",
             "ar_done_i",
-            "complete_valid_i",
-            "complete_line_i",
             "merge_valid_i",
             "merge_word_i",
             "merge_old_i",
@@ -7970,7 +8391,9 @@
             "store_mask_i",
             "line_o",
             "count_clear_i",
-            "count_inc_i"
+            "count_inc_i",
+            "count_o",
+            "response_clear_i"
           ]
         }
       ]
@@ -8117,8 +8540,7 @@
       "params": {
         "XLEN": "64",
         "LINE_LEN": "3",
-        "LINE_SIZE": "8",
-        "LINE_BITS": "XLEN * LINE_SIZE"
+        "LINE_SIZE": "8"
       },
       "instances": []
     },
@@ -8152,7 +8574,8 @@
         "LineWords": "LineBytes / (Xlen / 8",
         "WordBits": "$clog2(LineWords",
         "PoolBeats": "2 * LineWords",
-        "EntryBits": "$clog2(PoolBeats"
+        "EntryBits": "$clog2(PoolBeats",
+        "BypassFirstBeat": "1'b1"
       },
       "instances": []
     },
@@ -8212,7 +8635,49 @@
         "ID_W": "4",
         "PerHartReadCredits": "8",
         "CboFifoDepth": "8",
-        "L2LineOffset": "rapt_pkg::L2LinkConfig.line_offset"
+        "L2LineOffset": "rapt_pkg::L2LinkConfig.line_offset",
+        "WithIoDma": "0",
+        "L1dWriteBack": "0"
+      },
+      "instances": [
+        {
+          "type": "rapt_io_coherent_dma",
+          "name": "requester",
+          "ports": [
+            "dma_i",
+            "dma_o",
+            "block_i",
+            "idle_o",
+            "waiting_o",
+            "start_allowed_i",
+            "hold_o",
+            "draining_o",
+            "drained_i",
+            "owns_link_o",
+            "probe_valid_o",
+            "probe_ready_i",
+            "probe_addr_o",
+            "release_valid_i",
+            "release_addr_i",
+            "release_data_i",
+            "release_ready_o",
+            "writeback_error_o",
+            "rd_cacheable_o",
+            "mem"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "rapt_io_coherent_dma",
+      "file": "rtl/uncore/rapt_io_coherent_dma.sv",
+      "domain": "memory",
+      "stage": null,
+      "summary": "One cache-line ownership transfer per AXI beat. Releasing the link between beats allows a stalled R or a missing W to coexist with CPU and device MMIO. Dirty probe responses transfer ownership into a one-line buffer. This lets L2 issue its own victim probes while those words subs",
+      "params": {
+        "XLEN": "`RAPT_XLEN",
+        "NHARTS": "1",
+        "WriteBack": "1"
       },
       "instances": []
     },
@@ -8344,7 +8809,7 @@
         "file": "rtl/common/rapt_stream_queue.sv",
         "domain": "common",
         "stage": 2,
-        "summary": "Ordered instruction stream, not a queue of indivisible fetch/rename groups. Valid inputs and accepted outputs are contiguous prefixes. No fall-through: storage decouples producer data from consumer selection. Flush cancels both.",
+        "summary": "Ordered instruction stream, not a queue of indivisible fetch/rename groups. Valid inputs and accepted outputs are contiguous prefixes. Flush cancels both.",
         "parent": "rapt_rnu",
         "display": false,
         "x": 2.0,
@@ -9098,7 +9563,7 @@
         "file": "rtl/core/backend/lsu/rapt_ioq_overlap.sv",
         "domain": "lsu",
         "stage": 8,
-        "summary": "Overlap of short, circular word ranges. Each access spans at most four words. Split each word index into a two-bit offset and an upper chunk. A short range can cross at most one chunk boundary; share that successor across comparisons instead of building full-width successors for ",
+        "summary": "Each range touches at most four consecutive words. Within an eight-word period it touches each parity of four-word chunk at most once. Decode the word lanes and both period tags once per entry for the entire matrix.",
         "parent": "rapt_lsu_ioq",
         "display": false,
         "x": 8.0,
@@ -9149,7 +9614,7 @@
         "x": 70.9,
         "y": 0.0,
         "z": 17.95,
-        "h": 16,
+        "h": 8,
         "child_count": 3,
         "sx": 6.8,
         "sz": 4.4,
@@ -9190,11 +9655,11 @@
         "child_count": 3,
         "sx": 6.8,
         "sz": 4.4,
-        "sy": 0.508,
+        "sy": 0.364,
         "latency": 1,
-        "capacity": 16,
+        "capacity": 8,
         "kind": "queue",
-        "model_note": "unified SQ 16; drains after commit"
+        "model_note": "unified SQ 8; drains after commit"
       },
       {
         "id": "rapt_sq_forward",
@@ -9247,21 +9712,21 @@
         "file": "rtl/core/backend/regfile/rapt_fp_registers.sv",
         "domain": "backend",
         "stage": 3,
-        "summary": "Implicit physical-register renaming: each live ROB owner has one FLEN=64 result slot. The speculative map names that owner, while the architectural bank changes only at retirement. Allocation records only source tags (zero names the architectural bank); a producer's retirement re",
+        "summary": "The speculative and retirement RATs name the same FLEN=64 physical file. Only narrow retirement metadata and completion identity are indexed by ROB.",
         "parent": "rapt_rou",
         "display": true,
         "x": 48.4,
         "y": 0.0,
         "z": 7.45,
         "h": 12,
-        "child_count": 1,
+        "child_count": 0,
         "sx": 6.8,
         "sz": 4.4,
-        "sy": 0.796,
+        "sy": 1.15,
         "latency": 1,
-        "capacity": 32,
+        "capacity": 64,
         "kind": "regfile",
-        "model_note": "ROB-backed FP renaming and committed FPR 32x64"
+        "model_note": "64 physical FPRs, 32 committed mappings"
       },
       {
         "id": "rapt_fpr",
@@ -9358,7 +9823,7 @@
         "y": 0.0,
         "z": 2.2,
         "h": 2,
-        "child_count": 6,
+        "child_count": 7,
         "sx": 6.8,
         "sz": 4.4,
         "sy": 0.28,
@@ -9368,17 +9833,32 @@
         "model_note": "RNQ plus rename_pipe and checkpoints"
       },
       {
+        "id": "rapt_vset_rename",
+        "short": "vset_rename",
+        "file": "rtl/core/backend/rename/rapt_vset_rename.sv",
+        "domain": "backend",
+        "stage": 2,
+        "summary": "Absolute vset operations can start a new known configuration even after a fault-only-first load or a register-sourced vtype. A keep-VL operation with an unresolved predecessor uses the architectural VPU path at the ROB head.",
+        "parent": "rapt_rnu",
+        "display": false,
+        "x": 2.0,
+        "y": 0.0,
+        "z": 0.0,
+        "h": 6,
+        "child_count": 1
+      },
+      {
         "id": "rapt_operand_spill",
         "short": "operand_spill",
         "file": "rtl/core/backend/rob/rapt_operand_spill.sv",
         "domain": "backend",
-        "stage": 3,
+        "stage": 8,
         "summary": "Compact storage for execution operands which cannot fall through directly to an execution-domain queue. Physical slots are independent of ROB slots; the ROB retains the returned spill index while its owner is in ROB_DP. Releases are registered before they participate in allocatio",
-        "parent": "rapt_fp_registers",
+        "parent": "rapt_operand_value_spill",
         "display": false,
-        "x": 3.0,
+        "x": 8.0,
         "y": 0.0,
-        "z": 0.0,
+        "z": 0.22,
         "h": 6,
         "child_count": 1
       },
@@ -9393,7 +9873,7 @@
         "display": false,
         "x": 3.0,
         "y": 0.0,
-        "z": 0.22,
+        "z": 0.44,
         "h": 6,
         "child_count": 3
       },
@@ -9408,7 +9888,7 @@
         "display": false,
         "x": 5.0,
         "y": 0.0,
-        "z": 0.44,
+        "z": 0.66,
         "h": 6,
         "child_count": 0
       },
@@ -9423,7 +9903,7 @@
         "display": false,
         "x": 3.0,
         "y": 0.0,
-        "z": 0.66,
+        "z": 0.88,
         "h": 6,
         "child_count": 0
       },
@@ -9440,7 +9920,7 @@
         "y": 0.0,
         "z": 4.825,
         "h": 32,
-        "child_count": 7,
+        "child_count": 8,
         "sx": 6.8,
         "sz": 9.65,
         "sy": 0.796,
@@ -9477,14 +9957,14 @@
         "file": "rtl/core/backend/vpu/rapt_vpu.sv",
         "domain": "vpu",
         "stage": 4,
-        "summary": "Standalone, head-authorized vector engine. Elementwise execution uses one natural-aligned element at a time. Host register access is an idle-only debug/context interface, not an ISA bypass available during execution.",
+        "summary": "Standalone, head-authorized vector engine. Host register access is an idle-only debug/context interface, not an ISA bypass available during execution.",
         "parent": "rapt_vpu_core",
         "display": false,
         "x": 4.0,
         "y": 0.0,
         "z": 1.2,
         "h": 6,
-        "child_count": 36
+        "child_count": 39
       },
       {
         "id": "rapt_vpu_alu",
@@ -9619,7 +10099,7 @@
         "y": 0.0,
         "z": 2.08,
         "h": 6,
-        "child_count": 1
+        "child_count": 2
       },
       {
         "id": "rapt_vpu_fma",
@@ -9634,7 +10114,22 @@
         "y": 0.0,
         "z": 1.2,
         "h": 6,
-        "child_count": 1
+        "child_count": 2
+      },
+      {
+        "id": "rapt_vpu_fma_fifo",
+        "short": "vpu_fma_fifo",
+        "file": "rtl/core/backend/vpu/rapt_vpu_fma.sv",
+        "domain": "vpu",
+        "stage": 8,
+        "summary": "",
+        "parent": "rapt_vpu_fma_multi",
+        "display": false,
+        "x": 8.0,
+        "y": 0.0,
+        "z": 1.42,
+        "h": 6,
+        "child_count": 0
       },
       {
         "id": "rapt_vpu_fp_arith_multi",
@@ -9647,7 +10142,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.42,
+        "z": 1.64,
         "h": 6,
         "child_count": 1
       },
@@ -9662,7 +10157,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.64,
+        "z": 1.86,
         "h": 6,
         "child_count": 1
       },
@@ -9677,7 +10172,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.86,
+        "z": 2.08,
         "h": 6,
         "child_count": 4
       },
@@ -9692,7 +10187,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 2.08,
+        "z": 1.2,
         "h": 6,
         "child_count": 0
       },
@@ -9707,7 +10202,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.2,
+        "z": 1.42,
         "h": 6,
         "child_count": 0
       },
@@ -9722,7 +10217,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.42,
+        "z": 1.64,
         "h": 6,
         "child_count": 1
       },
@@ -9737,7 +10232,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.64,
+        "z": 1.86,
         "h": 6,
         "child_count": 0
       },
@@ -9752,7 +10247,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.86,
+        "z": 2.08,
         "h": 6,
         "child_count": 1
       },
@@ -9767,7 +10262,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 2.08,
+        "z": 1.2,
         "h": 6,
         "child_count": 3
       },
@@ -9782,7 +10277,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.2,
+        "z": 1.42,
         "h": 6,
         "child_count": 1
       },
@@ -9797,7 +10292,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.42,
+        "z": 1.64,
         "h": 6,
         "child_count": 0
       },
@@ -9812,9 +10307,24 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.64,
+        "z": 1.86,
         "h": 6,
         "child_count": 3
+      },
+      {
+        "id": "rapt_vpu_fp_stream",
+        "short": "vpu_fp_stream",
+        "file": "rtl/core/backend/vpu/rapt_vpu_fp_stream.sv",
+        "domain": "vpu",
+        "stage": 8,
+        "summary": "One 128-bit VRF port feeds the existing element FMA. Prefetch, issue and in-order retirement have independent cursors. A completed row has priority over the next read.",
+        "parent": "rapt_vpu",
+        "display": false,
+        "x": 8.0,
+        "y": 0.0,
+        "z": 2.08,
+        "h": 6,
+        "child_count": 0
       },
       {
         "id": "rapt_vpu_fp_transfer",
@@ -9827,7 +10337,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.86,
+        "z": 1.2,
         "h": 6,
         "child_count": 1
       },
@@ -9842,7 +10352,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 2.08,
+        "z": 1.42,
         "h": 6,
         "child_count": 3
       },
@@ -9857,7 +10367,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.2,
+        "z": 1.64,
         "h": 6,
         "child_count": 0
       },
@@ -9872,7 +10382,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.42,
+        "z": 1.86,
         "h": 6,
         "child_count": 0
       },
@@ -9887,7 +10397,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.64,
+        "z": 2.08,
         "h": 6,
         "child_count": 2
       },
@@ -9902,7 +10412,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.86,
+        "z": 1.2,
         "h": 6,
         "child_count": 0
       },
@@ -9917,7 +10427,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 2.08,
+        "z": 1.42,
         "h": 6,
         "child_count": 2
       },
@@ -9932,7 +10442,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.2,
+        "z": 1.64,
         "h": 6,
         "child_count": 2
       },
@@ -9947,7 +10457,22 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.42,
+        "z": 1.86,
+        "h": 6,
+        "child_count": 0
+      },
+      {
+        "id": "rapt_vpu_mask_scan_row",
+        "short": "vpu_mask_scan_row",
+        "file": "rtl/core/backend/vpu/rapt_vpu_mask_scan.sv",
+        "domain": "vpu",
+        "stage": 8,
+        "summary": "Read-only mask scan, independent of vector element width and scalar ROB. Caller owns exclusive VRF access and has validated the raw instruction. One source byte (and at most one predicate byte) is fetched per eight bits.",
+        "parent": "rapt_vpu",
+        "display": false,
+        "x": 8.0,
+        "y": 0.0,
+        "z": 2.08,
         "h": 6,
         "child_count": 0
       },
@@ -9962,7 +10487,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.64,
+        "z": 1.2,
         "h": 6,
         "child_count": 0
       },
@@ -9977,7 +10502,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.86,
+        "z": 1.42,
         "h": 6,
         "child_count": 0
       },
@@ -9992,7 +10517,22 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 2.08,
+        "z": 1.64,
+        "h": 6,
+        "child_count": 0
+      },
+      {
+        "id": "rapt_vpu_muldiv_core",
+        "short": "vpu_muldiv_core",
+        "file": "rtl/core/backend/vpu/rapt_vpu_muldiv.sv",
+        "domain": "vpu",
+        "stage": 8,
+        "summary": "",
+        "parent": "rapt_vpu",
+        "display": false,
+        "x": 8.0,
+        "y": 0.0,
+        "z": 1.86,
         "h": 6,
         "child_count": 0
       },
@@ -10002,14 +10542,14 @@
         "file": "rtl/core/backend/vpu/rapt_vpu_muldiv.sv",
         "domain": "vpu",
         "stage": 8,
-        "summary": "Independent, single-element RVV integer multiply/divide engine. op is the low three funct6 bits for OPMVV/OPMVX 100xxx. Radix-2 shift/add and restoring division avoid technology-dependent combinational multipliers/dividers. Requests are already authorized; reset is not an archite",
-        "parent": "rapt_vpu",
+        "summary": "",
+        "parent": null,
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.2,
+        "z": 2.08,
         "h": 6,
-        "child_count": 0
+        "child_count": 1
       },
       {
         "id": "rapt_vpu_owner",
@@ -10022,7 +10562,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.42,
+        "z": 1.2,
         "h": 6,
         "child_count": 0
       },
@@ -10037,7 +10577,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.64,
+        "z": 1.42,
         "h": 6,
         "child_count": 0
       },
@@ -10052,7 +10592,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.86,
+        "z": 1.64,
         "h": 6,
         "child_count": 0
       },
@@ -10063,6 +10603,21 @@
         "domain": "vpu",
         "stage": 8,
         "summary": "Authorized, sequential integer reduction over an exclusive element VRF port. Seed and destination are scalars in one register regardless of LMUL. No destination write occurs until all source/mask reads have completed, permitting destination/source overlap, including v0 when it is",
+        "parent": "rapt_vpu",
+        "display": false,
+        "x": 8.0,
+        "y": 0.0,
+        "z": 1.86,
+        "h": 6,
+        "child_count": 0
+      },
+      {
+        "id": "rapt_vpu_resize_row",
+        "short": "vpu_resize_row",
+        "file": "rtl/core/backend/vpu/rapt_vpu_resize_row.sv",
+        "domain": "vpu",
+        "stage": 8,
+        "summary": "Stream one element per clock through the existing scalar ALU / fixed-point unit. A widening destination row consumes half a narrow source row. A narrowing destination row consumes two wide source rows, one per destination bank.",
         "parent": "rapt_vpu",
         "display": false,
         "x": 8.0,
@@ -10108,7 +10663,7 @@
         "domain": "vpu",
         "stage": 8,
         "summary": "Stateless RVV configuration calculation. The owning controller commits the outputs only for an accepted, authorized vset instruction. No core package, preset, ROB width, or physical execution-port identity is captured here.",
-        "parent": "rapt_vpu_csr",
+        "parent": "rapt_vset_rename",
         "display": false,
         "x": 8.0,
         "y": 0.0,
@@ -10204,14 +10759,14 @@
         "file": "rtl/core/frontend/branch_predictor/rapt_bpu_tage.sv",
         "domain": "bpu",
         "stage": 0,
-        "summary": "TAGE direction predictor: bimodal base + 3 tagged tables with geometric history lengths. Replaces the gshare PHT for branch direction prediction. Reference: ChampSim/gem5-style TAGE (Seznec & Michaud, JILP 2006) scaled down to the default config budget (~6 kbit). Parameters are l",
+        "summary": "TAGE direction predictor: bimodal base + 3 tagged tables with geometric history lengths. Replaces the gshare PHT for branch direction prediction. The preset selects the base and tagged table depths. Positional queries share banked tag/counter storage. The retiring branch supplies",
         "parent": null,
         "display": false,
         "x": 0.0,
         "y": 0.0,
         "z": -0.92,
         "h": 6,
-        "child_count": 7
+        "child_count": 6
       },
       {
         "id": "rapt_predict_history",
@@ -10219,7 +10774,7 @@
         "file": "rtl/core/frontend/branch_predictor/rapt_predict_history.sv",
         "domain": "bpu",
         "stage": 0,
-        "summary": "Histories belong to instruction-stream boundaries, not prediction queries. Decode is a recovery watermark for IDU resteers; retirement is the watermark for full flush. Each boundary currently accepts at most one conditional/edge.",
+        "summary": "Histories belong to instruction-stream boundaries, not prediction queries. Decode is a recovery watermark for IDU resteers; retirement is the watermark for full flush. A paired conditional follows an older not-taken edge.",
         "parent": "rapt_bpu",
         "display": false,
         "x": 0.0,
@@ -10235,11 +10790,56 @@
         "domain": "bpu",
         "stage": 0,
         "summary": "Decode-ordered speculative return stack with an independent retirement image. Querying never mutates state. A flush restores the POST-commit image, including data overwritten by wrong-path pushes. Pop on empty is a no-op; overflow drops the oldest entry. Simultaneous pop/push is ",
-        "parent": "rapt_bpu",
+        "parent": null,
         "display": false,
         "x": 0.0,
         "y": 0.0,
         "z": -1.58,
+        "h": 6,
+        "child_count": 0
+      },
+      {
+        "id": "rapt_ras_spec",
+        "short": "ras_spec",
+        "file": "rtl/core/frontend/branch_predictor/rapt_ras_spec.sv",
+        "domain": "bpu",
+        "stage": 0,
+        "summary": "Fetch/decode/commit speculative return address stack with O(1) branch checkpoint recovery via a committed-ring + retagged speculative NOS queue. Three ordered views share one architectural ring stack (`commit_data`): - committed: exact Depth-entry ring buffer, never overwritten b",
+        "parent": "rapt_bpu",
+        "display": false,
+        "x": 0.0,
+        "y": 0.0,
+        "z": -1.36,
+        "h": 6,
+        "child_count": 0
+      },
+      {
+        "id": "rapt_tage_forward",
+        "short": "tage_forward",
+        "file": "rtl/core/frontend/branch_predictor/rapt_tage_forward.sv",
+        "domain": "bpu",
+        "stage": 0,
+        "summary": "The index directory names the last write to a row. The circular history holds one slot per retirement, long enough for every older branch to retire. An expired pointer can only forward a record with the same full row key.",
+        "parent": "rapt_bpu_tage",
+        "display": false,
+        "x": 0.0,
+        "y": 0.0,
+        "z": -1.14,
+        "h": 6,
+        "child_count": 0
+      },
+      {
+        "id": "rapt_tage_table",
+        "short": "tage_table",
+        "file": "rtl/core/frontend/branch_predictor/rapt_tage_table.sv",
+        "domain": "bpu",
+        "stage": 0,
+        "summary": "Positional queries use consecutive halfword PCs XORed with one history hash. Their low index bits therefore name distinct banks, even across a row boundary.",
+        "parent": "rapt_bpu_tage",
+        "display": false,
+        "x": 0.0,
+        "y": 0.0,
+        "z": -0.92,
         "h": 6,
         "child_count": 0
       },
@@ -10338,7 +10938,7 @@
         "file": "rtl/core/frontend/rapt_ifu.sv",
         "domain": "frontend",
         "stage": 0,
-        "summary": "The cache owns cross-word/page assembly of the first instruction. Its fixed lookahead window is an input bandwidth limit, NOT a decode/rename slot count. This stage walks complete 16/32-bit instructions and holds any unconsumed suffix. A control instruction terminates the fetched",
+        "summary": "The cache owns cross-word/page assembly of the first instruction. Its fixed lookahead window is an input bandwidth limit, NOT a decode/rename slot count. This stage walks complete 16/32-bit instructions and holds any unconsumed suffix. The first predicted-taken instruction termin",
         "parent": "rapt_frontend",
         "display": true,
         "x": 18.4,
@@ -10367,7 +10967,7 @@
         "y": 0.0,
         "z": 23.2,
         "h": 16,
-        "child_count": 14,
+        "child_count": 15,
         "sx": 6.8,
         "sz": 4.4,
         "sy": 0.508,
@@ -10392,6 +10992,21 @@
         "child_count": 1
       },
       {
+        "id": "rapt_l1d_bop",
+        "short": "l1d_bop",
+        "file": "rtl/core/memory/dcache/rapt_l1d_bop.sv",
+        "domain": "memory",
+        "stage": 7,
+        "summary": "Score one candidate per distinct demand line against a direct-mapped recent requests table. Tags may alias: only the prediction, never its authorization, depends on the table. Favor four lines of lead when scores tie.",
+        "parent": "rapt_l1d",
+        "display": false,
+        "x": 7.0,
+        "y": 0.0,
+        "z": 1.62,
+        "h": 6,
+        "child_count": 0
+      },
+      {
         "id": "rapt_l1d_data",
         "short": "l1d_data",
         "file": "rtl/core/memory/dcache/rapt_l1d_data.sv",
@@ -10402,7 +11017,7 @@
         "display": false,
         "x": 7.0,
         "y": 0.0,
-        "z": 1.62,
+        "z": 1.84,
         "h": 6,
         "child_count": 0
       },
@@ -10439,7 +11054,7 @@
         "display": false,
         "x": 7.0,
         "y": 0.0,
-        "z": 1.84,
+        "z": 2.06,
         "h": 6,
         "child_count": 0
       },
@@ -10454,7 +11069,7 @@
         "display": false,
         "x": 7.0,
         "y": 0.0,
-        "z": 2.06,
+        "z": 2.28,
         "h": 6,
         "child_count": 5
       },
@@ -10469,7 +11084,7 @@
         "display": false,
         "x": 7.0,
         "y": 0.0,
-        "z": 2.28,
+        "z": 1.4,
         "h": 6,
         "child_count": 0
       },
@@ -10484,7 +11099,7 @@
         "display": false,
         "x": 0.0,
         "y": 0.0,
-        "z": 1.4,
+        "z": 1.62,
         "h": 6,
         "child_count": 2
       },
@@ -10499,7 +11114,7 @@
         "display": false,
         "x": 0.0,
         "y": 0.0,
-        "z": 1.62,
+        "z": 1.84,
         "h": 6,
         "child_count": 0
       },
@@ -10516,7 +11131,7 @@
         "y": 0.0,
         "z": 2.2,
         "h": 16,
-        "child_count": 15,
+        "child_count": 17,
         "sx": 6.8,
         "sz": 4.4,
         "sy": 0.508,
@@ -10536,7 +11151,7 @@
         "display": false,
         "x": 0.0,
         "y": 0.0,
-        "z": 1.84,
+        "z": 2.06,
         "h": 6,
         "child_count": 2
       },
@@ -10551,7 +11166,7 @@
         "display": false,
         "x": 0.0,
         "y": 0.0,
-        "z": 2.06,
+        "z": 2.28,
         "h": 6,
         "child_count": 0
       },
@@ -10566,7 +11181,7 @@
         "display": false,
         "x": 0.0,
         "y": 0.0,
-        "z": 2.28,
+        "z": 1.4,
         "h": 6,
         "child_count": 0
       },
@@ -10581,7 +11196,7 @@
         "display": false,
         "x": 7.0,
         "y": 0.0,
-        "z": 1.4,
+        "z": 1.62,
         "h": 6,
         "child_count": 2
       },
@@ -10662,7 +11277,7 @@
         "display": false,
         "x": 7.0,
         "y": 0.0,
-        "z": 1.62,
+        "z": 1.84,
         "h": 6,
         "child_count": 1
       },
@@ -10677,7 +11292,7 @@
         "display": false,
         "x": 7.0,
         "y": 0.0,
-        "z": 1.84,
+        "z": 2.06,
         "h": 6,
         "child_count": 2
       },
@@ -10704,6 +11319,21 @@
         "model_note": "private L1/PTW arbitration to l2_client_if"
       },
       {
+        "id": "rapt_debug_l1d",
+        "short": "debug_l1d",
+        "file": "rtl/core/memory/rapt_debug_l1d.sv",
+        "domain": "memory",
+        "stage": 3,
+        "summary": "Access Memory uses the selected hart's physical L1D port after its ROB and stores have drained. The DM holds the descriptor until the final response.",
+        "parent": "rapt_core",
+        "display": false,
+        "x": 3.0,
+        "y": 0.0,
+        "z": 2.28,
+        "h": 6,
+        "child_count": 0
+      },
+      {
         "id": "rapt_memory",
         "short": "MEM",
         "file": "rtl/core/memory/rapt_memory.sv",
@@ -10714,7 +11344,7 @@
         "display": false,
         "x": 7.0,
         "y": 0.0,
-        "z": 2.06,
+        "z": 1.4,
         "h": 6,
         "child_count": 6
       },
@@ -10729,7 +11359,7 @@
         "display": false,
         "x": 7.0,
         "y": 0.0,
-        "z": 2.28,
+        "z": 1.62,
         "h": 6,
         "child_count": 0
       },
@@ -10744,7 +11374,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.4,
+        "z": 1.84,
         "h": 6,
         "child_count": 0
       },
@@ -10759,7 +11389,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.62,
+        "z": 2.06,
         "h": 6,
         "child_count": 0
       },
@@ -10774,7 +11404,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.84,
+        "z": 2.28,
         "h": 6,
         "child_count": 0
       },
@@ -10789,7 +11419,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 2.06,
+        "z": 1.4,
         "h": 6,
         "child_count": 0
       },
@@ -10826,7 +11456,7 @@
         "display": false,
         "x": 7.0,
         "y": 0.0,
-        "z": 2.28,
+        "z": 1.62,
         "h": 6,
         "child_count": 0
       },
@@ -10841,7 +11471,7 @@
         "display": false,
         "x": 0.0,
         "y": 0.0,
-        "z": 1.4,
+        "z": 1.84,
         "h": 6,
         "child_count": 1
       },
@@ -10856,7 +11486,7 @@
         "display": false,
         "x": 7.0,
         "y": 0.0,
-        "z": 1.62,
+        "z": 2.06,
         "h": 6,
         "child_count": 1
       },
@@ -10871,7 +11501,7 @@
         "display": false,
         "x": 7.0,
         "y": 0.0,
-        "z": 1.84,
+        "z": 2.28,
         "h": 6,
         "child_count": 0
       },
@@ -10886,7 +11516,7 @@
         "display": false,
         "x": 7.0,
         "y": 0.0,
-        "z": 2.06,
+        "z": 1.4,
         "h": 6,
         "child_count": 0
       },
@@ -10903,7 +11533,7 @@
         "y": 0.0,
         "z": 2.0,
         "h": 28,
-        "child_count": 3
+        "child_count": 4
       },
       {
         "id": "rapt_ifetch_io_guard",
@@ -10956,7 +11586,7 @@
         "file": "rtl/rapt.sv",
         "domain": "core",
         "stage": 4,
-        "summary": "rapt: cluster-level top. Aggregates one or more `rapt_core` instances and the cluster-shared peripherals that, per the RISC-V platform spec, must be shared across all harts (CLINT and PLIC today; IMSIC in the future). The external port set is identical to the historical single-co",
+        "summary": "rapt: cluster-level top. Aggregates one or more `rapt_core` instances and the cluster-shared peripherals. An optional AXI4 DMA slave shares the L2 link through the coherence hub. Single-hart CPU-only builds use the direct L2 client connection. core(s) ---- coherence hub ---- L2 -",
         "parent": null,
         "display": false,
         "x": 4.0,
@@ -11016,7 +11646,7 @@
         "file": "rtl/uncore/debug/rapt_dm.sv",
         "domain": "cluster",
         "stage": 9,
-        "summary": "rapt_dm: single-hart RISC-V Debug Module with independent AXI4 SBA. SBA (Debug Specification 1.0): sbcs (0x38), sbaddress0 (0x39), sbaddress1 (0x3a, PA > 32), sbdata0 (0x3c), sbdata1 (0x3d, RV64). Supports naturally aligned 8/16/32-bit and RV64 64-bit physical accesses, one trans",
+        "summary": "External debug module. Per-hart control and debug CSRs survive hart selection. SBA and halted physical Access Memory share one single-beat AXI master. The non-debug reset controller drains the fabric, so outstanding AXI offers must survive ndmreset. Reset cancels abstract results",
         "parent": "rapt",
         "display": true,
         "x": 37.15,
@@ -11124,7 +11754,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 2.28,
+        "z": 1.62,
         "h": 6,
         "child_count": 0
       },
@@ -11139,7 +11769,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.4,
+        "z": 1.84,
         "h": 6,
         "child_count": 0
       },
@@ -11154,7 +11784,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.62,
+        "z": 2.06,
         "h": 6,
         "child_count": 0
       },
@@ -11169,7 +11799,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.84,
+        "z": 2.28,
         "h": 6,
         "child_count": 0
       },
@@ -11184,7 +11814,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 2.06,
+        "z": 1.4,
         "h": 6,
         "child_count": 0
       },
@@ -11199,7 +11829,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 2.28,
+        "z": 1.62,
         "h": 6,
         "child_count": 2
       },
@@ -11214,7 +11844,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.4,
+        "z": 1.84,
         "h": 6,
         "child_count": 0
       },
@@ -11225,11 +11855,11 @@
         "domain": "memory",
         "stage": 8,
         "summary": "Non-flowing L2 put buffer: forty lists share forty beats. A list may hold multiple beats; the caller owns list allocation and retires a list after its last beat has been popped. A full pool does not accept a push merely because another list pops on the same edge.",
-        "parent": "rapt_l2",
+        "parent": null,
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.62,
+        "z": 2.06,
         "h": 6,
         "child_count": 0
       },
@@ -11244,7 +11874,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.84,
+        "z": 2.28,
         "h": 6,
         "child_count": 0
       },
@@ -11259,7 +11889,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 2.06,
+        "z": 1.4,
         "h": 6,
         "child_count": 0
       },
@@ -11274,7 +11904,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 2.28,
+        "z": 1.62,
         "h": 6,
         "child_count": 0
       },
@@ -11289,7 +11919,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.4,
+        "z": 1.84,
         "h": 6,
         "child_count": 0
       },
@@ -11326,7 +11956,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 1.62,
+        "z": 2.06,
         "h": 6,
         "child_count": 0
       },
@@ -11341,7 +11971,22 @@
         "display": false,
         "x": 4.0,
         "y": 0.0,
-        "z": 1.84,
+        "z": 2.28,
+        "h": 6,
+        "child_count": 1
+      },
+      {
+        "id": "rapt_io_coherent_dma",
+        "short": "io_coherent_dma",
+        "file": "rtl/uncore/rapt_io_coherent_dma.sv",
+        "domain": "memory",
+        "stage": 8,
+        "summary": "One cache-line ownership transfer per AXI beat. Releasing the link between beats allows a stalled R or a missing W to coexist with CPU and device MMIO. Dirty probe responses transfer ownership into a one-line buffer. This lets L2 issue its own victim probes while those words subs",
+        "parent": "rapt_coherence_hub",
+        "display": false,
+        "x": 8.0,
+        "y": 0.0,
+        "z": 1.4,
         "h": 6,
         "child_count": 0
       },
@@ -11356,7 +12001,7 @@
         "display": false,
         "x": 8.0,
         "y": 0.0,
-        "z": 2.06,
+        "z": 1.62,
         "h": 6,
         "child_count": 3
       },
@@ -12132,11 +12777,11 @@
           "cmu_bcast",
           "csr_bcast",
           "pmp_state",
-          "dispatch",
-          "disp",
-          "exu_lsu",
-          "exu_l1d",
-          "exu_ioq_bcast"
+          "cancel_pending",
+          "cancel_valid",
+          "cancel_head",
+          "cancel_owner",
+          "lsu_younger_busy"
         ]
       },
       {
@@ -12147,16 +12792,16 @@
         "ports": [
           "clock",
           "cmu_bcast",
+          "cancel_valid",
+          "cancel_head",
+          "cancel_owner",
           "lsu_l1d",
           "exu_lsu",
           "exu_ioq_bcast",
           "completion_accept",
           "sq_forward_pending",
           "sq_handoff_alu",
-          "sq_waddr_hi",
-          "sq_waddr_third",
-          "sq_wpbmt",
-          "sq_context"
+          "sq_waddr_hi"
         ]
       },
       {
@@ -12211,6 +12856,7 @@
         "kind": "instance",
         "ports": [
           "flush",
+          "cancel_mask",
           "entry_valid",
           "is_store",
           "head",
@@ -12220,8 +12866,7 @@
           "alloc_index",
           "alloc_sources",
           "alloc_addr",
-          "immediate",
-          "base_wake"
+          "immediate"
         ]
       },
       {
@@ -12299,9 +12944,9 @@
           "authorized",
           "response_dropped",
           "vector_enabled",
+          "retire_cfg_valid",
           "cmd_valid",
-          "cmd_ready",
-          "cmd_tag"
+          "cmd_ready"
         ]
       },
       {
@@ -12372,6 +13017,7 @@
         "instance": "rnu",
         "kind": "instance",
         "ports": [
+          "committed_vector_config",
           "clock",
           "rou_cmu",
           "cmu_bcast",
@@ -12381,9 +13027,8 @@
           "checkpoint_release",
           "snapshot_ghr",
           "snapshot_phr",
-          "history_restore",
-          "restore_ghr",
-          "restore_phr"
+          "snapshot_ras_ckpt",
+          "history_restore"
         ]
       },
       {
@@ -12401,9 +13046,9 @@
           "prf_rd",
           "rou_cmu",
           "cmu_bcast",
+          "reclaim_mask",
           "map_snapshot",
-          "rat_snapshot",
-          "rf"
+          "rat_snapshot"
         ]
       },
       {
@@ -12505,17 +13150,17 @@
         "kind": "instance",
         "ports": [
           "early_completion",
-          "fp_queue_read_uop",
-          "fp_queue_read_tag",
           "operand_read_value",
-          "fp_queue_ready_tag",
-          "fp_queue_read_generation",
           "int_operand_address",
           "int_operand_value",
           "int_operand_valid",
           "local_fp_wake",
           "cancel_valid",
-          "cancel_head"
+          "cancel_head",
+          "cancel_owner",
+          "completion",
+          "clock",
+          "reset"
         ]
       },
       {
@@ -12564,10 +13209,10 @@
           "clock",
           "reset",
           "cmu_bcast",
-          "lsu_l1d",
-          "exu_l1d",
-          "lsu_l1d",
-          "exu_l1d"
+          "cancel_pending",
+          "cancel_valid",
+          "cancel_head",
+          "cancel_owner"
         ]
       },
       {
@@ -12588,26 +13233,6 @@
           "rvfi_trap",
           "rvfi_halt",
           "rvfi_intr"
-        ]
-      },
-      {
-        "from": "rapt_fp_registers",
-        "to": "rapt_operand_spill",
-        "instance": "sva_storage",
-        "kind": "instance",
-        "ports": [
-          "clock",
-          "reset",
-          "flush",
-          "allocate_valid",
-          "allocate_payload",
-          "allocate_ready",
-          "allocate_index",
-          "release_valid",
-          "release_index",
-          "read_index",
-          "read_valid",
-          "read_payload"
         ]
       },
       {
@@ -12653,6 +13278,17 @@
       },
       {
         "from": "rapt_rnu",
+        "to": "rapt_vset_rename",
+        "instance": "vset",
+        "kind": "instance",
+        "ports": [
+          "insn",
+          "is_vector",
+          "prior"
+        ]
+      },
+      {
+        "from": "rapt_rnu",
         "to": "rapt_rename_checkpoint",
         "instance": "checkpoints",
         "kind": "instance",
@@ -12668,7 +13304,7 @@
           "allocate_id",
           "allocate_ghr",
           "allocate_map",
-          "allocate_phr"
+          "allocate_free"
         ]
       },
       {
@@ -12721,6 +13357,23 @@
           "ready",
           "fire",
           "checkpoint_stall"
+        ]
+      },
+      {
+        "from": "rapt_vset_rename",
+        "to": "rapt_vpu_vtype",
+        "instance": "vtype_calc",
+        "kind": "instance",
+        "ports": [
+          "requested_vtype",
+          "avl",
+          "avl_max",
+          "keep_vl",
+          "current_vtype",
+          "current_vl",
+          "next_vtype",
+          "next_vl",
+          "vlmax"
         ]
       },
       {
@@ -12823,6 +13476,19 @@
       },
       {
         "from": "rapt_rou",
+        "to": "rapt_rob_age_mask",
+        "instance": "recovery_younger_mask",
+        "kind": "instance",
+        "ports": [
+          "pending",
+          "fence",
+          "head",
+          "owner",
+          "eligible"
+        ]
+      },
+      {
+        "from": "rapt_rou",
         "to": "rapt_dispatch_admit",
         "instance": "admission",
         "kind": "instance",
@@ -12867,18 +13533,18 @@
         "instance": "fp_registers",
         "kind": "instance",
         "ports": [
-          "resolve_generation",
-          "retire_fp",
-          "retire_value",
-          "retire_generation",
+          "dbg_sel",
+          "dbg_we",
+          "dbg_addr",
+          "dbg_wdata",
+          "dbg_rdata",
           "flush",
           "allocate_valid",
           "allocate_uop",
           "allocate_index",
           "allocate_generation",
-          "allocate_tag",
-          "operand_allocate_index",
-          "operand_release_valid"
+          "allocate_ready",
+          "allocate_source"
         ]
       },
       {
@@ -13307,6 +13973,26 @@
       },
       {
         "from": "rapt_vpu",
+        "to": "rapt_vpu_resize_row",
+        "instance": "u_resize_row",
+        "kind": "instance",
+        "ports": [
+          "clock",
+          "reset",
+          "issue",
+          "narrow",
+          "narrow_vs2",
+          "high_source_half",
+          "high_dest_half",
+          "vs2_size",
+          "vs1_size",
+          "dest_size",
+          "vs2_lo",
+          "vs2_hi"
+        ]
+      },
+      {
+        "from": "rapt_vpu",
         "to": "rapt_vpu_divsqrt",
         "instance": "u_fp_divsqrt",
         "kind": "instance",
@@ -13367,7 +14053,7 @@
       },
       {
         "from": "rapt_vpu",
-        "to": "rapt_vpu_muldiv",
+        "to": "rapt_vpu_muldiv_core",
         "instance": "u_muldiv",
         "kind": "instance",
         "ports": [
@@ -13512,14 +14198,48 @@
           "reset",
           "req_valid",
           "req_ready",
+          "idle",
           "req_write",
           "req_addr",
           "req_size",
           "req_wdata",
           "req_byte_enable",
           "rsp_valid",
-          "rsp_ready",
-          "rsp_rdata"
+          "rsp_ready"
+        ]
+      },
+      {
+        "from": "rapt_vpu",
+        "to": "rapt_vpu_mask_scan_row",
+        "instance": "u_row_scan",
+        "kind": "instance",
+        "ports": [
+          "source",
+          "predicate",
+          "vl",
+          "first",
+          "value",
+          "missing"
+        ]
+      },
+      {
+        "from": "rapt_vpu",
+        "to": "rapt_vpu_fp_stream",
+        "instance": "u_stream",
+        "kind": "instance",
+        "ports": [
+          "clock",
+          "reset",
+          "start",
+          "active",
+          "double_precision",
+          "masked",
+          "vector_vs1",
+          "uses_vd",
+          "vs2",
+          "vs1",
+          "vd",
+          "vstart"
         ]
       },
       {
@@ -13641,6 +14361,26 @@
         ]
       },
       {
+        "from": "rapt_vpu_fma_multi",
+        "to": "rapt_vpu_fma_fifo",
+        "instance": "u_fifo",
+        "kind": "instance",
+        "ports": [
+          "clock",
+          "reset",
+          "req_valid",
+          "req_ready",
+          "pipe_ready",
+          "bad_rm",
+          "pipe_valid",
+          "pipe_result",
+          "pipe_flags",
+          "rsp_valid",
+          "rsp_ready",
+          "result"
+        ]
+      },
+      {
         "from": "rapt_vpu_fma",
         "to": "rapt_fpu_fma",
         "instance": "u_fma",
@@ -13658,6 +14398,26 @@
           "rounding_mode",
           "result",
           "flags"
+        ]
+      },
+      {
+        "from": "rapt_vpu_fma",
+        "to": "rapt_vpu_fma_fifo",
+        "instance": "u_fifo",
+        "kind": "instance",
+        "ports": [
+          "clock",
+          "reset",
+          "req_valid",
+          "req_ready",
+          "pipe_ready",
+          "bad_rm",
+          "pipe_valid",
+          "pipe_result",
+          "pipe_flags",
+          "rsp_valid",
+          "rsp_ready",
+          "result"
         ]
       },
       {
@@ -14091,6 +14851,26 @@
         ]
       },
       {
+        "from": "rapt_vpu_muldiv",
+        "to": "rapt_vpu_muldiv_core",
+        "instance": "u_core",
+        "kind": "instance",
+        "ports": [
+          "clock",
+          "reset",
+          "req_valid",
+          "req_ready",
+          "op",
+          "sew",
+          "a",
+          "b",
+          "rsp_valid",
+          "rsp_ready",
+          "result",
+          "full_product"
+        ]
+      },
+      {
         "from": "rapt_bpu",
         "to": "rapt_predict_history",
         "instance": "u_history",
@@ -14104,10 +14884,10 @@
           "execute_recover",
           "execute_ghr",
           "execute_phr",
-          "fetch_valid",
-          "fetch_taken",
-          "fetch_pc_bit",
-          "decode_valid"
+          "fetch_prior_valid",
+          "fetch_prior_pc_bit",
+          "decode_prior_valid",
+          "decode_prior_pc_bit"
         ]
       },
       {
@@ -14132,7 +14912,7 @@
       },
       {
         "from": "rapt_bpu",
-        "to": "rapt_ras",
+        "to": "rapt_ras_spec",
         "instance": "u_ras",
         "kind": "instance",
         "ports": [
@@ -14140,14 +14920,14 @@
           "reset",
           "clear",
           "flush",
+          "decode_recover",
+          "execute_recover",
+          "execute_ckpt",
+          "fetch_push",
+          "fetch_pop",
+          "fetch_addr",
           "spec_push",
-          "spec_pop",
-          "spec_addr",
-          "commit_push",
-          "commit_pop",
-          "commit_addr",
-          "top_valid",
-          "top_addr"
+          "spec_pop"
         ]
       },
       {
@@ -14182,6 +14962,23 @@
       },
       {
         "from": "rapt_bpu_tage",
+        "to": "rapt_tage_forward",
+        "instance": "u_base_forward",
+        "kind": "instance",
+        "ports": [
+          "index",
+          "write_data_valid",
+          "write_data",
+          "data_hit",
+          "data",
+          "write_u_valid",
+          "write_u",
+          "u_hit",
+          "u"
+        ]
+      },
+      {
+        "from": "rapt_bpu_tage",
         "to": "rapt_bulk_clear_bits",
         "instance": "u_bim_valid",
         "kind": "instance",
@@ -14196,8 +14993,39 @@
       },
       {
         "from": "rapt_bpu_tage",
+        "to": "rapt_tage_forward",
+        "instance": "recent",
+        "kind": "instance",
+        "ports": [
+          "index",
+          "write_data_valid",
+          "write_data",
+          "data_hit",
+          "data",
+          "write_u_valid",
+          "write_u",
+          "u_hit",
+          "u"
+        ]
+      },
+      {
+        "from": "rapt_bpu_tage",
+        "to": "rapt_tage_table",
+        "instance": "rows",
+        "kind": "instance",
+        "ports": [
+          "read_pc",
+          "read_index",
+          "read_data",
+          "write_valid",
+          "write_index",
+          "write_data"
+        ]
+      },
+      {
+        "from": "rapt_bpu_tage",
         "to": "rapt_bulk_clear_bits",
-        "instance": "u_t1_valid",
+        "instance": "valid_bits",
         "kind": "instance",
         "ports": [
           "clear",
@@ -14211,70 +15039,14 @@
       {
         "from": "rapt_bpu_tage",
         "to": "rapt_bulk_clear_bits",
-        "instance": "u_t1_useful",
+        "instance": "useful_bits",
         "kind": "instance",
         "ports": [
           "clear",
           "read_index",
           "read_bit",
-          "write_valid",
           "write_index",
-          "write_bit"
-        ]
-      },
-      {
-        "from": "rapt_bpu_tage",
-        "to": "rapt_bulk_clear_bits",
-        "instance": "u_t2_valid",
-        "kind": "instance",
-        "ports": [
-          "clear",
-          "read_index",
-          "read_bit",
           "write_valid",
-          "write_index",
-          "write_bit"
-        ]
-      },
-      {
-        "from": "rapt_bpu_tage",
-        "to": "rapt_bulk_clear_bits",
-        "instance": "u_t2_useful",
-        "kind": "instance",
-        "ports": [
-          "clear",
-          "read_index",
-          "read_bit",
-          "write_valid",
-          "write_index",
-          "write_bit"
-        ]
-      },
-      {
-        "from": "rapt_bpu_tage",
-        "to": "rapt_bulk_clear_bits",
-        "instance": "u_t3_valid",
-        "kind": "instance",
-        "ports": [
-          "clear",
-          "read_index",
-          "read_bit",
-          "write_valid",
-          "write_index",
-          "write_bit"
-        ]
-      },
-      {
-        "from": "rapt_bpu_tage",
-        "to": "rapt_bulk_clear_bits",
-        "instance": "u_t3_useful",
-        "kind": "instance",
-        "ports": [
-          "clear",
-          "read_index",
-          "read_bit",
-          "write_valid",
-          "write_index",
           "write_bit"
         ]
       },
@@ -14342,9 +15114,9 @@
           "preserve_fetch",
           "execute_ghr",
           "execute_phr",
+          "execute_ras_ckpt",
           "snapshot_ghr",
-          "snapshot_phr",
-          "reset"
+          "snapshot_phr"
         ]
       },
       {
@@ -14454,15 +15226,15 @@
           "invalidate",
           "invalidate_line",
           "invalidate_addr",
+          "invalidate_range",
+          "invalidate_first_line",
+          "invalidate_last_line",
           "fill_valid",
           "fill_ready",
           "fill_addr",
           "fill_mask",
           "fill_data",
-          "fill_dirty",
-          "fill_store_lost",
-          "fill_owned",
-          "lookup_valid"
+          "fill_dirty"
         ]
       },
       {
@@ -14608,6 +15380,26 @@
           "addr",
           "state",
           "uniform_o"
+        ]
+      },
+      {
+        "from": "rapt_l1d",
+        "to": "rapt_l1d_bop",
+        "instance": "u_bop",
+        "kind": "instance",
+        "ports": [
+          "clock",
+          "reset",
+          "flush",
+          "train_valid",
+          "train_line",
+          "train_version",
+          "train_superpage",
+          "pf_valid",
+          "pf_addr",
+          "pf_version",
+          "pf_cross_page",
+          "pf_consume"
         ]
       },
       {
@@ -15054,6 +15846,36 @@
         ]
       },
       {
+        "from": "rapt_l1i",
+        "to": "rapt_pmp_check",
+        "instance": "u_fdip_pmp",
+        "kind": "instance",
+        "ports": [
+          "addr",
+          "size_m1",
+          "priv",
+          "op_r",
+          "op_w",
+          "op_x",
+          "state",
+          "fault",
+          "fault_lo_o",
+          "fault_read_o",
+          "fault_write_o"
+        ]
+      },
+      {
+        "from": "rapt_l1i",
+        "to": "rapt_pmp_line_uniform",
+        "instance": "u_uniform",
+        "kind": "instance",
+        "ports": [
+          "addr",
+          "state",
+          "uniform_o"
+        ]
+      },
+      {
         "from": "rapt_l1i_access",
         "to": "rapt_pmp_window_uniform",
         "instance": "u_window",
@@ -15097,6 +15919,7 @@
         "instance": "u_lru",
         "kind": "instance",
         "ports": [
+          "match_vec",
           "lookup_valid",
           "fill_valid",
           "victim"
@@ -15299,8 +16122,8 @@
           "empty_o",
           "snapshot_ghr",
           "snapshot_phr",
-          "history_restore",
-          "restore_ghr"
+          "snapshot_ras_ckpt",
+          "history_restore"
         ]
       },
       {
@@ -15319,6 +16142,19 @@
           "memory_idle",
           "io_start",
           "authorized"
+        ]
+      },
+      {
+        "from": "rapt_core",
+        "to": "rapt_debug_l1d",
+        "instance": "debug_memory",
+        "kind": "instance",
+        "ports": [
+          "clock",
+          "reset",
+          "debug",
+          "core",
+          "cache"
         ]
       },
       {
@@ -15347,6 +16183,7 @@
         "instance": "clint_inst",
         "kind": "instance",
         "ports": [
+          "stop_time_i",
           "clock",
           "clint_bus",
           "reset"
@@ -15433,16 +16270,16 @@
         "ports": [
           "clock",
           "reset",
-          "rd_req_valid_i",
-          "rd_req_ready_o",
-          "rd_req_id_i",
-          "rd_req_addr_i",
-          "rd_req_size_i",
-          "rd_req_len_i",
-          "rd_req_burst_i",
-          "rd_req_pbmt_i",
-          "rd_req_noallocate_i",
-          "rd_req_cacheable_i"
+          "dma_block_i",
+          "dma_idle_o",
+          "dma_hold_o",
+          "dma_busy_i",
+          "dma_probe_o",
+          "dma_release_valid_i",
+          "dma_release_addr_i",
+          "dma_release_data_i",
+          "dma_release_ready_o",
+          "dma_writeback_error_o"
         ]
       },
       {
@@ -15458,11 +16295,11 @@
           "tms",
           "tdi",
           "tdo",
+          "tdo_oe",
           "dmi_req",
           "dmi_wr",
           "dmi_addr",
-          "dmi_wdata",
-          "dmi_rdata"
+          "dmi_wdata"
         ]
       },
       {
@@ -15567,22 +16404,18 @@
       },
       {
         "from": "rapt_l2",
-        "to": "rapt_l2_put_buffer",
+        "to": "rapt_stream_queue",
         "instance": "u_put_buffer",
         "kind": "instance",
         "ports": [
-          "push_valid",
-          "push_ready",
-          "push_list",
-          "push_data",
-          "push_mask",
-          "push_last",
-          "pop_valid",
-          "pop_list",
-          "pop_data",
-          "pop_mask",
-          "pop_last",
-          "list_valid"
+          "flush",
+          "in_valid",
+          "in_data",
+          "in_ready",
+          "out_valid",
+          "out_ready",
+          "out_data",
+          "occupancy"
         ]
       },
       {
@@ -15618,11 +16451,11 @@
           "aw_fire_i",
           "read_ready_i",
           "w_fire_i",
+          "w_stream_ready_i",
           "b_fire_i",
           "done_valid_o",
           "done_ready_i",
-          "capture_valid_i",
-          "capture_way_only_i"
+          "capture_valid_i"
         ]
       },
       {
@@ -15677,12 +16510,12 @@
           "phase_o",
           "invalidate_ready_i",
           "ar_done_i",
-          "complete_valid_i",
-          "complete_line_i",
           "merge_valid_i",
           "merge_word_i",
           "merge_old_i",
-          "merge_data_i"
+          "merge_data_i",
+          "merge_mask_i",
+          "beat_valid_i"
         ]
       },
       {
@@ -15707,6 +16540,26 @@
         "instance": "u_scheduler",
         "kind": "instance",
         "ports": []
+      },
+      {
+        "from": "rapt_coherence_hub",
+        "to": "rapt_io_coherent_dma",
+        "instance": "requester",
+        "kind": "instance",
+        "ports": [
+          "dma_i",
+          "dma_o",
+          "block_i",
+          "idle_o",
+          "waiting_o",
+          "start_allowed_i",
+          "hold_o",
+          "draining_o",
+          "drained_i",
+          "owns_link_o",
+          "probe_valid_o",
+          "probe_ready_i"
+        ]
       },
       {
         "from": "rapt_l2_subsystem",
@@ -22133,7 +22986,7 @@
       },
       {
         "id": "LSU",
-        "label": "\"LSU | IOQ 8 | dual-AGU<br/>unified SQ 16"
+        "label": "\"LSU | IOQ 8 | dual-AGU<br/>unified SQ 8"
       },
       {
         "id": "CPL",
@@ -22145,7 +22998,7 @@
       },
       {
         "id": "FPR",
-        "label": "\"FP result file<br/>committed FPR 32 x 64"
+        "label": "\"Physical FPRF 64 x 64<br/>32 architectural FPRs"
       },
       {
         "id": "CMU",
@@ -23989,6 +24842,20 @@
       "summary": "The chip powers up in a small on-chip ROM and jumps to [Flash XIP](chip-flash.md) through its JESD251 Profile 1 backend. JTAG can select the private octal-link backend and reset target using a retained local register. No"
     },
     {
+      "file": "docs/debug.md",
+      "name": "debug.md",
+      "title": "RISC-V external debug",
+      "url": "debug.html",
+      "summary": "The cluster exposes a five-bit JTAG TAP and a seven-bit DMI address. The TAP resets to IDCODE `0x10001913`. DTMCS reports version 1, and DMSTATUS reports version 3. Unrecognized instructions select the one-bit BYPASS reg"
+    },
+    {
+      "file": "docs/ebbr.md",
+      "name": "ebbr.md",
+      "title": "RV64 EBBR boot on Raptor",
+      "url": "ebbr.html",
+      "summary": "The FPGA supplies two board-specific artifacts. The reset ROM loads generic OpenSBI, S-mode U-Boot and a static hardware DTB into DDR. The DTB describes the board to every later stage. The KU15P tree describes 4 GiB, the"
+    },
+    {
       "file": "docs/ecosystem.md",
       "name": "ecosystem.md",
       "title": "Ecosystem",
@@ -24021,7 +24888,7 @@
       "name": "performance.md",
       "title": "Current Performance Evaluation",
       "url": "performance.html",
-      "summary": "Each table identifies its evaluation engine and revision. The RTL simulation results include `cf58640f3`, and the six-preset gem5 O3 sweep uses `046c95621`. For the current implementation, see the [core overview](./READM"
+      "summary": "Each table identifies its evaluation engine and revision. The RTL simulation and live FPGA results include `8772e5378`, and the six-preset gem5 O3 sweep uses `046c95621`. For the current implementation, see the [core ove"
     },
     {
       "file": "docs/uarch.md",

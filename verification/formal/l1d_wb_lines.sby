@@ -1,0 +1,21 @@
+[tasks]
+rv32
+rv64
+[options]
+mode prove
+depth 3
+[engines]
+smtbmc bitwuzla
+[script]
+plugin -i slang
+rv32: read_slang --single-unit --top formal_l1d_wb_lines -I. -GXlen=32 *.sv
+rv64: read_slang --single-unit --top formal_l1d_wb_lines -I. -GXlen=64 *.sv
+prep -top formal_l1d_wb_lines
+[files]
+../../rtl/include/rapt.svh
+../../rtl/configs/default-l2/rapt_config.svh
+../../rtl/include/npc/rapt_soc.svh
+../../rtl/core/memory/dcache/rapt_l1d_writeback.sv
+formal_l1d_wb_lines.sv
+../../rtl/include/rapt_fp_ops.svh
+rapt_sva.svh formal_sva.svh

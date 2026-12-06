@@ -72,6 +72,10 @@
 `ifndef RAPT_VLEN
 `define RAPT_VLEN 128
 `endif
+// Set to zero to measure fast vset with exclusive vector compute admission.
+`ifndef RAPT_VECTOR_COMPUTE_OVERLAP
+`define RAPT_VECTOR_COMPUTE_OVERLAP 1
+`endif
 `ifndef RAPT_VRF_BANK_BITS
 `define RAPT_VRF_BANK_BITS 64
 `endif
@@ -118,8 +122,26 @@
 `ifndef RAPT_L1D_MSHRS
 `define RAPT_L1D_MSHRS 0
 `endif
+// Choose the load predictor and permit explicitly checked superpage crossings.
+`ifndef RAPT_L1D_BOP
+`define RAPT_L1D_BOP 1
+`endif
+`ifndef RAPT_L1D_CROSS_PAGE_PF
+`define RAPT_L1D_CROSS_PAGE_PF 1
+`endif
 `ifndef RAPT_L1D_PREFETCH
 `define RAPT_L1D_PREFETCH 1
+`endif
+`ifndef RAPT_L1I_REFILL_WORDS
+`define RAPT_L1I_REFILL_WORDS 8
+`endif
+
+// Share the demand predictor with the target queue during a refill.
+`ifndef RAPT_FDIP_RUNAHEAD
+`define RAPT_FDIP_RUNAHEAD 1
+`endif
+`ifndef RAPT_FDIP_OVERLAP
+`define RAPT_FDIP_OVERLAP 1
 `endif
 `ifndef RAPT_L1I_PREFETCH
 `define RAPT_L1I_PREFETCH 1
@@ -197,6 +219,15 @@
 // This also disables speculative live response wakeups across this boundary.
 `ifndef RAPT_IOQ_LOAD_RESPONSE_STAGE
 `define RAPT_IOQ_LOAD_RESPONSE_STAGE 0
+`endif
+
+// Wide packets can carry a terminating jump past a not-taken conditional.
+`ifndef RAPT_FETCH_DUAL_BRANCH
+`define RAPT_FETCH_DUAL_BRANCH 1
+`endif
+
+`ifndef RAPT_FETCH_DUAL_COND
+`define RAPT_FETCH_DUAL_COND 1
 `endif
 
 // Register cache responses before instruction packing and auxiliary prediction.
@@ -381,6 +412,9 @@
 
 // L2 cache geometry fallbacks for presets that enable RAPT_L2_EN without
 // selecting one. Only rapt_pkg::L2LinkConfig and the L2 subsystem read these.
+`ifndef RAPT_L2_INCLUSIVE
+`define RAPT_L2_INCLUSIVE 1
+`endif
 `ifndef RAPT_L2_LEN
 `define RAPT_L2_LEN 7
 `endif

@@ -10,12 +10,20 @@ to upstream `qemu-system-riscv64` (or the self-contained `builtin` device model)
 | Device | Raptor Physical Address | Size | PLIC IRQ (FPGA / Sim) |
 | --- | --- | --- | --- |
 | `Goldfish RTC` (`google,goldfish-rtc`) | `0x00101000` | `4 KiB` | `6` / `6` |
-| `VirtIO-Blk` (`virtio,mmio` v2) | `0x10001000` | `4 KiB` | `3` / `1` |
+| `virtio_blk0` (`virtio,mmio` v2) | `0x10001000` | `4 KiB` | `3` / `1` |
 | `VirtIO-Net` (`virtio,mmio` v2) | `0x10002000` | `4 KiB` | `2` / `2` |
 | `VirtIO-RNG` (`virtio,mmio` v2) | `0x10003000` | `4 KiB` | `5` / `5` |
+| `virtio_blk1` (`virtio,mmio` v2) | `0x10004000` | `4 KiB` | `7` / `7` |
 | `PCIe ECAM` (`pci-host-ecam-generic`) | `0x41000000` | `16 MiB` | INTx `11..14` |
 | `SDHCI` (`arasan,sdhci-8.9a` v3.00) | `0x42000000` | `4 KiB` | `4` / `4` |
 | `PCIe 32-bit MMIO` (`NVMe` BAR0) | `0x50000000` | `256 MiB` | `11` (`INTA`) |
+
+Both block backends attach the root disk with `--disk` and an optional second
+raw disk with `--blk1`. For a FAT or ISO9660 NoCloud seed, use `--cidata` to
+open the image read-only and advertise VIRTIO_BLK_F_RO. `--blk1-ro` also
+write-protects an explicit `--blk1` image. Each disk owns its virtqueue, used
+index and interrupt status. RQIO serializes transfer messages on the link while
+both queues can have outstanding requests and pending interrupts.
 
 ## Transports & Backends
 
@@ -55,7 +63,7 @@ python3 -m unittest discover -s tools/qemu_io_bridge -p 'test_*.py' -v
 # Connect FPGA board over host Ethernet interface to stock QEMU:
 sudo python3 tools/qemu_io_bridge/raptor_qemu_bridge.py \
   --transport raw-eth --iface enp3s0 --backend qemu \
-  --disk rootfs.ext4 --nvme data.ext4
+  --disk rootfs.ext4 --cidata cidata.img --nvme data.ext4
 
 # Connect Verilator simulation over Unix socket to stock QEMU:
 python3 tools/qemu_io_bridge/raptor_qemu_bridge.py \

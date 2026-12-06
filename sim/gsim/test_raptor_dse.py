@@ -373,7 +373,7 @@ class WidthMappingTest(unittest.TestCase):
         self.assertEqual(norm["uarch"]["l1i_mshrs"], 1)
         self.assertEqual(norm["uarch"]["l1d_mshrs"], 4)
         self.assertEqual(norm["uarch"]["phys_int"], 64)
-        self.assertEqual(norm["uarch"]["rsb_size"], 16)
+        self.assertEqual(norm["uarch"]["rsb_size"], 8)
 
     def test_l2_enable_and_geometry_follow_preset(self) -> None:
         default_u = derive_uarch(

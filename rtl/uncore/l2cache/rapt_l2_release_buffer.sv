@@ -7,7 +7,8 @@ module rapt_l2_release_buffer #(
     parameter int LineWords = LineBytes / (Xlen / 8),
     parameter int WordBits = $clog2(LineWords),
     parameter int PoolBeats = 2 * LineWords,
-    parameter int EntryBits = $clog2(PoolBeats)
+    parameter int EntryBits = $clog2(PoolBeats),
+    parameter bit BypassFirstBeat = 1'b1
 ) (
     input logic clock,
     input logic reset,
@@ -78,7 +79,9 @@ module rapt_l2_release_buffer #(
       && (!push_valid || !push_has_data || free_found);
   assign push_fire = push_valid && push_ready;
   assign data_push = push_fire && push_has_data;
-  assign first_beat_bypass = push_fire && !receiving && write_list == read_list
+  // The integrated cache reserves the port on arrival and arbitrates from
+  // the captured head one cycle later. Standalone users may take a flow-through head.
+  assign first_beat_bypass = BypassFirstBeat && push_fire && !receiving && write_list == read_list
       && !occupied[read_list];
   assign busy_o = |occupied;
   // SinkC presents a Release request on its first C beat. Keep the data

@@ -8,8 +8,8 @@
 `define RAPT_DPI_C_MEM_READ_LATENCY(rval) rval = npc_mem_read_latency()
 `define RAPT_DPI_C_MEM_WRITE_LATENCY(rval) rval = npc_mem_write_latency()
 `define RAPT_DPI_C_MEM_WRITE_OUTSTANDING(rval) rval = npc_mem_write_outstanding()
-`define RAPT_DPI_C_NPC_DIFFTEST_MEM_DIFF(waddr, wdata, wstrb) \
-    npc_difftest_mem_diff(waddr, wdata, wstrb);
+`define RAPT_DPI_C_NPC_DIFFTEST_MEM_DIFF(waddr, wdata, wstrb, prefix) \
+    npc_difftest_mem_diff(waddr, wdata, wstrb, prefix);
 
 `define RAPT_DPI_C_PMEM_READ(pm_raddr, pm_rsize, pm_rdata) pmem_read(pm_raddr, pm_rsize, pm_rdata)
 `define RAPT_DPI_C_PMEM_WRITE(pm_waddr, pm_wdata, pm_wmask) pmem_write(pm_waddr, pm_wdata, pm_wmask)

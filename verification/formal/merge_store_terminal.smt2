@@ -1,0 +1,21 @@
+; One transition of the same L1D/bus model used to cover the publication.
+; The bounded check runs past the deadline from reset. Once the final read
+; has completed, the one-shot requests must stay completed indefinitely.
+(declare-fun before () |formal_memory_progress_s|)
+(declare-fun after () |formal_memory_progress_s|)
+(assert (|formal_memory_progress_t| before after))
+(assert (not (|formal_memory_progress_n reset| before)))
+(push)
+(assert (and (|formal_memory_progress_n load_done| before)
+             (|formal_memory_progress_n store_done| before)
+             (|formal_memory_progress_n ptw_done| before)))
+(check-sat)
+(pop)
+(assert (or (and (|formal_memory_progress_n load_done| before)
+                 (not (|formal_memory_progress_n load_done| after)))
+            (and (|formal_memory_progress_n store_done| before)
+                 (not (|formal_memory_progress_n store_done| after)))
+            (and (|formal_memory_progress_n ptw_done| before)
+                 (not (|formal_memory_progress_n ptw_done| after)))
+        ))
+(check-sat)

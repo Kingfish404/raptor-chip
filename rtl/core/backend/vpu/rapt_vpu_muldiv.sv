@@ -30,6 +30,7 @@ module rapt_vpu_muldiv_core #(
     input logic simd_valid,
     input logic [2:0] simd_op,
     input logic [1:0] simd_sew,
+    input logic simd_widen,
     input logic simd_mac,
     input logic simd_sub,
     input logic [63:0] simd_a,
@@ -68,7 +69,7 @@ module rapt_vpu_muldiv_core #(
   logic m_sext_a, m_sext_b;
 
   // Stage 0 (registered multiplier operands -> DSP AREG/BREG)
-  logic m0_valid_q, m0_simd_q, m0_mac_q, m0_sub_q;
+  logic m0_valid_q, m0_simd_q, m0_mac_q, m0_sub_q, m0_widen_q;
   logic [2:0] m0_op_q;
   logic [1:0] m0_sew_q;
   logic [63:0] m0_addend_q;
@@ -81,7 +82,7 @@ module rapt_vpu_muldiv_core #(
   logic signed [8:0] sa4_c, sb4_c, sa5_c, sb5_c, sa6_c, sb6_c, sa7_c, sb7_c;
 
   // Stage 1 (registered sub-products -> DSP MREG/PREG)
-  logic m1_valid_q, m1_simd_q, m1_mac_q, m1_sub_q;
+  logic m1_valid_q, m1_simd_q, m1_mac_q, m1_sub_q, m1_widen_q;
   logic [2:0] m1_op_q;
   logic [1:0] m1_sew_q;
   logic [63:0] m1_addend_q;
@@ -161,8 +162,8 @@ module rapt_vpu_muldiv_core #(
     m_in_a = simd_valid ? simd_a : a;
     m_in_b = simd_valid ? simd_b : b;
     m_in_addend = simd_valid ? simd_addend : 64'd0;
-    m_sext_a = (m_in_op == 3'd6 || m_in_op == 3'd7);
-    m_sext_b = (m_in_op == 3'd7);
+    m_sext_a = simd_valid && simd_widen ? simd_op[1] : m_in_op inside {3'd6, 3'd7};
+    m_sext_b = simd_valid && simd_widen ? simd_op[0] : m_in_op == 3'd7;
 
     ma0_c = 33'sd0;
     mb0_c = 33'sd0;
@@ -270,36 +271,32 @@ module rapt_vpu_muldiv_core #(
       end
     endcase
 
-    // Optional per-lane MAC add/sub (no cross-lane carry)
-    mac_word_c = prod_word_c;
-    if (m1_mac_q) begin
+    // One narrow 32-bit source slice produces one full 64-bit result word.
+    // Select the complete existing sub-products before the destination-width MAC.
+    if (m1_widen_q) begin
       case (m1_sew_q)
-        2'd0: begin
-          for (int k = 0; k < 8; k++) begin
-            mac_word_c[k*8+:8] = m1_sub_q
-                ? (m1_addend_q[k*8+:8] - prod_word_c[k*8+:8])
-                : (m1_addend_q[k*8+:8] + prod_word_c[k*8+:8]);
-          end
-        end
-        2'd1: begin
-          for (int k = 0; k < 4; k++) begin
-            mac_word_c[k*16+:16] = m1_sub_q
-                ? (m1_addend_q[k*16+:16] - prod_word_c[k*16+:16])
-                : (m1_addend_q[k*16+:16] + prod_word_c[k*16+:16]);
-          end
-        end
-        2'd2: begin
-          for (int k = 0; k < 2; k++) begin
-            mac_word_c[k*32+:32] = m1_sub_q
-                ? (m1_addend_q[k*32+:32] - prod_word_c[k*32+:32])
-                : (m1_addend_q[k*32+:32] + prod_word_c[k*32+:32]);
-          end
-        end
-        default: begin
-          mac_word_c = m1_sub_q ? (m1_addend_q - prod_word_c) : (m1_addend_q + prod_word_c);
-        end
+        2'd0: prod_word_c = {p3_q[15:0], p2_q[15:0], p1_q[15:0], p0_q[15:0]};
+        2'd1: prod_word_c = {p1_q[31:0], p0_q[31:0]};
+        default: prod_word_c = p0_q[63:0];
       endcase
     end
+  end
+
+  // A guard bit below each byte controls carry across SEW boundaries. Within
+  // a lane 1+0 propagates the incoming carry. At the start of a lane 0+0
+  // kills it for addition, or 1+1 supplies the carry-in for subtraction.
+  logic [71:0] mac_left, mac_right;
+  /* verilator lint_off UNUSEDSIGNAL */
+  wire [71:0] mac_sum = mac_left + mac_right;
+  /* verilator lint_on UNUSEDSIGNAL */
+  wire [1:0] mac_size = m1_sew_q + 2'(m1_widen_q);
+  for (genvar i = 0; i < 8; i++) begin : g_mac_byte
+    wire first = i == 0 || mac_size == 0 || (i % 2 == 0 && mac_size == 1)
+        || (i % 4 == 0 && mac_size == 2);
+    wire [7:0] product = prod_word_c[i*8+:8] ^ {8{m1_sub_q}};
+    assign mac_left[i*9+:9] = {m1_addend_q[i*8+:8], !first || m1_sub_q};
+    assign mac_right[i*9+:9] = {product, first && m1_sub_q};
+    assign mac_word_c[i*8+:8] = m1_mac_q ? mac_sum[i*9+1+:8] : prod_word_c[i*8+:8];
   end
 
   always_ff @(posedge clock) begin
@@ -317,6 +314,7 @@ module rapt_vpu_muldiv_core #(
       result <= 64'd0;
       m0_valid_q <= 1'b0;
       m0_simd_q <= 1'b0;
+      m0_widen_q <= 1'b0;
       m0_mac_q <= 1'b0;
       m0_sub_q <= 1'b0;
       m0_op_q <= 3'd0;
@@ -340,6 +338,7 @@ module rapt_vpu_muldiv_core #(
       m0_sb7_q <= 9'sd0;
       m1_valid_q <= 1'b0;
       m1_simd_q <= 1'b0;
+      m1_widen_q <= 1'b0;
       m1_mac_q <= 1'b0;
       m1_sub_q <= 1'b0;
       m1_op_q <= 3'd0;
@@ -360,6 +359,7 @@ module rapt_vpu_muldiv_core #(
       m0_valid_q <= m_launch;
       if (m_launch) begin
         m0_simd_q <= m_in_simd;
+        m0_widen_q <= m_in_simd && simd_widen;
         m0_mac_q <= m_in_mac;
         m0_sub_q <= m_in_sub;
         m0_op_q <= m_in_op;
@@ -386,6 +386,7 @@ module rapt_vpu_muldiv_core #(
       m1_valid_q <= m0_valid_q;
       if (m0_valid_q) begin
         m1_simd_q <= m0_simd_q;
+        m1_widen_q <= m0_widen_q;
         m1_mac_q <= m0_mac_q;
         m1_sub_q <= m0_sub_q;
         m1_op_q <= m0_op_q;
@@ -503,6 +504,7 @@ module rapt_vpu_muldiv #(
       .simd_valid(1'b0),
       .simd_op(3'd0),
       .simd_sew(2'd0),
+      .simd_widen(1'b0),
       .simd_mac(1'b0),
       .simd_sub(1'b0),
       .simd_a(64'd0),

@@ -139,6 +139,20 @@ module formal_l2_directory #(
     if (!reset && write_valid) assume (!dup_valid_tag_write);
   end
 
+  // The reference accepts writes immediately. The implementation can keep one
+  // of them outside SRAM until an idle port cycle. Relate the two copies even
+  // between reads so induction cannot start with an arbitrary unseen way.
+  for (genvar w = 0; w < Ways; w++) begin : g_way_model
+    for (genvar s = 0; s < NSets; s++) begin : g_set_model
+      wire queued = dut.write_queued && dut.queued_set == SetBits'(s)
+          && dut.queued_way == WayBits'(w);
+      wire [EntryBits-1:0] entry = queued ? dut.queued_entry : dut.g_way[w].u_directory.mem[s];
+      always_ff @(posedge clock) begin
+        if (!reset && (ready || s < int'(dut.wipe_count))) assert (entry == ref_dir[s][w]);
+      end
+    end
+  end
+
   always_ff @(posedge clock) begin
     past_valid <= 1'b1;
     if (reset) begin
@@ -152,6 +166,7 @@ module formal_l2_directory #(
         for (int w = 0; w < Ways; w++) ref_dir[s][w] <= '0;
       end
     end else begin
+      assert (dut.wipe_count == reset_cycles);
       if (!ready) begin
         reset_cycles <= reset_cycles + 1'b1;
         no_ops_during_wipe : assert (!read_ready && !scan_ready && !clear_ready && !write_ready);
@@ -187,7 +202,7 @@ module formal_l2_directory #(
       scan_valid_match : assert (scan_result_valid == exp_scan_valid);
       if (scan_result_valid) begin
         for (int w = 0; w < Ways; w++) begin
-          scan_entry_match : assert (scan_entries[w*EntryBits+:EntryBits] == exp_scan_entries[w]);
+          assert (scan_entries[w*EntryBits+:EntryBits] == exp_scan_entries[w]);
         end
       end
 

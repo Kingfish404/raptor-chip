@@ -6,56 +6,18 @@ production chip's sampled JTAG / octal memory link.
 
 ## Implemented debug access
 
-The single-hart DM supports drained-core halt/resume, selected GPR/CSR abstract
-transfers (32-bit, plus paired `data0/data1` transfers on RV64), and independent
-physical System Bus Access (SBA). OpenOCD discovers `sbversion=1`, the implemented
-physical address width and byte/halfword/word access; RV64 also supports 64-bit
-access. `sbaddress1` exists when physical addresses exceed 32 bits.
+See the [debug interface guide](../../docs/debug.md) for TAP and DMI registers,
+per-hart control, abstract register and memory access, SBA, execute triggers,
+the simulator, and the KU5P/KU15P USER4 tunnel.
 
-SBA reaches CLINT, PLIC and the external AXI port, including while the hart is in
-`ndmreset`. It bypasses **both L1 and L2**. AXI DECERR reports `sberror=2`; other
-bus errors report 7, misalignment 3 and unsupported size 4. Errors are sticky W1C.
-Accessing address/data while busy sets `sbbusyerror` without changing the in-flight
-payload. Poll `sbbusy=0` before changing SBA controls and clear errors before retry.
-Only accesses to `sbdata0` trigger a transfer; write/read `sbdata1` first on RV64.
-Successful bus completion performs the optional address increment.
-
-`ndmreset` blocks new core bus requests and drains already offered/accepted
-transactions before resetting the core, caches, L2, CLINT and PLIC. DTM, DM, AXI
-arbiter/router and the chip's octal bridge retain their state. The hart reports
-unavailable during draining/reset; `ndmresetpending` covers that interval.
-`anyhavereset/allhavereset` stay set until `ackhavereset`. Both a held `haltreq` and
-`setresethaltreq` halt at the reset PC before retirement. SBA transactions also
-drain if `dmactive` is cleared; the DM never abandons an AXI transfer halfway.
-
-Debug CSRs remain DM-local. Stepping consumes one rename-to-skid admission token;
-younger instructions cannot enter execution, including loads from read-sensitive
-MMIO. AMOs and compressed expansion each have one architectural ROB owner. A
-normal step halts with cause 4 and DPC at the successor; a trapping instruction
-updates trap CSRs and halts at the handler before any handler instruction runs.
-Faults leave the ROB without incrementing architectural `instret`. Interrupts
-are masked unless `dcsr.stepie=1`, in which case an interrupt can consume a step
-without executing an instruction. WFI completes as a NOP. LR reservations may be
-lost across debug entry, so a stepped SC can fail, as permitted by the specification.
-
-DPC is captured on every actual halt edge. Resume holds the hart until DPC is
-redirected through normal recovery, with the frontend and speculative predictor
-history flushed. A write to `reg pc` therefore selects the resume address; no write
-continues from the captured frontier. `dcsr.prv` is read-only and records the actual
-halt privilege. Only step, stepie, and ebreakm/s/u are writable DCSR controls;
-xdebugver and cause are read-only and unimplemented controls read zero.
-
-EBREAK/C.EBREAK enter the debugger when the corresponding privilege's ebreak bit
-is set: cause 1, DPC at EBREAK, no exception or retirement. Otherwise they take the
-normal breakpoint exception. Haltreq takes cause 3; resethaltreq takes cause 5
-unless an explicit haltreq is also asserted. No address triggers are implemented.
-Program-buffer execution, architectural debug-CSR instructions and abstract
-`access_memory` remain unsupported. These tests do not claim full Debug
-Specification conformance.
+The directed chip suite checks DPC at each halt and uses the independent byte
+memory and MMIO counters to check trigger and stepping behavior. The unit suite
+drives AXI backpressure and errors that are difficult to generate over the serial link.
 
 ## Safe loading and inspection
 
-Use OpenOCD's physical `sysbus` memory path (`openocd.cfg` selects it):
+The OpenOCD configs prefer coherent physical Access Memory while the hart is halted.
+Load and verify a RAM image with these commands.
 
 ```tcl
 reset halt
@@ -76,24 +38,21 @@ external trampoline then reaches the JTAG-loaded RAM program. No strap, forced
 RTL state or PC redirection selects that backend. Keep the chip clock running
 while older Flash work finishes or times out, and throughout JTAG access.
 
-The six sampled SBA/reset/step targets perform this selection automatically;
+The sampled SBA/reset/step/trigger targets perform this selection automatically;
 the direct cluster TAP tests do not. The bridge model is disabled in Flash mode.
 Paired `chip-flash-absent`, `chip-flash-blank` and `chip-flash-stalled` directed
 tests exercise accepted XIP failure followed by JTAG bridge selection and actual
 bridge execution. The stalled case removes DS after two array bytes and retains
 the normal 100 MHz receive-timeout budget; it does not reset or force the DUT.
 
-The first reset discards old cache contents, including dirty data. Halt drains
-pending stores/responses and cleans L1D before reporting halted; with no L2 this
-makes committed stack spills visible to GDB's unwinder through SBA. SBA writes
-still bypass cached data. Resume invalidates L1I for software-breakpoint patches;
-this supports ordinary RAM code on the no-L2 chip/middle presets. Data resident in
-L1D, and SBA accesses with an enabled L2, need firmware cache maintenance. The
-second reset removes stale or speculative instruction/data
-cache state before running the newly loaded program. For recovery, SBA loading
-also works with `ndmreset` held; release it with `haltreq` set, then reset-halt
-again before resuming. Board flash programming uses the board's documented MMIO
-controller/window; this DM introduces no board-specific flash registers.
+Reset discards old cache contents, including dirty data. To inspect a running
+program's stack, halt the hart and use the default memory path. It reads the
+selected hart's L1D and observes shared-L2 data. Debugger stores write through,
+and resume invalidates L1I so a patched instruction is refetched. For recovery
+with `ndmreset` held, select `riscv set_mem_access sysbus`. Release reset with
+`haltreq` set, then reset-halt again before resuming. Restore the default memory
+path with `riscv set_mem_access abstract sysbus`. Board flash programming uses
+the board's documented MMIO controller and window.
 
 A slave must eventually return AXI responses. No timeout cancels an accepted
 transaction: abandoning it could misroute a late response or duplicate a write.
@@ -106,8 +65,9 @@ physical outcome is uncertain.
 ## Tests
 
 ```sh
-# Existing simulator tests, including register access (RV32).
+# Direct cluster register access at both widths.
 make -C verification/jtag selftest openocd-smoke openocd-halt-reg
+make -C verification/jtag selftest openocd-smoke openocd-halt-reg XLEN=64
 
 # Directed DM and arbiter protocol checks, both XLENs and extended physical address.
 make -C verification/jtag sba-unit-rv32 sba-unit-rv64 sba-unit-pa36 \
@@ -160,11 +120,8 @@ without git, including the `encoding.h` dependency omitted by source archives.
 `CROSS_COMPILE` to available tools. Upstream Python needs pexpect and PyYAML.
 The ebreak-exception case disables OpenOCD's `riscv set_ebreakm` policy temporarily;
 otherwise OpenOCD turns the bit back on before stepping.
-Override `DEBUG_TESTS` to select additional test classes. Program-buffer, trigger,
-general abstract-CSR, vector, multi-hart and semihosting tests are outside the
-implemented DM contract. The adapter does not replace upstream tests with local
-approximations. It supplies MISA directly because the general CSR examination
-requires registers the DM cannot transfer.
+Override `DEBUG_TESTS` to select additional upstream test classes. The
+adapter declares two instruction breakpoints and mcontrol6 support.
 
 The adapter translates upstream's port-command spelling for OpenOCD 0.12 and
 declares the harness ROM/RAM map to GDB. Without that map, GDB can repeatedly scan
@@ -172,7 +129,7 @@ unmapped addresses while unwinding a memory expression at reset without symbols.
 GDB uses the bare-metal OS ABI (`set osabi none`), including with gdb-multiarch;
 the installed Linux ABI used temporary breakpoints and stalled on the trap case.
 RV32 RAM includes its sign-extended alias for GDB's register-indirect software step;
-automatic hardware-breakpoint selection is disabled because this DM has no triggers.
+the adapter keeps software breakpoints for those upstream stepping tests.
 Use `SBA_XLEN=64 RAPT_CONFIG=middle` for an RV64 harness; `JTAG_PORT` also selects
 the upstream adapter's bitbang port. Selected assembly payloads use upstream's own
 entry/init code with `-nostdlib`, so they do not require a hosted C library.
@@ -192,8 +149,8 @@ make -C verification/jtag openocd-sba-rv32 openocd-ndmreset-rv32 \
   RAPT_CONFIG=chip32-middle-16k BUILD_DIR="$WORK_DIR/jtag" JOBS=4
 ```
 
-`NSIM_BIN` selects an existing RV32 simulator for the original smoke tests; pair
-it with the matching `RAPT_CONFIG`. Those tests use the simulator's direct-TAP
+`NSIM_BIN` selects an existing simulator for the direct cluster smoke tests.
+Pair it with the matching `XLEN` and `RAPT_CONFIG`. These tests use the simulator's direct-TAP
 remote-bitbang host. New chip tests build their own DPI-free host with eight core
 clocks per TCK half-period and keep generated models separate by tool version.
 

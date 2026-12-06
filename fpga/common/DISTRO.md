@@ -9,27 +9,21 @@ Alpine 3.24) over persistent NFS, DDR4 `squashfs` (`OverlayFS`), DDR4 `ramroot`,
 VirtIO/NVMe/SDHCI block storage. The default preset is RV64 `default` (RVA23U64/RVA23S64;
 Debian 13 and Alpine 3.24 are RV64GC and also run on non-vector presets such as `small`
 and `middle`), 50 MHz, 2 GiB DDR4, a 1 MHz CLINT timebase, and a 115200-baud console.
-The kernel builds directly from upstream mainline Linux `7.3.5` (`defconfig` plus
-[`distro.config`](linux/distro.config) and the board Ethernet driver), and is shared
-automatically across Ubuntu, Debian, and Alpine builds.
+The default CPU NIC on both boards is the RTL VirtIO-MMIO network device at
+`0x10002000`, PLIC IRQ 2. KU5P connects it to the onboard gigabit MAC
+(`02:52:41:50:05:01`). KU15P connects it to the third port of the CM005 switch
+(`02:52:41:50:15:01`), alongside the A/B forwarding ports. U-Boot, Ubuntu
+`linux-image-generic`, Debian, Alpine, FreeBSD and NetBSD can use their standard
+VirtIO drivers. The distribution targets build mainline Linux `7.3.5` from the
+RISC-V defconfig and the common configuration fragment. The three Linux
+distributions share the resulting VirtIO kernel. [Kernel configuration](linux/distro.config)
 
-On RK-XCKU5P-F, the Ethernet controller uses eight 2 KiB receive slots and one
-2 KiB transmit buffer at `0x18000000`, PLIC interrupt 2, and a local MAC address
-`02:52:41:50:05:01`. By default (`--eth-dma 0`, ABI v1), CPU accesses use aligned
-32-bit PIO into uncached packet SRAM; passing `--eth-dma 1` enables ABI v2
-(`rapt_eth_axi_dma.sv`) with 64-bit AXI4 Ring DMA into DDR4. Linux uses the included
-[`raptor_eth.c`](linux/raptor_eth.c) driver, NAPI, and the upstream
-RTL8211F PHY driver. The link supports **1000BASE-T full duplex**; `rgmii-txid`
-enables PHY TX delay and disables PHY RX delay. See [the register ABI](../rk-xcku5p-f/ETHERNET.md).
-
-On MLK-CU08-KU15P, `ubuntu-bitstream` selects the CM005 three-port switch: A/B
-continue forwarding while a third port supplies the CPU NIC. Linux uses the
-upstream LiteEth driver with the included aligned 32-bit packet PIO patch.
-The CPU has eight RX slots, two TX slots, MAC `02:52:41:50:15:01`, and PLIC
-interrupt 2. MAC CSRs are at `0x18002000`, the CPU-local virtual PHY reset is at
-`0x18001000`, and packet SRAM is at `0x18004000` (RX) / `0x18008000` (TX).
-The CPU PHY register never drives the physical CM005 reset gate. A full CPU
-queue drops its own frame copies while A/B forwarding continues.
+**Legacy Ethernet controllers (deprecated).** To build a board image and kernel
+using the older Ethernet drivers, pass `VIRTIO_NET=0` to both Make invocations or
+`--virtio-net 0` to both Python tools. KU5P uses the Raptor packet SRAM driver at
+`0x18000000`. KU15P uses LiteEth with the aligned PIO patch at `0x18002000`. Explicit
+`ETH_DMA=1` selects the older ring-DMA driver. Legacy builds report their
+selection on stderr. [Raptor driver](linux/raptor_eth.c) · [LiteEth patch](linux/liteeth-native-pio.patch)
 
 Programming KU15P reconfigures the FPGA and temporarily interrupts any network
 using its A/B bridge. Schedule that operation after dependent KU5P work has
@@ -176,7 +170,7 @@ provide DHCP, DNS or NAT. Use `UBUNTU_SERVER`, `UBUNTU_CLIENT`, `UBUNTU_ROOTFS` 
 across board resets; an existing rootfs with different provisioning inputs is
 rejected rather than overwritten.
 
-The boot bundle contains a kernel with the board's Ethernet driver and NFS client
+The default boot bundle contains a kernel with VirtIO-MMIO, virtio-net and the NFS client
 built in, an empty embedded initramfs, OpenSBI `fw_payload.bin`, and a board DTB with
 `root=/dev/nfs ... init=/sbin/init`. Each boot injects fresh host entropy and
 `/chosen/raptor,host-epoch` into a temporary DTB. By default the ROM receives only
@@ -244,9 +238,13 @@ UART and runtime NFS export separate.
 `UBUNTU_BOARD_BUILD=/path/to/board-build` selects a copied implementation
 manifest and DTB. Their board, preset, clock, networking configuration and DTB
 hash must match the request. `UBUNTU_KERNEL_DIR=/path/to/kernel-artifacts`
-reuses a manifest-verified kernel; KU15P additionally requires built-in LiteEth
-and matching packet PIO patch provenance. Kernel and bundle manifests retain
-source/artifact hashes; creating a bundle does not mark it board-validated.
+reuses a manifest-verified kernel. For a distribution Image with modular
+VirtIO drivers, supply its matching initramfs via `UBUNTU_INITRD` or
+`distro.py --initrd`. TFTP transfers the initramfs alongside the payload.
+UART stages it at the ROM's 115200 baud before starting the kernel.
+An early NFS or block-root boot needs its transport, network or storage drivers
+available before mounting root. Private LiteEth builds also verify the PIO patch
+hash in the kernel manifest.
 
 Run the common host checks with `make -C fpga/mlk-cu08-ku15p ubuntu-test` or the
 same target on KU5P. Run CM005 packet/switch/MMIO tests with the configured
@@ -265,27 +263,71 @@ fpga/litex/.venv/bin/python -m unittest discover \
 - **SDHCI / MMC** (`CONFIG_MMC=y`, `CONFIG_MMC_SDHCI_OF_ARASAN=y`, `CONFIG_MMC_SDHCI_PCI=y`)
 - **PCIe Generic ECAM + NVMe 1.4** (`CONFIG_PCI_HOST_GENERIC=y`, `CONFIG_BLK_DEV_NVME=y`)
 
-When `native_build.py` or `distro.py` is invoked with `--virtio-net 1` and/or
-`--qemu-bridge 1`, [`rapt_native_io_soc.sv`](rtl/rapt_native_io_soc.sv) instantiates:
+### NIC transport and DMA
 
-1. [`rapt_virtio_mmio_net.sv`](rtl/rapt_virtio_mmio_net.sv) at `0x10002000` (PLIC IRQ 2),
-   an OASIS VirtIO 1.2 Modern (`VERSION=2`) NIC with a hardware Split-Virtqueue
-   RX/TX AXI4-DMA engine advertising `VIRTIO_F_ACCESS_PLATFORM` (bit 33).
-2. [`rapt_qemu_io_bridge.sv`](rtl/rapt_qemu_io_bridge.sv), forwarding `VirtIO-Blk`
-   (`0x10001000`), `VirtIO-RNG` (`0x10003000`), `SDHCI` (`0x42000000`), and
-   `PCIe ECAM + NVMe` (`0x41000000` / `0x50000000`) MMIO, PLIC IRQs, and
-   non-coherent AXI4-DMA over L2 Ethernet (EtherType `0x88B5`, shared with
-   `virtio-net` via [`rapt_eth_rqio_mux.sv`](rtl/rapt_eth_rqio_mux.sv)) or
-   SLIP+CRC16 serial fallback to
-   [`raptor_qemu_bridge.py`](../../tools/qemu_io_bridge/raptor_qemu_bridge.py).
+The RTL reports MMIO version 2 and device ID 1. RX queue 0 and TX queue 1
+support split rings of up to 256 entries. The device offers MAC, link status,
+MTU 1500, VERSION_1 and ACCESS_PLATFORM. With these features the network header
+occupies 12 bytes, including the little-endian RX `num_buffers = 1`. A buffer
+can span multiple direct descriptors. Link changes increment ConfigGeneration
+and signal a configuration interrupt when the driver has negotiated STATUS.
+[OASIS VirtIO 1.2, sections 2.6, 4.2 and 5.1](https://docs.oasis-open.org/virtio/virtio/v1.2/virtio-v1.2.html)
 
-Non-coherent DMA uses standard upstream Linux `dma-noncoherent;` DT properties
-with RVA23 `Zicbom` + `Svpbmt` cache maintenance and drives `external_write_*`
-into `rapt` for LR/SC reservation invalidation, requiring zero kernel patches.
-Pass `--root-device /dev/vda`, `/dev/nvme0n1`, or `/dev/mmcblk0` to `distro.py`
-to boot Ubuntu 26.10, Debian 13, or Alpine 3.24 from a local ext4 block device,
-`--root-device ramroot` or `squashfs` for in-DDR rootfs images, and
-`--systemd-target minimal` for fast serial/SSH startup (`raptor-minimal.target`).
+U-Boot reads the MAC one byte at a time, submits the TX header and payload as
+separate descriptors and polls used buffers. Its VirtIO uclass explicitly
+preserves bits 32 and 33. The ring code calls bit 33 `VIRTIO_F_IOMMU_PLATFORM`
+and supports bounce buffers for packet buffers when configured. The RTL also
+accepts VERSION_1 as the only negotiated transport bit. Reset drains the
+outstanding AXI transaction before the MMIO write completes, so a later driver
+can reuse queue memory.
+[U-Boot MMIO](https://github.com/u-boot/u-boot/blob/v2026.01/drivers/virtio/virtio_mmio.c) ·
+[Network](https://github.com/u-boot/u-boot/blob/v2026.01/drivers/virtio/virtio_net.c) ·
+[Feature negotiation](https://github.com/u-boot/u-boot/blob/v2026.01/drivers/virtio/virtio-uclass.c) ·
+[Split ring](https://github.com/u-boot/u-boot/blob/v2026.01/drivers/virtio/virtio_ring.c)
+
+Linux uses the DMA mapping API when ACCESS_PLATFORM is negotiated. The native
+I/O SoC routes both DMA masters (`rapt_virtio_mmio_net` and `rapt_qemu_io_bridge`)
+through the cluster coherence hub and L2 across write-back L1, L2, and SMP
+configurations. The hub drains dirty L1D words before device access and
+invalidates CPU reservations on a probed line, so the board DT defaults to
+`dma-coherent;` (override with `COHERENT_DMA=0` / `--coherent-dma 0` only for
+legacy non-coherent bitstreams). The RTL publishes `used.idx` before checking
+the driver's interrupt suppression flag, allowing Linux to re-enable callbacks
+while RX DMA is in flight.
+[Linux MMIO](https://github.com/torvalds/linux/blob/v6.18/drivers/virtio/virtio_mmio.c) ·
+[Split ring](https://github.com/torvalds/linux/blob/v6.18/drivers/virtio/virtio_ring.c) ·
+[Network](https://github.com/torvalds/linux/blob/v6.18/drivers/net/virtio_net.c)
+
+### Root and NoCloud disks
+
+Enable `QEMU_BRIDGE=1` (Python `--qemu-bridge 1`) for either board. The RQIO
+host serves two independent VirtIO-MMIO block slots. The native RTC is at
+`0x10009000` on IRQ 6.
+
+| Slot | MMIO base | PLIC IRQ | Host option |
+| --- | --- | --- | --- |
+| virtio_blk0 | `0x10001000` | 3 | `--disk rootfs.img` |
+| virtio_blk1 | `0x10004000` | 7 | `--cidata cidata.img` or `--blk1 data.img` |
+
+For example, prepare an Ubuntu bundle and run the host bridge serving that
+board. The seed image can be a raw ISO9660 or FAT filesystem labeled `CIDATA`
+with the NoCloud files at its root.
+
+```sh
+make -C fpga/mlk-cu08-ku15p ubuntu-bundle QEMU_BRIDGE=1 \
+  UBUNTU_ROOT_DEVICE=/dev/vda CIDATA=/images/cidata.img
+python3 tools/qemu_io_bridge/raptor_qemu_bridge.py --transport udp \
+  --backend builtin --disk /images/rootfs.img --cidata /images/cidata.img
+```
+
+Use `--backend qemu` for QEMU's block devices, with `--ram-mb` set to the
+guest RAM size so the proxy can address all guest DMA buffers. Both backends expose
+`--cidata` as read-only with VIRTIO_BLK_F_RO. Use `--blk1` for a writable
+second disk or `--blk1-ro` to write-protect it. The bundle records the host
+arguments in `rqio_blk1_args`. Its DTB describes the slots independently of
+the image filenames or root filesystem type. With the root and seed disks in
+slot order, Linux sees `/dev/vda` and `/dev/vdb`. The same hardware also routes
+the RNG, SDHCI and PCIe/NVMe windows. [RQIO host and device map](../../tools/qemu_io_bridge/README.md)
 
 ## 5-OS Footprint, SSH Interactivity, and Microbenchmark Comparison (50 MHz KU15P)
 

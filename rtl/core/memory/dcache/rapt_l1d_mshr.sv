@@ -53,6 +53,8 @@ module rapt_l1d_mshr #(
     output logic [2:0] req_id,
     output logic [Xlen-1:0] req_addr,
     input logic req_ready,
+    input logic req_wb_blocked,
+    wb_retired,
     input logic rsp_valid,
     input logic [2:0] rsp_id,
     input logic [Xlen-1:0] rsp_data,
@@ -90,6 +92,9 @@ module rapt_l1d_mshr #(
   logic [Xlen-1:0] data[Entries][Words];
   logic [Words-1:0] errors[Entries], received[Entries], waiting[Entries];
   logic [Entries-1:0] kill_line, kill_store, kill_ext_base, kill_ext, kill_now, store_hit;
+  // A request behind a dirty victim must yield arbitration to other IDs.
+  // Retiring a writeback rechecks all parked lines against the live queue.
+  logic [Entries-1:0] wb_wait;
   logic [Entries-1:0] store_dirty;
   logic [Xlen/8-1:0] store_mask[Entries][Words];
   logic [Xlen/8-1:0] data_write[Entries][Words];
@@ -202,7 +207,7 @@ module rapt_l1d_mshr #(
         free_found = 1;
         free_id = 3'(i);
       end
-      if (valid[i] && !sent[i] && !killed[i]) begin
+      if (valid[i] && !sent[i] && !killed[i] && !wb_wait[i]) begin
         send_found = 1;
         req_id = 3'(i);
       end
@@ -240,6 +245,8 @@ module rapt_l1d_mshr #(
   wire req_ext_kill = invalidate_range
       && tag[IdBits'(req_id)] >= invalidate_first_line
       && tag[IdBits'(req_id)] <= invalidate_last_line;
+  wire req_line_kill = invalidate_line
+      && tag[IdBits'(req_id)] == invalidate_addr[Xlen-1:OffsetBits];
   wire lookup_line_kill = (invalidate_line
       && lookup_addr[Xlen-1:OffsetBits] == invalidate_addr[Xlen-1:OffsetBits])
       || lookup_ext_kill;
@@ -264,7 +271,7 @@ module rapt_l1d_mshr #(
     // A full table also releases the requester; a completion will wake it.
     lookup_wait = lookup_valid && !cache_hit && !lookup_ready && !invalidate
         && !invalidate_line && !lookup_ext_kill;
-    req_valid = send_found && !invalidate && !invalidate_line && !req_ext_kill;
+    req_valid = send_found && !invalidate && !req_line_kill && !req_ext_kill;
     req_addr = {tag[IdBits'(req_id)], {OffsetBits{1'b0}}};
     // Wake for a demanded beat, capacity becoming available, or invalidation.
     // Undemanded intermediate beats do not cause global replay storms.
@@ -337,6 +344,7 @@ module rapt_l1d_mshr #(
     if (reset) begin
       valid <= '0;
       sent <= '0;
+      wb_wait <= '0;
       done <= '0;
       killed <= '0;
       consumed <= '0;
@@ -348,6 +356,9 @@ module rapt_l1d_mshr #(
         waiting[IdBits'(match_id)][lookup_addr[OffsetBits-1:$clog2(Xlen/8)]] <= 1;
       if (lookup_ready || (lookup_valid && cache_hit && match_found))
         consumed[IdBits'(match_id)] <= 1;
+      if (wb_retired) wb_wait <= '0;
+      else if (req_valid && req_wb_blocked) wb_wait[IdBits'(req_id)] <= 1;
+      if (allocate || pf_allocate || (store_fire && store_alloc)) wb_wait[IdBits'(free_id)] <= 0;
       if (req_valid && req_ready) sent[IdBits'(req_id)] <= 1;
       if (rsp_valid && int'(rsp_id) < Entries && valid[IdBits'(rsp_id)] && sent[IdBits'(rsp_id)]) begin
         received[IdBits'(rsp_id)][beat[IdBits'(rsp_id)]] <= 1;

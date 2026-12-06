@@ -22,6 +22,9 @@ module tb_dm_sba;
   assign debug.resume_ack = debug.resume_valid && ack_allow;
   assign debug.cause = halt_cause;
   assign debug.prv = 2'd3;
+  assign debug.fpr_rdata = '0;
+  assign debug.csr_supported = 1'b0;
+  assign debug.csr_rdata = '0;
   assign debug.fetch_block = 1'b0;
 
   rapt_dm dut (
@@ -285,7 +288,7 @@ module tb_dm_sba;
     write_dmi(7'h04, 32'hffff_ffff);
     write_dmi(7'h17, 32'h0023_07b0);
     write_dmi(7'h17, 32'h0022_07b0);
-    check_reg(7'h04, 32'h4000_b947);
+    check_reg(7'h04, 32'h4000_bf47);
     write_dmi(7'h04, 32'h8000_0103);
     write_dmi(7'h17, 32'h0023_07b1);
     write_dmi(7'h10, 32'h4000_0001);
@@ -306,7 +309,7 @@ module tb_dm_sba;
     write_dmi(7'h17, 32'h0022_07b1);
     check_reg(7'h04, 32'h8000_0104);
     write_dmi(7'h17, 32'h0022_07b0);
-    check_reg(7'h04, 32'h4000_b907);
+    check_reg(7'h04, 32'h4000_bf07);
     // The next resume uses the captured PC, even without a DPC write.
     ack_allow = 0;
     write_dmi(7'h10, 32'h4000_0001);

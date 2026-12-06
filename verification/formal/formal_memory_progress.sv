@@ -3,9 +3,11 @@
 `include "rapt_soc_if.svh"
 
 // Closed-loop progress contract, not a whole-cache/data equivalence proof.
-// Real L1D + bus control; two sets, one way, two words/line, MSHRs disabled
-// by the runner. Three one-shot requests start independently in cycles 0..3.
+// Two sets, one way, two words/line. The legacy case collides three one-shot
+// requests. MergeL2 publishes a halfword held in a refill to an I-side walker,
+// then reads it back on D. The downstream responder has bounded AXI latency.
 module formal_memory_progress #(
+    parameter bit MergeL2 = 0,
     parameter bit TargetedCoherence = `RAPT_L1D_TARGETED_COHERENCE
 ) (
     input logic clock,
@@ -46,10 +48,15 @@ module formal_memory_progress #(
       .WriteBack(1),
       .TargetedCoherence(TargetedCoherence),
       .LineRefill(1),
+      .L2Cache(MergeL2),
+      .L2Release(0),
+      .L2Inclusive(0),
       .L1D_LEN(1),
       .L1D_N_WAYS(1),
       .L1D_LINE_LEN(1)
   ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock,
       .reset,
@@ -81,6 +88,7 @@ module formal_memory_progress #(
       .l2tlb_rsp_i('0)
   );
   rapt_bus #(
+      .RegisterReads(MergeL2),
       .TargetedCoherence(TargetedCoherence)
   ) bus_dut (
       .clock,
@@ -103,6 +111,11 @@ module formal_memory_progress #(
   logic load_done, store_done, ptw_done;
   logic [6:0] load_age, store_age, ptw_age;
   logic saw_collision, saw_owned_collision;
+  localparam logic [XLEN-1:0] SharedAddr = XLEN'('h80000800);
+  localparam logic [XLEN-1:0] MergedWord = XLEN'('h24681234);
+  logic [XLEN-1:0] shared_word, read_addr;
+  logic saw_merge, saw_fill, flushed;
+  logic [5:0] elapsed;
   always_comb begin
     init_l1d_inputs();
     lsu_l1d.raddr = XLEN'('h80000100);
@@ -122,6 +135,18 @@ module formal_memory_progress #(
     l1i_bus.arburst = 0;
     l1i_bus.rpbmt = 0;
     l1i_bus.noallocate = 0;
+    if (MergeL2) begin
+      lsu_l1d.waddr = SharedAddr;
+      lsu_l1d.wdata = XLEN'('h1234);
+      lsu_l1d.raddr = SharedAddr;
+      lsu_l1d.rvalid = ptw_done && !load_done;
+      lsu_l1d.rmisaligned = 0;
+      lsu_l1d.atomic_lock = 0;
+      lsu_l1d.rcheck_valid = 0;
+      l1i_bus.arvalid = store_done && !ptw_done;
+      // A context change during the refill must preserve acknowledged bytes.
+      cmu_bcast.sfence_valid = store_done && !flushed && advance[0];
+    end
   end
 
   // External fairness is constructive: AR/AW has at most one stall while
@@ -136,7 +161,7 @@ module formal_memory_progress #(
   assign mem.wr_req_ready = !write_pending && (advance[1] || aw_wait);
   assign mem.rd_rsp_valid = read_valid;
   assign mem.rd_rsp_id = read_id;
-  assign mem.rd_rsp_data = '0;
+  assign mem.rd_rsp_data = MergeL2 && read_addr == SharedAddr ? shared_word : '0;
   assign mem.rd_rsp_last = beats == 1;
   assign mem.rd_rsp_error = 0;
   assign mem.wr_rsp_valid = write_valid;
@@ -164,7 +189,33 @@ module formal_memory_progress #(
       read_id <= 0;
       write_id <= 0;
       beats <= 0;
+      shared_word <= XLEN'('h2468abcd);
+      read_addr <= '0;
+      saw_merge <= 0;
+      saw_fill <= 0;
+      flushed <= 0;
+      elapsed <= 0;
     end else begin
+      if (MergeL2) begin
+        if (!load_done) elapsed <= elapsed + 1'b1;
+        // The BMC horizon extends past this end-to-end deadline from reset.
+        merge_progress : assert (elapsed < 40);
+        if (dut.store_mshr_fire) saw_merge <= 1;
+        if (dut.mshr_fill_ready && |dut.mshr_fill_dirty) saw_fill <= 1;
+        if (cmu_bcast.sfence_valid) flushed <= 1;
+        if (mem.wr_req_valid && mem.wr_req_ready && mem.wr_req_addr == SharedAddr)
+          shared_word <= mem.wr_req_data;
+        if (mem.rd_req_valid && mem.rd_req_ready) read_addr <= mem.rd_req_addr;
+        else if (mem.rd_rsp_valid && mem.rd_rsp_ready) read_addr <= read_addr + Bytes;
+        if (l1i_bus.ptw_rvalid) begin
+          walker_sees_store : assert (saw_merge && saw_fill && l1i_bus.rdata == MergedWord);
+        end
+        if (lsu_l1d.rready) begin
+          load_sees_store : assert (lsu_l1d.rdata == MergedWord);
+        end
+        cached_publication : cover (bus_dut.iptw_return && saw_fill && shared_word != MergedWord);
+        merged_publication : cover (saw_merge && saw_fill && flushed && load_done);
+      end
       if (cycle < 4) cycle <= cycle + 1;
       if (lsu_l1d.rvalid && lsu_l1d.rready) load_done <= 1;
       if (lsu_l1d.wvalid && lsu_l1d.wready) store_done <= 1;
@@ -213,21 +264,24 @@ module formal_memory_progress #(
         write_pending <= 0;
         b_wait <= 0;
       end
-      collision :
-      cover (dut.l1d_state == 1 && coherent_request && lsu_l1d.wvalid
-          && !dut.local_store && !dut.lsu_bus_write_pending_q && !coherent_ready);
-      if (dut.l1d_state == 1 && coherent_request && lsu_l1d.wvalid
-          && !dut.local_store && !dut.lsu_bus_write_pending_q && !coherent_ready)
-        saw_collision <= 1;
-      owned_collision :
-      cover (dut.l1d_state == 1 && coherent_request && dut.lsu_bus_write_pending_q);
-      if (dut.l1d_state == 1 && coherent_request && dut.lsu_bus_write_pending_q)
-        saw_owned_collision <= 1;
-      same_line : cover (relation == 1 && load_done && store_done && ptw_done);
-      pte_alias : cover (relation == 2 && load_done && store_done && ptw_done);
-      finished : cover (load_done && store_done && ptw_done);
-      escaped_collision : cover (saw_collision && load_done && store_done && ptw_done);
-      escaped_owned_collision : cover (saw_owned_collision && load_done && store_done && ptw_done);
+      if (!MergeL2) begin
+        collision :
+        cover (dut.l1d_state == 1 && coherent_request && lsu_l1d.wvalid
+            && !dut.local_store && !dut.lsu_bus_write_pending_q && !coherent_ready);
+        if (dut.l1d_state == 1 && coherent_request && lsu_l1d.wvalid
+            && !dut.local_store && !dut.lsu_bus_write_pending_q && !coherent_ready)
+          saw_collision <= 1;
+        owned_collision :
+        cover (dut.l1d_state == 1 && coherent_request && dut.lsu_bus_write_pending_q);
+        if (dut.l1d_state == 1 && coherent_request && dut.lsu_bus_write_pending_q)
+          saw_owned_collision <= 1;
+        same_line : cover (relation == 1 && load_done && store_done && ptw_done);
+        pte_alias : cover (relation == 2 && load_done && store_done && ptw_done);
+        finished : cover (load_done && store_done && ptw_done);
+        escaped_collision : cover (saw_collision && load_done && store_done && ptw_done);
+        escaped_owned_collision :
+        cover (saw_owned_collision && load_done && store_done && ptw_done);
+      end
     end
   end
 endmodule

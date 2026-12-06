@@ -1,0 +1,103 @@
+#!/bin/sh
+# Wrapper to run prebuilt kdlucas/byte-unixbench without invoking make/gcc on
+# target boards, writing scratch to RAM tmpfs and emitting frequency-normalized
+# metrics alongside the official UnixBench System Index.
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BUNDLE_DIR="$SCRIPT_DIR"
+if [ ! -f "$BUNDLE_DIR/Run" ] && [ -f "/opt/raptor/app/benchmarks/unixbench/Run" ]; then
+    BUNDLE_DIR="/opt/raptor/app/benchmarks/unixbench"
+fi
+
+COPIES=1
+ITERATIONS=""
+TMP_DIR="/tmp/raptor-unixbench-tmp"
+RESULT_DIR="/tmp/raptor-unixbench-results"
+CLOCK_MHZ=""
+TESTS=""
+VERBOSE=0
+
+usage() {
+    cat << 'EOF'
+Usage: raptor-unixbench [options]
+  --bundle-dir DIR    Prebuilt UnixBench directory (default: auto)
+  --copies N          Concurrent copies (-c N, default: 1)
+  --iterations N      Iterations per test (-i N, default: upstream 3/10)
+  --tmp-dir DIR       Scratch dir for File Copy tests (default: /tmp/...)
+  --result-dir DIR    Directory for UnixBench logs (default: /tmp/...)
+  --clock-mhz MHz     Core clock in MHz for normalized Index/GHz output
+  --tests "t1 t2..."  Subset of UnixBench tests (default: full index suite)
+  --verbose           Pass -v to UnixBench Run
+  -h, --help          Show this help
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --bundle-dir) BUNDLE_DIR="$2"; shift 2 ;;
+        --copies) COPIES="$2"; shift 2 ;;
+        --iterations) ITERATIONS="$2"; shift 2 ;;
+        --tmp-dir) TMP_DIR="$2"; shift 2 ;;
+        --result-dir) RESULT_DIR="$2"; shift 2 ;;
+        --clock-mhz) CLOCK_MHZ="$2"; shift 2 ;;
+        --tests) TESTS="$2"; shift 2 ;;
+        --verbose) VERBOSE=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+if [ ! -f "$BUNDLE_DIR/Run" ] || [ ! -x "$BUNDLE_DIR/pgms/dhry2reg" ]; then
+    echo "error: prebuilt UnixBench bundle not found in $BUNDLE_DIR" >&2
+    exit 1
+fi
+
+mkdir -p "$TMP_DIR" "$RESULT_DIR"
+LOG_NAME="unixbench-$(date +%Y%m%d-%H%M%S)"
+
+export MAKE=true
+export UB_BINDIR="$BUNDLE_DIR/pgms"
+export UB_TESTDIR="$BUNDLE_DIR/testdir"
+export UB_TMPDIR="$TMP_DIR"
+export UB_RESULTDIR="$RESULT_DIR"
+export UB_OUTPUT_FILE_NAME="$LOG_NAME"
+
+set -- -c "$COPIES"
+if [ -n "$ITERATIONS" ]; then
+    set -- "$@" -i "$ITERATIONS"
+fi
+if [ "$VERBOSE" -eq 1 ]; then
+    set -- "$@" -v
+fi
+if [ -n "$TESTS" ]; then
+    # Intentional word splitting for space-separated test names.
+    # shellcheck disable=SC2086
+    set -- "$@" $TESTS
+fi
+
+cd "$BUNDLE_DIR"
+perl ./Run "$@"
+
+LOG_PATH="$RESULT_DIR/$LOG_NAME"
+if [ -f "$LOG_PATH" ] && [ -n "$CLOCK_MHZ" ]; then
+    echo ""
+    echo "=== Raptor Frequency-Normalized Summary (clock=${CLOCK_MHZ} MHz) ==="
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$LOG_PATH" "$CLOCK_MHZ" << 'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+mhz = float(sys.argv[2])
+ghz = mhz / 1000.0
+m = re.search(r"System Benchmarks Index Score\s+([0-9.]+)", text)
+if m and ghz > 0:
+    score = float(m.group(1))
+    print(f"UnixBench System Index      : {score:.2f}")
+    print(f"UnixBench Index / GHz       : {score / ghz:.2f}")
+    print(f"UnixBench Index / 100 MHz   : {score / (mhz / 100.0):.2f}")
+else:
+    print("Note: partial test run (no full System Benchmarks Index Score).")
+PY
+    fi
+fi
+echo "UNIXBENCH_LOG=$LOG_PATH"

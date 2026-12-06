@@ -1189,6 +1189,19 @@ formal-memory-progress: ## Formal: bounded L1D/bus progress and collision/escape
 	$(PYTHON) scripts/memory_progress_formal.py --output "$(BUILD_DIR)/memory-progress/bounded" --timeout $(FORMAL_MEMORY_PROGRESS_TIMEOUT)
 	$(PYTHON) scripts/memory_progress_formal.py --mode cover --output "$(BUILD_DIR)/memory-progress/cover" --timeout $(FORMAL_MEMORY_PROGRESS_TIMEOUT)
 
+.PHONY: formal-memory-progress-merge-l2 formal-cache-overlap
+formal-memory-progress: formal-memory-progress-merge-l2
+formal-memory-progress-merge-l2:
+	$(PYTHON) scripts/memory_progress_formal.py --merge-l2 \
+	    --output "$(BUILD_DIR)/merge-l2/bounded" --timeout $(FORMAL_MEMORY_PROGRESS_TIMEOUT)
+	$(PYTHON) scripts/memory_progress_formal.py --merge-l2 --mode cover \
+	    --output "$(BUILD_DIR)/merge-l2/cover" --timeout $(FORMAL_MEMORY_PROGRESS_TIMEOUT)
+
+formal-cache-overlap: ## Prove victim FIFO line ownership and L2 read/write port interlocks
+	mkdir -p "$(BUILD_DIR)/cache-overlap"
+	cd formal && ./sby -f --prefix "$(abspath $(BUILD_DIR))/cache-overlap/wb" l1d_wb_lines.sby
+	cd formal && ./sby -f -j 1 --prefix "$(abspath $(BUILD_DIR))/cache-overlap/l2" l2_rw_order.sby
+
 formal-memory-progress-negative: ## Require the isolated old refill gate to fail a progress assertion
 	$(PYTHON) scripts/memory_progress_formal.py --mode bmc --negative-control --output "$(BUILD_DIR)/memory-progress/negative" --timeout $(FORMAL_MEMORY_PROGRESS_TIMEOUT)
 
@@ -1217,6 +1230,11 @@ formal-stream-queue: ## Prove banked/BRAM stream queue transport against flop re
 .PHONY: formal-rou-retire
 formal-rou-retire: ## Prove actual retirement banks and serialized immediate transport
 	$(MAKE) -C $(FORMAL_DIR) formal_rou_retire
+
+.PHONY: formal-l1d-bop
+formal-l1d-bop: ## Prove RV32/RV64 prefetch address, leaf and epoch ownership
+	mkdir -p "$(BUILD_DIR)/l1d-bop"
+	cd formal && ./sby -f --prefix "$(abspath $(BUILD_DIR))/l1d-bop/bop" l1d_bop.sby
 
 .PHONY: formal-l1d-data
 formal-l1d-data: ## Prove diagonal L1D data mapping for every production geometry
@@ -1310,7 +1328,7 @@ formal: formal-ieu-alu formal-ieu-muldiv formal-pmp formal-zkt formal-plru \
 	formal-clint formal-plic formal-dtm formal-bus formal-divsqrt formal-sram \
 	formal-vpu-memory-response formal-rvfi-metadata formal-rvfi-platform formal-cache-nru \
 	formal-recovery-pending formal-stream-queue formal-rou-retire \
-	formal-l1d-data formal-prf formal-axi-r-buffer formal-debug ## Run standalone checks
+	formal-l1d-bop formal-l1d-data formal-prf formal-axi-r-buffer formal-debug ## Run standalone checks
 
 formal-rvfi-gen: ## Formal: generate riscv-formal checks (auto-clones repo)
 	$(MAKE) -C $(FORMAL_DIR) formal_rvfi_gen
@@ -1971,7 +1989,8 @@ RVA22S64_CASES := \
 	hpm-permissions ifetch-asid-recycle ifetch-cross-page ifetch-mapping-replace ifetch-pma \
 	ifetch-superpage-replace load-overlap-widths load-pmp-float load-pmp-footprint \
 	load-pmp-translated load-pmp-translated-float lrsc-exact-extent lrsc-misaligned \
-	lrsc-reservation m-privileged-edges platform-memory-map plic-completion-context \
+	lrsc-reservation lsu-dependence-disjoint lsu-dependence-alias lsu-dependence-late-data \
+	m-privileged-edges platform-memory-map plic-completion-context \
 	plic-completion-id plic-contract pmp-address-span ptw-pma ptw-pmp-span readonly-pma \
 	split-page-fault split-page-permissions sram-pma store-cross-page store-overlap \
 	store-overlap-widths svinval-page-retry svpbmt-enabled svpbmt-wrong-ifetch svpbmt-wrong-path \
@@ -1997,6 +2016,12 @@ rva22s64-load-pmp-float-run: RVA22S64_TEST_SOURCE = load_pmp_footprint
 rva22s64-load-pmp-float-run: RVA22S64_CASE_CPPFLAGS = -DPMP_TEST_FP=1
 rva22s64-load-pmp-translated-float-run: RVA22S64_TEST_SOURCE = load_pmp_translated
 rva22s64-load-pmp-translated-float-run: RVA22S64_CASE_CPPFLAGS = -DPMP_TEST_FP=1
+rva22s64-lsu-dependence-disjoint-run \
+rva22s64-lsu-dependence-alias-run \
+rva22s64-lsu-dependence-late-data-run: RVA22S64_TEST_SOURCE = lsu_dependence
+rva22s64-lsu-dependence-disjoint-run: RVA22S64_CASE_CPPFLAGS = -DLSU_DEPENDENCE_CASE=0
+rva22s64-lsu-dependence-alias-run: RVA22S64_CASE_CPPFLAGS = -DLSU_DEPENDENCE_CASE=1
+rva22s64-lsu-dependence-late-data-run: RVA22S64_CASE_CPPFLAGS = -DLSU_DEPENDENCE_CASE=2
 rva22s64-lrsc-exact-extent-run: RVA22S64_TEST_SOURCE = lrsc_reservation
 rva22s64-lrsc-exact-extent-run: RVA22S64_CASE_CPPFLAGS = -DREQUIRE_EXACT_LR_EXTENT=1
 rva22s64-ptw-pma-run: RVA22S64_TEST_SOURCE = ptw_pmp_span
@@ -2132,6 +2157,23 @@ verilator-mdq-zkt-rv32 verilator-mdq-zkt-rv64: VERILATOR_DIRECTED_FLAGS += -CFLA
 ioq-overlap-check:
 	$(PYTHON) scripts/formal_contract.py ioq-overlap --output "$(BUILD_DIR)/ioq-overlap"
 
+.PHONY: formal-ioq-rewind
+formal-ioq-rewind: ## Prove parked miss, rewind and synchronous younger-busy priority
+	@mkdir -p "$(BUILD_DIR)/ioq-rewind"
+	@set -e; for xlen in 32 64; do \
+		preset=default; flags=; \
+		if test $$xlen = 64; then preset=default-w4; flags=-DRAPT_RV64; fi; \
+		yosys -Q -T -m slang -p "read_slang --single-unit --allow-toplevel-iface-ports \
+			-DSYNTHESIS $$flags -I../rtl/configs/$$preset -I../rtl/include -I../rtl/include/npc \
+			-I../rtl/include/dpic_mock --top rapt_lsu_ioq -GLateOperands=1 $(XSIM_RTL_PKG) \
+			$(filter $(RAPTOR_HOME)/rtl/%,$(XSIM_RTL_FILES)) formal/formal_ioq_rewind.sv; \
+			chformal -assert -lower; prep -top rapt_lsu_ioq -flatten; delete -output o:*; \
+			async2sync; memory_map; opt; opt_clean -purge; \
+			select -assert-count 2 t:\$$assert; sat -verify -tempinduct -seq 2 -maxsteps 4 \
+			-set-at 1 reset 1 -prove-asserts" >"$(BUILD_DIR)/ioq-rewind/rv$$xlen.log" 2>&1; \
+		echo "PASS: RV$$xlen $$preset IOQ rewind"; \
+	done
+
 verilator-rou-zkt-rv32 verilator-rou-zkt-rv64: VERILATOR_DIRECTED_FLAGS += -CFLAGS -O0
 
 verilator-backend-recovery: VERILATOR_DIRECTED_FLAGS += -GRecoveryExercise=1
@@ -2215,6 +2257,25 @@ rename-checkpoint-check:
 rename-checkpoint-prove:
 	python3 "$(RAPTOR_HOME)/verification/scripts/rename_checkpoint_check.py" --mode prove
 
+.PHONY: fp-checkpoint-prove
+fp-checkpoint-prove: ## Prove symbolic branch-prefix restore and concurrent FP retirement
+	@mkdir -p "$(BUILD_DIR)/fp-checkpoint"
+	@set -e; rtl="$(RAPTOR_HOME)/rtl"; for width in 1 2 3 4; do \
+	  for ram in 0 1; do \
+	    log="$(BUILD_DIR)/fp-checkpoint/width$$width-ram$$ram.log"; \
+	    yosys -Q -T -m slang -p "read_slang --single-unit -DSYNTHESIS \
+	      -DRAPT_FPGA_LUTRAM=$$ram -I$$rtl/configs/default -I$$rtl/include -I$$rtl/include/npc \
+	      --top formal_fp_checkpoint -GWidth=$$width $$rtl/rapt_pkg.sv \
+	      $$rtl/core/backend/regfile/rapt_fp_registers.sv formal/formal_fp_checkpoint.sv; \
+	      prep -top formal_fp_checkpoint -flatten; memory_map; opt; check -assert; \
+	      sat -verify -seq 7 -set reset 0 -set-at 1 reset 1 \
+	      -prove-skip 1 -prove correct 1; \
+	      sat -verify -seq 7 -set reset 0 -set-at 1 reset 1 -prove-skip 6 -prove observed 1" \
+	      >"$$log" 2>&1 || { tail -20 "$$log"; exit 1; }; \
+	    echo "PASS: FP checkpoint width=$$width LUTRAM=$$ram"; \
+	  done; \
+	done
+
 .PHONY: completion-guard-check
 completion-guard-check:
 	python3 "$(RAPTOR_HOME)/verification/scripts/completion_guard_check.py"
@@ -2252,12 +2313,19 @@ sta-entrypoints-test: ## Check offline STA preflight and dependency failure diag
 verilator-ras-pipeline:
 	$(call VERILATOR_DIRECTED_RUN,ras_pipeline,tb_ras_pipeline, $(wildcard $(RAPTOR_HOME)/rtl/core/frontend/branch_predictor/*.sv),-d RAPT_ASSERT_EN,)
 	$(call VERILATOR_DIRECTED_RUN,ras_pipeline4,tb_ras_pipeline, $(wildcard $(RAPTOR_HOME)/rtl/core/frontend/branch_predictor/*.sv),-d RAPT_ASSERT_EN -d RAPT_DECODE_WIDTH=4 -d RAPT_COMMIT_WIDTH=4,)
+	$(call VERILATOR_DIRECTED_RUN,ras_nested,tb_ras_pipeline, \
+		$(wildcard $(RAPTOR_HOME)/rtl/core/frontend/branch_predictor/*.sv), \
+		-d RAPT_ASSERT_EN -GRasDepth=16,)
 .PHONY: ras-check
 ras-check:
 	python3 "$(RAPTOR_HOME)/verification/scripts/logic_check.py" ras
 verilator-predict-history-pipeline:
 	$(call VERILATOR_DIRECTED_RUN,predict_history_pipeline,tb_predict_history_pipeline, $(wildcard $(RAPTOR_HOME)/rtl/core/frontend/branch_predictor/*.sv),-d RAPT_ASSERT_EN -d RAPT_DECODE_WIDTH=4 -d RAPT_COMMIT_WIDTH=4,)
 	$(call VERILATOR_DIRECTED_RUN,predict_history_pipeline_rv64,tb_predict_history_pipeline, $(wildcard $(RAPTOR_HOME)/rtl/core/frontend/branch_predictor/*.sv),-d RAPT_ASSERT_EN -d RAPT_RV64 -d RAPT_DECODE_WIDTH=4 -d RAPT_COMMIT_WIDTH=2,)
+.PHONY: tage-storage-check
+tage-storage-check: ## Check positional TAGE reads and overlapping retirement writes
+	cd "$(RAPTOR_HOME)" && yosys -Q -T -m slang -c verification/scripts/tage_storage.tcl
+
 .PHONY: predict-history-prove
 predict-history-prove:
 	python3 "$(RAPTOR_HOME)/verification/scripts/logic_check.py" predict-history

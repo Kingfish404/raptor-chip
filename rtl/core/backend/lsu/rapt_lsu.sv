@@ -14,7 +14,8 @@ module rapt_lsu #(
     parameter unsigned RLEN     = rapt_pkg::index_bits(Cfg.arch_regs),
     parameter unsigned XLEN     = Cfg.xlen,
     parameter bit LateOperands = 1'b0,
-    parameter int IntegerReadPorts = 1
+    parameter int IntegerReadPorts = 1,
+    parameter bit WithCoherentDma = 0
 ) (
     input CompletionT completion[NumCompletions],
     input logic [1:0][PLEN-1:0] int_source_regs[NumSlots],
@@ -77,6 +78,7 @@ module rapt_lsu #(
   );
 
   rapt_lsu_ioq #(
+      .WithCoherentDma(WithCoherentDma),
       .LateOperands(LateOperands),
       .IntegerReadPorts(IntegerReadPorts),
       .SlotT(SlotT),

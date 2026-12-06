@@ -9,18 +9,13 @@
 `endif
 
 // rapt: cluster-level top. Aggregates one or more `rapt_core` instances and
-// the cluster-shared peripherals that, per the RISC-V platform spec, must be
-// shared across all harts (CLINT and PLIC today; IMSIC in the future). The
-// external port set is identical to the historical single-core top so all
-// existing testbenches, SoC wrappers and FPGA targets continue to work
-// without changes.
+// the cluster-shared peripherals. An optional AXI4 DMA slave shares the L2
+// link through the coherence hub. Single-hart CPU-only builds use the direct
+// L2 client connection.
 //
-// Today (NR_HARTS = 1) the cluster instantiates a single core; the structure
-// is laid out with multi-core scaling in mind:
-//
-//   core (L1s) --l2_client_if--> L2 --AXI4--+--> debug arbiter --> router
-//   DM SBA ------------------------------+                    +-> CLINT / PLIC
-//                                                            +-> io_master
+//   core(s) ---- coherence hub ---- L2 ---- debug arbiter ---- router
+//   DMA ---------/                              /             |-- CLINT / PLIC
+//   DM SBA ------------------------------------/              +-- io_master
 //
 //   - A core holds only its private L1 memory block. The L2 subsystem lives
 //     here, outside every core, and always exists: it owns AXI and the
@@ -43,7 +38,10 @@ module rapt #(
     parameter int MemoryReadCredits = 8,
     parameter bit L1dWriteBack = `RAPT_L1D_WRITEBACK,
     // Number of hart contexts in this cluster (1..16).
-    parameter int NHARTS = `RAPT_NHARTS
+    parameter int NHARTS = `RAPT_NHARTS,
+    parameter bit WithCoherentDma = 0,
+    parameter logic [63:0] DmaRamBase = 64'h8000_0000,
+    parameter logic [63:0] DmaRamBytes = rapt_pkg::PmemBytes
 ) (
     input rapt_pkg::sram_ctrl_t sram_ctrl_i,
     input clock,
@@ -58,6 +56,11 @@ module rapt #(
     input logic [XLEN-1:0] external_write_first_i,
     input logic [XLEN-1:0] external_write_last_i,
 
+
+    input rapt_pkg::io_dma_req_t io_dma_i,
+    output rapt_pkg::io_dma_rsp_t io_dma_o,
+    output rapt_pkg::io_mmio_req_t io_mmio_o,
+    input rapt_pkg::io_mmio_rsp_t io_mmio_i,
 
     // AXI4 Master
     output [     3:0] io_master_arcache,
@@ -156,7 +159,7 @@ module rapt #(
   axi4_if #(.XLEN(XLEN)) offchip_axi ();
   axi4_if #(.XLEN(XLEN)) sb_axi ();
   axi4_if #(.XLEN(XLEN)) merged_axi ();
-  logic core_reset, core_block, core_bus_idle;
+  logic core_reset, core_block, core_bus_idle, core_axi_idle, dma_idle;
   logic ndmreset_pending_q, ndmreset_active_q;
 
 
@@ -175,7 +178,10 @@ module rapt #(
   logic [                NHARTS-1:0] dm_halted;
   logic [`RAPT_PC_BITS_OF(XLEN)-1:0] dm_halt_pc;
   logic                              dm_commit_fire;
-  rapt_debug_if #(.XLEN(XLEN)) debug ();
+  rapt_debug_if #(
+      .XLEN(XLEN),
+      .NHARTS(NHARTS)
+  ) debug ();
   /* verilator lint_off UNUSEDSIGNAL */
   logic [                NHARTS-1:0] dm_resumereq_unused;
   /* verilator lint_on UNUSEDSIGNAL */
@@ -192,20 +198,31 @@ module rapt #(
   logic [`RAPT_PC_BITS_OF(XLEN)-1:0] hart_halt_pc     [NHARTS];
   logic [                  XLEN-1:0] hart_dbg_gpr_rdata[NHARTS];
   logic [                NHARTS-1:0] hart_dbg_gpr_we;
-  logic [                NHARTS-1:0] hart_resume_ack;
-  logic [                       2:0] hart_dbg_cause   [NHARTS];
-  logic [                       1:0] hart_dbg_prv     [NHARTS];
+  localparam int PcBitsDebug = `RAPT_PC_BITS_OF(XLEN);
+  logic [NHARTS-1:0][XLEN-1:0] hart_debug_pc;
+  logic [NHARTS-1:0] hart_csr_supported;
+  logic [XLEN-1:0] hart_csr_rdata[NHARTS];
+  logic [63:0] hart_fpr_rdata[NHARTS];
+  logic [NHARTS-1:0] hart_mem_ready, hart_mem_error;
+  logic [XLEN-1:0] hart_mem_rdata[NHARTS];
 
   localparam int DmHartW = (NHARTS <= 1) ? 1 : $clog2(NHARTS);
   wire [DmHartW-1:0] dm_sel_idx = (int'(debug.hartsel) < NHARTS) ? debug.hartsel[DmHartW-1:0] : '0;
   assign dm_halt_pc       = hart_halt_pc[dm_sel_idx];
   assign dm_dbg_gpr_rdata = hart_dbg_gpr_rdata[dm_sel_idx];
-  assign debug.resume_ack = hart_resume_ack[dm_sel_idx];
-  assign debug.cause      = hart_dbg_cause[dm_sel_idx];
-  assign debug.prv        = hart_dbg_prv[dm_sel_idx];
+  assign debug.csr_supported = hart_csr_supported[dm_sel_idx];
+  assign debug.csr_rdata = hart_csr_rdata[dm_sel_idx];
+  assign debug.mem_ready = hart_mem_ready[dm_sel_idx];
+  assign debug.mem_error = hart_mem_error[dm_sel_idx];
+  assign debug.mem_rdata = hart_mem_rdata[dm_sel_idx];
+  assign debug.fpr_rdata = hart_fpr_rdata[dm_sel_idx];
   for (genvar dh = 0; dh < NHARTS; dh++) begin : g_dm_we_demux
+    assign hart_debug_pc[dh] = `RAPT_PC_SEXT(XLEN, hart_halt_pc[dh]);
     assign hart_dbg_gpr_we[dh] = dm_dbg_gpr_we && (int'(debug.hartsel) == dh);
   end
+
+  // A halted hart can start a refill after the outer arbiter first becomes idle.
+  assign core_bus_idle = core_axi_idle && !debug.mem_valid;
 
   // Latch even a short ndmreset request. Keep the old core/L2 alive until
   // every offered/accepted AXI transfer drains, then reset for at least a cycle.
@@ -224,7 +241,7 @@ module rapt #(
       end
     end else if (dm_ndmreset || ndmreset_pending_q) begin
       ndmreset_pending_q <= 1'b1;
-      if (core_bus_idle) ndmreset_active_q <= 1'b1;
+      if (core_bus_idle && dma_idle) ndmreset_active_q <= 1'b1;
     end
   end
 
@@ -277,6 +294,7 @@ module rapt #(
       .XLEN  (XLEN),
       .NHARTS(NHARTS)
   ) clint_inst (
+      .stop_time_i(&debug.stoptime),
       .clock(clock),
 
       .clint_bus(clint_bus),
@@ -325,8 +343,9 @@ module rapt #(
       // remains usable after releasing ndmreset with haltreq still asserted.
       // Existing offers drain; debug cache cleaning completes before halted.
       // In multi-hart clusters, halting one hart must not block other harts.
-      .core_block_i(core_block || ((NHARTS == 1) && dm_halted[0])),
-      .core_idle_o(core_bus_idle),
+      .core_block_i(dma_idle && (core_block || ((NHARTS == 1) && dm_halted[0]))
+                    && !debug.mem_valid),
+      .core_idle_o(core_axi_idle),
       .core_axi(core_axi),
       .sb_axi(sb_axi),
       .merged_axi(merged_axi)
@@ -373,7 +392,8 @@ module rapt #(
   l2_client_if #(.XLEN(XLEN)) core_l2 ();
   l2_client_if #(.XLEN(XLEN)) l2_sub_client ();
   logic [NHARTS-1:0] hart_wb_err;
-  assign writeback_error_o = |hart_wb_err;
+  logic dma_wb_error;
+  assign writeback_error_o = |hart_wb_err || dma_wb_error;
 
   rapt_l2_subsystem #(
       .XLEN(XLEN),
@@ -389,18 +409,38 @@ module rapt #(
 
   // Hart 0 (primary hart).
   rapt_debug_if #(.XLEN(XLEN)) hart0_debug ();
-  assign hart0_debug.enable       = debug.enable;
-  assign hart0_debug.step         = debug.step && (int'(debug.hartsel) == 0);
-  assign hart0_debug.stepie       = debug.stepie;
-  assign hart0_debug.ebreak       = debug.ebreak;
-  assign hart0_debug.resume_valid = debug.resume_valid && (int'(debug.hartsel) == 0);
-  assign hart0_debug.resume_pc    = debug.resume_pc;
-  assign hart_resume_ack[0]       = hart0_debug.resume_ack;
-  assign hart_dbg_cause[0]        = hart0_debug.cause;
-  assign hart_dbg_prv[0]          = hart0_debug.prv;
+  assign hart0_debug.enable = debug.enable;
+  assign hart0_debug.step = debug.step[0];
+  assign hart0_debug.stepie = debug.stepie[0];
+  assign hart0_debug.stopcount = debug.stopcount[0];
+  assign hart0_debug.resume_valid = debug.resume_valid[0];
+  assign hart0_debug.ebreak = debug.ebreak[0+:3];
+  assign hart0_debug.resume_pc = debug.resume_pc[0+:PcBitsDebug];
+  assign hart0_debug.resume_prv = debug.resume_prv[0+:2];
+  assign hart0_debug.csr_sel = debug.csr_sel && int'(debug.hartsel) == 0;
+  assign hart0_debug.csr_we = debug.csr_we && int'(debug.hartsel) == 0;
+  assign hart0_debug.fpr_sel = debug.fpr_sel && int'(debug.hartsel) == 0;
+  assign hart0_debug.fpr_we = debug.fpr_we && int'(debug.hartsel) == 0;
+  assign hart0_debug.mem_valid = debug.mem_valid && int'(debug.hartsel) == 0;
+  assign hart0_debug.mem_write = debug.mem_write;
+  assign hart0_debug.mem_addr = debug.mem_addr;
+  assign hart0_debug.mem_wdata = debug.mem_wdata;
+  assign hart0_debug.mem_size = debug.mem_size;
+  assign hart_mem_ready[0] = hart0_debug.mem_ready;
+  assign hart_mem_error[0] = hart0_debug.mem_error;
+  assign hart_mem_rdata[0] = hart0_debug.mem_rdata;
+  assign hart0_debug.reg_addr = debug.reg_addr;
+  assign hart0_debug.reg_wdata = debug.reg_wdata;
+  assign debug.resume_ack[0] = hart0_debug.resume_ack;
+  assign debug.cause[0*3+:3] = hart0_debug.cause;
+  assign debug.prv[0*2+:2] = hart0_debug.prv;
+  assign hart_csr_supported[0] = hart0_debug.csr_supported;
+  assign hart_csr_rdata[0] = hart0_debug.csr_rdata;
+  assign hart_fpr_rdata[0] = hart0_debug.fpr_rdata;
 
   rapt_core #(
       .XLEN(XLEN),
+      .WithCoherentDma(WithCoherentDma),
       .L1dWriteBack(CoreL1dWriteBack),
       .L2Link(CoreL2Link)
   ) core (
@@ -468,7 +508,12 @@ module rapt #(
       .reset(core_reset)
   );
 
-  if (NHARTS == 1) begin : g_single_hart_link
+  if (NHARTS == 1 && !WithCoherentDma) begin : g_single_hart_link
+    assign io_dma_o = '0;
+    assign io_mmio_o = '0;
+    assign dma_wb_error = 1'b0;
+    assign dma_idle = 1'b1;
+    assign core_l2.dma_hold = 1'b0;
     assign l2_sub_client.rd_req_valid        = core_l2.rd_req_valid;
     assign l2_sub_client.rd_req_id           = core_l2.rd_req_id;
     assign l2_sub_client.rd_req_addr         = core_l2.rd_req_addr;
@@ -599,11 +644,15 @@ module rapt #(
     assign hart_wr_rsp_ready[0]        = core_l2.wr_rsp_ready;
     assign core_l2.probe_valid         = hart_probe_valid[0];
     assign core_l2.probe_addr          = hart_probe_addr[0];
-    assign core_l2.probe_window        = hart_probe_window[0];
+    assign core_l2.probe_window        = hart_probe_window[0]
+        || (NHARTS == 1 && l2_sub_client.probe_window);
     assign hart_probe_ready[0]         = core_l2.probe_ready;
-    assign core_l2.probe_release_ready = 1'b0;
-    assign core_l2.release_ready       = 1'b0;
-    assign core_l2.release_ack         = 1'b0;
+    logic dma_release_ready, dma_probe, dma_hold;
+    assign core_l2.dma_hold = dma_hold;
+    assign core_l2.probe_release_ready = dma_probe ? dma_release_ready
+        : (NHARTS == 1 && l2_sub_client.probe_release_ready);
+    assign core_l2.release_ready       = NHARTS == 1 && l2_sub_client.release_ready;
+    assign core_l2.release_ack         = NHARTS == 1 && l2_sub_client.release_ack;
     assign hart_cbo_inval[0]           = core_l2.cbo_inval;
     assign hart_cbo_block[0]           = core_l2.cbo_block;
     assign hart_atomic_lock_req[0]     = core_l2.atomic_lock_req;
@@ -617,15 +666,34 @@ module rapt #(
       logic unused_commit_fire;
       /* verilator lint_on UNUSEDSIGNAL */
 
-      assign hart_debug.enable       = debug.enable;
-      assign hart_debug.step         = debug.step && (int'(debug.hartsel) == h);
-      assign hart_debug.stepie       = debug.stepie;
-      assign hart_debug.ebreak       = debug.ebreak;
-      assign hart_debug.resume_valid = debug.resume_valid && (int'(debug.hartsel) == h);
-      assign hart_debug.resume_pc    = debug.resume_pc;
-      assign hart_resume_ack[h]      = hart_debug.resume_ack;
-      assign hart_dbg_cause[h]       = hart_debug.cause;
-      assign hart_dbg_prv[h]         = hart_debug.prv;
+      assign hart_debug.enable = debug.enable;
+      assign hart_debug.step = debug.step[h];
+      assign hart_debug.stepie = debug.stepie[h];
+      assign hart_debug.stopcount = debug.stopcount[h];
+      assign hart_debug.resume_valid = debug.resume_valid[h];
+      assign hart_debug.ebreak = debug.ebreak[h*3+:3];
+      assign hart_debug.resume_pc = debug.resume_pc[h*PcBitsDebug+:PcBitsDebug];
+      assign hart_debug.resume_prv = debug.resume_prv[h*2+:2];
+      assign hart_debug.csr_sel = debug.csr_sel && int'(debug.hartsel) == h;
+      assign hart_debug.csr_we = debug.csr_we && int'(debug.hartsel) == h;
+      assign hart_debug.fpr_sel = debug.fpr_sel && int'(debug.hartsel) == h;
+      assign hart_debug.fpr_we = debug.fpr_we && int'(debug.hartsel) == h;
+      assign hart_debug.mem_valid = debug.mem_valid && int'(debug.hartsel) == h;
+      assign hart_debug.mem_write = debug.mem_write;
+      assign hart_debug.mem_addr = debug.mem_addr;
+      assign hart_debug.mem_wdata = debug.mem_wdata;
+      assign hart_debug.mem_size = debug.mem_size;
+      assign hart_mem_ready[h] = hart_debug.mem_ready;
+      assign hart_mem_error[h] = hart_debug.mem_error;
+      assign hart_mem_rdata[h] = hart_debug.mem_rdata;
+      assign hart_debug.reg_addr = debug.reg_addr;
+      assign hart_debug.reg_wdata = debug.reg_wdata;
+      assign debug.resume_ack[h] = hart_debug.resume_ack;
+      assign debug.cause[h*3+:3] = hart_debug.cause;
+      assign debug.prv[h*2+:2] = hart_debug.prv;
+      assign hart_csr_supported[h] = hart_debug.csr_supported;
+      assign hart_csr_rdata[h] = hart_debug.csr_rdata;
+      assign hart_fpr_rdata[h] = hart_debug.fpr_rdata;
 
       assign hart_rd_req_valid[h]        = hart_l2.rd_req_valid;
       assign hart_rd_req_id[h]           = hart_l2.rd_req_id;
@@ -656,6 +724,7 @@ module rapt #(
       assign hart_l2.wr_rsp_id           = hart_wr_rsp_id[h];
       assign hart_l2.wr_rsp_error        = hart_wr_rsp_error[h];
       assign hart_wr_rsp_ready[h]        = hart_l2.wr_rsp_ready;
+      assign hart_l2.dma_hold            = dma_hold;
       assign hart_l2.probe_valid         = hart_probe_valid[h];
       assign hart_l2.probe_addr          = hart_probe_addr[h];
       assign hart_l2.probe_window        = hart_probe_window[h];
@@ -670,6 +739,7 @@ module rapt #(
 
       rapt_core #(
           .XLEN(XLEN),
+          .WithCoherentDma(WithCoherentDma),
           .L1dWriteBack(CoreL1dWriteBack),
           .L2Link(CoreL2Link)
       ) core (
@@ -704,10 +774,29 @@ module rapt #(
         .XLEN(XLEN),
         .NHARTS(NHARTS),
         .PerHartReadCredits(MemoryReadCredits),
-        .L2LineOffset(L2Link.line_offset)
+        .L2LineOffset(L2Link.line_offset),
+        .WithIoDma(WithCoherentDma),
+        .L1dWriteBack(CoreL1dWriteBack),
+        .DmaRamBase(DmaRamBase),
+        .DmaRamBytes(DmaRamBytes)
     ) coherence_hub (
         .clock(clock),
         .reset(core_reset),
+        .io_dma_i,
+        .io_dma_o,
+        .io_mmio_i,
+        .io_mmio_o,
+        .dma_block_i(core_block),
+        .dma_idle_o(dma_idle),
+        .dma_hold_o(dma_hold),
+        .dma_busy_i(core_l2.dma_busy),
+        .dma_probe_o(dma_probe),
+        .dma_release_valid_i(core_l2.probe_release_valid),
+        .dma_release_addr_i(core_l2.probe_release_addr),
+        .dma_release_data_i(core_l2.probe_release_data),
+        .dma_release_ready_o(dma_release_ready),
+        .dma_writeback_error_o(dma_wb_error),
+        .l2_probe_window_i(l2_sub_client.probe_window),
         .rd_req_valid_i(hart_rd_req_valid),
         .rd_req_ready_o(hart_rd_req_ready),
         .rd_req_id_i(hart_rd_req_id),
@@ -783,16 +872,17 @@ module rapt #(
     assign merged_mem_link.wr_rsp_id         = l2_sub_client.wr_rsp_id;
     assign merged_mem_link.wr_rsp_error      = l2_sub_client.wr_rsp_error;
     assign l2_sub_client.wr_rsp_ready        = merged_mem_link.wr_rsp_ready;
-    assign l2_sub_client.probe_release_valid = 1'b0;
-    assign l2_sub_client.probe_release_addr  = '0;
-    assign l2_sub_client.probe_release_data  = '0;
-    assign l2_sub_client.release_valid       = 1'b0;
-    assign l2_sub_client.release_addr        = '0;
-    assign l2_sub_client.release_data        = '0;
-    assign l2_sub_client.release_has_data    = 1'b0;
-    assign l2_sub_client.release_mask        = 1'b0;
-    assign l2_sub_client.release_last        = 1'b0;
-    assign l2_sub_client.writeback_pending   = 1'b0;
+    assign l2_sub_client.probe_release_valid = NHARTS == 1 && !dma_probe
+        && core_l2.probe_release_valid;
+    assign l2_sub_client.probe_release_addr  = core_l2.probe_release_addr;
+    assign l2_sub_client.probe_release_data  = core_l2.probe_release_data;
+    assign l2_sub_client.release_valid       = NHARTS == 1 && core_l2.release_valid;
+    assign l2_sub_client.release_addr        = core_l2.release_addr;
+    assign l2_sub_client.release_data        = core_l2.release_data;
+    assign l2_sub_client.release_has_data    = core_l2.release_has_data;
+    assign l2_sub_client.release_mask        = NHARTS == 1 && core_l2.release_mask;
+    assign l2_sub_client.release_last        = NHARTS == 1 && core_l2.release_last;
+    assign l2_sub_client.writeback_pending   = NHARTS == 1 && core_l2.writeback_pending;
     assign l2_sub_client.atomic_lock_req     = 1'b0;
   end
 
@@ -807,6 +897,7 @@ module rapt #(
       .tms      (jtag_tms),
       .tdi      (jtag_tdi),
       .tdo      (jtag_tdo),
+      .tdo_oe   (),
       .dmi_req  (dmi_req),
       .dmi_wr   (dmi_wr),
       .dmi_addr (dmi_addr),
@@ -817,7 +908,8 @@ module rapt #(
 
   rapt_dm #(
       .XLEN  (XLEN),
-      .NHARTS(NHARTS)
+      .NHARTS(NHARTS),
+      .HartMemory(1'b1)
   ) dm_inst (
       .clock             (clock),
       .reset             (reset),
@@ -830,7 +922,7 @@ module rapt #(
       .halted_i          (dm_halted),
       .hart_reset_i      (core_reset),
       .hart_unavailable_i(core_block),
-      .halt_pc_i         (`RAPT_PC_SEXT(XLEN, dm_halt_pc)),
+      .halt_pc_i         (hart_debug_pc),
       .debug             (debug),
       .haltreq_o         (dm_haltreq),
       .resumereq_o       (dm_resumereq),

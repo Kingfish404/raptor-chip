@@ -136,6 +136,34 @@ module formal_l2_data_array #(
   logic [63:0] rd_expected_q;
   logic [7:0] rd_known_q;
 
+  // Relate the shadow state to the physical SRAM row so induction can
+  // start after an arbitrary number of writes to other sets and banks.
+  for (genvar bank = 0; bank < 4; bank++) begin : g_watched_bank
+    wire [SetBits+3:0] row = {watched_way, watched_set, watched_chunk[2]};
+    wire [63:0] stored = dut.g_bank[bank].u_data_sram.mem[row];
+    wire [63:0] first = dut.read_first_pending ? dut.bank_rdata[bank]
+        : dut.read_first_q[64*bank+:64];
+    for (genvar b = 0; b < 8; b++) begin : g_byte
+      always_ff @(posedge clock) begin
+        if (past_valid && !reset && watched_chunk[1:0] == 2'(bank)) begin
+          if (known_bytes[b]) assert (stored[b*8+:8] == expected_word[b*8+:8]);
+          if (rd_full_pending && rd_full_set_q == watched_set && rd_full_way_q == watched_way
+              && !watched_chunk[2] && rd_full_first_known_q[b])
+            assert (first[b*8+:8] == rd_full_first_expected_q[b*8+:8]);
+        end
+      end
+    end
+  end
+  always_ff @(posedge clock) begin
+    if (past_valid && !reset) begin
+      assert (dut.read_pending == rd_full_pending);
+      if (sh_line_active) begin
+        assert (dut.line_set_q == sh_line_set && dut.line_way_q == sh_line_way);
+        assert (dut.line_chunk_q == sh_line_chunk && dut.line_data_q == sh_line_data);
+      end
+    end
+  end
+
   // Track source_c stall duration for cover.
   logic [2:0] sc_stall_cycles;
   logic sc_other_bank_write_during_stall;
@@ -279,14 +307,14 @@ module formal_l2_data_array #(
       if (source_c_result_valid && sc_watched_q) begin
         for (int b = 0; b < 8; b++) begin
           if (sc_known_q[b]) begin
-            sc_read_matches : assert (source_c_read_data[b*8+:8] == sc_expected_q[b*8+:8]);
+            assert (source_c_read_data[b*8+:8] == sc_expected_q[b*8+:8]);
           end
         end
       end
       if (sc_ever_valid && sc_watched_q && !source_c_result_valid) begin
         for (int b = 0; b < 8; b++) begin
           if (sc_known_q[b]) begin
-            sc_held_matches : assert (source_c_read_data[b*8+:8] == sc_expected_q[b*8+:8]);
+            assert (source_c_read_data[b*8+:8] == sc_expected_q[b*8+:8]);
           end
         end
       end
@@ -312,7 +340,6 @@ module formal_l2_data_array #(
       if (read_result_valid && rd_watched_q) begin
         for (int b = 0; b < 8; b++) begin
           if (rd_known_q[b]) begin
-            rd_data_matches :
             assert (read_line_data[int'(watched_chunk)*64+b*8+:8] == rd_expected_q[b*8+:8]);
           end
         end

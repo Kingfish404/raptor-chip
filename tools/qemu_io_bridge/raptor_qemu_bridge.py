@@ -42,6 +42,10 @@ SLIP_ESC_ESC = 0xDD
 
 RAM_BASE = 0x8000_0000
 RAM_MAX_SIZE = 0x8000_0000
+BLK0_BASE = 0x1000_1000
+BLK1_BASE = 0x1000_4000
+BLK1_IRQ = 7
+MMIO_SLOT_SIZE = 0x1000
 
 
 def crc16_ccitt(data: bytes) -> int:
@@ -359,64 +363,19 @@ class _VirtioQueue:
         self.last_avail = 0
         self.used_idx = 0
 
+    def push_used(self, head: int, length: int, dma: DmaRequester) -> None:
+        qnum = self.num if self.num else 256
+        slot = self.used_idx % qnum
+        dma.dma_write(self.device + 4 + slot * 8, struct.pack("<II", head, length))
+        self.used_idx = (self.used_idx + 1) & 0xFFFF
+        dma.dma_write(self.device + 2, struct.pack("<H", self.used_idx))
 
-def _read_backing(buf: bytearray, offset: int, length: int) -> bytes:
-    if offset >= len(buf):
-        return b"\x00" * length
-    end = min(len(buf), offset + length)
-    chunk = bytes(buf[offset:end])
-    return chunk + b"\x00" * (length - len(chunk))
-
-
-def _write_backing(buf: bytearray, offset: int, data: bytes) -> bool:
-    if offset + len(data) > len(buf):
-        return False
-    buf[offset:offset + len(data)] = data
-    return True
-
-
-class VirtioRngMmio:
-    """OASIS VirtIO 1.2 Modern (VERSION=2, DEVICE_ID=4) virtio-mmio RNG."""
-
-    MAGIC_VAL = 0x74726976
-    VERSION_VAL = 2
-    DEVICE_ID_VAL = 4
-    VENDOR_ID_VAL = 0x52415054
-
-    def __init__(self, entropy_fn: Callable[[int], bytes] = os.urandom) -> None:
-        self.entropy_fn = entropy_fn
-        self.feat_sel = 0
-        self.drv_sel = 0
-        self.qsel = 0
-        self.status = 0
-        self.int_status = 0
-        self.q = _VirtioQueue()
-
-    def irq_active(self) -> bool:
-        return self.int_status != 0
-
-    def _reset(self) -> None:
-        self.feat_sel = 0
-        self.drv_sel = 0
-        self.qsel = 0
-        self.status = 0
-        self.int_status = 0
-        self.q = _VirtioQueue()
-
-    def _push_used(self, head: int, length: int, dma: DmaRequester) -> None:
-        q = self.q
-        qnum = q.num if q.num else 256
-        slot = q.used_idx % qnum
-        dma.dma_write(q.device + 4 + slot * 8, struct.pack("<II", head, length))
-        q.used_idx = (q.used_idx + 1) & 0xFFFF
-        dma.dma_write(q.device + 2, struct.pack("<H", q.used_idx))
-
-    def _read_chain(self, head: int, dma: DmaRequester) -> list[tuple[int, int, int]]:
-        q = self.q
+    def read_chain(self, head: int,
+                   dma: DmaRequester) -> list[tuple[int, int, int]]:
         chain: list[tuple[int, int, int]] = []
         idx = head
         for _ in range(256):
-            raw = dma.dma_read(q.desc + idx * 16, 16)
+            raw = dma.dma_read(self.desc + idx * 16, 16)
             addr, length, flags, nxt = struct.unpack("<QIHH", raw)
             chain.append((addr, length, flags))
             if not (flags & 1):
@@ -424,39 +383,75 @@ class VirtioRngMmio:
             idx = nxt
         return chain
 
-    def _process_queue(self, dma: DmaRequester) -> None:
-        q = self.q
-        if not q.ready or not (self.status & 4):
-            return
-        qnum = q.num if q.num else 256
-        _, avail_idx = struct.unpack("<HH", dma.dma_read(q.driver, 4))
-        while q.last_avail != avail_idx:
-            slot = q.last_avail % qnum
-            (head,) = struct.unpack("<H", dma.dma_read(q.driver + 4 + slot * 2, 2))
-            q.last_avail = (q.last_avail + 1) & 0xFFFF
-            chain = self._read_chain(head, dma)
-            written = 0
-            for addr, length, flags in chain:
-                if (flags & 2) and length > 0:
-                    payload = self.entropy_fn(length)
-                    dma.dma_write(addr, payload)
-                    written += len(payload)
-            self._push_used(head, written, dma)
-            self.int_status |= 1
+def _read_backing(buf: bytearray | mmap.mmap, offset: int, length: int) -> bytes:
+    if offset >= len(buf):
+        return b"\x00" * length
+    end = min(len(buf), offset + length)
+    chunk = bytes(buf[offset:end])
+    return chunk + b"\x00" * (length - len(chunk))
 
-    def access(self, offset: int, is_write: bool, wdata: int, dma: DmaRequester) -> int:
+
+def _write_backing(buf: bytearray | mmap.mmap, offset: int, data: bytes) -> bool:
+    if offset + len(data) > len(buf):
+        return False
+    buf[offset:offset + len(data)] = data
+    return True
+
+
+class _VirtioMmioBase:
+    """Shared OASIS VirtIO 1.2 Modern (VERSION=2) virtio-mmio register file."""
+
+    MAGIC_VAL = 0x74726976
+    VERSION_VAL = 2
+    VENDOR_ID_VAL = 0x52415054
+    DEVICE_ID_VAL = 0
+    NUM_QUEUES = 1
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.feat_sel = 0
+        self.drv_sel = 0
+        self.qsel = 0
+        self.status = 0
+        self.int_status = 0
+        self.qs = [_VirtioQueue() for _ in range(self.NUM_QUEUES)]
+
+    @property
+    def q(self) -> _VirtioQueue:
+        return self.qs[0]
+
+    def irq_active(self) -> bool:
+        return self.int_status != 0
+
+    def _features(self, sel: int) -> int:
+        return 0x0000_0003 if sel == 1 else 0
+
+    def _read_config(self, offset: int, size: int) -> int:
+        _ = (offset, size)
+        return 0
+
+    def _on_notify(self, qidx: int, dma: DmaRequester) -> None:
+        _ = (qidx, dma)
+
+    def access(self, offset: int, is_write: bool, wdata: int, dma: DmaRequester,
+               size: int = 2) -> int:
         aligned = offset & ~3
         w32 = (wdata >> 32) & 0xFFFF_FFFF if (offset & 4) else (wdata & 0xFFFF_FFFF)
+        valid_q = self.qsel < len(self.qs)
+        cur_q = self.qs[self.qsel] if valid_q else None
         if not is_write:
+            if offset >= 0x100:
+                return self._read_config(offset, size)
             r32 = {
                 0x000: self.MAGIC_VAL,
                 0x004: self.VERSION_VAL,
                 0x008: self.DEVICE_ID_VAL,
                 0x00C: self.VENDOR_ID_VAL,
-                # Bit 32 = VIRTIO_F_VERSION_1, bit 33 = VIRTIO_F_ACCESS_PLATFORM
-                0x010: 0x0000_0003 if self.feat_sel == 1 else 0,
-                0x034: 256 if self.qsel == 0 else 0,
-                0x044: self.q.ready if self.qsel == 0 else 0,
+                0x010: self._features(self.feat_sel),
+                0x034: 256 if valid_q else 0,
+                0x044: cur_q.ready if cur_q is not None else 0,
                 0x060: self.int_status,
                 0x070: self.status,
             }.get(aligned, 0)
@@ -468,33 +463,56 @@ class VirtioRngMmio:
             self.drv_sel = w32
         elif aligned == 0x030:
             self.qsel = w32
-        elif aligned == 0x038 and self.qsel == 0:
-            self.q.num = w32 & 0xFFFF
-        elif aligned == 0x044 and self.qsel == 0:
-            self.q.ready = w32 & 1
+        elif aligned == 0x038 and cur_q is not None:
+            cur_q.num = w32 & 0xFFFF
+        elif aligned == 0x044 and cur_q is not None:
+            cur_q.ready = w32 & 1
         elif aligned == 0x050:
-            if w32 == 0:
-                self._process_queue(dma)
+            self._on_notify(w32, dma)
         elif aligned == 0x064:
             self.int_status &= ~w32
         elif aligned == 0x070:
             if w32 == 0:
-                self._reset()
+                self.reset()
             else:
                 self.status = w32 & 0xFF
-        elif aligned == 0x080 and self.qsel == 0:
-            self.q.desc = (self.q.desc & ~0xFFFF_FFFF) | w32
-        elif aligned == 0x084 and self.qsel == 0:
-            self.q.desc = (self.q.desc & 0xFFFF_FFFF) | (w32 << 32)
-        elif aligned == 0x090 and self.qsel == 0:
-            self.q.driver = (self.q.driver & ~0xFFFF_FFFF) | w32
-        elif aligned == 0x094 and self.qsel == 0:
-            self.q.driver = (self.q.driver & 0xFFFF_FFFF) | (w32 << 32)
-        elif aligned == 0x0A0 and self.qsel == 0:
-            self.q.device = (self.q.device & ~0xFFFF_FFFF) | w32
-        elif aligned == 0x0A4 and self.qsel == 0:
-            self.q.device = (self.q.device & 0xFFFF_FFFF) | (w32 << 32)
+        elif cur_q is not None and aligned in (0x080, 0x084, 0x090, 0x094, 0x0A0, 0x0A4):
+            attr = {0x080: "desc", 0x090: "driver", 0x0A0: "device"}[aligned & ~4]
+            cur = getattr(cur_q, attr)
+            updated = ((cur & 0xFFFF_FFFF) | (w32 << 32)) if (aligned & 4) else (
+                (cur & ~0xFFFF_FFFF) | w32
+            )
+            setattr(cur_q, attr, updated)
         return 0
+
+
+class VirtioRngMmio(_VirtioMmioBase):
+    """OASIS VirtIO 1.2 Modern (VERSION=2, DEVICE_ID=4) virtio-mmio RNG."""
+
+    DEVICE_ID_VAL = 4
+
+    def __init__(self, entropy_fn: Callable[[int], bytes] = os.urandom) -> None:
+        self.entropy_fn = entropy_fn
+        super().__init__()
+
+    def _on_notify(self, qidx: int, dma: DmaRequester) -> None:
+        q = self.q
+        if qidx != 0 or not q.ready or not (self.status & 4):
+            return
+        qnum = q.num if q.num else 256
+        _, avail_idx = struct.unpack("<HH", dma.dma_read(q.driver, 4))
+        while q.last_avail != avail_idx:
+            slot = q.last_avail % qnum
+            (head,) = struct.unpack("<H", dma.dma_read(q.driver + 4 + slot * 2, 2))
+            q.last_avail = (q.last_avail + 1) & 0xFFFF
+            written = 0
+            for addr, length, flags in q.read_chain(head, dma):
+                if (flags & 2) and length > 0:
+                    payload = self.entropy_fn(length)
+                    dma.dma_write(addr, payload)
+                    written += len(payload)
+            q.push_used(head, written, dma)
+            self.int_status |= 1
 
 
 class GoldfishRtcMmio:
@@ -570,19 +588,198 @@ class GoldfishRtcMmio:
         return 0
 
 
+class VirtioBlkDevice(_VirtioMmioBase):
+    """One modern virtio-mmio block transport and its private split queue."""
+
+    DEVICE_ID_VAL = 2
+
+    def __init__(self, disk: bytearray | mmap.mmap, serial: bytes, read_only: bool = False) -> None:
+        self.disk = disk
+        self.serial = serial.ljust(20, b"\0")
+        self.read_only = read_only
+        super().__init__()
+
+    def _features(self, sel: int) -> int:
+        return {0: 6 | (int(self.read_only) << 5), 1: 3}.get(sel, 0)
+
+    def _read_config(self, offset: int, size: int) -> int:
+        sectors = len(self.disk) // 512
+        cfg = struct.pack("<QII", sectors, 0x100000, 128)
+        rel = offset - 0x100
+        chunk = cfg[rel:rel + (1 << size)].ljust(8, b"\x00")
+        val = struct.unpack("<Q", chunk[:8])[0]
+        return val << ((offset & 7) * 8) if size < 3 else val
+
+    def _on_notify(self, qidx: int, dma: DmaRequester) -> None:
+        q = self.q
+        if qidx != 0 or not q.ready or not (self.status & 4):
+            return
+        qnum = q.num if q.num else 256
+        _, avail_idx = struct.unpack("<HH", dma.dma_read(q.driver, 4))
+        if q.last_avail == avail_idx:
+            return
+        while q.last_avail != avail_idx:
+            slot = q.last_avail % qnum
+            (head,) = struct.unpack("<H", dma.dma_read(q.driver + 4 + slot * 2, 2))
+            q.last_avail = (q.last_avail + 1) & 0xFFFF
+            chain = q.read_chain(head, dma)
+            if len(chain) < 2:
+                continue
+            req_type, _rsvd, sector = struct.unpack("<IIQ", dma.dma_read(chain[0][0], 16))
+            status_addr = chain[-1][0]
+            status = 0
+            used_len = 1
+            byte_off = sector * 512
+            segments = chain[1:-1]
+            if req_type in (0, 1) and (
+                (req_type == 1 and self.read_only) or
+                byte_off + sum(length for _, length, _ in segments) > len(self.disk) or
+                any(bool(flags & 2) != (req_type == 0) for _, _, flags in segments)
+            ):
+                status = 1  # VIRTIO_BLK_S_IOERR, before modifying any sector
+            elif req_type == 0:  # VIRTIO_BLK_T_IN
+                for addr, length, _flags in segments:
+                    dma.dma_write(addr, _read_backing(self.disk, byte_off, length))
+                    byte_off += length
+                    used_len += length
+            elif req_type == 1:  # VIRTIO_BLK_T_OUT
+                for addr, length, _flags in segments:
+                    self.disk[byte_off:byte_off + length] = dma.dma_read(addr, length)
+                    byte_off += length
+            elif req_type == 8:  # VIRTIO_BLK_T_GET_ID
+                if len(chain) >= 3 and (chain[1][2] & 2):
+                    dev_id = self.serial[:chain[1][1]]
+                    dma.dma_write(chain[1][0], dev_id)
+                    used_len += len(dev_id)
+            elif req_type != 4:  # FLUSH
+                status = 2
+            dma.dma_write(status_addr, bytes([status]))
+            q.push_used(head, used_len, dma)
+        if not (int.from_bytes(dma.dma_read(q.driver, 2), "little") & 1):
+            self.int_status |= 1
+
+
+class VirtioNetDevice(_VirtioMmioBase):
+    """Built-in loopback/ARP+ICMP OASIS VirtIO 1.2 Modern virtio-mmio NIC."""
+
+    DEVICE_ID_VAL = 1
+    NUM_QUEUES = 2
+
+    def __init__(self, mac: bytes = bytes([0x02, 0x52, 0x41, 0x50, 0x05, 0x02])) -> None:
+        self.mac = mac
+        self.rx_pending: list[bytes] = []
+        super().__init__()
+
+    def _features(self, sel: int) -> int:
+        if sel == 0:
+            return (1 << 5) | (1 << 16)
+        return 3 if sel == 1 else 0
+
+    def _read_config(self, offset: int, size: int) -> int:
+        _ = size
+        if offset >= 0x108:
+            return 0
+        cfg = self.mac + struct.pack("<H", 1)
+        base = offset & ~7
+        word = bytearray(8)
+        for b in range(8):
+            if 0x100 <= base + b < 0x108:
+                word[b] = cfg[base + b - 0x100]
+        return struct.unpack("<Q", bytes(word))[0]
+
+    @staticmethod
+    def _synthesize_reply(frame: bytes) -> bytes | None:
+        if len(frame) < 14:
+            return None
+        src_mac = frame[6:12]
+        gw_mac = b"\x52\x55\x0a\x00\x02\x02"
+        etype = struct.unpack(">H", frame[12:14])[0]
+        if etype == 0x0806 and len(frame) >= 42:
+            htype, ptype, _hlen, _plen, oper = struct.unpack(">HHBBH", frame[14:22])
+            if oper == 1 and htype == 1 and ptype == 0x0800:
+                sha, spa, tpa = frame[22:28], frame[28:32], frame[38:42]
+                arp_reply = struct.pack(">HHBBH", 1, 0x0800, 6, 4, 2) + gw_mac + tpa + sha + spa
+                return src_mac + gw_mac + b"\x08\x06" + arp_reply
+        if etype == 0x0800 and len(frame) >= 42:
+            ip = bytearray(frame[14:])
+            ihl = (ip[0] & 0x0F) * 4
+            if ihl >= 20 and ip[9] == 1 and len(ip) >= ihl + 8 and ip[ihl] == 8:
+                ip[12:16], ip[16:20] = bytes(ip[16:20]), bytes(ip[12:16])
+                ip[10:12] = b"\x00\x00"
+                csum = sum((ip[i] << 8) | ip[i + 1] for i in range(0, ihl, 2))
+                while csum >> 16:
+                    csum = (csum & 0xFFFF) + (csum >> 16)
+                struct.pack_into(">H", ip, 10, (~csum) & 0xFFFF)
+                old_ic = struct.unpack_from(">H", ip, ihl + 2)[0]
+                ip[ihl] = 0
+                new_ic = old_ic + 0x0800
+                new_ic = (new_ic & 0xFFFF) + (new_ic >> 16)
+                struct.pack_into(">H", ip, ihl + 2, new_ic & 0xFFFF)
+                return src_mac + gw_mac + b"\x08\x00" + bytes(ip)
+        return None
+
+    def _deliver_rx(self, dma: DmaRequester) -> None:
+        q = self.qs[0]
+        if not q.ready or not (self.status & 4) or not self.rx_pending:
+            return
+        qnum = q.num if q.num else 256
+        _, avail_idx = struct.unpack("<HH", dma.dma_read(q.driver, 4))
+        while self.rx_pending and q.last_avail != avail_idx:
+            payload = b"\x00" * 10 + struct.pack("<H", 1) + self.rx_pending.pop(0)
+            slot = q.last_avail % qnum
+            (head,) = struct.unpack("<H", dma.dma_read(q.driver + 4 + slot * 2, 2))
+            q.last_avail = (q.last_avail + 1) & 0xFFFF
+            pos = 0
+            for addr, length, flags in q.read_chain(head, dma):
+                if not (flags & 2) or pos >= len(payload):
+                    break
+                take = min(length, len(payload) - pos)
+                dma.dma_write(addr, payload[pos:pos + take])
+                pos += take
+            q.push_used(head, pos, dma)
+            self.int_status |= 1
+
+    def _process_tx(self, dma: DmaRequester) -> None:
+        q = self.qs[1]
+        if not q.ready or not (self.status & 4):
+            return
+        qnum = q.num if q.num else 256
+        _, avail_idx = struct.unpack("<HH", dma.dma_read(q.driver, 4))
+        while q.last_avail != avail_idx:
+            slot = q.last_avail % qnum
+            (head,) = struct.unpack("<H", dma.dma_read(q.driver + 4 + slot * 2, 2))
+            q.last_avail = (q.last_avail + 1) & 0xFFFF
+            raw = bytearray()
+            for addr, length, _flags in q.read_chain(head, dma):
+                raw.extend(dma.dma_read(addr, length))
+            q.push_used(head, 0, dma)
+            self.int_status |= 1
+            if len(raw) > 12:
+                reply = self._synthesize_reply(bytes(raw[12:]))
+                if reply is not None:
+                    self.rx_pending.append(reply)
+        self._deliver_rx(dma)
+
+    def _on_notify(self, qidx: int, dma: DmaRequester) -> None:
+        if qidx == 1:
+            self._process_tx(dma)
+        elif qidx == 0:
+            self._deliver_rx(dma)
+
+
 class BuiltinBackend:
     """Standards-compliant VirtIO-Blk/Net/RNG, Goldfish RTC, SDHCI, and PCIe + NVMe 1.4."""
 
     def _open_backing(self, path: Path | None, default_bytes: int,
-                      snapshot: bool) -> bytearray | mmap.mmap:
+                      snapshot: bool, read_only: bool = False) -> bytearray | mmap.mmap:
         if path is None:
             return bytearray(default_bytes)
         size = path.stat().st_size
         if size == 0:
             return bytearray(default_bytes)
-        fh = path.open("rb" if snapshot else "r+b")
+        fh = path.open("rb" if snapshot or read_only else "r+b")
         self._open_files.append(fh)
-        acc = mmap.ACCESS_COPY if snapshot else mmap.ACCESS_WRITE
+        acc = mmap.ACCESS_READ if read_only else mmap.ACCESS_COPY if snapshot else mmap.ACCESS_WRITE
         mm = mmap.mmap(fh.fileno(), 0, access=acc)
         self._open_mmaps.append(mm)
         return mm
@@ -590,7 +787,8 @@ class BuiltinBackend:
     def __init__(self, disk_path: Path | None = None, sdhci_path: Path | None = None,
                  nvme_path: Path | None = None, blk_irq: int = 3, net_irq: int = 2,
                  sdhci_irq: int = 4, rng_irq: int = 5, rtc_irq: int = 6,
-                 nvme_irq: int = 11, snapshot: bool = False) -> None:
+                 nvme_irq: int = 11, snapshot: bool = False, *,
+                 blk1_path: Path | None = None, blk1_ro: bool = False) -> None:
         self._open_files: list[object] = []
         self._open_mmaps: list[mmap.mmap] = []
         self.disk = self._open_backing(disk_path, 4 * 1024 * 1024, snapshot)
@@ -607,23 +805,14 @@ class BuiltinBackend:
         self.virtio_rng = VirtioRngMmio()
         self.goldfish_rtc = GoldfishRtcMmio()
 
-        # VirtIO-Blk (0x1000_1000)
-        self.blk_feat_sel = 0
-        self.blk_drv_sel = 0
-        self.blk_qsel = 0
-        self.blk_status = 0
-        self.blk_int = 0
-        self.blk_q = _VirtioQueue()
+        self.virtio_blk0 = VirtioBlkDevice(self.disk, b"raptor-virtio-blk")
+        self.virtio_blk1 = None
+        if blk1_path is not None:
+            backing = self._open_backing(blk1_path, 0, snapshot, read_only=blk1_ro)
+            self.virtio_blk1 = VirtioBlkDevice(backing, b"raptor-virtio-blk1", blk1_ro)
 
         # VirtIO-Net (0x1000_2000)
-        self.net_mac = bytes([0x02, 0x52, 0x41, 0x50, 0x05, 0x02])
-        self.net_feat_sel = 0
-        self.net_drv_sel = 0
-        self.net_qsel = 0
-        self.net_status = 0
-        self.net_int = 0
-        self.net_qs = [_VirtioQueue(), _VirtioQueue()]
-        self.net_rx_pending: list[bytes] = []
+        self.virtio_net = VirtioNetDevice()
 
         # Platform SDHCI v3.00 (0x4200_0000)
         self.sdhci_regs = bytearray(0x100)
@@ -654,9 +843,11 @@ class BuiltinBackend:
 
     def irq_mask(self) -> int:
         mask = 0
-        if self.blk_int:
+        if self.virtio_blk0.int_status:
             mask |= 1 << self.blk_irq
-        if self.net_int:
+        if self.virtio_blk1 and self.virtio_blk1.int_status:
+            mask |= 1 << BLK1_IRQ
+        if self.virtio_net.irq_active():
             mask |= 1 << self.net_irq
         sd_stat = struct.unpack_from("<I", self.sdhci_regs, 0x30)[0]
         sd_sig = struct.unpack_from("<I", self.sdhci_regs, 0x38)[0]
@@ -670,278 +861,8 @@ class BuiltinBackend:
             mask |= 1 << self.nvme_irq
         return mask
 
-    def _virtq_push_used(self, q: _VirtioQueue, head: int, length: int, dma: DmaRequester) -> None:
-        qnum = q.num if q.num else 256
-        slot = q.used_idx % qnum
-        dma.dma_write(q.device + 4 + slot * 8, struct.pack("<II", head, length))
-        q.used_idx = (q.used_idx + 1) & 0xFFFF
-        dma.dma_write(q.device + 2, struct.pack("<H", q.used_idx))
-
-    def _virtq_read_chain(self, q: _VirtioQueue, head: int,
-                          dma: DmaRequester) -> list[tuple[int, int, int]]:
-        chain: list[tuple[int, int, int]] = []
-        idx = head
-        for _ in range(256):
-            raw = dma.dma_read(q.desc + idx * 16, 16)
-            addr, length, flags, nxt = struct.unpack("<QIHH", raw)
-            chain.append((addr, length, flags))
-            if not (flags & 1):
-                break
-            idx = nxt
-        return chain
-
-    def _process_virtio_blk(self, dma: DmaRequester) -> None:
-        q = self.blk_q
-        if not q.ready or not (self.blk_status & 4):
-            return
-        qnum = q.num if q.num else 256
-        _, avail_idx = struct.unpack("<HH", dma.dma_read(q.driver, 4))
-        while q.last_avail != avail_idx:
-            slot = q.last_avail % qnum
-            (head,) = struct.unpack("<H", dma.dma_read(q.driver + 4 + slot * 2, 2))
-            q.last_avail = (q.last_avail + 1) & 0xFFFF
-            chain = self._virtq_read_chain(q, head, dma)
-            if len(chain) < 2:
-                continue
-            req_type, _rsvd, sector = struct.unpack("<IIQ", dma.dma_read(chain[0][0], 16))
-            status_addr = chain[-1][0]
-            status = 0
-            used_len = 1
-            byte_off = sector * 512
-            if req_type == 0:  # VIRTIO_BLK_T_IN
-                for addr, length, flags in chain[1:-1]:
-                    if not (flags & 2):
-                        status = 1
-                        break
-                    dma.dma_write(addr, _read_backing(self.disk, byte_off, length))
-                    byte_off += length
-                    used_len += length
-            elif req_type == 1:  # VIRTIO_BLK_T_OUT
-                for addr, length, _flags in chain[1:-1]:
-                    if not _write_backing(self.disk, byte_off, dma.dma_read(addr, length)):
-                        status = 1
-                        break
-                    byte_off += length
-            elif req_type == 8:  # VIRTIO_BLK_T_GET_ID
-                if len(chain) >= 3 and (chain[1][2] & 2):
-                    dev_id = b"raptor-virtio-blk\x00\x00\x00"[:chain[1][1]]
-                    dma.dma_write(chain[1][0], dev_id)
-                    used_len += len(dev_id)
-            elif req_type != 4:  # FLUSH
-                status = 2
-            dma.dma_write(status_addr, bytes([status]))
-            self._virtq_push_used(q, head, used_len, dma)
-            self.blk_int |= 1
-
     def _synthesize_net_reply(self, frame: bytes) -> bytes | None:
-        if len(frame) < 14:
-            return None
-        src_mac = frame[6:12]
-        gw_mac = b"\x52\x55\x0a\x00\x02\x02"
-        etype = struct.unpack(">H", frame[12:14])[0]
-        # ARP request -> ARP reply (gateway 10.0.2.2 or any queried IPv4)
-        if etype == 0x0806 and len(frame) >= 42:
-            htype, ptype, hlen, plen, oper = struct.unpack(">HHBBH", frame[14:22])
-            if oper == 1 and htype == 1 and ptype == 0x0800:
-                sha = frame[22:28]
-                spa = frame[28:32]
-                tpa = frame[38:42]
-                arp_reply = struct.pack(">HHBBH", 1, 0x0800, 6, 4, 2) + gw_mac + tpa + sha + spa
-                return src_mac + gw_mac + b"\x08\x06" + arp_reply
-        # IPv4 ICMP Echo Request -> ICMP Echo Reply
-        if etype == 0x0800 and len(frame) >= 42:
-            ip = bytearray(frame[14:])
-            ihl = (ip[0] & 0x0F) * 4
-            if ihl >= 20 and ip[9] == 1 and len(ip) >= ihl + 8 and ip[ihl] == 8:
-                src_ip = bytes(ip[12:16])
-                dst_ip = bytes(ip[16:20])
-                ip[12:16] = dst_ip
-                ip[16:20] = src_ip
-                ip[10:12] = b"\x00\x00"  # recompute IPv4 header checksum below
-                csum = 0
-                for i in range(0, ihl, 2):
-                    csum += (ip[i] << 8) | ip[i + 1]
-                while csum >> 16:
-                    csum = (csum & 0xFFFF) + (csum >> 16)
-                struct.pack_into(">H", ip, 10, (~csum) & 0xFFFF)
-                # ICMP type 8 -> 0, adjust checksum (+0x0800)
-                old_ic = struct.unpack_from(">H", ip, ihl + 2)[0]
-                ip[ihl] = 0
-                new_ic = old_ic + 0x0800
-                new_ic = (new_ic & 0xFFFF) + (new_ic >> 16)
-                struct.pack_into(">H", ip, ihl + 2, new_ic & 0xFFFF)
-                return src_mac + gw_mac + b"\x08\x00" + bytes(ip)
-        return None
-
-    def _deliver_virtio_net_rx(self, dma: DmaRequester) -> None:
-        q = self.net_qs[0]
-        if not q.ready or not (self.net_status & 4) or not self.net_rx_pending:
-            return
-        qnum = q.num if q.num else 256
-        _, avail_idx = struct.unpack("<HH", dma.dma_read(q.driver, 4))
-        while self.net_rx_pending and q.last_avail != avail_idx:
-            frame = self.net_rx_pending.pop(0)
-            payload = b"\x00" * 10 + struct.pack("<H", 1) + frame
-            slot = q.last_avail % qnum
-            (head,) = struct.unpack("<H", dma.dma_read(q.driver + 4 + slot * 2, 2))
-            q.last_avail = (q.last_avail + 1) & 0xFFFF
-            chain = self._virtq_read_chain(q, head, dma)
-            pos = 0
-            for addr, length, flags in chain:
-                if not (flags & 2) or pos >= len(payload):
-                    break
-                take = min(length, len(payload) - pos)
-                dma.dma_write(addr, payload[pos:pos + take])
-                pos += take
-            self._virtq_push_used(q, head, pos, dma)
-            self.net_int |= 1
-
-    def _process_virtio_net_tx(self, dma: DmaRequester) -> None:
-        q = self.net_qs[1]
-        if not q.ready or not (self.net_status & 4):
-            return
-        qnum = q.num if q.num else 256
-        _, avail_idx = struct.unpack("<HH", dma.dma_read(q.driver, 4))
-        while q.last_avail != avail_idx:
-            slot = q.last_avail % qnum
-            (head,) = struct.unpack("<H", dma.dma_read(q.driver + 4 + slot * 2, 2))
-            q.last_avail = (q.last_avail + 1) & 0xFFFF
-            chain = self._virtq_read_chain(q, head, dma)
-            raw = bytearray()
-            for addr, length, _flags in chain:
-                raw.extend(dma.dma_read(addr, length))
-            self._virtq_push_used(q, head, 0, dma)
-            self.net_int |= 1
-            if len(raw) > 12:
-                reply = self._synthesize_net_reply(bytes(raw[12:]))
-                if reply is not None:
-                    self.net_rx_pending.append(reply)
-        self._deliver_virtio_net_rx(dma)
-
-    def _handle_virtio(self, is_net: bool, offset: int, is_write: bool, size: int,
-                       wdata: int, dma: DmaRequester) -> int:
-        aligned = offset & ~3
-        w32 = (wdata >> 32) & 0xFFFF_FFFF if (offset & 4) else (wdata & 0xFFFF_FFFF)
-        if not is_net:
-            q = self.blk_q
-            if not is_write:
-                if offset >= 0x100:
-                    sectors = len(self.disk) // 512
-                    cfg = struct.pack("<QII", sectors, 0x100000, 128)
-                    rel = offset - 0x100
-                    chunk = cfg[rel:rel + (1 << size)].ljust(8, b"\x00")
-                    val = struct.unpack("<Q", chunk[:8])[0]
-                    return val << ((offset & 7) * 8) if size < 3 else val
-                r32 = {
-                    0x000: 0x74726976,
-                    0x004: 2,
-                    0x008: 2,
-                    0x00C: 0x52415054,
-                    0x010: 0x0000_0006 if self.blk_feat_sel == 0 else (0x0000_0003 if self.blk_feat_sel == 1 else 0),
-                    0x034: 256 if self.blk_qsel == 0 else 0,
-                    0x044: q.ready if self.blk_qsel == 0 else 0,
-                    0x060: self.blk_int,
-                    0x070: self.blk_status,
-                }.get(aligned, 0)
-                return (r32 << 32) if (offset & 4) else r32
-            if aligned == 0x014:
-                self.blk_feat_sel = w32
-            elif aligned == 0x024:
-                self.blk_drv_sel = w32
-            elif aligned == 0x030:
-                self.blk_qsel = w32
-            elif aligned == 0x038 and self.blk_qsel == 0:
-                q.num = w32 & 0xFFFF
-            elif aligned == 0x044 and self.blk_qsel == 0:
-                q.ready = w32 & 1
-            elif aligned == 0x050:
-                if w32 == 0:
-                    self._process_virtio_blk(dma)
-            elif aligned == 0x064:
-                self.blk_int &= ~w32
-            elif aligned == 0x070:
-                if w32 == 0:
-                    self.blk_qsel = 0
-                    self.blk_status = 0
-                    self.blk_int = 0
-                    self.blk_q = _VirtioQueue()
-                else:
-                    self.blk_status = w32 & 0xFF
-            elif aligned == 0x080 and self.blk_qsel == 0:
-                q.desc = (q.desc & ~0xFFFF_FFFF) | w32
-            elif aligned == 0x084 and self.blk_qsel == 0:
-                q.desc = (q.desc & 0xFFFF_FFFF) | (w32 << 32)
-            elif aligned == 0x090 and self.blk_qsel == 0:
-                q.driver = (q.driver & ~0xFFFF_FFFF) | w32
-            elif aligned == 0x094 and self.blk_qsel == 0:
-                q.driver = (q.driver & 0xFFFF_FFFF) | (w32 << 32)
-            elif aligned == 0x0A0 and self.blk_qsel == 0:
-                q.device = (q.device & ~0xFFFF_FFFF) | w32
-            elif aligned == 0x0A4 and self.blk_qsel == 0:
-                q.device = (q.device & 0xFFFF_FFFF) | (w32 << 32)
-            return 0
-
-        # VirtIO-Net
-        q = self.net_qs[self.net_qsel] if self.net_qsel < 2 else _VirtioQueue()
-        if not is_write:
-            if 0x100 <= offset < 0x108:
-                cfg = self.net_mac + struct.pack("<H", 1)
-                base = offset & ~7
-                word = bytearray(8)
-                for b in range(8):
-                    if 0x100 <= base + b < 0x108:
-                        word[b] = cfg[base + b - 0x100]
-                return struct.unpack("<Q", bytes(word))[0]
-            r32 = {
-                0x000: 0x74726976,
-                0x004: 2,
-                0x008: 1,
-                0x00C: 0x52415054,
-                0x010: ((1 << 5) | (1 << 16)) if self.net_feat_sel == 0 else (3 if self.net_feat_sel == 1 else 0),
-                0x034: 256 if self.net_qsel < 2 else 0,
-                0x044: q.ready if self.net_qsel < 2 else 0,
-                0x060: self.net_int,
-                0x070: self.net_status,
-            }.get(aligned, 0)
-            return (r32 << 32) if (offset & 4) else r32
-
-        if aligned == 0x014:
-            self.net_feat_sel = w32
-        elif aligned == 0x024:
-            self.net_drv_sel = w32
-        elif aligned == 0x030:
-            self.net_qsel = w32
-        elif aligned == 0x038 and self.net_qsel < 2:
-            q.num = w32 & 0xFFFF
-        elif aligned == 0x044 and self.net_qsel < 2:
-            q.ready = w32 & 1
-        elif aligned == 0x050:
-            if w32 == 1:
-                self._process_virtio_net_tx(dma)
-            elif w32 == 0:
-                self._deliver_virtio_net_rx(dma)
-        elif aligned == 0x064:
-            self.net_int &= ~w32
-        elif aligned == 0x070:
-            if w32 == 0:
-                self.net_status = 0
-                self.net_int = 0
-                self.net_qs = [_VirtioQueue(), _VirtioQueue()]
-            else:
-                self.net_status = w32 & 0xFF
-        elif aligned == 0x080 and self.net_qsel < 2:
-            q.desc = (q.desc & ~0xFFFF_FFFF) | w32
-        elif aligned == 0x084 and self.net_qsel < 2:
-            q.desc = (q.desc & 0xFFFF_FFFF) | (w32 << 32)
-        elif aligned == 0x090 and self.net_qsel < 2:
-            q.driver = (q.driver & ~0xFFFF_FFFF) | w32
-        elif aligned == 0x094 and self.net_qsel < 2:
-            q.driver = (q.driver & 0xFFFF_FFFF) | (w32 << 32)
-        elif aligned == 0x0A0 and self.net_qsel < 2:
-            q.device = (q.device & ~0xFFFF_FFFF) | w32
-        elif aligned == 0x0A4 and self.net_qsel < 2:
-            q.device = (q.device & 0xFFFF_FFFF) | (w32 << 32)
-        return 0
+        return self.virtio_net._synthesize_reply(frame)
 
     def _sdhci_dma_transfer(self, is_write_card: bool, disk_off: int, total_bytes: int,
                             dma: DmaRequester) -> None:
@@ -1332,21 +1253,22 @@ class BuiltinBackend:
 
     def mmio_access(self, addr: int, size: int, is_write: bool, wstrb: int,
                     wdata: int, dma: DmaRequester) -> tuple[int, int]:
-        if 0x0010_1000 <= addr < 0x0010_2000:
-            val = self.goldfish_rtc.access(addr - 0x0010_1000, is_write, wdata)
+        if (addr & ~0xFFF) in (0x0010_1000, 0x1000_9000):
+            val = self.goldfish_rtc.access(addr & 0xFFF, is_write, wdata)
             return 0, val
-        if 0x1000_1000 <= addr < 0x1000_2000:
-            val = self._handle_virtio(False, addr - 0x1000_1000, is_write, size, wdata, dma)
+        if BLK0_BASE <= addr < BLK0_BASE + MMIO_SLOT_SIZE:
+            val = self.virtio_blk0.access(addr - BLK0_BASE, is_write, wdata, dma, size=size)
             return 0, val
         if 0x1000_2000 <= addr < 0x1000_3000:
-            val = self._handle_virtio(True, addr - 0x1000_2000, is_write, size, wdata, dma)
+            val = self.virtio_net.access(addr - 0x1000_2000, is_write, wdata, dma, size=size)
             return 0, val
         if 0x1000_3000 <= addr < 0x1000_4000:
             val = self.virtio_rng.access(addr - 0x1000_3000, is_write, wdata, dma)
             return 0, val
-        if 0x1000_4000 <= addr < 0x1000_5000:
-            val = self.goldfish_rtc.access(addr - 0x1000_4000, is_write, wdata)
-            return 0, val
+        if BLK1_BASE <= addr < BLK1_BASE + MMIO_SLOT_SIZE:
+            if self.virtio_blk1 is None:  # Empty virtio-mmio transport, DeviceID = 0
+                return 0, {0: 0x74726976, 4: 2 << 32}.get(addr - BLK1_BASE, 0)
+            return 0, self.virtio_blk1.access(addr - BLK1_BASE, is_write, wdata, dma, size=size)
         if 0x1000_5000 <= addr < 0x1000_9000:
             return 0, 0
         if 0x4200_0000 <= addr < 0x4200_1000:
@@ -1399,11 +1321,11 @@ class QemuQtestBackend:
                  disk_path: Path | None = None, nvme_path: Path | None = None,
                  sdhci_path: Path | None = None, ram_mb: int = 1024,
                  blk_irq: int = 3, nvme_irq: int = 11,
-                 cross_prefix: str = "riscv64-linux-gnu-") -> None:
+                 cross_prefix: str = "riscv64-linux-gnu-", *, blk1_path: Path | None = None,
+                 blk1_ro: bool = False, snapshot: bool = False) -> None:
         resolved = shutil.which(qemu_bin)
         if not resolved:
             raise RuntimeError(f"cannot find {qemu_bin}")
-        self.blk_irq = blk_irq
         self.nvme_irq = nvme_irq
         self.tmpdir = Path(tempfile.mkdtemp(prefix="raptor-qemu-io-"))
         # Reserve 1 extra MiB at top of QEMU RAM for the relocated proxy + mailbox
@@ -1437,10 +1359,21 @@ class QemuQtestBackend:
             "-no-reboot",
             "-global", "virtio-mmio.force-legacy=false",
         ]
-        if disk_path:
+        if snapshot:
+            cmd.append("-snapshot")
+        self.block_irqs = {}
+        for index, (base, path, irq, ro) in enumerate(((BLK0_BASE, disk_path, blk_irq, False),
+                                                       (BLK1_BASE, blk1_path, BLK1_IRQ, blk1_ro))):
+            if path is None:
+                continue
+            self.block_irqs[base] = irq
+            bus = (base - BLK0_BASE) // MMIO_SLOT_SIZE
+            filename = str(path).replace(",", ",,")
             cmd += [
-                "-drive", f"file={disk_path},if=none,format=raw,id=hd0",
-                "-device", "virtio-blk-device,drive=hd0",
+                "-drive", f"file={filename},if=none,format=raw,id=hd{index},readonly={'on' if ro else 'off'}",
+                "-device", f"virtio-blk-device,drive=hd{index},bus=virtio-mmio-bus.{bus},"
+                           f"serial=raptor-virtio-blk{index},iommu_platform=on,"
+                           "indirect_desc=off,packed=off,event_idx=off,queue_reset=off,num-queues=1",
             ]
         if nvme_path:
             cmd += [
@@ -1463,6 +1396,7 @@ class QemuQtestBackend:
                 break
             if self.proc.poll() is not None:
                 err = self.proc.stderr.read().decode(errors="replace") if self.proc.stderr else ""
+                self.close()
                 raise RuntimeError(f"QEMU exited early: {err}")
             time.sleep(0.002)
         else:
@@ -1472,18 +1406,8 @@ class QemuQtestBackend:
         # Enable QEMU PLIC interrupt sources 1..31 (0x0c00_2000) AND PCIe INTx
         # sources 32..35 (0x0c00_2004) so pending words track all lines.
         self.irq_bits = 0
-        self.qemu_blk_slot_base = 0x1000_1000
-        self.qemu_blk_irq = 1
         self._proxy_io(0x0C00_2000, 2, True, 0xFFFF_FFFE)
         self._proxy_io(0x0C00_2004, 2, True, 0x0000_000F)
-
-        # Discover which virtio-mmio slot QEMU assigned to virtio-blk-device (id=2).
-        for slot in range(8):
-            base = 0x1000_1000 + slot * 0x1000
-            if self._proxy_io(base + 0x008, 2, False, 0) == 2:
-                self.qemu_blk_slot_base = base
-                self.qemu_blk_irq = slot + 1
-                break
 
         # Track VirtIO split-virtqueue rings and NVMe Admin/I/O SQ/CQ rings
         self.virtio_queues: dict[tuple[int, int], _VirtioQueue] = {}
@@ -1619,9 +1543,9 @@ _loop_end:
         return bin_out
 
     def _remap_plic(self, plic_lo: int, plic_hi: int) -> int:
-        mapped = plic_lo & ~(1 << self.qemu_blk_irq) & ~(1 << 1)
-        if plic_lo & (1 << self.qemu_blk_irq):
-            mapped |= 1 << self.blk_irq
+        # The proxy never claims block IRQs in its own PLIC. Its pending
+        # bits can stay latched after ACK. Read each transport's level in irq_mask().
+        mapped = plic_lo & ~((1 << 1) | (1 << 4))
         if plic_hi & 0xF:
             mapped |= 1 << self.nvme_irq
         return mapped & 0xFFFF_FFFF
@@ -1658,11 +1582,7 @@ _loop_end:
         dma.dma_write(pa, bytes(self.ram_mmap[off:off + sz]))
 
     def _map_addr(self, addr: int) -> int | None:
-        if 0x1000_1000 <= addr < 0x1000_2000:
-            return self.qemu_blk_slot_base + (addr - 0x1000_1000)
-        if 0x1000_2000 <= addr < 0x1000_9000:
-            if (addr & ~0xFFF) == self.qemu_blk_slot_base and self.qemu_blk_slot_base != 0x1000_1000:
-                return 0x1000_1000 + (addr & 0xFFF)
+        if BLK0_BASE <= addr < 0x1000_9000:
             return addr
         if 0x4100_0000 <= addr < 0x4200_0000:
             return 0x3000_0000 + (addr - 0x4100_0000)
@@ -1718,15 +1638,21 @@ _loop_end:
             return
 
         qnum = vq.num
-        avail_bytes = 6 + 2 * qnum
-        used_bytes = 6 + 8 * qnum
+        avail_bytes = 4 + 2 * qnum
         avail_raw = self._pull_dma(dma, vq.driver, avail_bytes)
-        used_raw = self._pull_dma(dma, vq.device, used_bytes)
-        (_aflags, avail_idx) = struct.unpack_from("<HH", avail_raw, 0)
+        used_raw = self._pull_dma(dma, vq.device, 4)
+        (avail_flags, avail_idx) = struct.unpack_from("<HH", avail_raw, 0)
         (_uflags, orig_used_idx) = struct.unpack_from("<HH", used_raw, 0)
 
         writebacks: list[tuple[int, int]] = []
         pending = (avail_idx - vq.last_avail) & 0xFFFF
+        if not pending:
+            self._proxy_io(qaddr, size, True, val)
+            return
+        # QEMU sees a snapshot of avail.flags. Request a real completion IRQ,
+        # then sample the live guest flag after publishing used.idx to the FPGA.
+        prior_isr = self._proxy_io(slot_base + 0x060, 2, False)
+        struct.pack_into("<H", self.ram_mmap, vq.driver - RAM_BASE, avail_flags & ~1)
         while vq.last_avail != avail_idx:
             ring_pos = 4 + (vq.last_avail % qnum) * 2
             (head,) = struct.unpack_from("<H", avail_raw, ring_pos)
@@ -1747,21 +1673,27 @@ _loop_end:
 
         self._proxy_io(qaddr, size, True, val)
 
-        if pending > 0 and self._valid_gpa(vq.device, 4):
+        if self._valid_gpa(vq.device, 4):
             target_used = (orig_used_idx + pending) & 0xFFFF
             used_off = vq.device - RAM_BASE + 2
-            deadline = time.monotonic() + 0.25
+            deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 (cur_used,) = struct.unpack_from("<H", self.ram_mmap, used_off)
                 if cur_used == target_used:
                     break
                 time.sleep(0.0005)
-            # Refresh PLIC pending state after QEMU's async block coroutine finishes
-            self._proxy_io(0x0C00_1000, 2, False, 0)
+            else:
+                raise TimeoutError(f"QEMU virtqueue completion timeout at {slot_base:#x}")
 
         for b_addr, b_len in writebacks:
             self._push_dma(dma, b_addr, b_len)
-        self._push_dma(dma, vq.device, used_bytes)
+        for i in range(pending):
+            slot = (orig_used_idx + i) % qnum
+            self._push_dma(dma, vq.device + 4 + slot * 8, 8)
+        self._push_dma(dma, vq.device, 2)  # used.flags
+        self._push_dma(dma, vq.device + 2, 2)  # publish completed entries last
+        if not (prior_isr & 1) and (int.from_bytes(dma.dma_read(vq.driver, 2), "little") & 1):
+            self._proxy_io(slot_base + 0x064, 2, True, 1)
 
     def _prp_segments(self, dma: DmaRequester, prp1: int, prp2: int,
                       total_len: int) -> list[tuple[int, int]]:
@@ -1895,7 +1827,11 @@ _loop_end:
             self._push_dma(dma, cq["addr"], cq["size"] * 16)
 
     def irq_mask(self) -> int:
-        return self.irq_bits
+        block_levels = 0
+        for base, irq in self.block_irqs.items():
+            if self._proxy_io(base + 0x060, 2, False):
+                block_levels |= 1 << irq
+        return self.irq_bits | block_levels
 
     def mmio_access(self, addr: int, size: int, is_write: bool, wstrb: int,
                     wdata: int, dma: DmaRequester) -> tuple[int, int]:
@@ -2014,6 +1950,10 @@ def main() -> int:
     parser.add_argument("--backend", choices=("builtin", "qemu"), default="builtin")
     parser.add_argument("--qemu-bin", default="qemu-system-riscv64")
     parser.add_argument("--disk", type=Path, help="VirtIO-Blk raw disk image")
+    disks = parser.add_mutually_exclusive_group()
+    disks.add_argument("--blk1", type=Path, help="second raw VirtIO disk (IRQ 7)")
+    disks.add_argument("--cidata", type=Path, help="attach a read-only NoCloud seed as the second disk")
+    parser.add_argument("--blk1-ro", action="store_true", help="write-protect --blk1")
     parser.add_argument("--sdhci", type=Path, help="SDHCI raw SD card image")
     parser.add_argument("--nvme", type=Path, help="NVMe raw namespace image")
     parser.add_argument("--snapshot", action="store_true",
@@ -2022,19 +1962,28 @@ def main() -> int:
     parser.add_argument("--blk-irq", type=int, default=3, help="PLIC IRQ for VirtIO-Blk")
     args = parser.parse_args()
 
+    if args.blk1_ro and not (args.blk1 or args.cidata):
+        parser.error("--blk1-ro requires --blk1 or --cidata")
+    if args.blk_irq == BLK1_IRQ and (args.blk1 or args.cidata):
+        parser.error("IRQ 7 is reserved for the second disk")
     backend: BuiltinBackend | QemuQtestBackend
     if args.backend == "qemu":
         backend = QemuQtestBackend(
             qemu_bin=args.qemu_bin,
             disk_path=args.disk,
+            blk1_path=args.blk1 or args.cidata,
+            blk1_ro=args.blk1_ro or args.cidata is not None,
             nvme_path=args.nvme,
             sdhci_path=args.sdhci,
             ram_mb=args.ram_mb,
+            snapshot=args.snapshot,
             blk_irq=args.blk_irq,
         )
     else:
         backend = BuiltinBackend(
             disk_path=args.disk,
+            blk1_path=args.blk1 or args.cidata,
+            blk1_ro=args.blk1_ro or args.cidata is not None,
             sdhci_path=args.sdhci,
             nvme_path=args.nvme,
             blk_irq=args.blk_irq,

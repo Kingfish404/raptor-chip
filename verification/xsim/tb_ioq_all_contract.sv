@@ -1,3 +1,6 @@
+`include "rapt.svh"
+`include "rapt_if.svh"
+
 // ---- tb_ioq_acquire_publish ----
 `include "rapt.svh"
 `include "rapt_if.svh"
@@ -613,21 +616,31 @@ module tb_ioq_pbmt_order;
     tick(1);
     disp.accept[0] = 0;
   endtask
-  task automatic wait_request(input logic [XLEN-1:0] addr);
+  task automatic wait_request(input logic [XLEN-1:0] addr, input bit ordered);
     for (int c = 0; c < 12; c++) begin
       #1;
       if (exu_lsu.rvalid) begin
-        check(exu_lsu.raddr == addr && exu_lsu.ordered, "wrong owner or ordering on request");
+        check(exu_lsu.raddr == addr && exu_lsu.ordered == ordered, "wrong load owner or permit");
         return;
       end
       tick(1);
     end
     fail("retired-frontier load did not issue");
   endtask
+  task automatic retry_uncached(input logic [XLEN-1:0] addr);
+    wait_request(addr, 0);
+    exu_lsu.rretry = 1;
+    check(!exu_ioq_bcast.valid, "PBMT retry completed an unordered load");
+    tick(1);
+    exu_lsu.rretry = 0;
+    tick(5);
+    check(!exu_lsu.rvalid && !exu_lsu.rvalid_b, "uncached load retried before ROB head");
+  endtask
   task automatic complete_read;
     exu_lsu.rready = 1;
     tick(1);
     exu_lsu.rready = 0;
+    exu_lsu.rretry_b = 0;
     tick(3);
   endtask
   initial begin
@@ -638,25 +651,31 @@ module tb_ioq_pbmt_order;
     reset = 0;
     tick(1);
     enqueue_load(3, 'h40000000, 0);
+    // Translation can probe before retirement. L1D returns retry when the
+    // resolved page is uncached and this IOQ owner lacks the ordering permit.
+    retry_uncached('h40000000);
+    cmu_bcast.rob_head = 3;
+    wait_request('h40000000, 1);
     enqueue_load(4, 'h40000100, 0);
     tick(5);
-    check(!exu_lsu.rvalid && !exu_lsu.rvalid_b, "translated load issued ahead of ROB head");
-    cmu_bcast.rob_head = 3;
-    wait_request('h40000000);
-    tick(5);
-    check(!exu_lsu.rvalid_b, "younger translated load bypassed pending older request");
+    check(exu_lsu.rvalid && exu_lsu.ordered && exu_lsu.raddr == XLEN'('h40000000),
+          "younger probe displaced the older ordered request");
+    if (exu_lsu.rvalid_b) begin
+      check(exu_lsu.raddr_b == XLEN'('h40000100) && !dut.ioq_complete[dut.b_req_idx_q],
+            "secondary probe completed an uncached load");
+    end
+    exu_lsu.rretry_b = exu_lsu.rvalid_b;
     complete_read();
-    check(!exu_lsu.rvalid, "younger request issued before older retirement");
+    retry_uncached('h40000100);
     cmu_bcast.rob_head = 4;
-    wait_request('h40000100);
+    wait_request('h40000100, 1);
     complete_read();
     enqueue_load(5, 'h40000200, 1);
-    tick(5);
-    check(!exu_lsu.rvalid, "atomic path bypassed PBMT ordering gate");
+    retry_uncached('h40000200);
     cmu_bcast.rob_head = 5;
-    wait_request('h40000200);
+    wait_request('h40000200, 1);
     complete_read();
-    $display("PASS: translated PBMTE load/atomic issue waits ROB head and blocks younger bypass");
+    $display("PASS: translated PBMTE retries and atomics require their ROB-head permit");
     $finish;
   end
 endmodule
@@ -1626,7 +1645,42 @@ module tb_ioq_store_stage;
       $dumpfile(store_trace);
       $dumpvars(0, tb_ioq_store_stage);
     end
-  `include "tb_ioq_store_tasks.svh"
+  // ---- inlined from tb_ioq_store_tasks.svh ----
+  // Shared module-local tasks. Intentionally no include guard.
+  task automatic boot;
+    reset = 1;
+    init_ioq_inputs(0);
+    tick(3);
+    reset = 0;
+    tick(1);
+    exu_lsu.stq_ready = 0;
+  endtask
+  task automatic enqueue(input logic [XLEN-1:0] addr, input int dest, input int generation,
+                         input int dependency);
+    dispatch[0] = '0;
+    dispatch[0].uop.pc = XLEN'('h80000000) + XLEN'(dest * 4);
+    dispatch[0].uop.execute.memory.store = 1;
+    dispatch[0].uop.execute.int_op.alu = `RAPT_SW_WSTRB;
+    dispatch[0].op1 = addr;
+    dispatch[0].stable_op1 = addr;
+    dispatch[0].stable_op1_valid = (dependency == 0);
+    dispatch[0].op2 = XLEN'('h1234);
+    dispatch[0].pr1 = $bits(dispatch[0].pr1)'(dependency);
+    dispatch[0].dest = $bits(dispatch[0].dest)'(dest);
+    dispatch[0].generation = $bits(dispatch[0].generation)'(generation);
+    disp.accept[0] = 1;
+    tick(1);
+    disp.accept[0] = 0;
+  endtask
+  task automatic expect_store(input logic [XLEN-1:0] addr, input int dest, input int generation);
+    for (int c = 0; c < 20 && !exu_ioq_bcast.valid; c++) tick(1);
+    check(exu_ioq_bcast.valid && !exu_ioq_bcast.trap && exu_ioq_bcast.wen,
+          "captured store failed to complete");
+    check(exu_ioq_bcast.sq_waddr == addr, "store address belongs to another head");
+    check(int'(exu_ioq_bcast.dest) == dest && int'(exu_ioq_bcast.generation) == generation,
+          "store completion lost slot/generation identity");
+    tick(1);
+  endtask
   task automatic translated_store_stream;
     localparam logic [XLEN-1:0] Va = XLEN'('h40001000);
     localparam logic [XLEN-1:0] Pa = XLEN'('h80003000);
@@ -1708,6 +1762,35 @@ module tb_ioq_store_stage;
     expect_store(pa, 0, 0);
   endtask
 
+  task automatic translation_tag_alias;
+    localparam logic [XLEN-1:0] Va = XLEN'('h40001000);
+    localparam logic [XLEN-1:0] Pa = XLEN'('h80003000);
+    localparam logic [XLEN-1:0] AliasVa = Va + XLEN'('h01000000);
+    localparam logic [XLEN-1:0] AliasPa = Pa + XLEN'('h00200000);
+    boot();
+    csr_bcast.dmmu_en = 1;
+    enqueue(Va, 0, 0, 0);
+    exu_l1d.paddr = Pa;
+    exu_l1d.ready = 1;
+    tick(1);
+    exu_l1d.ready = 0;
+    enqueue(AliasVa, 1, 0, 0);
+    enqueue(Va + XLEN'(4), 2, 0, 0);
+    tick(6);
+    check(!dut.store_prechecked[1] && dut.ioq_mmu_en[1], "low VPN alias accepted a stale PPN");
+    check(dut.store_prechecked[2] && !dut.ioq_mmu_en[2], "false tag match starved a warm store");
+    exu_lsu.stq_ready = 1;
+    #1;
+    expect_store(Pa, 0, 0);
+    check(exu_l1d.mmu_en && exu_l1d.vaddr == AliasVa, "tag alias lost head translation");
+    exu_l1d.paddr = AliasPa;
+    exu_l1d.ready = 1;
+    tick(1);
+    exu_l1d.ready = 0;
+    expect_store(AliasPa, 1, 0);
+    expect_store(Pa + XLEN'(4), 2, 0);
+  endtask
+
   task automatic translation_cache_ownership;
     localparam logic [XLEN-1:0] Va = XLEN'('h40000000);
     localparam logic [XLEN-1:0] Pa = XLEN'('h80006000);
@@ -1727,9 +1810,12 @@ module tb_ioq_store_stage;
     csr_bcast.satp_asid += 1'b1;
     refill_page(Va, Pa + 4096, 0);
     check($countones(dut.g_store_utlb.utlb_valid_q) == 2, "distinct ASIDs shared a way");
+    // Drive the fence's invalidation broadcast as the production CMU does.
     cmu_bcast.fence_time = 1;
+    cmu_bcast.mem_context_invalidate = 1;
     tick(1);
     cmu_bcast.fence_time = 0;
+    cmu_bcast.mem_context_invalidate = 0;
     check(dut.g_store_utlb.utlb_valid_q == 0, "fence retained store translations");
     refill_page(Va, Pa, 1);
     check(dut.g_store_utlb.utlb_valid_q == 0, "non-default PBMT populated a way");
@@ -1748,6 +1834,7 @@ module tb_ioq_store_stage;
 
   initial begin
     translation_cache_ownership();
+    translation_tag_alias();
     translated_store_stream();
     boot();
     enqueue(XLEN'('h20000000), 3, 2, 7);
@@ -1932,7 +2019,7 @@ module tb_ioq_store_stage;
     dispatch[0].uop.execute.int_op.alu = XLEN == 64 ? `RAPT_SD_WSTRB : `RAPT_SW_WSTRB;
     dispatch[0].uop.execute.fp.valid = 1'b1;
     dispatch[0].uop.execute.fp.op = `RAPT_FP_OP_FSD;
-    dispatch[0].fp_tag[1] = 8;
+    dispatch[0].fp_tag[1] = rapt_pkg::fp_wait_tag(6'd53);
     dispatch[0].op1 = XLEN'('h80008000);
     dispatch[0].stable_op1 = dispatch[0].op1;
     dispatch[0].stable_op1_valid = 1'b1;
@@ -1947,6 +2034,7 @@ module tb_ioq_store_stage;
     exu_rou = '0;
     exu_rou.valid = 1;
     exu_rou.fp_wen = 1;
+    exu_rou.fp_prd = 6'd53;
     exu_rou.dest = 7;
     exu_rou.fp_result = 64'h1234_5678_9abc_def0;
     tick(1);
@@ -2128,3 +2216,1032 @@ endmodule
 
 `include "rapt.svh"
 `include "rapt_if.svh"
+
+// ---- tb_ioq_dispatch_stable ----
+module tb_ioq_dispatch_stable;
+  localparam int XLEN = `RAPT_XLEN;
+  `include "tb_ioq_harness.svh"
+  task automatic boot;
+    reset = 1;
+    init_ioq_inputs(0);
+    for (int s = 0; s < rapt_pkg::DispatchWidth; s++) dispatch[s] = '0;
+    tick(3);
+    reset = 0;
+    tick(1);
+  endtask
+  initial begin
+    for (int stable = 0; stable < 2; stable++) begin
+      boot();
+      dispatch[0] = '0;
+      dispatch[0].uop.execute.memory.load = 1;
+      dispatch[0].uop.execute.int_op.alu = `RAPT_ALU_LW__;
+      dispatch[0].uop.imm = 12;
+      dispatch[0].uop.pc = XLEN'('h80000000);
+      dispatch[0].op1 = XLEN'('h80004000);
+      // Keep the invalid snapshot cacheable so only its valid bit blocks bypass.
+      dispatch[0].stable_op1 = stable ? XLEN'('h80004000) : XLEN'('h80005000);
+      dispatch[0].stable_op1_valid = 1'(stable);
+      dispatch[0].dest = 3;
+      dispatch[0].prd = 7;
+      dispatch[0].uop.rd = 1;
+      cmu_bcast.rob_head = 3;
+      disp.accept[0] = 1;
+      #1;
+      check(dut.dispatch_load_found == 1'(stable), "dispatch bypass accepted an unstable base");
+      tick(1);
+      disp.accept[0] = 0;
+      check(exu_lsu.rvalid == 1'(stable), "dispatch request stage latency");
+      for (int n = 0; n < 5 && !exu_lsu.rvalid; n++) tick(1);
+      check(exu_lsu.rvalid && exu_lsu.raddr == XLEN'('h8000400c),
+            "stable/fallback request address");
+      for (int n = 0; n < 4; n++) begin
+        dispatch[0].op1 = XLEN'('h90000000+n*16);
+        dispatch[0].stable_op1 = XLEN'('ha0000000+n*16);
+        tick(1);
+        check(exu_lsu.rvalid && exu_lsu.raddr == XLEN'('h8000400c),
+              "held request changed with unaccepted dispatch");
+      end
+      cmu_bcast.flush_pipe = 1;
+      tick(1);
+      cmu_bcast.flush_pipe = 0;
+      check(!exu_lsu.rvalid && dut.ioq_valid == '0, "flush retained a request");
+    end
+    // A response and a new allocation may share an edge, but the new load
+    // must enter through its resident address stage while the old owner exists.
+    boot();
+    dispatch[0].uop.execute.memory.load = 1;
+    dispatch[0].uop.execute.int_op.alu = `RAPT_ALU_LW__;
+    dispatch[0].op1 = XLEN'('h80006000);
+    dispatch[0].stable_op1 = dispatch[0].op1;
+    dispatch[0].stable_op1_valid = 1;
+    dispatch[0].dest = 3;
+    dispatch[0].prd = 7;
+    dispatch[0].uop.rd = 1;
+    cmu_bcast.rob_head = 3;
+    disp.accept[0] = 1;
+    tick(1);
+    disp.accept[0] = 0;
+    check(exu_lsu.rvalid, "initial fast request missing");
+    exu_lsu.rready = 1;
+    exu_lsu.rdata = XLEN'('h1234);
+    dispatch[0].op1 = XLEN'('h80007000);
+    dispatch[0].stable_op1 = dispatch[0].op1;
+    dispatch[0].dest = 4;
+    dispatch[0].prd = 8;
+    disp.accept[0] = 1;
+    #1;
+    check(dut.ioq_valid_found, "old owner did not complete on replacement edge");
+    check(!dut.dispatch_load_found, "completion reopened the dispatch bypass");
+    tick(1);
+    disp.accept[0] = 0;
+    exu_lsu.rready = 0;
+    check(!exu_lsu.rvalid, "replacement skipped the resident address stage");
+    for (int n = 0; n < 5 && !exu_lsu.rvalid; n++) tick(1);
+    check(exu_lsu.rvalid && exu_lsu.raddr == XLEN'('h80007000),
+          "replacement load lost its address");
+    $display("PASS: stable dispatch base gate, fallback, request hold and flush XLEN = %0d", XLEN);
+    $finish;
+  end
+endmodule
+
+// ---- tb_ioq_forward_nonalias ----
+module tb_ioq_forward_nonalias;
+  localparam int XLEN = `RAPT_XLEN;
+  `include "tb_ioq_harness.svh"
+  task automatic scenario(input logic [XLEN-1:0] store_addr, input logic [XLEN-1:0] load_addr,
+                          input bit unknown_store, input bit atomic_store, input bit expect_request,
+                          input logic [4:0] store_alu = `RAPT_SW_WSTRB,
+                          input logic [4:0] load_alu = `RAPT_ALU_LW__);
+    reset = 1;
+    init_ioq_inputs(0);
+    tick(3);
+    reset = 0;
+    tick(1);
+    dispatch[0] = '0;
+    dispatch[0].uop.execute.memory.store = 1;
+    dispatch[0].uop.execute.memory.atomic = atomic_store;
+    dispatch[0].uop.execute.int_op.alu = atomic_store ? `RAPT_ATO_ADD_ : 6'(store_alu);
+    dispatch[0].uop.execute.int_op.word = 1;
+    dispatch[0].op1 = store_addr;
+    dispatch[0].pr1 = unknown_store ? 8 : 0;
+    dispatch[0].pr2 = 7;
+    dispatch[0].dest = 3;
+    disp.accept[0] = 1;
+    tick(1);
+    dispatch[0] = '0;
+    dispatch[0].uop.execute.memory.load = 1;
+    dispatch[0].uop.execute.int_op.alu = 6'(load_alu);
+    dispatch[0].uop.rd = 5;
+    dispatch[0].pr1 = 9;
+    dispatch[0].prd = 11;
+    dispatch[0].dest = 4;
+    tick(1);
+    disp.accept[0] = 0;
+    tick(2);
+    exu_rou = '0;
+    exu_rou.valid = 1;
+    exu_rou.prd = 9;
+    exu_rou.result = load_addr;
+    #1;
+    check(dut.wake_next_req_valid == expect_request,
+          "current forwarded address violated older-store/atomic eligibility");
+    tick(1);
+    exu_rou.valid = 0;
+    #1;
+    check(exu_lsu.rvalid == expect_request, "forwarded request capture mismatch");
+    check(dut.ioq_overlap[1][0] == !expect_request || unknown_store || atomic_store,
+          "resident lane/word overlap disagrees with the byte footprint");
+    if (expect_request) begin
+      check(exu_lsu.raddr == load_addr, "request captured a stale load address");
+      tick(2);
+      check(exu_lsu.rvalid && exu_lsu.raddr == load_addr, "request changed under backpressure");
+      cmu_bcast.flush_pipe = 1;
+      tick(1);
+      cmu_bcast.flush_pipe = 0;
+      check(!exu_lsu.rvalid, "flush retained forwarded request");
+    end
+  endtask
+  task automatic uncacheable_candidate;
+    logic [XLEN-1:0] cached_addr;
+    cached_addr = XLEN'(32'h80000000) + XLEN'(rapt_pkg::PmemBytes) - XLEN'(64);
+    check(rapt_pkg::addr_cacheable(cached_addr) && !rapt_pkg::addr_cacheable(cached_addr + XLEN'(64)
+          ), "forwarded selection fixture must straddle the PMEM boundary");
+    reset = 1;
+    init_ioq_inputs(0);
+    tick(3);
+    reset = 0;
+    tick(1);
+    // Both loads wake on the same tag. Only the younger cacheable load may
+    // use the forwarding shortcut. It must make progress without issuing
+    // the older device access before that instruction reaches the ROB head.
+    for (int n = 0; n < 2; n++) begin
+      dispatch[0] = '0;
+      dispatch[0].uop.execute.memory.load = 1;
+      dispatch[0].uop.execute.int_op.alu = n == 0 ? `RAPT_ALU_LW__ : `RAPT_ALU_LHU_;
+      dispatch[0].uop.pc = XLEN'('h80010000 + n * 4);
+      dispatch[0].uop.imm = n == 0 ? XLEN'(64) : '0;
+      dispatch[0].uop.rd = 5'(5 + n);
+      dispatch[0].pr1 = 9;
+      dispatch[0].prd = $bits(dispatch[0].prd)'(11 + n);
+      dispatch[0].dest = $bits(dispatch[0].dest)'(3 + n);
+      disp.accept[0] = 1;
+      tick(1);
+    end
+    disp.accept[0] = 0;
+    tick(2);
+    check(!exu_lsu.rvalid, "unresolved forwarding candidates issued");
+    exu_rou = '0;
+    exu_rou.valid = 1;
+    exu_rou.prd = 9;
+    exu_rou.result = cached_addr;
+    #1;
+    if (dut.wake_next_req_valid)
+      check(dut.wake_next_addr == cached_addr && dut.wake_next_idx == 1,
+            "uncacheable candidate entered the forwarding shortcut");
+    tick(1);
+    exu_rou.valid = 0;
+    for (int n = 0; n < 4 && !exu_lsu.rvalid; n++) tick(1);
+    check(exu_lsu.rvalid && exu_lsu.raddr == cached_addr, "cacheable follower failed to progress");
+    check(exu_lsu.pc == XLEN'('h80010004) && exu_lsu.ralu == `RAPT_ALU_LHU_,
+          "request selected the wrong metadata");
+    tick(3);
+    check(exu_lsu.rvalid && exu_lsu.raddr == cached_addr && !exu_lsu.atomic_lock,
+          "forwarded candidate corrupted a held request");
+    cmu_bcast.flush_pipe = 1;
+    tick(1);
+    check(!exu_lsu.rvalid, "flush retained forwarded request");
+  endtask
+  task automatic check_byte_lanes;
+    localparam int Bytes = XLEN / 8;
+    for (int offset = 0; offset < Bytes; offset++) begin
+      for (int size = 1; size <= 8; size *= 2) begin
+        automatic logic [Bytes-1:0] expected = '0;
+        for (int byte_index = 0; byte_index < size; byte_index++)
+        expected[(offset+byte_index)%Bytes] = 1'b1;
+        check(dut.access_lanes($clog2(Bytes)'(offset), 4'(size - 1)) == expected,
+              "misaligned access lost a byte lane");
+      end
+    end
+  endtask
+  initial begin
+    check_byte_lanes();
+    scenario(XLEN'('h80001000), XLEN'('h80001040), 0, 0, 1);
+    scenario(XLEN'('h80001000), XLEN'('h80001000), 0, 0, 0);
+    scenario(XLEN'('h80001007), XLEN'('h80001008), 0, 0, 0);
+    scenario(XLEN'('h80001008), XLEN'('h80001007), 0, 0, 0);
+    scenario(XLEN'('h80001000), XLEN'('h80001040), 1, 0, 0);
+    scenario(XLEN'('h80001000), XLEN'('h80001040), 0, 1, 0);
+    scenario(XLEN'('h80001000), XLEN'('h80001003), 0, 0, 0, `RAPT_SW_WSTRB, `RAPT_ALU_LB__);
+    if (XLEN == 64)
+      scenario(XLEN'('h80001000), XLEN'('h80001007), 0, 0, 0, `RAPT_SD_WSTRB, `RAPT_ALU_LB__);
+    scenario(XLEN'('h80001000), XLEN'('h80001001), 0, 0, 1, `RAPT_SB_WSTRB, `RAPT_ALU_LB__);
+    scenario(XLEN'('h80001007), XLEN'('h80001008), 0, 0, 0, `RAPT_SH_WSTRB, `RAPT_ALU_LB__);
+    scenario(XLEN'('h80001007), XLEN'('h80001009), 0, 0, 1, `RAPT_SH_WSTRB, `RAPT_ALU_LB__);
+    uncacheable_candidate();
+    $display("PASS: forwarded load fresh-address disambiguation XLEN=%0d", XLEN);
+    $finish;
+  end
+endmodule
+
+// ---- tb_ioq_fp_ooo ----
+module tb_ioq_fp_ooo;
+  localparam int XLEN = `RAPT_XLEN;
+  `include "tb_ioq_harness.svh"
+  integer completions = 0;
+  logic [63:0] observed = 0;
+  always @(posedge clock)
+    if (!reset && exu_ioq_bcast.valid && exu_ioq_bcast.dest == 4) begin
+      check(exu_ioq_bcast.fp_wen && !exu_ioq_bcast.trap, "FP load lost renamed completion");
+      completions++;
+      observed = exu_ioq_bcast.fp_result;
+    end
+  task automatic scenario(input int kind, input bit use_b, cancel, input bit b_becomes_head = 0);
+    logic [63:0] expected;
+    reset = 1;
+    init_ioq_inputs(0);
+    completions = 0;
+    observed = 0;
+    tick(3);
+    reset = 0;
+    tick(1);
+    // Keep the older integer load incomplete, with either an unresolved base
+    // or an active A miss. The younger FP load must publish independently.
+    dispatch[0] = '0;
+    dispatch[0].uop.execute.memory.load = 1;
+    dispatch[0].uop.execute.int_op.alu = `RAPT_ALU_LW__;
+    dispatch[0].pr1 = use_b ? 0 : 9;
+    dispatch[0].op1 = XLEN'('h80002000);
+    dispatch[0].prd = 10;
+    dispatch[0].dest = 3;
+    disp.accept[0] = 1;
+    tick(1);
+    disp.accept[0] = 0;
+    dispatch[0] = '0;
+    dispatch[0].uop.execute.memory.load = 1;
+    dispatch[0].uop.execute.fp.valid = 1;
+    dispatch[0].uop.execute.fp.op = kind == 0 ? `RAPT_FP_OP_FLW
+        : kind == 1 ? `RAPT_FP_OP_FLD : `RAPT_FP_OP_ZFHMIN;
+    dispatch[0].uop.execute.int_op.alu = kind == 0 ? `RAPT_ALU_LW__
+        : kind == 1 ? `RAPT_ALU_LD__ : `RAPT_ALU_LH__;
+    dispatch[0].op1 = XLEN'('h80003000);
+    dispatch[0].dest = 4;
+    disp.accept[0] = 1;
+    tick(1);
+    disp.accept[0] = 0;
+    for (int timeout = 0; timeout < 40 && !(use_b ? exu_lsu.rvalid_b : exu_lsu.rvalid); timeout++)
+      tick(1);
+    check(use_b ? exu_lsu.rvalid_b : exu_lsu.rvalid, "younger FP load was not issued");
+    check((use_b ? exu_lsu.raddr_b : exu_lsu.raddr) == XLEN'('h80003000),
+          "FP load used older request address");
+    if (b_becomes_head) begin
+      // The younger B request can become head before its response arrives.
+      // Its live FLD payload must come from B, not an old captured A value.
+      exu_lsu.rdata = XLEN'('h11223344);
+      exu_lsu.fp_rdata64 = 64'h0123456789abcdef;
+      exu_lsu.rready = 1;
+      tick(1);
+      exu_lsu.rready = 0;
+      tick(3);
+      check(dut.ioq_head == 1 && exu_lsu.rvalid_b, "B request did not survive transition to head");
+    end
+    expected = kind == 0 ? 64'hffffffffc1234567
+        : kind == 1 ? 64'hfedcba9876543210 : 64'hffffffffffffbeef;
+    if (b_becomes_head && kind == 1) expected = 64'h8123456789abcdef;
+    exu_lsu.rdata = kind == 0 ? XLEN'('hc1234567) : kind == 1 ? XLEN'(expected) : XLEN'('hbeef);
+    exu_lsu.rdata_b = exu_lsu.rdata;
+    exu_lsu.fp_rdata64 = expected;
+    exu_lsu.rready = !use_b;
+    exu_lsu.rready_b = use_b;
+    cmu_bcast.flush_pipe = cancel;
+    tick(1);
+    exu_lsu.rready = 0;
+    exu_lsu.rready_b = 0;
+    tick(4);
+    if (cancel) check(completions == 0, "cancelled FP response escaped");
+    else begin
+      if (completions != 1 || observed != expected)
+        $display(
+            "FP completion kind=%0d B=%0b head=%0b count=%0d got=%016h expected=%016h",
+            kind,
+            use_b,
+            b_becomes_head,
+            completions,
+            observed,
+            expected
+        );
+      check(completions == 1 && observed == expected,
+            "younger FP completion missing or boxing/payload wrong");
+      if (b_becomes_head) begin
+        check(dut.ioq_valid == 0, "B head completion was not removed");
+        return;
+      end
+      check(dut.ioq_head == 0 && dut.ioq_valid[0], "FP completion removed older owner");
+      // Complete the older load and make sure ordered removal of the already
+      // published FP entry does not duplicate its completion.
+      if (!use_b) begin
+        exu_rou.valid = 1;
+        exu_rou.prd = 9;
+        exu_rou.result = XLEN'('h80002000);
+        tick(1);
+        exu_rou.valid = 0;
+        for (int timeout = 0; timeout < 30 && !exu_lsu.rvalid; timeout++) tick(1);
+      end
+      exu_lsu.rready = 1;
+      #1;
+      if (!dut.ioq_valid_found) begin
+        tick(1);
+        exu_lsu.rready = 0;
+        #1;
+      end
+      check(dut.ioq_pop_two && exu_ioq_bcast.dest == 3, "second pop lost completion ownership");
+      tick(1);
+      exu_lsu.rready = 0;
+      check(dut.ioq_valid == 0 && int'(dut.ioq_free_q) == $bits(dut.ioq_valid),
+            "second pop retained an entry or lost a credit");
+      tick(2);
+      check(completions == 1 && dut.ioq_valid == 0, "FP load duplicated on ordered removal");
+    end
+  endtask
+  initial begin
+    for (int kind = 0; kind < 3; kind++) begin
+      scenario(kind, 0, 0);
+      scenario(kind, 0, 1);
+      if (kind != 1 || XLEN == 64) begin
+        scenario(kind, 1, 0);
+        scenario(kind, 1, 1);
+        scenario(kind, 1, 0, 1);
+      end
+    end
+    $display("PASS: FP load A/B publication, boxing, cancellation and ordered removal XLEN=%0d",
+             XLEN);
+    $finish;
+  end
+endmodule
+
+// ---- tb_ioq_memory_dependence ----
+// Hold the two store operands independently and observe the load request,
+// its publication and the older store handoff.
+module tb_ioq_memory_dependence;
+  localparam int XLEN = `RAPT_XLEN;
+  localparam logic [XLEN-1:0] Addr = XLEN'('h80001000);
+  localparam logic [XLEN-1:0] LoadPC = XLEN'('h80000020);
+  `include "tb_ioq_harness.svh"
+
+  int publications, lookups, stores;
+  logic [XLEN-1:0] published_data, stored_data;
+  always @(posedge clock) begin
+    if (reset) begin
+      publications <= 0;
+      lookups <= 0;
+      stores <= 0;
+    end else begin
+      if (exu_ioq_bcast.valid && exu_ioq_bcast.dest == 5) begin
+        publications <= publications + 1;
+        published_data <= exu_ioq_bcast.result;
+      end
+      if (exu_lsu.rvalid && exu_lsu.rready) lookups <= lookups + 1;
+      if (sq_handoff_valid) begin
+        stores <= stores + 1;
+        stored_data <= exu_ioq_bcast.sq_wdata;
+      end
+    end
+  end
+
+  task automatic restart;
+    reset = 1;
+    cancel_pending = 0;
+    cancel_valid = 0;
+    init_ioq_inputs(0);
+    tick(2);
+    reset = 0;
+    tick(1);
+  endtask
+
+  task automatic pair(input logic stall_addr, stall_data);
+    dispatch[0] = '0;
+    dispatch[0].uop.execute.memory.store = 1;
+    dispatch[0].uop.execute.int_op.alu = 6'(`RAPT_SW_WSTRB);
+    dispatch[0].op1 = Addr;
+    dispatch[0].op2 = 'h55;
+    dispatch[0].pr1 = stall_addr ? 8 : 0;
+    dispatch[0].pr2 = stall_data ? 9 : 0;
+    dispatch[0].dest = 3;
+    disp.accept[0] = 1;
+    tick(1);
+    dispatch[0] = '0;
+    dispatch[0].uop.execute.memory.load = 1;
+    dispatch[0].uop.execute.int_op.alu = 6'(`RAPT_ALU_LW__);
+    dispatch[0].uop.pc = LoadPC;
+    dispatch[0].uop.rd = 5;
+    dispatch[0].prd = 11;
+    dispatch[0].op1 = Addr;
+    dispatch[0].dest = 5;
+    tick(1);
+    disp.accept[0] = 0;
+  endtask
+
+  task automatic wake(input int tag, input logic [XLEN-1:0] data);
+    exu_rou.valid = 1;
+    exu_rou.prd = $bits(exu_rou.prd)'(tag);
+    exu_rou.result = data;
+    tick(1);
+    exu_rou = '0;
+  endtask
+
+  task automatic await_lookup;
+    for (int n = 0; n < 18 && !exu_lsu.rvalid; n++) tick(1);
+    check(exu_lsu.rvalid && exu_lsu.raddr == Addr, "missing owned load request");
+  endtask
+
+  task automatic respond(input logic [XLEN-1:0] data);
+    await_lookup();
+    exu_lsu.rdata = data;
+    exu_lsu.rready = 1;
+    tick(1);
+    exu_lsu.rready = 0;
+  endtask
+
+  task automatic check_pair(input bit aliases);
+    restart();
+    pair(1, 1);
+    tick(8);
+    check(!exu_lsu.rvalid && publications == 0 && stores == 0, "unknown store address");
+    wake(8, aliases ? Addr : Addr + XLEN'(8));
+    if (aliases) begin
+      tick(8);
+      check(!exu_lsu.rvalid && publications == 0, "alias passed a store with pending data");
+    end else begin
+      respond('h77);
+      check(stores == 0, "disjoint load lost its bypass");
+    end
+    wake(9, 'h55);
+    if (aliases) respond('h55);
+    tick(8);
+    check(stores == 1 && stored_data == 'h55, "wrong store handoff");
+    check(lookups == 1 && publications == 1 && published_data == (aliases ? 'h55 : 'h77),
+          "wrong or repeated load completion");
+  endtask
+
+  task automatic rewind_load;
+    restart();
+    pair(1, 0);
+    tick(4);
+    cancel_pending = 1;
+    cancel_valid = 1;
+    cancel_head = 0;
+    cancel_owner = 4;
+    #1;
+    check(!lsu_younger_busy, "waiting load prevented branch rewind");
+    tick(1);
+    cancel_pending = 0;
+    cancel_valid = 0;
+    wake(8, Addr);
+    tick(12);
+    check(
+        stores == 1 && stored_data == 'h55 && publications == 0 && lookups == 0 && !exu_lsu.rvalid,
+        "memory traffic after rewind");
+  endtask
+
+  initial begin
+    check_pair(1);
+    check_pair(0);
+    rewind_load();
+    $display("PASS: IOQ memory dependence XLEN=%0d", XLEN);
+    $finish;
+  end
+endmodule
+
+// ---- tb_ioq_operand_reads ----
+module tb_ioq_operand_reads #(
+    parameter int ReadPorts = 1
+);
+  localparam int Entries = 8;
+  localparam int Slots = 2;
+  localparam int Xlen = `RAPT_XLEN;
+  localparam int PhysBits = 6;
+  localparam int IndexBits = 3;
+  logic clock = 0;
+  always #5 clock = ~clock;
+  logic reset, flush, retire;
+  logic retire_second = 0;
+  logic [Entries-1:0] stored_prepared_o;
+  logic [Entries-1:0] entry_valid;
+  logic [IndexBits-1:0] head;
+  logic alloc_valid[Slots], alloc_addr_valid[Slots];
+  logic [IndexBits-1:0] alloc_index[Slots];
+  logic [1:0][PhysBits-1:0] alloc_sources[Slots];
+  logic [Xlen-1:0] alloc_addr[Slots];
+  logic [PhysBits-1:0] base_source[Entries], data_source[Entries];
+  logic [11:0] immediate[Entries];
+  logic [Entries-1:0] base_ready, data_ready, base_wake, data_wake;
+  logic [Entries-1:0] needs_data;
+  wire [Entries-1:0] is_store = needs_data;
+  wire alloc_is_store[Slots];
+  logic relay_valid;
+  logic [IndexBits-1:0] relay_index;
+  logic [Xlen-1:0] relay_addr;
+  logic [PhysBits-1:0] read_address[ReadPorts];
+  logic [Xlen-1:0] read_value[ReadPorts];
+  logic read_valid[ReadPorts];
+  logic [ReadPorts-1:0] grant, agu_valid;
+  logic [Xlen-1:0] addr_storage[Entries], addr[Entries];
+  logic [Entries-1:0] addr_ready, prepared, addr_cacheable;
+  logic head_data_ready;
+  logic [Xlen-1:0] head_data;
+  logic alloc_base_ready[Slots];
+  logic [11:0] alloc_immediate[Slots];
+  for (genvar s = 0; s < Slots; s++) begin : g_store_kind
+    assign alloc_is_store[s] = needs_data[alloc_index[s]];
+  end
+
+  rapt_ioq_operands #(
+      .Entries(Entries),
+      .Slots(Slots),
+      .ReadPorts(ReadPorts),
+      .Xlen(Xlen),
+      .PhysBits(PhysBits),
+      .StoreValues(2),
+      .IndexBits(IndexBits)
+  ) dut (
+      .agu_valid,
+      .agu_index(),
+      .agu_address(),
+      .cancel_mask('0),
+      .*
+  );
+
+  function automatic logic [Xlen-1:0] value(input logic [PhysBits-1:0] tag);
+    return tag == 0 ? Xlen'(0) : Xlen'('h10203040) + Xlen'(tag) * Xlen'('h01010101);
+  endfunction
+  for (genvar p = 0; p < ReadPorts; p++) begin : g_read
+    assign read_value[p] = value(read_address[p]);
+    assign read_valid[p] = grant[p];
+  end
+  task automatic tick;
+    @(posedge clock);
+    #1;
+    if (reset || flush) entry_valid = '0;
+    else begin
+      if (retire) entry_valid[head] = 0;
+      if (retire_second) entry_valid[head+IndexBits'(1)] = 0;
+      for (int s = 0; s < Slots; s++) if (alloc_valid[s]) entry_valid[alloc_index[s]] = 1;
+    end
+    #1;
+    for (int e = 0; e < Entries; e++) begin
+      if (entry_valid[e] && prepared[e] && addr_cacheable[e] != rapt_pkg::addr_cacheable(addr[e]))
+        $fatal(1, "address and PMA classification disagree at entry %0d", e);
+    end
+  endtask
+  task automatic check(input logic condition, input string message);
+    if (!condition) $fatal(1, "%s", message);
+  endtask
+  task automatic clear_alloc;
+    for (int s = 0; s < Slots; s++) begin
+      alloc_valid[s] = 0;
+      alloc_base_ready[s] = 0;
+      alloc_immediate[s] = '0;
+      alloc_index[s] = '0;
+      alloc_sources[s] = '0;
+      alloc_addr_valid[s] = 0;
+      alloc_addr[s] = '0;
+    end
+  endtask
+  task automatic allocate(input int slot, input int index, input int data_tag,
+                          input logic data_available);
+    alloc_valid[slot] = 1;
+    alloc_index[slot] = IndexBits'(index);
+    alloc_sources[slot][1] = PhysBits'(data_tag);
+    alloc_addr_valid[slot] = 1;
+    alloc_addr[slot] = Xlen'('h80000000 + 8 * index);
+    needs_data[index] = 1;
+    base_ready[index] = 1;
+    data_ready[index] = data_available;
+  endtask
+
+  initial begin
+    reset = 1;
+    flush = 0;
+    retire = 0;
+    head = 0;
+    entry_valid = '0;
+    base_ready = '0;
+    data_ready = '0;
+    base_wake = '0;
+    data_wake = '0;
+    needs_data = '0;
+    relay_valid = 0;
+    relay_index = 0;
+    relay_addr = 0;
+    grant = '1;
+    clear_alloc();
+    for (int e = 0; e < Entries; e++) immediate[e] = '0;
+    tick();
+    reset = 0;
+    // Fill both cache slots with younger data while the head is pending.
+    allocate(0, 0, 20, 0);
+    allocate(1, 1, 21, 1);
+    tick();
+    clear_alloc();
+    allocate(0, 2, 22, 1);
+    tick();
+    clear_alloc();
+    tick();
+    check(dut.cache_valid == 2'b11, "PRF reads did not prefetch both younger values");
+    check(!head_data_ready, "pending head consumed a younger store value");
+    data_ready[0] = 1;
+    grant = '0;
+    #1;
+    check(read_address[0] == 20, "oldest store did not obtain the PRF request");
+    tick();
+    check(!head_data_ready, "denied read grant captured store data");
+    grant = '1;
+    tick();
+    check(head_data_ready && head_data == value(20), "younger cache owners blocked the head");
+    retire = 1;
+    tick();
+    retire = 0;
+    entry_valid[0] = 0;
+    head = 1;
+    repeat (3) tick();
+    check(head_data_ready && head_data == value(21), "retirement corrupted the next store");
+
+    // Cache age comparisons must use circular age after the queue wraps.
+    flush = 1;
+    tick();
+    flush = 0;
+    entry_valid = '0;
+    base_ready = '0;
+    data_ready = '0;
+    needs_data = '0;
+    head = 7;
+    allocate(0, 7, 30, 0);
+    allocate(1, 0, 31, 1);
+    tick();
+    clear_alloc();
+    allocate(0, 1, 32, 1);
+    tick();
+    clear_alloc();
+    tick();
+    data_ready[7] = 1;
+    repeat (3) tick();
+    check(head_data_ready && head_data == value(30), "wrapped head could not replace younger data");
+
+    retire = 1;
+    retire_second = 1;
+    tick();
+    retire = 0;
+    retire_second = 0;
+    check(!dut.cached[7] && !dut.cached[0], "two retired owners retained store values");
+    check(!stored_prepared_o[7] && !stored_prepared_o[0], "wrapped retirement retained addresses");
+
+    // A relay owns the sum even when its ordinary read is deliberately skipped.
+    flush = 1;
+    tick();
+    flush = 0;
+    entry_valid = '0;
+    needs_data = '0;
+    head = 0;
+    alloc_valid[0] = 1;
+    alloc_index[0] = 0;
+    alloc_sources[0][0] = 9;
+    alloc_addr_valid[0] = 0;
+    tick();
+    clear_alloc();
+    entry_valid[0] = 1;
+    base_ready[0] = 1;
+    immediate[0] = 12'(-12);
+    relay_valid = 1;
+    relay_addr = value(9) - Xlen'(12);
+    // Different entries may prepare in parallel, even in the same allocation bank.
+    alloc_valid[0] = 1;
+    alloc_index[0] = 2;
+    alloc_sources[0][0] = 20;
+    alloc_addr_valid[0] = 1;
+    alloc_addr[0] = value(20);
+    base_ready[2] = 1;
+    tick();
+    relay_valid = 0;
+    clear_alloc();
+    check(prepared[0] && addr[0] == value(9) - Xlen'(12), "relay sum lost its entry owner");
+    check(prepared[2] && addr[2] == value(20), "concurrent allocation lost its address");
+    repeat (3) tick();
+    check(prepared[2] && addr[2] == value(20), "displaced allocation lost its physical source");
+    check(head_data_ready && head_data == 0, "physical zero data required a PRF read");
+    flush = 1;
+    tick();
+    check(prepared == '0 && dut.cache_valid == '0, "flush retained operand ownership");
+    flush = 0;
+    clear_alloc();
+    alloc_index[1] = 3;
+    alloc_sources[1][0] = 13;
+    alloc_base_ready[1] = 1;
+    alloc_immediate[1] = 12'(-8);
+    tick();
+    check(agu_valid == 0, "unaccepted pre-read acquired an owner");
+    alloc_valid[1] = 1;
+    base_ready[3] = 1;
+    tick();
+    clear_alloc();
+    check(prepared[3] && addr[3] == value(13) - Xlen'(8), "accepted pre-read lost its base");
+    tick();
+    check(stored_prepared_o[3] && addr_storage[3] == value(13) - Xlen'(8),
+          "allocation pre-read did not reach address storage");
+    $display("PASS: operand reads, denied grants, eviction, wrap, relay RV%0d ports=%0d", Xlen,
+             ReadPorts);
+    $finish;
+  end
+endmodule
+
+// ---- tb_hum_request_stage ----
+module tb_hum_request_stage;
+  localparam int XLEN = `RAPT_XLEN;
+  `include "tb_ioq_harness.svh"
+
+  task automatic enqueue(input int slot, input logic [XLEN-1:0] addr, input int dependency = 0,
+                         input bit fp64 = 0);
+    dispatch[0] = '0;
+    dispatch[0].uop.pc = XLEN'('h80000000 + 4*slot);
+
+    dispatch[0].uop.execute.memory.load = 1;
+    dispatch[0].uop.execute.int_op.alu = `RAPT_ALU_LW__;
+    if (fp64) begin
+      dispatch[0].uop.execute.fp.valid = 1;
+      dispatch[0].uop.execute.fp.op = `RAPT_FP_OP_FLD;
+      dispatch[0].uop.execute.fp.rd = 5;
+      dispatch[0].uop.inst = 32'h00003287; // fld f5, 0(x0)
+    end
+    dispatch[0].uop.rd = 5'(slot+1);
+    dispatch[0].op1 = addr;
+    dispatch[0].pr1 = `RAPT_PHY_LEN'(dependency);
+    dispatch[0].prd = `RAPT_PHY_LEN'(slot+1);
+    dispatch[0].dest = $bits(dispatch[0].dest)'(slot);
+    dispatch[0].generation = 1;
+    disp.accept[0] = 1;
+    tick(1);
+    disp.accept[0] = 0;
+  endtask
+
+  task automatic await_a(input logic [XLEN-1:0] addr);
+    for (int n = 0; n < 12 && !exu_lsu.rvalid; n++) tick(1);
+    check(exu_lsu.rvalid && exu_lsu.raddr == addr, "A request not staged");
+    tick(1);
+  endtask
+
+  initial begin
+`ifndef RAPT_LSU_HUM
+    $fatal(1, "test requires RAPT_LSU_HUM");
+`endif
+    init_ioq_inputs(0);
+    for (int s = 0; s < rapt_pkg::DispatchWidth; s++) dispatch[s] = '0;
+    tick(3);
+    reset = 0;
+    tick(1);
+    csr_bcast.dmmu_en = 1;
+    csr_bcast.priv = `RAPT_PRIV_S;
+    enqueue(0, XLEN'('h80001000));
+    await_a(XLEN'('h80001000));
+    enqueue(1, XLEN'('h80002000), 9);
+    enqueue(2, XLEN'('h80003000));
+    check(!exu_lsu.rvalid_b, "B bypassed its request register");
+    tick(1);
+    check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80003000),
+          "B did not capture the ready younger load");
+
+    check(exu_lsu.rcontext_b.mmu_en && exu_lsu.rcontext_b.eff_priv == `RAPT_PRIV_S,
+          "translated B owner lost its dispatch context");
+
+    // Wake an older candidate while B is stalled: the live selector changes,
+    // but the held request and its eventual completion owner must not.
+    exu_rou='0;
+    exu_rou.valid=1;
+    exu_rou.prd=9;
+    exu_rou.result=XLEN'('h80002000);
+    tick(1);
+    exu_rou.valid = 0;
+    repeat (5) begin
+      tick(1);
+      check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80003000),
+            "B changed payload under backpressure");
+    end
+    exu_lsu.rready_b=1;
+    exu_lsu.rdata_b=XLEN'('h13579bdf);
+    #1;
+    // A non-head B response broadcasts its captured owner immediately; the
+    // entry stays complete only for in-order retirement.
+    check(
+        exu_ioq_bcast.valid && exu_ioq_bcast.dest == 2 && exu_ioq_bcast.result == XLEN'('h13579bdf),
+        "B response did not complete its owner");
+    tick(1);
+    exu_lsu.rready_b = 0;
+    check(dut.ioq_complete[2] && !dut.ioq_complete[1],
+          "B completed the live selector instead of the captured owner");
+    check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80002000),
+          "B did not refill with the newly ready older load");
+    tick(1);
+    check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80002000),
+          "B refill changed under backpressure");
+
+    exu_lsu.rready=1;
+    exu_lsu.rdata=XLEN'('h11112222);
+    exu_lsu.rready_b=1;
+    exu_lsu.rdata_b=XLEN'('h33334444);
+    #1;
+    check(
+        exu_ioq_bcast.valid && exu_ioq_bcast.dest == 0 && exu_ioq_bcast.result == XLEN'('h11112222),
+        "A head response missing");
+    tick(1);
+    exu_lsu.rready=0;
+    exu_lsu.rready_b=0;
+    check(!exu_lsu.rvalid_b, "B outlived completed A miss");
+    check(
+        exu_ioq_bcast.valid && exu_ioq_bcast.dest == 1 && exu_ioq_bcast.result == XLEN'('h33334444),
+        "wrong simultaneous B result");
+    tick(1);
+    check(!exu_ioq_bcast.valid, "duplicate completion");
+
+    csr_bcast.dmmu_en = 0;
+    csr_bcast.priv = `RAPT_PRIV_M;
+    // A flushed B owner must ignore a late response. If A instead completes
+    // while B is still pending, B becomes the IOQ head and completes directly
+    // without being cancelled and replayed through A.
+    for (int scenario = 0; scenario < 2; scenario++) begin
+      cmu_bcast.flush_pipe = 1;
+      tick(1);
+      cmu_bcast.flush_pipe=0;
+      cmu_bcast.rob_head=0;
+      enqueue(0, XLEN'('h80004000));
+      await_a(XLEN'('h80004000));
+      enqueue(1, XLEN'('h80005000));
+      tick(1);
+      check(exu_lsu.rvalid_b, "second B request missing");
+      if (scenario == 0) cmu_bcast.flush_pipe = 1;
+      else exu_lsu.rready = 1;
+      tick(1);
+      cmu_bcast.flush_pipe=0;
+      exu_lsu.rready=0;
+      if (scenario == 0) begin
+        check(!exu_lsu.rvalid_b, "flushed B request remained active");
+        exu_lsu.rready_b = 1;
+        tick(1);
+        exu_lsu.rready_b = 0;
+        check(!dut.ioq_complete[1], "late B response completed flushed probe");
+        check(!exu_ioq_bcast.valid, "flush resurrected completion");
+      end else begin
+        check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80005000),
+              "B owner was cancelled when it became the IOQ head");
+        exu_lsu.rdata_b = XLEN'('h2468ace0);
+        exu_lsu.rready_b = 1;
+        #1;
+        check(
+            exu_ioq_bcast.valid && exu_ioq_bcast.dest == 1
+              && exu_ioq_bcast.result == XLEN'('h2468ace0),
+            "head B response did not complete directly");
+        tick(1);
+        exu_lsu.rready_b = 0;
+        check(!dut.ioq_complete[1], "head B response was redundantly captured");
+        check(!exu_ioq_bcast.valid, "head B completion was duplicated");
+      end
+    end
+    cmu_bcast.flush_pipe = 1;
+    tick(1);
+    cmu_bcast.flush_pipe=0;
+    cmu_bcast.rob_head=0;
+    enqueue(0, XLEN'('h80006000));
+    await_a(XLEN'('h80006000));
+    enqueue(1, XLEN'('h80007000), 0, 1);
+    if (XLEN == 64) begin
+      // RV64 carries the whole FLD payload on either lane, like LD.
+      for (int n = 0; n < 8 && !exu_lsu.rvalid_b; n++) tick(1);
+      check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80007000),
+            "RV64 FLD did not use the B lane");
+      exu_lsu.rdata_b = XLEN'(64'hfedcba9876543210);
+      exu_lsu.rready_b = 1;
+      #1;
+      check(
+          exu_ioq_bcast.valid && exu_ioq_bcast.fp_wen && exu_ioq_bcast.dest == 1
+            && exu_ioq_bcast.fp_result == 64'hfedcba9876543210,
+          "RV64 FLD B response lost FPR write");
+      tick(1);
+      exu_lsu.rready_b = 0;
+      exu_lsu.rready = 1;
+      tick(1);
+      exu_lsu.rready = 0;
+      check(!(exu_ioq_bcast.valid && exu_ioq_bcast.dest == 1), "RV64 FLD write was duplicated");
+    end else begin
+      repeat (4) begin
+        tick(1);
+        check(!exu_lsu.rvalid_b, "FLD used B without a FP64 response payload");
+      end
+      exu_lsu.rready = 1;
+      tick(1);
+      exu_lsu.rready = 0;
+      await_a(XLEN'('h80007000));
+      check(exu_lsu.fp_rdata64_req, "FLD fallback lost its 64-bit request");
+      exu_lsu.fp_rdata64=64'hfedcba9876543210;
+      exu_lsu.rready=1;
+      #1;
+      // FP load results reach the FPR through the memory completion, which the
+      // ROB owner (dest) maps to the architectural FP destination.
+      check(exu_ioq_bcast.valid && exu_ioq_bcast.fp_wen && exu_ioq_bcast.dest == 1,
+            "FLD fallback lost FPR write identity");
+      check(exu_ioq_bcast.fp_result == 64'hfedcba9876543210, "FLD fallback lost FPR data");
+      tick(1);
+      exu_lsu.rready = 0;
+      check(!exu_ioq_bcast.valid, "FLD fallback write was duplicated");
+    end
+    $display("PASS: registered HUM ownership/backpressure/flush/FP64 XLEN=%0d", XLEN);
+    $finish;
+  end
+  initial begin
+    #20000;
+    $fatal(1, "HUM request-stage timeout");
+  end
+endmodule
+
+// ---- tb_mmio_load_retry ----
+// Regression for the CU08 Linux hang: a younger translated MMIO load owns
+// request A when the older load's address dependency becomes ready.
+module tb_mmio_load_retry;
+  localparam int XLEN = `RAPT_XLEN;
+  localparam logic [XLEN-1:0] RamVA = XLEN'('hc0001000);
+  localparam logic [XLEN-1:0] IoVA = XLEN'('ha0281004);
+  `include "tb_ioq_harness.svh"
+
+  initial begin
+    init_ioq_inputs(1'b1);
+    tick(3);
+    reset = 0;
+    csr_bcast.dmmu_en = 1;
+    csr_bcast.menvcfg_pbmte = 0;
+    cmu_bcast.rob_head = 3;
+    dispatch[0] = '0;
+    dispatch[0].uop.execute.memory.load = 1;
+    dispatch[0].uop.execute.int_op.alu = `RAPT_ALU_LW__;
+    dispatch[0].pr1 = 9;
+    dispatch[0].prd = 10;
+    dispatch[0].uop.rd = 10;
+    dispatch[0].dest = 3;
+    dispatch[1] = '0;
+    dispatch[1].uop.execute.memory.load = 1;
+    dispatch[1].uop.execute.int_op.alu = `RAPT_ALU_LW__;
+    dispatch[1].op1 = IoVA;
+    dispatch[1].prd = 11;
+    dispatch[1].uop.rd = 11;
+    dispatch[1].dest = 4;
+    disp.accept[0] = 1;
+    disp.accept[1] = 1;
+    tick(1);
+    disp.accept[0] = 0;
+    disp.accept[1] = 0;
+    for (int c = 0; c < 20 && !exu_lsu.rvalid; c++) tick(1);
+    check(exu_lsu.rvalid && exu_lsu.raddr == IoVA && !exu_lsu.ordered,
+          "younger translated load did not issue out of order");
+
+    // Address-producing completion arrives after the younger request owns A.
+    exu_wb_mul.valid = 1;
+    exu_wb_mul.prd = 9;
+    exu_wb_mul.result = RamVA;
+    tick(1);
+    exu_wb_mul.valid = 0;
+    check(dut.ioq_pr1[0] == 0, "older address dependency did not wake");
+
+    // Translation discovers MMIO: release A, but neither complete nor wake.
+    exu_lsu.rretry = 1;
+    check(!exu_ioq_bcast.valid, "retry completed MMIO");
+    tick(1);
+    exu_lsu.rretry = 0;
+    check(!dut.ioq_complete[1], "retry marked the entry complete");
+    for (int c = 0; c < 40; c++) begin
+      if (exu_lsu.rvalid && exu_lsu.raddr == RamVA) begin
+        break;
+      end
+      check(!exu_lsu.ordered, "younger MMIO acquired premature ordering permit");
+      check(!exu_ioq_bcast.valid, "blocked MMIO generated an architectural completion or wakeup");
+      tick(1);
+    end
+    check(exu_lsu.rvalid && exu_lsu.raddr == RamVA,
+          "older ready RAM load blocked behind younger unordered MMIO request");
+    exu_lsu.rdata = XLEN'('h12345678);
+    exu_lsu.rready = 1;
+    tick(1);
+    exu_lsu.rready = 0;
+    for (int c = 0; c < 20 && dut.ioq_head == 0; c++) tick(1);
+    check(dut.ioq_head == 1, "older RAM load did not complete");
+    repeat (4) begin
+      check(!exu_lsu.rvalid, "deferred MMIO retried before ROB head");
+      tick(1);
+    end
+    cmu_bcast.rob_head = 4;
+    for (int c = 0; c < 20 && !exu_lsu.rvalid; c++) tick(1);
+    check(exu_lsu.rvalid && exu_lsu.raddr == IoVA && exu_lsu.ordered,
+          "deferred MMIO did not retry with ordering permit");
+    exu_lsu.rdata = 7;
+    exu_lsu.rready = 1;
+    tick(1);
+    exu_lsu.rready = 0;
+    for (int c = 0; c < 20 && dut.ioq_valid != 0; c++) tick(1);
+    check(dut.ioq_valid == 0, "retried MMIO did not complete");
+    $display("PASS: older RAM then ordered MMIO retry XLEN=%0d", XLEN);
+    $finish;
+  end
+endmodule

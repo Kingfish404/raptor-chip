@@ -23,11 +23,11 @@ Values below describe `rtl/configs/default/rapt_config.svh` and the integrated
 | Pipeline | Decode / rename / dispatch / commit: 2 each; 2 integer issue ports |
 | In-flight state | 32-entry ROB, 64 integer physical registers, 16 branch checkpoints |
 | Execution queues | ALQ 8, BRQ 8, MDQ 4, FPQ 8, IOQ 8; unified store queue 16 |
-| Floating point | F/D/Zfhmin and RV64 Zfa; ROB-backed speculative results; 32 x 64-bit committed FPRs |
+| Floating point | F/D/Zfhmin and RV64 Zfa with 32 FPRs mapped into 64 physical registers |
 | Vector | V 1.0, 32 registers, VLEN=128, ELEN=64; ROB-head authorization and precise restart |
 | Completion | 6 registered endpoints; the VPU shares the integer system port |
 | Prediction | TAGE: 1024 bimodal + 3 x 1024 tagged; 512-entry four-way BTB; 32-entry ITT; 32-entry loop predictor; RAS 16 |
-| L1 caches | 16 KiB each, four-way, 64-byte lines; L1I hit-under-prefetch + 8-entry FDIP; L1D write-back, 4 MSHRs (8 in `default-w4`), 2 writeback buffers, degree-2 IP-stride prefetcher |
+| L1 caches | 16 KiB each, four-way, 64-byte lines; L1I hit-under-prefetch + 8-entry FDIP; L1D write-back, 4 MSHRs (8 in `default-w4`), 2 writeback buffers, 16-entry best-offset load prefetcher |
 | Translation | ITLB 16, fully associative; DTLB 64, two-way, replicated for load/store; shared L2 TLB 512 (four-way) |
 | Core boundary | `l2_client_if` (via `rapt_coherence_hub` when `NHARTS >= 2`) to the always-present `rapt_l2_subsystem` |
 | L2 cache | Disabled; `default-l2` / `default-l2-smp2` / `default-w4-l2` / `chip64-rva23` enable 512 KiB (`default-w4-l2-smp2`: 256 KiB), eight-way write-back (non-inclusive when `NHARTS > 1`) |

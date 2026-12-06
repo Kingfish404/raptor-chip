@@ -225,14 +225,11 @@ namespace
     CHECK(b == kExpectedIdcode, "IDCODE re-read after explicit IR load");
   }
 
-  void test_unknown_ir_aliases_idcode()
+  void test_unknown_ir_bypass()
   {
-    // RISC-V Debug Spec recommends treating reserved IRs as IDCODE so that
-    // probing tools can't get stuck. Verify with an arbitrary unused IR.
-    shift_ir(0x05); // unused
-    uint32_t v = static_cast<uint32_t>(shift_dr(0, 32));
-    CHECK(v == kExpectedIdcode,
-          "Unknown IR 0x05 aliases IDCODE (got 0x%08x)", v);
+    shift_ir(0x05);
+    uint64_t pat = 0x935a;
+    CHECK(shift_dr(pat, 17) == (pat << 1), "Unknown IR 0x05 selects one-bit BYPASS");
   }
 
   void test_bypass_identity()
@@ -357,9 +354,9 @@ namespace
     uint32_t progbufsz = (a >> 24) & 0x1F; // [28:24]
     bool busy = (a >> 12) & 1;
 #ifdef CONFIG_ISA64
-    constexpr unsigned kDatacount = 2;
+    constexpr unsigned kDatacount = 4;
 #else
-    constexpr unsigned kDatacount = 1;
+    constexpr unsigned kDatacount = 2;
 #endif
     CHECK(datacount == kDatacount, "abstractcs.datacount=%u (got %u)",
           kDatacount, datacount);
@@ -527,7 +524,7 @@ namespace
           "addressed GPR sweep completes without cmderr");
 
     // 4) Only implemented controls are writable; halt status stays read-only.
-    constexpr uint32_t kDcsrWritable = 0x0000b804;
+    constexpr uint32_t kDcsrWritable = 0x0000be07;
     dmi_write(kAddrCommand, mk_acc_reg(0x07B0, /*write=*/false));
     uint32_t dcsr_before = dmi_read(kAddrData0);
     dmi_write(kAddrData0, 0xffffffff);
@@ -560,9 +557,9 @@ namespace
     uint32_t ds0 = dmi_read(kAddrData0);
     CHECK(ds0 == 0x12345678, "dscratch0 round-trips (got 0x%08x)", ds0);
 
-    // 6) Unsupported regno (e.g., mscratch=0x340) -> cmderr=2.
+    // 6) An unimplemented CSR returns cmderr=2.
     dmi_write(kAddrAbstractcs, 0x00000700); // clear cmderr
-    dmi_write(kAddrCommand, mk_acc_reg(0x0340, /*write=*/false));
+    dmi_write(kAddrCommand, mk_acc_reg(0x07ff, /*write=*/false));
     uint32_t cs_un = dmi_read(kAddrAbstractcs);
     uint32_t err_un = (cs_un >> 8) & 0x7;
     CHECK(err_un == 2,
@@ -666,7 +663,7 @@ namespace
 
     // Clear cmderr, then write dcsr = 0x4000_0004 (xdebugver=4, step=1).
     dmi_write(kAddrAbstractcs, 0x00000700);
-    dmi_write(kAddrData0, 0x40000004u);
+    dmi_write(kAddrData0, 0x40000007u);
     dmi_write(kAddrCommand, 0x002307B0); // size=32, write=1, regno=dcsr
     uint32_t cs = dmi_read(kAddrAbstractcs);
     CHECK(((cs >> 8) & 7) == 0, "step: dcsr write cmderr=0 (cs=0x%08x)", cs);
@@ -730,7 +727,7 @@ extern "C" int jtag_selftest_main(int argc, char *argv[])
 
   printf("[jtag-selftest] === Phase 1: TAP / IR ===\n");
   test_idcode_persists();
-  test_unknown_ir_aliases_idcode();
+  test_unknown_ir_bypass();
   test_bypass_identity();
   test_dtmcs_fields();
   test_soft_tlr_recovers();

@@ -39,6 +39,7 @@ module rapt_iq #(
     // Tag-only issue queue: omit operand-value storage and CDB data muxes;
     // consumers read the physical register file after issue selection.
     parameter bit                     TagOnly          = 1'b0,
+    parameter bit                     HeadVectorIssue  = 1'b0,
     parameter logic [31:0]            ComboWakePorts  = 32'hFFFF_FFFF,
     parameter unsigned                ROB_SIZE        = Cfg.rob_entries,
     parameter unsigned                PLEN            = rapt_pkg::index_bits(Cfg.phys_regs),
@@ -462,7 +463,20 @@ module rapt_iq #(
           mask_q <= NumResources'(dispatch[alloc_lane[e]].resources);
       assign resources_ready[e] = |(mask_q & resource_ready);
     end else begin : g_unfiltered
-      assign resources_ready[e] = 1'b1;
+      logic needs_head;
+`ifdef RAPT_V_EXTENSION
+      if (HeadVectorIssue) begin : g_vector_head
+        // Selection needs the vector flag before it addresses the banked uop.
+        always_ff @(posedge clock)
+          if (alloc_hit[e])
+            needs_head <= dispatch[alloc_lane[e]].uop.execute.vector;
+      end else begin : g_scalar
+        assign needs_head = 1'b0;
+      end
+`else
+      assign needs_head = 1'b0;
+`endif
+      assign resources_ready[e] = !needs_head || (iq_dest[e] == cancel_head && resource_ready[0]);
     end
   end
 

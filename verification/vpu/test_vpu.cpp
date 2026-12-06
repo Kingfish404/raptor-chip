@@ -24,6 +24,7 @@ static std::unique_ptr<SpikeReference> spike;
 
 static Vrapt_vpu dut;
 static uint64_t cycles, commands, arithmetic, random_state = 0x243f6a8885a308d3ULL;
+static uint64_t execution_cycles;
 static uint64_t workload_hash = 14695981039346656037ULL, spike_steps;
 static void hash_word(uint64_t value) {
     for (unsigned i = 0; i < 8; ++i) {
@@ -147,12 +148,15 @@ static Result command(uint32_t insn, uint64_t rs1 = 0, uint64_t rs2 = 0, bool ca
     }
     eval(); require(dut.authorize_ready, "matching authorization rejected");
     tick(); bus_authorized = true; dut.authorize_valid = 0;
-    dut.kill_valid = 1; dut.kill_tag = tag; eval();
-    require(dut.kill_blocked, "irrevocable command was cancellable");
+    dut.kill_valid = fixed_bus_delay < 0; dut.kill_tag = tag; eval();
+    require(fixed_bus_delay >= 0 || dut.kill_blocked, "irrevocable command was cancellable");
     tick(); dut.kill_valid = 0; eval();
+    const uint64_t issued = cycles;
     while (!dut.rsp_valid) {
         tick(); require(cycles-start < 256*TEST_VLEN+1000, "execution timeout insn=" + std::to_string(insn));
     }
+    // The owner samples the registered engine result on the last edge.
+    execution_cycles = cycles - issued - 1;
     const Result result{uint64_t(dut.rsp_result), uint64_t(dut.rsp_cause), uint64_t(dut.rsp_tval),
                         cycles-start, unsigned(dut.rsp_rd), bool(dut.rsp_trap), bool(dut.rsp_dirty), unsigned(dut.rsp_fflags), bool(dut.rsp_fp_dirty), bool(dut.rsp_fp_write), uint64_t(dut.rsp_fp_result)};
     require(result.fp_write == (!result.trap && (insn & 0xfe0ff07fu) == 0x42001057u), "FPR write identity");
@@ -448,6 +452,147 @@ static void test_packed_logic() {
 
 #include "test_platform.h"
 
+// A full row write can seed the predicate cache. A following partial write to
+// v0 must invalidate that snapshot before a masked command consumes it.
+static void test_row_predicate_writeback() {
+    if (TEST_VLEN != 128) return;
+    const auto saved_delay = fixed_bus_delay;
+    fixed_bus_delay = 1;  // Keep the predicate warm across command handshakes.
+    configure(0, 16);
+    host(true, 16*16+11, 0, 0x55);
+    require(!command(integer(0x0c, 4, 0, 16, 1, true), 11).trap, "gather into v0");
+
+    const auto masked_add = integer(0, 3, 24, 8, 1, false);
+    auto check_mask = [&](uint64_t upper) {
+        for (unsigned off : {0u, 8u}) {
+            host(true, 8*16+off, 3, 0);
+            host(true, 24*16+off, 3, 0);
+        }
+        require(!command(masked_add).trap, "masked add after v0 write");
+        require(host(false, 24*16, 3, 0) == UINT64_C(0x0001000100010001), "low predicate");
+        require(host(false, 24*16+8, 3, 0) == upper, "high predicate");
+    };
+    check_mask(UINT64_C(0x0001000100010001));
+
+    configure(0, 2);
+    host(true, 16*16, 1, 0xffff);
+    host(true, 16*16+2, 1, 0xaa);
+    write_csr(0x009, 0);
+    write_csr(0x008, 1);
+    require(!command(integer(0x2e, 3, 0, 16, 0, true)).trap, "partial clip into v0");
+    require(read_csr(0x009) == 0, "prestart clip set vxsat");
+    require(read_csr(0x008) == 0, "clip failed to clear vstart");
+    configure(0, 16);
+    check_mask(UINT64_C(0x0100010001000100));
+
+    // Use both bytes of the updated mask. The downward slide aliases its
+    // source and reads lane 12 above vl. The upward slide preserves lane 0.
+    for (bool up : {true, false}) {
+        const unsigned vd = up ? 24 : 16;
+        const unsigned start = up ? 0 : 3;
+        for (unsigned i = 0; i < 16; ++i) {
+            host(true, 16*16+i, 0, 0x20+i);
+            if (up) host(true, vd*16+i, 0, 0x80+i);
+        }
+        configure(0, 12);
+        write_csr(0x008, start);
+        require(!command(integer(up ? 0x0e : 0x0f, 3, vd, 16, 1, false)).trap, "masked slide");
+        for (unsigned i = 0; i < 16; ++i) {
+            const bool active = i >= start && i < 12 && ((0xaa55u >> i) & 1) && (!up || i);
+            unsigned expected = (up ? 0x80 : 0x20) + i;
+            if (active) expected = up ? 0x20+i-1 : 0x20+i+1;
+            require(host(false, vd*16+i, 0, 0) == expected, "masked slide lane " + std::to_string(i));
+        }
+    }
+    fixed_bus_delay = saved_delay;
+}
+
+// Measure decode through execution completion at the public command interface.
+static void test_row_latency() {
+    require(TEST_VLEN == 128 && TEST_ELEN == 64, "row latency geometry");
+    auto run = [](const char* name, uint32_t insn, uint64_t base = 0) {
+        const auto result = command(insn, base);
+        require(!result.trap, name);
+        unsigned beats = 0, full = 0;
+        for (const auto& r : bus_log) {
+            if (r.probe) continue;
+            ++beats;
+            if (r.size == 3) ++full;
+        }
+        std::printf("%s exec=%llu command=%llu beats=%u full_beats=%u\n", name,
+                    (unsigned long long)execution_cycles, (unsigned long long)result.latency,
+                    beats, full);
+        return result.value;
+    };
+    const uint64_t base = data_base + 1;
+    for (unsigned delay : {1u, 3u}) {
+        fixed_bus_delay = int(delay);
+        std::printf("Memory response delay = %u\n", delay);
+        for (unsigned mode = 0; mode < 3; ++mode) {
+            memory_fixture();
+            configure(3, 128);
+            for (unsigned i = 0; i < 128; ++i) transfer_expected(mode == 1, 8*16+i, base+i, 1);
+            run(mode == 0 ? "vle8" : mode == 1 ? "vse8" : "vle8ff",
+                mem_insn(mode == 1, 0, 1, 0, mode == 2 ? 16 : 0), base);
+            compare_data("odd base m8");
+        }
+    }
+
+    // A single match at element 127 forces both scans to visit the entire input.
+    for (unsigned i = 0; i < 128; i += 8)
+        host(true, 8*16+i, 3, i == 120 ? UINT64_C(3) << 56 : 0);
+    run("vmseq.vi", integer(0x18, 3, 0, 8, 3, true));
+    require(run("vfirst.m", integer(0x10, 2, 5, 0, 17, true)) == 127, "last match");
+    require(run("vcpop.m", integer(0x10, 2, 5, 0, 16, true)) == 1, "one match");
+    for (unsigned i = 0; i < 16; i += 8) host(true, 16*16+i, 3, UINT64_MAX);
+    require(run("vfirst.m masked cold", integer(0x10, 2, 5, 16, 17, false)) == 127,
+            "last active match");
+    require(run("vcpop.m masked warm", integer(0x10, 2, 5, 16, 16, false)) == 1,
+            "masked count");
+
+    configure(0, 16);
+    run("v0 whole row", integer(0x17, 3, 0, 0, 31, true));
+    const auto add = integer(0, 0, 24, 8, 16, false);
+    run("vadd.vv masked warm", add);
+    require(host(false, 24*16, 3, 0) == UINT64_MAX, "full-row predicate");
+    host(true, 0, 0, 0x55);
+    for (unsigned i = 0; i < 16; i += 8) host(true, 24*16+i, 3, 0);
+    run("vadd.vv masked cold", add);
+    require(host(false, 24*16, 3, 0) == UINT64_C(0x00ff00ff00ff00ff), "partial v0 write");
+    run("vadd.vv masked reloaded", add);
+    command(add, 0, 0, true);
+    run("vadd.vv masked after flush", add);
+
+    // A partial compare into v0 clears the previously cached predicate.
+    run("vmseq.vi partial v0", integer(0x18, 3, 0, 8, 1, true));
+    host(true, 24*16, 3, 0);
+    run("vadd.vv after partial compare", add);
+    require(host(false, 24*16, 3, 0) == 0, "partial compare predicate");
+
+    // Full e8 groups, distinct vector sources and destination. Use the same
+    // public command handshake for every case, including scalar-index misses.
+    initialize();
+    for (unsigned lm : {2u, 3u}) {
+        configure(lm, 16u << lm);
+        std::printf("e8,m%u\n", 1u << lm);
+        run("vmul.vv", integer(0x25, 2, 8, 16, 24, true));
+        run("vmacc.vv", integer(0x2d, 2, 8, 16, 24, true));
+        if (lm == 2) {
+            run("vwmul.vv", integer(0x3b, 2, 8, 16, 24, true));
+            run("vwmacc.vv", integer(0x3d, 2, 8, 16, 24, true));
+            run("vwadd.vv", integer(0x31, 2, 8, 16, 24, true));
+            run("vnclipu.wi", integer(0x2e, 3, 8, 16, 3, true));
+        } else {
+            run("vrgather.vx", integer(0x0c, 4, 8, 16, 1, true), 111);
+            run("vrgather.vx out of range", integer(0x0c, 4, 8, 16, 1, true), 128);
+        }
+    }
+    configure(0, 16);
+    run("vslideup.vi 1", integer(0x0e, 3, 8, 16, 1, true));
+    run("vslidedown.vi 1", integer(0x0f, 3, 8, 16, 1, true));
+    test_row_predicate_writeback();
+}
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     try {
@@ -455,7 +600,14 @@ int main(int argc, char** argv) {
         spike = std::make_unique<SpikeReference>(TEST_XLEN, TEST_VLEN, TEST_ELEN);
 #endif
         dut.sram_ctrl_i = 0;  // Safe reset value of the standalone default preset.
+        dut.retire_cfg_valid = 0;
+        dut.retire_cfg = 0;
         dut.reset = 1; tick(); tick(); dut.reset = 0; dut.vector_enabled = 1; eval();
+        if (argc == 2 && std::string(argv[1]) == "--row-latency") {
+            test_row_latency();
+            dut.final();
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--nemu-diff") {
             test_nemu_diff_vectors(argv[2]);
             dut.final();
@@ -483,6 +635,12 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string(argv[1]) == "--predicate-cache") {
             test_predicate_cache();
+            dut.final();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--fp-stream") {
+            test_vector_fp_stream();
+            test_fp_stream_predicate();
             dut.final();
             return 0;
         }
@@ -694,6 +852,8 @@ int main(int argc, char** argv) {
 #ifndef VPU_SPIKE
         test_vector_probe_failures();
 #endif
+        test_fp_stream_predicate();
+        test_row_predicate_writeback();
         std::printf("PASS top XLEN=%d VLEN=%d ELEN=%d opt_reads=%d commands=%llu arithmetic=%llu active_elements=%llu command_latency_cycles=%llu total_cycles=%llu spike_steps=%llu workload_hash=%016llx seed=243f6a8885a308d3\n",
                     TEST_XLEN, TEST_VLEN, TEST_ELEN, TEST_OPT_READS, (unsigned long long)commands,
                     (unsigned long long)arithmetic, (unsigned long long)active_elements,

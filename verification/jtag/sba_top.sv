@@ -127,7 +127,7 @@ module sba_top (
       .sim_exit_code
   );
   // Immutable test boot trampoline: LUI t0,0x80000; JALR zero,t0.
-  // RAM initially spins; all test program bytes must arrive over JTAG SBA.
+  // RAM initially spins; all test program bytes must arrive over JTAG.
   initial begin
     memory.store[32'h2000_0000] = 8'hb7;
     memory.store[32'h2000_0001] = 8'h02;
@@ -166,12 +166,12 @@ module sba_top (
       retire_total <= retire_total + 64'(dut.u_cluster.core.backend.rou_csr.retire_count);
       commit_total <= commit_total + 64'(dut.u_cluster.core.backend.rou.commit_count);
       admit_total  <= admit_total + 64'(dut.u_cluster.core.backend.rou.enqueue_count);
-      halted_prev  <= dut.u_cluster.dm_halted;
-      if (dut.u_cluster.dm_halted && !halted_prev) begin
+      halted_prev  <= dut.u_cluster.dm_halted[0];
+      if (dut.u_cluster.dm_halted[0] && !halted_prev) begin
         $display(
             "DEBUG_HALT pc=%h retire=%0d commit=%0d admit=%0d cause=%0d prv=%0d reads=%0d writes=%0d",
-            dut.u_cluster.dm_halt_pc, retire_total, commit_total, admit_total,
-            dut.u_cluster.debug.cause, dut.u_cluster.debug.prv, mmio_reads, mmio_writes);
+            dut.u_cluster.hart_halt_pc[0], retire_total, commit_total, admit_total,
+            dut.u_cluster.debug.cause[2:0], dut.u_cluster.debug.prv[1:0], mmio_reads, mmio_writes);
       end
       if ($test$plusargs("DEBUG_TRACE") && dut.u_cluster.dm_commit_fire) begin
         $display(

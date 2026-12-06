@@ -1,3 +1,6 @@
+`include "rapt.svh"
+`include "rapt_if.svh"
+
 // ---- tb_ptw_global ----
 `include "rapt.svh"
 
@@ -999,5 +1002,1486 @@ module tb_ptw_profile_negative;
     check(matrix_cases == 1344, "incomplete leaf flag matrix");
     $display("PASS: RVA22S64 Sv39 canonical/Svade checks and %0d leaf flag cases", matrix_cases);
     $finish;
+  end
+endmodule
+
+// ---- tb_cached_ptw ----
+module tb_cached_ptw;
+  localparam int XLEN = `RAPT_XLEN;
+  // Distinct superpage stride: 1 GiB in Sv39 (level=2), 4 MiB in Sv32 (level=1).
+  localparam logic [XLEN-1:0] SuperStride = XLEN == 64
+      ? XLEN'(64'h4000_0000) : XLEN'(32'h0040_0000);
+  logic clock = 0;
+  always #5 clock = ~clock;
+  logic reset = 1, flush = 0, sfence_valid = 0;
+  logic [1:0] request = 0, kill = 0, store_req = 0, arvalid, done, fault, access_fault, busy;
+  logic [1:0] pending = 0, rvalid = 0;
+  logic hold_response = 0;
+  logic [XLEN-1:0] va[2], araddr[2], rdata[2];
+  logic [8:0] asid [2];
+  logic [`RAPT_CSR_SATP_PPN_W-1:0] root [2];
+  logic [1:0] pbmte = 0;
+  logic [XLEN-1:10] ptag [2];
+  logic [XLEN-1:12] vtag [2];
+  logic [6:0] flags [2];
+  logic [1:0] pbmt [2];
+  int reads [2];
+  logic [XLEN-1:0] leaf = XLEN'((64'h40000 << 10) | 64'hcf);
+  rapt_pkg::l2tlb_req_t l2req [2];
+  rapt_pkg::l2tlb_rsp_t l2rsp [2];
+  logic [1:0] ready;
+  rapt_l2tlb cache (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
+      .clock(clock),
+      .reset(reset),
+      .flush(flush),
+      .sfence_valid(sfence_valid),
+      .req_i(l2req),
+      .ready_o(ready),
+      .rsp_o(l2rsp)
+  ,
+      .cancel(1'b0),
+      .sfence_vpn('0),
+      .sfence_asid('0),
+      .sfence_all_vpn(1'b1),
+      .sfence_all_asid(1'b1)
+  );
+  for (genvar p = 0; p < 2; p++) begin : g_ports
+    rapt_cached_ptw #(
+        .Enable(1)
+    ) dut (
+        .clock(clock),
+        .reset(reset),
+        .sfence_valid(sfence_valid),
+        .sfence_vpn('0),
+        .sfence_asid('0),
+        .sfence_all_vpn(1'b1),
+        .sfence_all_asid(1'b1),
+        .flush_pwc(flush),
+        .req_valid(request[p]),
+        .kill(kill[p] || flush || sfence_valid),
+        .vaddr(va[p]),
+        .satp_ppn(root[p]),
+        .asid(asid[p]),
+        .mmu_en(1'b1),
+        .pbmte(pbmte[p]),
+        .sbe(1'b0),
+        .req_store(store_req[p]),
+`ifdef RAPT_H_EXTENSION
+        .guest_en(1'b0),
+        .vs_en(1'b0),
+        .vsatp_ppn('0),
+        .g_en(1'b0),
+        .hgatp_ppn('0),
+        .vs_priv_s(1'b0),
+        .vs_sum(1'b0),
+        .vs_mxr(1'b0),
+        .vs_pbmte(1'b0),
+        .g_mxr(1'b0),
+        .req_exec(1'b0),
+        .guest_fault(),
+        .fault_gpa(),
+        .fault_ptw(),
+        .result_g_perm(),
+`endif
+        .result_level(),
+        .l2_req_o(l2req[p]),
+        .l2_ready_i(ready[p]),
+        .l2_rsp_i(l2rsp[p]),
+        .bus_arvalid(arvalid[p]),
+        .bus_araddr(araddr[p]),
+        .bus_arready(1'b1),
+        .bus_rvalid(rvalid[p]),
+        .bus_rdata(rdata[p]),
+        .done(done[p]),
+        .fault(fault[p]),
+        .access_fault(access_fault[p]),
+        .result_ptag(ptag[p]),
+        .result_vtag(vtag[p]),
+        .result_pte(flags[p]),
+        .result_pbmt(pbmt[p]),
+        .busy(busy[p])
+    );
+    always @(posedge clock) begin
+      if (reset) begin
+        reads[p] <= 0;
+        pending[p] <= 0;
+        rvalid[p] <= 0;
+        rdata[p] <= 0;
+      end else begin
+        rvalid[p] <= 0;
+        if (arvalid[p]) begin
+          if (pending[p]) $fatal(1, "multiple outstanding walker reads");
+          reads[p] <= reads[p] + 1;
+          pending[p] <= 1;
+          rdata[p] <= leaf;
+        end
+        if (pending[p] && !hold_response) begin
+          pending[p] <= 0;
+          rvalid[p] <= 1;
+        end
+      end
+    end
+  end
+  task automatic tick;
+    @(posedge clock);
+    #1;
+  endtask
+  task automatic check(input logic ok, input string msg);
+    if (!ok) $fatal(1, "%s", msg);
+  endtask
+  task automatic start(input int p, input logic [XLEN-1:0] addr, input logic store_access);
+    @(negedge clock);
+    va[p] = addr;
+    store_req[p] = store_access;
+    request[p] = 1;
+    tick();
+    @(negedge clock);
+    request[p] = 0;
+  endtask
+  task automatic finish(input int p, input logic expect_fault, input logic expect_access);
+    int cycles;
+    cycles = 0;
+    while (!done[p] && !fault[p] && !access_fault[p] && cycles < 100) begin
+      tick();
+      cycles++;
+    end
+    check(cycles < 100, "translation timeout");
+    check(
+        fault[p] == expect_fault && access_fault[p] == expect_access
+        && done[p] == !(expect_fault || expect_access),
+        "wrong translation outcome");
+    if (!expect_fault && !expect_access) begin
+      check(vtag[p] == va[p][XLEN-1:12], "wrong accepted virtual page");
+`ifdef RAPT_RV64
+      check(ptag[p] == (XLEN - 10)'('h40000 | va[p][29:12]), "wrong superpage PPN");
+`else
+      check(ptag[p] == (XLEN - 10)'('h40000 | va[p][21:12]), "wrong superpage PPN");
+`endif
+    end
+    tick();
+  endtask
+  task automatic translate(input int p, input logic [XLEN-1:0] addr, input logic store_access,
+                           input logic expect_fault, input int expected_reads,
+                           input logic expect_access);
+    int before_reads;
+    before_reads = reads[p];
+    start(p, addr, store_access);
+    finish(p, expect_fault, expect_access);
+    check(reads[p] - before_reads == expected_reads, "wrong number of page-table reads");
+  endtask
+  initial begin
+    va[0] = 0;
+    va[1] = 0;
+    asid[0] = 3;
+    asid[1] = 3;
+    root[0] = 1;
+    root[1] = 1;
+    tick();
+    tick();
+    reset = 0;
+    while (ready == 0) tick();
+    translate(0, 'h12345000, 0, 0, 1, 0);
+    translate(1, 'h12345000, 1, 0, 0, 0);  // I-side walk warms data-side translation.
+    translate(1, 'h12355000, 0, 0, 0, 0);  // Subpage inside same superpage hits L2TLB CAM.
+    translate(1, 'h12345000 + SuperStride, 0, 0, 1,
+              0);  // Distinct superpage uses separate CAM slot.
+    translate(0, 'h12345000, 0, 0, 0, 0);
+    asid[1] = 4;
+    translate(1, 'h12345000, 0, 0, 1, 0);
+    root[1] = 2;
+    translate(1, 'h12345000, 0, 0, 1, 0);
+    // An unsupported root faults before any bus read. A valid non-leaf
+    // pointing outside PA width faults before the second PTE read.
+    root[0] = `RAPT_CSR_SATP_PPN_W'(1) << (`RAPT_PADDR_BITS - 12);
+    translate(0, 'h12352000 + 2 * SuperStride, 0, 0, 0, 1);
+    root[0] = 1;
+    leaf = (XLEN'(1) << (`RAPT_PADDR_BITS - 2)) | XLEN'(1);
+    translate(0, 'h12353000 + 3 * SuperStride, 0, 0, 1, 1);
+    leaf = XLEN'((64'h40000 << 10) | 64'hcf);
+    // A read may cache D=0, but a later store must fault without a walk.
+    leaf = XLEN'((64'h40000 << 10) | 64'h4f);
+    translate(0, 'h12346000 + 4 * SuperStride, 0, 0, 1, 0);
+    translate(0, 'h12346000 + 4 * SuperStride, 1, 1, 0, 0);
+    // Invalid and A=0 leaves must never populate the shared table.
+    leaf = 0;
+    translate(0, 'h12347000 + 5 * SuperStride, 0, 1, 1, 0);
+    translate(0, 'h12347000 + 5 * SuperStride, 0, 1, 1, 0);
+    leaf = XLEN'((64'h40000 << 10) | 64'h0f);
+    translate(0, 'h12347000 + 5 * SuperStride, 0, 1, 1, 0);
+    leaf = XLEN'((64'h40000 << 10) | 64'hef);  // Global leaf.
+    translate(0, 'h12348000 + 6 * SuperStride, 0, 0, 1, 0);
+    root[1] = 1;
+    translate(1, 'h12348000 + 6 * SuperStride, 0, 0, 0, 0);
+`ifdef RAPT_RV64
+    translate(0, 64'h0000010012348000, 0, 1, 0, 0);
+    leaf = XLEN'((64'h40000 << 10) | 64'hcf | (64'h2 << 61));
+    pbmte[0] = 1;
+    translate(0, 'h12349000 + 7 * SuperStride, 0, 0, 1, 0);
+    check(pbmt[0] == 2, "PBMT lost after walk");
+    translate(0, 'h12349000 + 7 * SuperStride, 0, 0, 0, 0);
+    check(pbmt[0] == 2, "PBMT lost on L2 hit");
+    pbmte[0] = 0;
+    translate(0, 'h12349000 + 7 * SuperStride, 0, 1, 1, 0);
+`endif
+    leaf = XLEN'((64'h40000 << 10) | 64'hcf);
+    // Kill an accepted bus read, then release its response. It must drain,
+    // produce no completion, and never install a stale translation.
+    hold_response = 1;
+    start(0, 'h1234a000 + 8 * SuperStride, 0);
+    while (!pending[0]) tick();
+    @(negedge clock);
+    flush = 1;
+    tick();
+    check(busy[0], "accepted PTE read was abandoned");
+    @(negedge clock);
+    flush = 0;
+    hold_response = 0;
+    repeat (8) begin
+      tick();
+      check(!done[0] && !fault[0], "cancelled walk completed");
+    end
+    check(!busy[0], "cancelled walk did not drain");
+    translate(0, 'h1234a000 + 8 * SuperStride, 0, 0, 1, 0);
+    // An SFENCE also cancels a walk accepted before the fence. Its delayed
+    // response must drain without filling either level or completing the L1.
+    hold_response = 1;
+    start(0, 'h12350000 + 9 * SuperStride, 0);
+    while (!pending[0]) tick();
+    @(negedge clock);
+    sfence_valid = 1;
+    tick();
+    check(busy[0], "SFENCE abandoned an accepted read");
+    @(negedge clock);
+    sfence_valid = 0;
+    while (ready == 0) tick();
+    hold_response = 0;
+    repeat (8) begin
+      tick();
+      check(!done[0] && !fault[0], "pre-SFENCE walk completed");
+    end
+    check(!busy[0], "pre-SFENCE walk did not drain");
+    translate(0, 'h12350000 + 9 * SuperStride, 0, 0, 1, 0);
+    // Cancel a lookup; its registered response must not complete a new owner.
+    start(0, 'h1234a000 + 8 * SuperStride, 0);
+    kill[0] = 1;
+    tick();
+    @(negedge clock);
+    kill[0] = 0;
+    translate(0, 'h1234b000 + 10 * SuperStride, 0, 0, 1, 0);
+    // A flush between PTW completion and fill acceptance must discard both
+    // the pending L2 fill and the completion destined for the L1 TLB.
+    start(0, 'h1234e000 + 11 * SuperStride, 0);
+    while (!l2req[0].fill) tick();
+    @(negedge clock);
+    flush = 1;
+    tick();
+    check(!done[0], "flushed pending fill completed");
+    @(negedge clock);
+    flush = 0;
+    while (ready == 0) tick();
+    translate(0, 'h1234e000 + 11 * SuperStride, 0, 0, 1, 0);
+    // A SATP write serializes the pipeline and cancels an old-root walk.
+    // Delayed data must not refill the new address space after that barrier.
+    hold_response = 1;
+    start(0, 'h12351000 + 12 * SuperStride, 0);
+    while (!pending[0]) tick();
+    @(negedge clock);
+    flush = 1;
+    root[0] = 5;
+    tick();
+    @(negedge clock);
+    flush = 0;
+    while (ready == 0) tick();
+    hold_response = 0;
+    repeat (8) begin
+      tick();
+      check(!done[0] && !fault[0], "pre-SATP walk completed");
+    end
+    translate(0, 'h12351000 + 12 * SuperStride, 0, 0, 1, 0);
+    root[0] = 1;
+    // Live CSR inputs may change after acceptance; fill ownership must stay
+    // with the captured ASID/root, even when the return is delayed.
+    hold_response = 1;
+    start(0, 'h1234f000 + 13 * SuperStride, 0);
+    while (!pending[0]) tick();
+    @(negedge clock);
+    asid[0] = 7;
+    root[0] = 9;
+    hold_response = 0;
+    finish(0, 0, 0);
+    asid[0] = 3;
+    root[0] = 1;
+    translate(0, 'h1234f000 + 13 * SuperStride, 0, 0, 0, 0);
+    // Simultaneous misses exercise independent walkers and shared fill arbitration.
+    @(negedge clock);
+    va[0] = 'h1234c000 + 14 * SuperStride;
+    va[1] = 'h1234d000 + 15 * SuperStride;
+    request = 3;
+    tick();
+    @(negedge clock);
+    request = 0;
+    fork
+      finish(0, 0, 0);
+      finish(1, 0, 0);
+    join
+    translate(0, 'h1234d000 + 15 * SuperStride, 0, 0, 1, 0);  // Other ASID must miss.
+    @(negedge clock);
+    flush = 1;
+    tick();
+    @(negedge clock);
+    flush = 0;
+    while (ready == 0) tick();
+    translate(0, 'h1234d000, 0, 0, 1, 0);
+    $display(
+        "PASS: cached PTWs cross-fill, permissions, collisions, faults, cancellation and concurrent requests");
+    $finish;
+  end
+  initial begin
+    #100000;
+    $fatal(1, "timeout");
+  end
+endmodule
+
+// ---- tb_l2tlb ----
+module tb_l2tlb #(
+    parameter int Entries = 256
+);
+  localparam int XLEN = `RAPT_XLEN;
+  localparam int LowerHalfVpn = (1 << (XLEN == 64 ? 26 : 19)) - 1;
+  logic clock = 0;
+  always #5 clock = ~clock;
+  logic reset = 1, flush = 0;
+  rapt_pkg::l2tlb_req_t req [2];
+  rapt_pkg::l2tlb_rsp_t rsp [2];
+  logic [1:0] ready;
+  rapt_l2tlb #(
+      .Entries(Entries)
+  ) dut (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
+      .clock(clock),
+      .reset(reset),
+      .flush(flush),
+      .req_i(req),
+      .ready_o(ready),
+      .rsp_o(rsp)
+  ,
+      .cancel(1'b0),
+      .sfence_valid(1'b0),
+      .sfence_vpn('0),
+      .sfence_asid('0),
+      .sfence_all_vpn(1'b1),
+      .sfence_all_asid(1'b1)
+  );
+  task automatic tick;
+    @(posedge clock);
+    #1;
+  endtask
+  task automatic check(input logic ok, input string msg);
+    if (!ok) $fatal(1, "%s", msg);
+  endtask
+  task automatic transfer(input int port_id, input logic fill, input int vpn, input int asid,
+                          input logic global_bit, input logic expected);
+    @(negedge clock);
+    req[port_id] = '0;
+    req[port_id].valid = 1;
+    req[port_id].fill = fill;
+    req[port_id].vtag = (XLEN-12)'(vpn);
+    req[port_id].asid = 9'(asid);
+    req[port_id].root = 1;
+    req[port_id].ptag = (XLEN-10)'(vpn + 1024);
+    req[port_id].pte = 7'b110_1111 | (global_bit ? 7'h10 : 7'h0);
+    req[port_id].pbmt = 2'(vpn % 3);
+    #1;
+    check(ready[port_id], "single requester was not granted");
+    tick();
+    if (!fill) begin
+      check(rsp[port_id].valid && rsp[port_id].hit == expected, "lookup hit mismatch");
+      check(!rsp[1-port_id].valid, "response sent to wrong port");
+      if (expected) begin
+        check(rsp[port_id].ptag == (XLEN - 10)'(vpn + 1024), "PPN corrupted");
+        check(rsp[port_id].pbmt == 2'(vpn % 3), "PBMT corrupted");
+      end
+    end
+    @(negedge clock);
+    req[port_id] = '0;
+  endtask
+  initial begin
+    req[0] = '0;
+    req[1] = '0;
+    tick();
+    tick();
+    reset = 0;
+    while (ready == 0) tick();
+    // Exercise every row, then read from the other client.
+    for (int n = 0; n < Entries; n++) transfer(0, 1, n, 3, 0, 0);
+    for (int n = 0; n < Entries; n++) transfer(1, 0, n, 3, 0, 1);
+    transfer(1, 0, 5, 4, 0, 0);
+    transfer(1, 1, Entries + 5, 3, 0, 0);
+    transfer(0, 0, 5, 3, 0, 0);
+    transfer(0, 0, Entries + 5, 3, 0, 1);
+    transfer(0, 1, 7, 3, 1, 0);
+    transfer(1, 0, 7, 500, 0, 1);
+    // Context changes cannot reuse a result decoded under another root/PBMTE/SBE.
+    @(negedge clock);
+    req[0] = '0;
+    req[0].valid = 1;
+    req[0].vtag = 7;
+    req[0].root = 2;
+    tick();
+    check(rsp[0].valid && !rsp[0].hit, "root alias");
+    @(negedge clock);
+    req[0].root = 1;
+    req[0].pbmte = 1;
+    tick();
+    check(!rsp[0].hit, "PBMTE alias");
+    @(negedge clock);
+    req[0].pbmte = 0;
+    req[0].sbe = 1;
+    tick();
+    check(!rsp[0].hit, "SBE alias");
+    @(negedge clock);
+    req[0] = '0;
+    // A compact root tag must reject high root bits before comparing low
+    // bits, and an unrepresentable root fill must preserve the legal row.
+    for (int bit_idx = `RAPT_PADDR_BITS - 12; bit_idx < `RAPT_CSR_SATP_PPN_W; bit_idx++) begin
+      req[0].valid = 1;
+      req[0].vtag = 7;
+      req[0].root = (`RAPT_CSR_SATP_PPN_W'(1) << bit_idx) | `RAPT_CSR_SATP_PPN_W'(1);
+      req[0].fill = 0;
+      tick();
+      check(rsp[0].valid && !rsp[0].hit, "high root PPN aliased compact context");
+      @(negedge clock);
+      req[0].fill = 1;
+      tick();
+      @(negedge clock);
+    end
+    req[0].root = 1;
+    req[0].fill = 0;
+    tick();
+    check(rsp[0].hit && rsp[0].ptag == (XLEN - 10)'(1031), "bad root fill replaced legal row");
+    @(negedge clock);
+    req[0] = '0;
+`ifdef RAPT_RV64
+    req[0].valid = 1;
+    req[0].vtag = (52'(1) << 40) | 7;
+    req[0].root = 1;
+    tick();
+    check(!rsp[0].hit, "noncanonical alias");
+    @(negedge clock);
+    req[0] = '0;
+    // Unsupported physical PPN bits must not be truncated into the cache.
+    req[0].valid = 1;
+    req[0].fill = 1;
+    req[0].vtag = 8;
+    req[0].ptag = 54'(1) << 43;
+    tick();
+    @(negedge clock);
+    req[0].fill = 0;
+    tick();
+    check(!rsp[0].hit, "unsupported high PPN cached");
+    @(negedge clock);
+    req[0].fill = 1;
+    req[0].vtag = 9;
+    req[0].ptag = 54'(1) << 44;
+    tick();
+    @(negedge clock);
+    req[0].fill = 0;
+    tick();
+    check(!rsp[0].hit, "invalid PPN padding cached");
+    @(negedge clock);
+    req[0] = '0;
+`endif
+    // These canonical VPNs differ only in the highest stored tag bit.
+    transfer(0, 1, LowerHalfVpn, 3, 0, 0);
+    transfer(1, 0, -1, 3, 0, 0);
+    transfer(1, 1, -1, 3, 0, 0);
+    transfer(0, 0, LowerHalfVpn, 3, 0, 0);
+    transfer(0, 0, -1, 3, 0, 1);
+    // Continuous contention must alternate grants, including fill traffic.
+    req[0].valid = 1;
+    req[1].valid = 1;
+    req[0].fill = 1;
+    req[1].fill = 1;
+    for (int n = 0; n < 8; n++) begin
+      logic [1:0] previous_ready;
+      #1;
+      previous_ready = ready;
+      check($onehot(ready), "multiple grants");
+      tick();
+      check(ready == ~previous_ready, "arbiter starvation");
+      @(negedge clock);
+    end
+    flush = 1;
+    #1;
+    check(ready == 0 && !rsp[0].valid && !rsp[1].valid, "flush did not suppress traffic");
+    tick();
+    @(negedge clock);
+    req[0] = '0;
+    req[1] = '0;
+    flush = 0;
+    transfer(0, 0, 7, 3, 0, 0);
+    transfer(1, 0, 0, 0, 0, 0);
+    // Superpage coverage: one CAM entry must cover >16 distinct 4 KiB subpages
+    // and synthesize the exact subpage PPN for both RV64 (2M/1G/64K NAPOT) and RV32 (4M).
+    begin
+      localparam int SuperShift = XLEN == 64 ? 9 : 10;
+      localparam int SuperBaseVpn = 3 << SuperShift;
+      localparam int SuperBasePpn = 12 << SuperShift;
+      @(negedge clock);
+      req[0] = '0;
+      req[0].valid = 1;
+      req[0].fill = 1;
+      req[0].vtag = (XLEN - 12)'(SuperBaseVpn + 5);
+      req[0].asid = 9'd7;
+      req[0].root = 1;
+      req[0].ptag = (XLEN - 10)'(SuperBasePpn + 5);
+      req[0].pte = 7'b110_1111;
+      req[0].pbmt = 2'd1;
+      req[0].level = 2'd1;
+      tick();
+      @(negedge clock);
+      req[0] = '0;
+      tick();
+      for (int sub = 0; sub < 32; sub++) begin
+        @(negedge clock);
+        req[1] = '0;
+        req[1].valid = 1;
+        req[1].fill = 0;
+        req[1].vtag = (XLEN - 12)'(SuperBaseVpn + sub * 7);
+        req[1].asid = 9'd7;
+        req[1].root = 1;
+        tick();
+        check(rsp[1].valid && rsp[1].hit, "superpage subpage missed L2TLB CAM");
+        check(rsp[1].level == 2'd1, "superpage level mismatch");
+        check(rsp[1].ptag == (XLEN - 10)'(SuperBasePpn + sub * 7),
+              "superpage synthesized PPN mismatch");
+        @(negedge clock);
+        req[1] = '0;
+      end
+`ifdef RAPT_RV64
+      // 64 KiB Svnapot (level=3) and 1 GiB gigapage (level=2).
+      @(negedge clock);
+      req[0] = '0;
+      req[0].valid = 1;
+      req[0].fill = 1;
+      req[0].vtag = 52'h10023;
+      req[0].asid = 9'd7;
+      req[0].root = 1;
+      req[0].ptag = 54'h20023;
+      req[0].pte = 7'b110_1111;
+      req[0].level = 2'd3;
+      tick();
+      @(negedge clock);
+      req[0] = '0;
+      tick();
+      @(negedge clock);
+      req[1] = '0;
+      req[1].valid = 1;
+      req[1].vtag = 52'h1002d;
+      req[1].asid = 9'd7;
+      req[1].root = 1;
+      tick();
+      check(rsp[1].valid && rsp[1].hit && rsp[1].level == 2'd3 && rsp[1].ptag == 54'h2002d,
+            "Svnapot 64 KiB superpage lookup/PPN mismatch");
+      @(negedge clock);
+      req[1] = '0;
+      @(negedge clock);
+      req[0] = '0;
+      req[0].valid = 1;
+      req[0].fill = 1;
+      req[0].vtag = 52'h004_1234;
+      req[0].asid = 9'd7;
+      req[0].root = 1;
+      req[0].ptag = 54'h008_1234;
+      req[0].pte = 7'b110_1111;
+      req[0].level = 2'd2;
+      tick();
+      @(negedge clock);
+      req[0] = '0;
+      tick();
+      @(negedge clock);
+      req[1] = '0;
+      req[1].valid = 1;
+      req[1].vtag = 52'h004_3a5c;
+      req[1].asid = 9'd7;
+      req[1].root = 1;
+      tick();
+      check(rsp[1].valid && rsp[1].hit && rsp[1].level == 2'd2 && rsp[1].ptag == 54'h008_3a5c,
+            "1 GiB gigapage lookup/PPN mismatch");
+      @(negedge clock);
+      req[1] = '0;
+`endif
+    end
+    $display("PASS: shared %0d-entry L2 TLB capacity, collisions, context, arbitration and flush",
+             Entries);
+    $finish;
+  end
+  initial begin
+    #(1000 * Entries);
+    $fatal(1, "timeout");
+  end
+endmodule
+
+// ---- tb_tlb_flush_asid ----
+module tb_tlb_flush_asid #(
+    parameter int Entries = `RAPT_ITLB_ENTRIES
+);
+  localparam int XLEN = `RAPT_XLEN;
+
+  logic clock = 1'b0;
+  logic reset = 1'b1;
+  logic flush;
+  logic [XLEN-1:12] lookup_vtag;
+  logic [8:0] lookup_asid;
+  logic hit;
+  logic [XLEN-1:10] ptag;
+  logic [6:0] pte_flags;
+  logic fill_valid;
+  logic [XLEN-1:10] fill_ptag;
+  logic [XLEN-1:12] fill_vtag;
+  logic [8:0] fill_asid;
+  logic [6:0] fill_pte;
+  logic [1:0] pbmt, fill_pbmt = 0, fill_level = 0;
+  logic sfence_valid = 0;
+  logic [26:0] sfence_vpn = 0;
+`ifdef RAPT_H_EXTENSION
+  logic [1:0] mode = 0;
+`endif
+
+  // The capacity check expects round-robin wrap order.
+  logic lookup_valid = 0;
+  rapt_tlb #(
+      .XLEN(XLEN),
+      .ENTRIES(Entries),
+      .TlbLru(0),
+      .TlbPlru(0)
+  ) dut (
+      .lookup_hit_idx(),
+      .fill_idx(),
+      .lookup_level(),
+      .sfence_valid,
+      .sfence_vpn,
+      .sfence_asid('0),
+      .sfence_all_vpn(1'b0),
+      .sfence_all_asid(1'b1),
+`ifdef RAPT_H_EXTENSION
+      .lookup_mode(mode),
+      .fill_mode(mode),
+`endif
+      .fill_level,
+      .clock,
+      .reset,
+      .flush,
+      .lookup_valid,
+      .lookup_vtag,
+      .lookup_asid,
+      .hit,
+      .ptag,
+      .pte_flags,
+      .pbmt,
+      .fill_valid,
+      .fill_ptag,
+      .fill_vtag,
+      .fill_asid,
+      .fill_pte,
+      .fill_pbmt
+  );
+
+  always #5 clock = ~clock;
+
+  `include "tb_common.svh"
+
+  task automatic check_leaf(input logic [1:0] level, input int vpn_bits);
+    int span;
+    span = 1 << vpn_bits;
+    flush = 1;
+    tick(1);
+    flush = 0;
+    fill_asid = 7;
+    lookup_asid = 7;
+    fill_pte = 7'h63;
+    // Two existing 4 KiB mappings lie inside a new, larger leaf.
+    fill_level = 0;
+    fill_valid = 1;
+    for (int i = 1; i <= 2; i++) begin
+      fill_vtag = (XLEN-12)'(i);
+      fill_ptag = (XLEN-10)'(100 + i);
+      tick(1);
+    end
+    fill_level = level;
+    fill_vtag = (XLEN-12)'(3);
+    fill_ptag = (XLEN-10)'('h80003);
+    tick(1);
+    fill_valid = 0;
+    lookup_vtag = (XLEN-12)'(span-1);
+    #1;
+    check(hit && ptag == (XLEN - 10)'('h80000 + span - 1) && $countones(dut.valid) == 1,
+          "superpage coverage, PPN splice or overlapping fill");
+    lookup_vtag = (XLEN - 12)'(span);
+    #1;
+    check(!hit, "superpage hit across its upper boundary");
+    lookup_vtag = 0;
+    lookup_asid = 8;
+    #1;
+    check(!hit, "superpage matched a foreign ASID");
+    lookup_asid = 7;
+    fill_vtag = (XLEN-12)'(span-2);
+    fill_ptag = (XLEN-10)'('h40000 + span-2);
+    fill_valid = 1;
+    tick(1);
+    fill_valid = 0;
+    check(hit && ptag == (XLEN - 10)'('h40000) && $countones(dut.valid) == 1,
+          "cross-subpage refill left a duplicate or stale PPN");
+    sfence_vpn = 1;
+    sfence_valid = 1;
+    tick(1);
+    sfence_valid = 0;
+    check(!hit, "interior SFENCE missed a superpage");
+    fill_level = 0;
+  endtask
+
+  initial begin
+    check($bits(dut.vtags[0]) == (XLEN == 64 ? 27 : 20),
+          "TLB stores redundant virtual-address bits");
+    check($bits(dut.ptags[0]) == (`RAPT_PADDR_BITS - 12),
+          "TLB PPN width does not match implemented PA width");
+    flush = 1'b0;
+    lookup_vtag = (XLEN-12)'('h12345);
+    lookup_asid = 9'h12;
+    fill_valid = 1'b0;
+    fill_ptag = (XLEN-10)'('h2abcd);
+    fill_vtag = lookup_vtag;
+    fill_asid = lookup_asid;
+    fill_pte = 7'b110_0011;
+    tick(3);
+    reset = 1'b0;
+    tick(1);
+    check(!hit, "reset TLB unexpectedly hit");
+
+    fill_valid = 1'b1;
+    tick(1);
+    fill_valid = 1'b0;
+    check(hit, "TLB fill did not produce a hit");
+    check(ptag == fill_ptag && pte_flags == fill_pte, "TLB hit returned wrong payload");
+
+    lookup_asid = 9'h13;
+    #1;
+    check(!hit, "TLB ignored ASID separation");
+    lookup_asid = fill_asid;
+    flush = 1'b1;
+    tick(1);
+    flush = 1'b0;
+    check(!hit, "TLB flush did not invalidate an entry");
+
+    fill_valid = 1'b1;
+    flush = 1'b1;
+    tick(1);
+    fill_valid = 1'b0;
+    flush = 1'b0;
+    check(!hit, "simultaneous flush and fill did not prioritize flush");
+
+    fill_valid = 1'b1;
+    tick(1);
+    fill_valid = 1'b0;
+    check(hit, "TLB did not accept a fill after flush");
+
+    // A fill must be compared with fill_vtag, not the active lookup. Keep the
+    // original entry hitting while inserting a distinct translation.
+    fill_vtag = (XLEN-12)'('h54321);
+    fill_ptag = (XLEN-10)'('h15555);
+    fill_valid = 1'b1;
+    tick(1);
+    fill_valid = 1'b0;
+    lookup_vtag = fill_vtag;
+    #1;
+    check(hit && ptag == fill_ptag, "unrelated lookup hit incorrectly suppressed a TLB fill");
+
+    // Global PTEs ignore ASID on lookup.
+    fill_vtag = (XLEN-12)'('h67890);
+    fill_ptag = (XLEN-10)'('h2aaaa);
+    fill_asid = 9'h21;
+    fill_pte = 7'b111_0011; // G bit is pte_flags[4]
+    fill_valid = 1'b1;
+    tick(1);
+    fill_valid = 1'b0;
+    lookup_vtag = fill_vtag;
+    lookup_asid = 9'h1fe;
+    #1;
+    check(hit && ptag == fill_ptag, "global TLB entry did not match another ASID");
+
+    // A global refill must update PBMT despite a different lookup ASID.
+    for (int attr = 0; attr < 3; attr++) begin
+      fill_pbmt = 2'(attr);
+      fill_valid = 1'b1;
+      tick(1);
+      fill_valid = 1'b0;
+      check(hit && pbmt == fill_pbmt, "duplicate refill lost updated PBMT");
+    end
+    flush = 1'b1;
+    tick(1);
+    flush = 1'b0;
+    check(!hit && pbmt == 0, "flushed PBMT remained visible");
+
+    // Overlapping local/global refills must return one complete resident tuple.
+    for (int global_first = 0; global_first < 2; global_first++) begin
+      for (int owner = 0; owner < 2; owner++) begin
+        fill_vtag = (XLEN-12)'('h40001);
+        fill_asid = 9'(owner == global_first ? 4 : 3);
+        fill_pte = owner == global_first ? 7'h73 : 7'h63;
+        fill_ptag = (XLEN-10)'('h80001 + owner);
+        fill_pbmt = 2'(owner + 1);
+        fill_valid = 1;
+        tick(1);
+      end
+      fill_valid = 0;
+      lookup_vtag = fill_vtag;
+      lookup_asid = 3;
+      #1;
+      check(hit && ptag == fill_ptag && pte_flags == fill_pte && pbmt == fill_pbmt,
+            "overlapping local/global entries mixed translation payloads");
+      flush = 1;
+      tick(1);
+      flush = 0;
+    end
+
+    // Fill past capacity with alternating attributes and unrelated lookup.
+    fill_pte = 7'b110_0011;
+    for (int entry = 0; entry < 2 * Entries + 1; entry++) begin
+      fill_vtag = (XLEN-12)'(entry + 1);
+      fill_ptag = (XLEN-10)'(entry + 256);
+      fill_asid = 9'(entry);
+      fill_pbmt = 2'(entry % 3);
+      fill_valid = 1'b1;
+      tick(1);
+      fill_valid = 1'b0;
+      lookup_vtag = fill_vtag;
+      lookup_asid = fill_asid;
+      #1;
+      check(hit && pbmt == fill_pbmt && ptag == fill_ptag,
+            "replacement/fill mixed translation and PBMT payloads");
+      // Before the first eviction, every filled entry must remain reachable.
+      // Afterwards exactly the newest Entries translations must be resident.
+      for (int resident = 0; resident <= entry; resident++) begin
+        lookup_vtag = (XLEN-12)'(resident + 1);
+        lookup_asid = 9'(resident);
+        #1;
+        check(hit == (resident > entry - Entries), "TLB capacity or replacement wrap mismatch");
+        if (hit)
+          check(
+              ptag == (XLEN-10)'(resident + 256) && pbmt == 2'(resident % 3)
+              && pte_flags == fill_pte,
+              "resident TLB payload changed during replacement");
+      end
+    end
+
+    flush = 1'b1;
+    fill_valid = 1'b1;
+    fill_pbmt = 2;
+    tick(1);
+    flush = 1'b0;
+    fill_valid = 1'b0;
+    check(!hit && pbmt == 0, "simultaneous PBMT fill defeated flush");
+
+    if (XLEN == 64) begin
+      // Both canonical halves use compact tags; unsupported PPNs are rejected
+      // rather than truncated into a mapping of low physical memory.
+      fill_vtag = (XLEN-12)'(64'hffffffc012345000 >> 12);
+      fill_ptag = (XLEN-10)'(64'h12345);
+      fill_pte = 7'b110_0011;
+      fill_asid = 9'h17;
+      fill_pbmt = 1;
+      fill_valid = 1;
+      tick(1);
+      fill_valid = 0;
+      lookup_vtag = fill_vtag;
+      lookup_asid = fill_asid;
+      #1;
+      check(hit && ptag == fill_ptag && pbmt == 1, "compact TLB lost canonical high VA");
+      // Same stored VPN, different upper bits: must not alias a legal entry.
+      for (int bit_idx = 39; bit_idx < XLEN; bit_idx++) begin
+        lookup_vtag = fill_vtag ^ ((XLEN - 12)'(1) << (bit_idx - 12));
+        #1;
+        check(!hit, "non-canonical VA aliased a compact VPN");
+      end
+      lookup_vtag = fill_vtag;
+      // Invalid fills must not overwrite an existing legal entry either.
+      fill_vtag ^= (XLEN - 12)'(1) << 30;
+      fill_ptag = 1;
+      fill_valid = 1;
+      tick(1);
+      fill_valid = 0;
+      check(hit && ptag == (XLEN - 10)'(64'h12345), "non-canonical fill overwrote a legal VPN");
+      fill_vtag = lookup_vtag;
+      fill_ptag = (XLEN-10)'(1) << (`RAPT_PADDR_BITS - 12);
+      fill_valid = 1;
+      tick(1);
+      fill_valid = 0;
+      check(hit && ptag == (XLEN - 10)'(64'h12345), "unsupported PA bits were silently truncated");
+    end
+
+    check_leaf(1, XLEN == 64 ? 9 : 10);
+    if (XLEN == 64) begin
+      check_leaf(2, 18);
+      check_leaf(3, 4);
+    end
+`ifdef RAPT_H_EXTENSION
+    // A large VS leaf may compose with unrelated 4 KiB G-stage mappings.
+    mode = 2'b01;
+    fill_level = 1;
+    fill_vtag = 9;
+    lookup_vtag = fill_vtag;
+    fill_ptag = 'h80231;
+    fill_valid = 1;
+    tick(1);
+    fill_valid = 0;
+    check(hit && ptag == fill_ptag, "two-stage translation changed the resolved PPN");
+    lookup_vtag = 10;
+    #1;
+    check(!hit, "VS leaf overrode the unknown G-stage page size");
+    sfence_vpn = 10;
+    sfence_valid = 1;
+    tick(1);
+    sfence_valid = 0;
+    lookup_vtag = fill_vtag;
+    #1;
+    check(!hit, "selective fence ignored the original VS leaf size");
+`endif
+    $display("PASS: TLB %0d entries, compact tags, canonical lookup, flush and ASID checks passed",
+             Entries);
+    $finish;
+  end
+endmodule
+
+// ---- tb_tlb_ppn_fault ----
+`include "tb_l1d_unused_release_ports.svh"
+
+module tb_tlb_ppn_fault;
+  localparam int XLEN = `RAPT_XLEN;
+  localparam int PpnBits = XLEN == 64 ? 44 : 22;
+  localparam logic [XLEN-1:0] VA = 'h40001000;
+  localparam logic [XLEN-1:0] PA = 'h80001000;
+  logic clock = 0, reset = 1;
+  always #5 clock = ~clock;
+  `include "tb_l1d_harness.svh"
+  `include "tb_common.svh"
+  `define TB_L1D_EXTERNAL_BUS
+  `include "tb_l1d_defaults.svh"
+  `undef TB_L1D_EXTERNAL_BUS
+  logic [XLEN-1:0] leaf;
+  bit bare = 0;
+  int cases = 0;
+  assign l1d_bus.rready = 1;
+  assign l1d_bus.idle = 1;
+  assign l1d_bus.rerr = 0;
+  assign l1d_bus.ptw_rerr = 0;
+  assign l1d_bus.rlast = 1;
+  assign l1d_bus.r_mshr = 0;
+  assign l1d_bus.r_mshr_id = 0;
+  assign l1d_bus.wready = 1;
+  assign l1d_bus.werr = 0;
+  assign l1d_bus.difftest_skip = 0;
+  assign l1d_bus.posted_busy = 0;
+  assign l1d_bus.posted_error = 0;
+  assign l1d_bus.posted_error_addr = 0;
+  always @(posedge clock) begin
+    l1d_bus.rvalid <= 0;
+    l1d_bus.ptw_rvalid <= 0;
+    if (!reset && l1d_bus.arvalid && l1d_bus.rready) begin
+      if (l1d_bus.ar_ptw) begin
+        l1d_bus.rdata <= leaf;
+        l1d_bus.ptw_rvalid <= 1;
+      end else begin
+        check(bare && l1d_bus.araddr == PA, "unsupported PPN escaped as a low-memory read");
+        l1d_bus.rdata <= 'h12345678;
+        l1d_bus.rvalid <= 1;
+      end
+    end
+  end
+  task automatic fence;
+    @(negedge clock);
+    cmu_bcast.fence_time = 1;
+    cmu_bcast.sfence_valid = 1;
+    cmu_bcast.sfence_all_vpn = 1;
+    cmu_bcast.sfence_all_asid = 1;
+    tick(1);
+    @(negedge clock);
+    cmu_bcast.fence_time = 0;
+    cmu_bcast.sfence_valid = 0;
+  endtask
+  task automatic target(input bit store, input int high_bit, input logic [7:0] flags,
+                        input int expected_cause, input int kind = 0);
+    fence();
+    csr_bcast.satp_ppn = `RAPT_CSR_SATP_PPN_W'('h80000)
+        | (kind == 1 ? (`RAPT_CSR_SATP_PPN_W'(1) << high_bit) : '0);
+    leaf = (XLEN'('h80000) << 10) | (kind == 1 ? XLEN'(0) : (XLEN'(1) << (high_bit + 10))) | XLEN'(flags);
+    @(negedge clock);
+    if (store) begin
+      exu_l1d.mmu_en = 1;
+      exu_l1d.vaddr = VA;
+      exu_l1d.walu = `RAPT_SW_WSTRB;
+      exu_l1d.valid = 1;
+    end else begin
+      lsu_l1d.raddr = VA;
+      lsu_l1d.ralu = `RAPT_ALU_LW__;
+      lsu_l1d.rvalid = 1;
+    end
+    tick(1);
+    for (int n = 0; n < 100 && !(store ? exu_l1d.ready : lsu_l1d.rready); n++) tick(1);
+    check(store ? exu_l1d.ready : lsu_l1d.rready, "high-PPN translation timed out");
+    check(store ? exu_l1d.trap : lsu_l1d.trap, "high PPN did not fault");
+    check((store ? exu_l1d.cause : lsu_l1d.cause) == XLEN'(expected_cause),
+          "high PPN changed access/page-fault priority");
+    check(dut.rec_addr == VA, "high PPN changed virtual tval");
+    check(dut.u_dtlb.valid == 0, "unsupported PPN entered compact data TLB");
+    @(negedge clock);
+    exu_l1d.valid = 0;
+    exu_l1d.mmu_en = 0;
+    lsu_l1d.rvalid = 0;
+    tick(3);
+    cases++;
+  endtask
+  task automatic bare_load(input logic [XLEN-1:0] address, input bit denied);
+    @(negedge clock);
+    lsu_l1d.raddr = address;
+    lsu_l1d.ralu = `RAPT_ALU_LW__;
+    lsu_l1d.rvalid = 1;
+    tick(1);
+    for (int n = 0; n < 100 && !lsu_l1d.rready; n++) tick(1);
+    check(lsu_l1d.rready && lsu_l1d.trap == denied, "Bare alias/fault changed");
+    if (denied) check(lsu_l1d.cause == 5 && dut.rec_addr == address, "Bare cause/tval changed");
+    else check(lsu_l1d.rdata == 'h12345678, "Bare alias returned wrong data");
+    @(negedge clock);
+    lsu_l1d.rvalid = 0;
+    tick(3);
+    cases++;
+  endtask
+  initial begin
+    init_l1d_inputs();
+    lsu_l1d.rvalid_b = 0;
+    l1d_bus.rvalid = 0;
+    l1d_bus.ptw_rvalid = 0;
+    l1d_bus.rdata = 0;
+    tick(3);
+    reset = 0;
+    pmp_update.addr_we = 1;
+    pmp_update.raw_addr = '1;
+    pmp_update.napot_mask = '1;
+    pmp_update.cfg_we = 1;
+    pmp_update.cfg_r = 1;
+    pmp_update.cfg_w = 1;
+    pmp_update.mode_off = '1;
+    pmp_update.mode_off[0] = 0;
+    pmp_update.mode_napot = 1;
+    tick(1);
+    pmp_update.addr_we = 0;
+    pmp_update.cfg_we = 0;
+    csr_bcast.priv = `RAPT_PRIV_S;
+    csr_bcast.dmmu_en = 1;
+    csr_bcast.satp_ppn = 'h80000;
+    check($bits(dut.u_dtlb.ptags[0]) == `RAPT_PADDR_BITS - 12, "data TLB stores excess PPN bits");
+    for (int bit_idx = `RAPT_PADDR_BITS - 12; bit_idx < PpnBits; bit_idx++) begin
+      target(0, bit_idx, 8'hcf, 5);
+      target(1, bit_idx, 8'hcf, 7);
+      target(0, bit_idx, 8'hc9, 13);  // X-only, MXR=0: page fault wins over high PA.
+      target(1, bit_idx, 8'hc3, 15);  // Read-only leaf: store page fault wins.
+      target(0, bit_idx, 8'h8f, 13);  // Svade: A=0 remains a page fault.
+      target(0, bit_idx, 8'hcf, 5, 1);  // Unsupported SATP root.
+      target(1, bit_idx, 8'hcf, 7, 1);
+      target(0, bit_idx, 8'h01, 5, 2);  // Unsupported non-leaf PPN.
+      target(1, bit_idx, 8'h01, 7, 2);
+    end
+    bare = 1;
+    csr_bcast.dmmu_en = 0;
+    csr_bcast.priv = `RAPT_PRIV_M;
+    bare_load(PA, 0);
+    if (XLEN == 64) begin
+      bare_load(XLEN'(64'hffffffff80001000), 0);
+      bare_load(XLEN'(64'h0000000180001000), 1);
+    end
+    $display(
+        "PASS: PPN overflow cause/tval/permission priority and Bare aliases XLEN=%0d PA=%0d cases=%0d",
+        XLEN, `RAPT_PADDR_BITS, cases);
+    $finish;
+  end
+  initial begin
+    #1000000;
+    $fatal(1, "PPN fault timeout");
+  end
+endmodule
+
+// ---- tb_data_page_permissions ----
+module tb_data_page_permissions;
+  localparam int XLEN = `RAPT_XLEN;
+  csr_bcast_if csr_bcast ();
+  rapt_pkg::mem_context_t check_context;
+  assign check_context = '{
+          mmu_en: csr_bcast.dmmu_en,
+          eff_priv:
+          (
+          csr_bcast.priv == `RAPT_PRIV_M && csr_bcast.mprv
+          ) ?
+          csr_bcast.mpp
+          :
+          csr_bcast.priv,
+          sum: csr_bcast.sum,
+          mxr: csr_bcast.mxr,
+          pbmte: csr_bcast.menvcfg_pbmte,
+          asid: csr_bcast.satp_asid,
+          version: 8'd0
+      };
+  pmp_state_if pmp_state ();
+  logic tlb_hit, stlb_hit;
+  logic [6:0] dtlb_pte, dstlb_pte, ptw_result_pte;
+  logic pf_load_tlb, pf_store_tlb, pf_load_ptw, pf_store_ptw;
+  int flag_set[80];
+  int flag_count = 0, cases = 0;
+  rapt_l1d_access #(
+      .XLEN(XLEN)
+  ) dut (
+      .load_context(check_context),
+      .store_context(check_context),
+      .ptw_context(check_context),
+      .pmp_state,
+      .load_addr(XLEN'('h80000000)),
+      .store_addr(XLEN'('h80001000)),
+      .ptw_addr(XLEN'('h80002000)),
+      .ptw_check_active(1'b0),
+      .load_size_m1(4'd3),
+      .store_walu(8'h0f),
+      .cmo_mgmt(1'b0),
+`ifdef RAPT_H_EXTENSION
+      .load_exec(1'b0),
+      .ptw_exec(1'b0),
+`endif
+      .tlb_hit,
+      .stlb_hit,
+      .dtlb_pte,
+      .dstlb_pte,
+      .ptw_result_pte,
+      .pmp_load_fault(),
+      .load_unmapped_fault(),
+      .pmp_store_fault_mmu(),
+      .store_unmapped_fault_mmu(),
+      .pmp_ptw_fault(),
+      .pf_load_tlb,
+      .pf_store_tlb,
+      .pf_load_ptw,
+      .pf_store_ptw
+  );
+  `include "tb_pmp_state_defaults.svh"
+  // Independent access table for legal leaf encodings. Flags are
+  // {D,A,G,U,X,W,R}; invalid/nonleaf PTE rejection belongs to the PTW.
+  function automatic bit allowed(input int flags, input bit write_access, input bit user_mode,
+                                 input bit sum_enabled, input bit mxr_enabled);
+    bit mode_ok, type_ok;
+    mode_ok = user_mode ? ((flags & 8) != 0) : (((flags & 8) == 0) || sum_enabled);
+    case (flags & 7)
+      1, 5: type_ok = !write_access;
+      3, 7: type_ok = 1;
+      4: type_ok = !write_access && mxr_enabled;
+      default: type_ok = 0;
+    endcase
+    return mode_ok && type_ok && ((flags & 32) != 0) && (!write_access || (flags & 64) != 0);
+  endfunction
+  initial begin
+    init_pmp_state_defaults(1);
+    // Valid leaf flag payloads only; all U/G/A/D combinations retained.
+    for (int f = 0; f < 128; f++) begin
+      if ((f & 7) == 1 || (f & 7) == 3 || (f & 7) == 4 || (f & 7) == 5 || (f & 7) == 7) begin
+        flag_set[flag_count] = f;
+        flag_count++;
+      end
+    end
+    assert (flag_count == 80)
+    else $fatal(1, "leaf enumeration incomplete");
+    for (int origin = 0; origin < 6; origin++) begin
+      // Direct S/U, MPRV->S/U, then S/U with MPRV=1 and opposite MPP.
+      // MPRV must be ignored outside M mode.
+      csr_bcast.priv = origin<2 || origin>=4
+          ? (origin%2==0 ? `RAPT_PRIV_S : `RAPT_PRIV_U) : `RAPT_PRIV_M;
+      csr_bcast.mprv = origin>=2;
+      csr_bcast.mpp = origin==2 ? `RAPT_PRIV_S : origin==3 ? `RAPT_PRIV_U
+          : (origin%2==0 ? `RAPT_PRIV_U : `RAPT_PRIV_S);
+      for (int controls = 0; controls < 4; controls++) begin
+        csr_bcast.sum=1'(controls & 1);
+        csr_bcast.mxr=1'(controls >> 1);
+        for (int n = 0; n < 80; n++) begin
+          // Distinct payloads prevent identical-input wiring from hiding
+          // accidental use of the wrong TLB/PTW permission source.
+          dtlb_pte=7'(flag_set[n]);
+          dstlb_pte=7'(flag_set[(n+7)%80]);
+          ptw_result_pte=7'(flag_set[(n+13)%80]);
+          for (int hits = 0; hits < 4; hits++) begin
+            tlb_hit=1'(hits & 1);
+            stlb_hit=1'(hits >> 1);
+            #1;
+            assert (pf_load_tlb == (tlb_hit && !allowed(
+                int'(dtlb_pte), 0, 1'(origin % 2), csr_bcast.sum, csr_bcast.mxr
+            )) && pf_store_tlb == (stlb_hit && !allowed(
+                int'(dstlb_pte), 1, 1'(origin % 2), csr_bcast.sum, csr_bcast.mxr
+            )) && pf_load_ptw == !allowed(
+                int'(ptw_result_pte), 0, 1'(origin % 2), csr_bcast.sum, csr_bcast.mxr
+            ) && pf_store_ptw == !allowed(
+                int'(ptw_result_pte), 1, 1'(origin % 2), csr_bcast.sum, csr_bcast.mxr
+            ))
+            else
+              $fatal(
+                  1,
+                  "permission origin=%0d controls=%0d leaf=%0d hits=%0d",
+                  origin,
+                  controls,
+                  n,
+                  hits
+              );
+            cases++;
+          end
+        end
+      end
+    end
+    assert (cases == 7680)
+    else $fatal(1, "permission matrix incomplete");
+    $display("PASS: data page permissions XLEN=%0d cases=%0d", XLEN, cases);
+    $finish;
+  end
+endmodule
+
+// ---- tb_data_tlb_ports ----
+module data_tlb_ports_case #(
+    parameter int Ways = 0
+) (
+    output bit finished = 0
+);
+  localparam int XLEN = `RAPT_XLEN;
+  localparam int LeafPages = XLEN == 64 ? 512 : 1024;
+  logic clock = 0, reset = 1, flush = 0, sfence_valid = 0;
+  always #5 clock = ~clock;
+  logic lookup_valid = 1, lookup_b_valid = 1;
+  logic [XLEN-1:12] lookup_vtag = 1, lookup_b_vtag = 2, fill_vtag = 0;
+  logic [8:0] lookup_asid = 7, lookup_b_asid = 8, fill_asid = 0;
+  logic hit, hit_b, superpage, fill_valid = 0;
+  logic [1:0] fill_level = 0;
+  logic [XLEN-1:10] ptag, ptag_b, fill_ptag = 0;
+  logic [6:0] pte_flags, pte_flags_b, fill_pte = 0;
+  logic [1:0] pbmt, pbmt_b, fill_pbmt = 0;
+  logic [9:0] verdict, verdict_b, fill_verdict = 0;
+  rapt_data_tlb #(
+      .ENTRIES(16),
+      .WAYS(Ways),
+      .SecondPort(1)
+  ) dut (
+      .sfence_vpn('0),
+      .sfence_asid('0),
+      .sfence_all_vpn(1'b1),
+      .sfence_all_asid(1'b1),
+`ifdef RAPT_H_EXTENSION
+      .lookup_mode(2'b00),
+      .g_perm(),
+      .lookup_b_mode(2'b00),
+      .g_perm_b(),
+      .fill_mode(2'b00),
+      .fill_g_perm(3'b111),
+`endif
+      .fill_level,
+      .clock,
+      .reset,
+      .flush,
+      .sfence_valid,
+      .lookup_valid,
+      .lookup_vtag,
+      .lookup_asid,
+      .hit,
+      .ptag,
+      .pte_flags,
+      .pbmt,
+      .superpage,
+      .verdict,
+      .lookup_b_valid,
+      .lookup_b_vtag,
+      .lookup_b_asid,
+      .hit_b,
+      .ptag_b,
+      .pte_flags_b,
+      .pbmt_b,
+      .verdict_b,
+      .fill_valid,
+      .fill_ptag,
+      .fill_vtag,
+      .fill_asid,
+      .fill_pte,
+      .fill_verdict,
+      .fill_pbmt
+  );
+  `include "tb_tick.svh"
+  task automatic check(input bit ok, input string why);
+    if (!ok) $fatal(1, "XLEN=%0d ways=%0d: %s", XLEN, Ways, why);
+  endtask
+  task automatic put(input int vpn, input int asid, input bit global_bit);
+    @(negedge clock);
+    fill_valid = 1;
+    fill_vtag = (XLEN-12)'(vpn);
+    fill_ptag = (XLEN-10)'('h80000 + vpn);
+    fill_asid = 9'(asid);
+    fill_pte = 7'h63 | (global_bit ? 7'h10 : 7'h00);
+    fill_pbmt = 2'(vpn % 3);
+    fill_verdict = 10'(vpn + 512);
+    tick();
+    @(negedge clock);
+    fill_valid = 0;
+  endtask
+  task automatic probe_both(input int a, input int b, input bit expect_a, input bit expect_b);
+    lookup_vtag = (XLEN-12)'(a);
+    lookup_b_vtag = (XLEN-12)'(b);
+    #1;
+    check(hit == expect_a && hit_b == expect_b, $sformatf(
+          "ports a=%x/%0d b=%x/%0d hits=%b%b expected=%b%b valid=%x",
+          a,
+          lookup_asid,
+          b,
+          lookup_b_asid,
+          hit,
+          hit_b,
+          expect_a,
+          expect_b,
+          dut.valid
+          ));
+    if (expect_a) begin
+      check(!superpage, "base page allowed a cross-page load prefetch");
+      check(ptag == (XLEN - 10)'('h80000 + a), "port A PPN");
+      check(pbmt == 2'(a % 3) && verdict == 10'(a + 512), "port A attributes");
+    end
+    if (expect_b) begin
+      check(ptag_b == (XLEN - 10)'('h80000 + b), "port B PPN");
+      check(pbmt_b == 2'(b % 3) && verdict_b == 10'(b + 512), "port B attributes");
+    end
+  endtask
+  initial begin
+    tick();
+    tick();
+    @(negedge clock);
+    reset = 0;
+    lookup_asid = 7;
+    lookup_b_asid = 8;
+    put(1, 7, 0);
+    put(2, 8, 0);
+    probe_both(1, 2, 1, 1);
+    lookup_asid = 8;
+    lookup_b_asid = 7;
+    probe_both(1, 2, 0, 0);
+    probe_both(2, 1, 1, 1);
+    // A fill is independent of both lookup addresses and may update the
+    // row currently read by the other port, without duplicating that row.
+    put(3, 8, 1);
+    probe_both(2, 3, 1, 1);
+    put(2, 8, 0);
+    probe_both(3, 2, 1, 0);
+    lookup_b_asid = 8;
+    probe_both(2, 2, 1, 1);
+    check(pte_flags == pte_flags_b && pbmt == pbmt_b && verdict == verdict_b,
+          "same row disagrees between lookup ports");
+    for (int n = 0; n < 3; n++) begin
+      @(negedge clock);
+      sfence_valid = 1;
+      tick();
+      @(negedge clock);
+      sfence_valid = 0;
+      probe_both(2, 3, 0, 0);
+      put(2, 8, 0);
+      put(3, 8, 1);
+      probe_both(2, 3, 1, 1);
+    end
+    // A local/global overlap may hit two CAM rows or two indexed ways.
+    // Both ports must select the same complete tuple rather than merge fields.
+    for (int global_first = 0; global_first < 2; global_first++) begin
+      @(negedge clock);
+      flush = 1;
+      tick();
+      @(negedge clock);
+      flush = 0;
+      for (int owner = 0; owner < 2; owner++) begin
+        fill_valid = 1;
+        fill_vtag = (XLEN-12)'('h40001);
+        fill_asid = 9'(owner == global_first ? 4 : 3);
+        fill_pte = owner == global_first ? 7'h73 : 7'h63;
+        fill_ptag = (XLEN-10)'('h80001 + owner);
+        fill_pbmt = 2'(owner + 1);
+        fill_verdict = owner == 0 ? 10'h155 : 10'h2aa;
+        tick();
+        @(negedge clock);
+      end
+      fill_valid = 0;
+      lookup_vtag = fill_vtag;
+      lookup_b_vtag = fill_vtag;
+      lookup_asid = 3;
+      lookup_b_asid = 3;
+      #1;
+      check(hit && hit_b && !superpage && ptag == fill_ptag && ptag_b == fill_ptag,
+            "overlapping entries mixed PPNs");
+      check(
+          pte_flags == fill_pte && pte_flags_b == fill_pte
+            && pbmt == fill_pbmt && pbmt_b == fill_pbmt
+            && verdict == fill_verdict && verdict_b == fill_verdict,
+          "overlapping entries mixed permissions/PBMT/verdict");
+    end
+    // SATP/PMP invalidation wins a simultaneous fill on both ports.
+    flush = 1;
+    put(2, 8, 0);
+    flush = 0;
+    probe_both(2, 3, 0, 0);
+    // The two ports address different 4 KiB subpages and different base sets.
+    lookup_asid = 7;
+    lookup_b_asid = 7;
+    put(1, 7, 0);
+    put(2, 7, 0);
+    fill_level = 1;
+    put(3, 7, 0);
+    lookup_vtag = 1;
+    lookup_b_vtag = (XLEN-12)'(XLEN == 64 ? 511 : 1023);
+    #1;
+    check(
+        hit && hit_b && superpage && ptag == (XLEN-10)'('h80001)
+          && ptag_b == (XLEN-10)'('h80000 + lookup_b_vtag),
+        "dual-port superpage PPN");
+    check($countones(dut.valid) == 1, "promotion retained overlapping base pages");
+    check(verdict == 0 && verdict_b == 0, "another 4 KiB page reused the fill PMP/PMA verdict");
+    lookup_vtag = fill_vtag;
+    #1;
+    check(hit && verdict == fill_verdict && verdict_b == 0, "port A physical verdict scope");
+    lookup_vtag = 1;
+    lookup_b_vtag = fill_vtag;
+    #1;
+    check(hit_b && verdict == 0 && verdict_b == fill_verdict, "port B physical verdict scope");
+    fill_level = 0;
+    put(1, 7, 0);
+    probe_both(1, 2, 1, 0);
+    fill_level = 1;
+    for (int n = 1; n <= 6; n++) put(n * LeafPages + 3, 7, 0);
+    for (int n = 1; n <= 6; n++) begin
+      lookup_vtag = (XLEN-12)'(n * LeafPages + 1);
+      lookup_b_vtag = (XLEN-12)'((7 - n) * LeafPages + 5);
+      #1;
+      check(
+          hit && hit_b && superpage && ptag == (XLEN-10)'('h80000 + lookup_vtag)
+            && ptag_b == (XLEN-10)'('h80000 + lookup_b_vtag),
+          "disjoint resident leaves collided on their common 4 KiB fill offset");
+    end
+    $display("PASS: shared data TLB dual lookup/fill/invalidation XLEN=%0d ways=%0d", XLEN, Ways);
+    finished = 1;
+  end
+endmodule
+
+module tb_data_tlb_ports;
+  wire [2:0] finished;
+  for (genvar w = 0; w < 3; w++) begin : g_ways
+    data_tlb_ports_case #(.Ways(w)) test_case (finished[w]);
+  end
+  initial begin
+    wait (&finished);
+    $display("PASS: shared CAM/direct/two-way data TLB ports");
+    $finish;
+  end
+  initial begin
+    #100000;
+    $fatal(1, "shared data TLB timeout");
   end
 endmodule

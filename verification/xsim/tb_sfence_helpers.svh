@@ -6,6 +6,12 @@ endfunction
 function automatic logic [XLEN-1:10] test_ppn(input int unsigned vpn);
   return (XLEN - 10)'((`RAPT_PADDR_BITS - 12)'('h80000 + vpn));
 endfunction
+// PBMT comes from the leaf PTE and is shared by every subpage.
+function automatic logic [1:0] test_pbmt(input int unsigned vpn, input int level);
+  int shift;
+  shift = level == 3 ? 4 : level * (XLEN == 64 ? 9 : 10);
+  return 2'((vpn >> shift) % 3);
+endfunction
 task automatic clear_all;
   @(negedge clock);
   flush = 1;

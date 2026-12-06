@@ -1,4 +1,5 @@
 # All memory commands must use SBA: no abstract-memory or program-buffer fallback.
+riscv set_mem_access sysbus
 proc expect_mem {addr width expected} {
     set actual [lindex [read_memory $addr $width 1] 0]
     if {$actual != $expected} {

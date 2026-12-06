@@ -79,6 +79,8 @@ module formal_l1d_smp_probe #(
       .L1D_N_WAYS(1),
       .L1D_LINE_LEN(1)
   ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock,
       .reset,

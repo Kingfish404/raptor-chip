@@ -633,7 +633,10 @@ def collect_config(repo: Path) -> dict[str, Any]:
     }
 
 
-def parse_module_param_defaults(modules: list[dict[str, Any]], constants: dict[str, Any] | None = None) -> dict[str, int]:
+def parse_module_param_defaults(
+    modules: list[dict[str, Any]],
+    constants: dict[str, Any] | None = None,
+) -> dict[str, int]:
     wanted = {"BRQ_SIZE": "brq_entries", "MDQ_SIZE": "mdq_entries", "FPQ_SIZE": "fpq_entries",
               "ReclaimOnIssue": "iq_reclaim_on_issue"}
     found: dict[str, int] = {}
@@ -843,14 +846,32 @@ def buffer_model(values: dict[str, Any], extra: dict[str, int]) -> dict[str, dic
     return {
         "rapt_l1i": tile(1.2, 1.15, l1i, 1, f"{l1i} KiB 4-way I$; sequential hit ~1 cycle", "cache"),
         "rapt_bpu": tile(1.05, 0.95, btb, 1, f"Branch prediction with a {btb}-entry BTB", "predictor"),
-        "rapt_ifu": tile(0.95, 0.85, decode, 1 + fetch_stage, f"fetch window; FETCH_RESPONSE_STAGE={fetch_stage}", "stage"),
-        "rapt_fqu": tile(0.85, 0.8, decode * 2, 1, "fetch stream queue; DEPTH=2 times decode width", "queue"),
+        "rapt_ifu": tile(
+            0.95, 0.85, decode, 1 + fetch_stage,
+            f"fetch window; FETCH_RESPONSE_STAGE={fetch_stage}", "stage",
+        ),
+        "rapt_fqu": tile(
+            0.85, 0.8, decode * 2, 1, "fetch stream queue; DEPTH=2 times decode width", "queue"
+        ),
         "rapt_idu": tile(0.9, 0.85, decode, 1, f"decode width {decode}", "stage"),
-        "rapt_rnu": tile(0.95, 0.9, values.get("rename_width") or 2, 1, "RNQ plus rename_pipe and checkpoints", "stage"),
-        "rapt_operand_stage": tile(0.9, 0.85, values.get("rename_width") or 2, 1, "renamed-packet buffer before the ROU operand-reading UOQ", "queue"),
+        "rapt_rnu": tile(
+            0.95, 0.9, values.get("rename_width") or 2, 1,
+            "RNQ plus rename_pipe and checkpoints", "stage",
+        ),
+        "rapt_operand_stage": tile(
+            0.9, 0.85, values.get("rename_width") or 2, 1,
+            "renamed-packet buffer before the ROU operand-reading UOQ", "queue",
+        ),
         "rapt_prf": tile(0.95, 1.15, prf, 1, f"integer PRF {prf}", "regfile"),
-        "rapt_fp_registers": tile(0.9, 0.95, 32, 1, "ROB-backed FP renaming and committed FPR 32x64", "regfile"),
-        "rapt_rou": tile(1.15, 1.55, rob, 1, f"ROB {rob}; UOQ {values.get('uoq_entries') or 8}; pending operands in a separate spill bank", "queue"),
+        "rapt_fp_registers": tile(
+            0.9, 0.95, 64, 1, "64 physical FPRs, 32 committed mappings", "regfile"
+        ),
+        "rapt_rou": tile(
+            1.15, 1.55, rob, 1,
+            f"ROB {rob}; UOQ {values.get('uoq_entries') or 8}; "
+            "pending operands in a separate spill bank",
+            "queue",
+        ),
         "rapt_dpu": tile(0.9, 0.85, values.get("dispatch_width") or 2, 1, "steer into ALQ/BRQ/MDQ/FPQ/IOQ", "stage"),
         "rapt_ieu": tile(1.05, 1.2, alq + brq, 1,
                          f"ALQ {alq} + BRQ {brq}; same-edge reuse={reclaim}", "queue"),
@@ -1171,7 +1192,11 @@ def classify_coremark(mnem: str, func: str) -> str:
 
 def path_for_domain(domain: str, kernel: str = "") -> list[str]:
     if domain == "mmio":
-        return FRONTEND_PATH + ["rapt_lsu", "rapt_bus", "rapt_axi_master", "rapt_l2", "rapt_router", "soc_uart"] + RETIRE_PATH
+        return (
+            FRONTEND_PATH
+            + ["rapt_lsu", "rapt_bus", "rapt_axi_master", "rapt_l2", "rapt_router", "soc_uart"]
+            + RETIRE_PATH
+        )
     if domain == "memory" and kernel == "list":
         memory_path = ["rapt_lsu", "rapt_l1d", "rapt_bus", "rapt_axi_master", "rapt_l2",
                        "rapt_router", "soc_pmem"]

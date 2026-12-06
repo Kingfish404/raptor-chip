@@ -17,7 +17,9 @@ module rapt_native_io_soc #(
     parameter logic [15:0] RqioUdpPort = 16'd9885,
     parameter int RamBytes = 131072,
     parameter int ClockHz = 50_000_000,
-    parameter string RomFile = "boot.hex"
+    parameter string RomFile = "boot.hex",
+    parameter bit WithJtagDebug = 0,
+    parameter bit SocL1dWriteBack = 1'b1
 ) (
     input logic clk,
     input logic reset,
@@ -52,6 +54,12 @@ module rapt_native_io_soc #(
     output logic [7:0] slip_tx_data_o,
     output logic slip_tx_valid_o,
     input logic slip_tx_ready_i,
+`ifdef NATIVE_WITH_JTAG_PINS
+    input logic jtag_tck,
+    input logic jtag_tms,
+    input logic jtag_tdi,
+    output logic jtag_tdo,
+`endif
     axi4_if.master ddr
 );
   axi4_if #(.XLEN(XLEN)) cpu ();
@@ -99,12 +107,41 @@ module rapt_native_io_soc #(
   assign core_irq[6] = rtc_irq | (WithQemuBridge ? bridge_irq_mask[6] : 1'b0);
   assign core_irq[31:7] = WithQemuBridge ? bridge_irq_mask[31:7] : 25'b0;
 
-  localparam bit SocL1dWriteBack = rapt_pkg::L2LinkConfig.cache ? 1'b1 : !CoherentDma;
+  rapt_pkg::io_dma_req_t dma_req;
+  rapt_pkg::io_dma_rsp_t dma_rsp;
+  rapt_pkg::io_mmio_req_t mmio_req;
+  rapt_pkg::io_mmio_rsp_t mmio_rsp;
+  axi4_if #(.XLEN(XLEN)) legacy_dma ();
 
+  logic jtag_reset_n, jtag_tick, dtm_tms, dtm_tdi, dtm_tdo;
+  rapt_fpga_jtag_mux #(
+      .WithJtagDebug(WithJtagDebug)
+  ) jtag_mux (
+      .clk,
+      .reset,
+`ifdef NATIVE_WITH_JTAG_PINS
+      .jtag_tck,
+      .jtag_tms,
+      .jtag_tdi,
+      .jtag_tdo,
+`endif
+      .trst_n(jtag_reset_n),
+      .tck_en(jtag_tick),
+      .tms(dtm_tms),
+      .tdi(dtm_tdi),
+      .tdo(dtm_tdo)
+  );
   rapt #(
       .XLEN(XLEN),
-      .L1dWriteBack(SocL1dWriteBack)
+      .L1dWriteBack(SocL1dWriteBack),
+      .WithCoherentDma(CoherentDma),
+      .DmaRamBase(rapt_native_map_pkg::RamBase),
+      .DmaRamBytes(WithDdr ? rapt_native_map_pkg::DdrBytes : 64'(RamBytes))
   ) core (
+      .io_dma_i(dma_req),
+      .io_dma_o(dma_rsp),
+      .io_mmio_o(mmio_req),
+      .io_mmio_i(mmio_rsp),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock(clk),
       .reset(reset),
@@ -116,11 +153,11 @@ module rapt_native_io_soc #(
       .external_write_last_i(ext_wr_last),
       .io_interrupt(1'b0),
       .ext_irq_i(core_irq),
-      .jtag_trst_n(1'b0),
-      .jtag_tms(1'b1),
-      .jtag_tdi(1'b0),
-      .jtag_tdo(),
-      .jtag_tck_en(1'b1),
+      .jtag_trst_n(jtag_reset_n),
+      .jtag_tms(dtm_tms),
+      .jtag_tdi(dtm_tdi),
+      .jtag_tdo(dtm_tdo),
+      .jtag_tck_en(jtag_tick),
       .io_master_arcache(cpu.arcache),
       .io_master_arburst(cpu.arburst),
       .io_master_arsize(cpu.arsize),
@@ -320,6 +357,59 @@ module rapt_native_io_soc #(
     assign dma_bridge.bready  = 1'b0;
   end
 
+  // The selected target owns all five AXI channels for the life of the SoC.
+  assign dma_req.wvalid = CoherentDma ? dma_bus.wvalid : '0;
+  assign legacy_dma.wvalid = CoherentDma ? '0 : dma_bus.wvalid;
+  assign dma_req.wlast = CoherentDma ? dma_bus.wlast : '0;
+  assign legacy_dma.wlast = CoherentDma ? '0 : dma_bus.wlast;
+  assign dma_req.wstrb = CoherentDma ? dma_bus.wstrb : '0;
+  assign legacy_dma.wstrb = CoherentDma ? '0 : dma_bus.wstrb;
+  assign dma_req.wdata = CoherentDma ? dma_bus.wdata : '0;
+  assign legacy_dma.wdata = CoherentDma ? '0 : dma_bus.wdata;
+  assign dma_req.rready = CoherentDma ? dma_bus.rready : '0;
+  assign legacy_dma.rready = CoherentDma ? '0 : dma_bus.rready;
+  assign dma_req.bready = CoherentDma ? dma_bus.bready : '0;
+  assign legacy_dma.bready = CoherentDma ? '0 : dma_bus.bready;
+  assign dma_req.ar.valid = CoherentDma ? dma_bus.arvalid : '0;
+  assign legacy_dma.arvalid = CoherentDma ? '0 : dma_bus.arvalid;
+  assign dma_req.ar.addr = CoherentDma ? dma_bus.araddr : '0;
+  assign legacy_dma.araddr = CoherentDma ? '0 : dma_bus.araddr;
+  assign dma_req.ar.burst = CoherentDma ? dma_bus.arburst : '0;
+  assign legacy_dma.arburst = CoherentDma ? '0 : dma_bus.arburst;
+  assign dma_req.ar.len = CoherentDma ? dma_bus.arlen : '0;
+  assign legacy_dma.arlen = CoherentDma ? '0 : dma_bus.arlen;
+  assign dma_req.ar.size = CoherentDma ? dma_bus.arsize : '0;
+  assign legacy_dma.arsize = CoherentDma ? '0 : dma_bus.arsize;
+  assign dma_req.ar.cache = CoherentDma ? dma_bus.arcache : '0;
+  assign legacy_dma.arcache = CoherentDma ? '0 : dma_bus.arcache;
+  assign dma_req.ar.id = CoherentDma ? dma_bus.arid : '0;
+  assign legacy_dma.arid = CoherentDma ? '0 : dma_bus.arid;
+  assign dma_req.aw.valid = CoherentDma ? dma_bus.awvalid : '0;
+  assign legacy_dma.awvalid = CoherentDma ? '0 : dma_bus.awvalid;
+  assign dma_req.aw.addr = CoherentDma ? dma_bus.awaddr : '0;
+  assign legacy_dma.awaddr = CoherentDma ? '0 : dma_bus.awaddr;
+  assign dma_req.aw.burst = CoherentDma ? dma_bus.awburst : '0;
+  assign legacy_dma.awburst = CoherentDma ? '0 : dma_bus.awburst;
+  assign dma_req.aw.len = CoherentDma ? dma_bus.awlen : '0;
+  assign legacy_dma.awlen = CoherentDma ? '0 : dma_bus.awlen;
+  assign dma_req.aw.size = CoherentDma ? dma_bus.awsize : '0;
+  assign legacy_dma.awsize = CoherentDma ? '0 : dma_bus.awsize;
+  assign dma_req.aw.cache = CoherentDma ? dma_bus.awcache : '0;
+  assign legacy_dma.awcache = CoherentDma ? '0 : dma_bus.awcache;
+  assign dma_req.aw.id = CoherentDma ? dma_bus.awid : '0;
+  assign legacy_dma.awid = CoherentDma ? '0 : dma_bus.awid;
+  assign dma_bus.arready = CoherentDma ? dma_rsp.arready : legacy_dma.arready;
+  assign dma_bus.awready = CoherentDma ? dma_rsp.awready : legacy_dma.awready;
+  assign dma_bus.wready = CoherentDma ? dma_rsp.wready : legacy_dma.wready;
+  assign dma_bus.rid = CoherentDma ? dma_rsp.rid : legacy_dma.rid;
+  assign dma_bus.rvalid = CoherentDma ? dma_rsp.rvalid : legacy_dma.rvalid;
+  assign dma_bus.rlast = CoherentDma ? dma_rsp.rlast : legacy_dma.rlast;
+  assign dma_bus.rresp = CoherentDma ? dma_rsp.rresp : legacy_dma.rresp;
+  assign dma_bus.rdata = CoherentDma ? dma_rsp.rdata : legacy_dma.rdata;
+  assign dma_bus.bid = CoherentDma ? dma_rsp.bid : legacy_dma.bid;
+  assign dma_bus.bvalid = CoherentDma ? dma_rsp.bvalid : legacy_dma.bvalid;
+  assign dma_bus.bresp = CoherentDma ? dma_rsp.bresp : legacy_dma.bresp;
+
   rapt_axi4_dma_arb #(
       .XLEN(XLEN)
   ) u_dma_arb (
@@ -333,6 +423,7 @@ module rapt_native_io_soc #(
   rapt_native_io_bus #(
       .XLEN(XLEN),
       .WithDdr(WithDdr),
+      .CoherentDma(CoherentDma),
       .WithPeripheral(WithPeripheral),
       .WithLocalVirtioNet(WithLocalVirtioNet),
       .WithQemuBridge(WithQemuBridge),
@@ -377,7 +468,9 @@ module rapt_native_io_soc #(
       .external_write_last_o(ext_wr_last),
       .idle_o(),
       .cpu(cpu),
-      .dma(dma_bus),
+      .dma(legacy_dma),
+      .io_mmio_i(mmio_req),
+      .io_mmio_o(mmio_rsp),
       .ddr(ddr)
   );
 endmodule

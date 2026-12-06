@@ -7,7 +7,8 @@ module formal_stream_queue #(
     parameter int InWidth = 4,
     parameter int OutWidth = 4,
     parameter int ItemBits = 8,
-    parameter bit ReclaimSameCycle = 0
+    parameter bit ReclaimSameCycle = 0,
+    parameter bit FallThrough = 0
 ) (
     input logic clock,
     reset,
@@ -20,6 +21,7 @@ module formal_stream_queue #(
   typedef logic [ItemBits-1:0] ItemT;
   localparam int PtrBits = rapt_pkg::index_bits(Depth);
   localparam int Lanes = InWidth > OutWidth ? InWidth : OutWidth;
+  localparam int BypassWidth = InWidth < OutWidth ? InWidth : OutWidth;
   localparam int Banks = Depth % Lanes == 0 ? Lanes : 2 ** $clog2(Lanes);
   localparam bit BankPayload = Depth > 1 && Depth % Banks == 0;
   localparam bit BlockPayload = `RAPT_FPGA_STREAM_BRAM && !ReclaimSameCycle
@@ -34,7 +36,8 @@ module formal_stream_queue #(
       .Depth(Depth),
       .InWidth(InWidth),
       .OutWidth(OutWidth),
-      .ReclaimSameCycle(ReclaimSameCycle)
+      .ReclaimSameCycle(ReclaimSameCycle),
+      .FallThrough(FallThrough)
   ) dut (
       .*
   );
@@ -43,7 +46,8 @@ module formal_stream_queue #(
       .Depth(Depth),
       .InWidth(InWidth),
       .OutWidth(OutWidth),
-      .ReclaimSameCycle(ReclaimSameCycle)
+      .ReclaimSameCycle(ReclaimSameCycle),
+      .FallThrough(FallThrough)
   ) reference (
       .clock,
       .reset,
@@ -95,6 +99,11 @@ module formal_stream_queue #(
       assert (reference.tail == PtrBits'(
           (int'(reference.head) + int'(reference_occupancy)) % Depth
       ));
+    end
+    if (FallThrough && past_valid && !reset && !flush && reference_occupancy == 0) begin
+      bypass_full_group : cover (reference.pop_count == BypassWidth);
+      bypass_partial_group :
+      cover (reference.pop_count > 0 && reference.pop_count < reference.push_count);
     end
     full_and_stalled :
     cover (past_valid && seen_full && reference.pop_count == 0 && !reset && !flush);

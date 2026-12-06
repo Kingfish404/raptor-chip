@@ -73,7 +73,7 @@ task automatic run_selective_cases;
     put(base + 1, 7, 1, level);
     put(base + 2, 7, 1, level);
     fence(0, 0, 27'(base + 7), 7);
-    probe(base + 1, 500, expect_survive(base + 1, 7, 1, level, 0, 0, base + 7, 7), 1, level);
+    probe(base + 1, 500, expect_survive(base + 1, 7, 1, level, 0, 0, base + 7, 7), 1, level, 1);
     probe(base + 2, 500, expect_survive(base + 2, 7, 1, level, 0, 0, base + 7, 7), 1, level);
     fence(0, 1, 27'(base + 7), 0);
     probe(base + 1, 500, 0, 1, level);

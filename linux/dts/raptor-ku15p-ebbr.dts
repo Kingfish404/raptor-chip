@@ -1,0 +1,8 @@
+/include/ "raptor-rva23-uefi.dts"
+
+/ {
+	model = "Raptor MLK-CU08-KU15P RVA23S64 EBBR";
+	compatible = "raptor,cu08", "raptor,rva23";
+};
+
+&ddr { reg = <0 0x80000000 1 0>; };

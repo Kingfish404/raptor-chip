@@ -48,19 +48,20 @@ Bus Interface: AXI4, XLEN-bit data/addr containers, 4-bit ID; up to 8 burst-capa
 Addresses: 32-bit physical by default in both modes; RV64 RAPT_PADDR_BITS=32..38.
            RV64 stores PCs in 64 bits with H enabled (40 bits sign-extended when H is off).
 Default uarch: decode / rename / dispatch / commit = 2 (direct prefix dispatch);
-               2 integer ALU ports, ROB=32, ALQ=8, BRQ=8, MDQ=4, FPQ=8, IOQ=8, SQ=16,
-               6 completion ports, 16 branch checkpoints, integer PRF=64, FPR=32 x 64-bit.
-Prediction: TAGE + 512-entry 4-way BTB + 32-entry ITT + 32-entry loop predictor + 16-entry RAS.
+               2 integer ALU ports, ROB=32, ALQ=8, BRQ=8, MDQ=4, FPQ=8, IOQ=8, SQ=8,
+               6 completion ports, 16 branch checkpoints, integer PRF=64, physical FPRF=64 x 64-bit.
+Prediction: TAGE + 512-entry 4-way BTB + 32-entry ITT + 32-entry loop predictor + 8-entry RAS.
 Caches: L1I/L1D = 16 KiB each, 4-way, 64 B lines; L1I hit-under-prefetch + 8-entry FDIP;
-        L1D write-back, 4 MSHRs (8 in default-w4), 2 writeback buffers, degree-2 IP-stride prefetcher.
+        L1D write-back, 4 MSHRs (8 in default-w4), 2 writeback buffers, 16-entry best-offset load prefetcher.
         ITLB=16; DTLB=64 (2-way, load/store replicas); shared L2 TLB=512 (4-way).
         No L2 cache in default; default-l2 / chip64-rva23 enable 512 KiB (default-w4-l2: 256 KiB), 8 ways.
 
 Verification: RISCOF / ACT4, scalar, vector and guest-mode difftest, RVFI and SVA.
 ```
 
-Scalar F/D/Zfhmin operations use an out-of-order FPQ and ROB-backed FP renaming.
-The 32 x 64-bit architectural FPR bank updates at retirement. Vector instructions
+Scalar F/D/Zfhmin operations use an out-of-order FPQ and 64 physical 64-bit
+registers. Retirement updates the committed FP map. A branch checkpoint restores
+the speculative FP map and reclaims younger destinations on fast rewind. Vector instructions
 issue through the integer system path and execute under ROB-head ownership.
 The VPU shares translation, protection and L1D with the scalar pipeline and
 reports precise traps with `vstart` for restart. See the [VPU manual](./docs/vpu.md).
@@ -155,10 +156,10 @@ flowchart TB
         MDQ["MDQ 4<br/>pipelined MUL<br/>iterative DIV"]
         FPQ["FPQ 8 | FEU<br/>F / D / Zfhmin"]
         VPU["VPU | V 1.0<br/>VLEN 128 | ELEN 64<br/>ROB-head authorization"]
-        LSU["LSU | IOQ 8 | dual-AGU<br/>unified SQ 16"]
+        LSU["LSU | IOQ 8 | dual-AGU<br/>unified SQ 8"]
         CPL["Completion x6 | N+4<br/>completion register"]
         PRF["Integer PRF 64<br/>4R / 6W"]
-        FPR["FP result file<br/>committed FPR 32 x 64"]
+        FPR["Physical FPRF 64 x 64<br/>32 architectural FPRs"]
         CMU["CMU<br/>in-order commit 2"]
         CSR["CSR | M / S / U<br/>traps | Sv32 / Sv39 | PMP"]
         ORD --> ALQ & BRQ & MDQ & FPQ & LSU

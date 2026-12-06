@@ -72,6 +72,8 @@ module tb_cache_stream #(
         if (release_has_data_o) dirty_releases++;
         else clean_releases++;
       end
+      if (rapt_pkg::L2LinkConfig.cache && !dut.L2Inclusive && (l2_probe_valid || release_valid_o))
+        $fatal(1, "non-inclusive client sent a directory probe or voluntary Release");
       if (release_ack_i) begin
         release_acks++;
 `ifdef RAPT_L2_EN
@@ -91,6 +93,8 @@ module tb_cache_stream #(
   logic probe_window_i, writeback_bus_pending_o;
   logic l2_probe_valid, inject_probe_valid = 1'b0;
   logic [XLEN-1:0] l2_probe_addr, inject_probe_addr = '0;
+  bit dma_write;
+  logic [XLEN-1:0] dma_first, dma_last;
   bit watch_real_probe = 0, saw_real_probe = 0;
   logic clock = 0, reset = 1;
   assign probe_valid_i = inject_probe_valid || l2_probe_valid;
@@ -112,14 +116,16 @@ module tb_cache_stream #(
   rapt_l1d #(
       .WriteBack(WriteBack)
   ) dut (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .l2tlb_req_o(),
       .l2tlb_ready_i(1'b0),
       .l2tlb_rsp_i('0),
-      .external_write_valid_i(1'b0),
+      .external_write_valid_i(dma_write),
       .external_write_pending_i(1'b0),
-      .external_write_first_i('0),
-      .external_write_last_i('0),
+      .external_write_first_i(dma_first),
+      .external_write_last_i(dma_last),
       .*
   );
   rapt_bus bus_dut (
@@ -250,7 +256,9 @@ module tb_cache_stream #(
         .rnp_rwstate(rnp_rwstate)
     );
   end else begin : g_l2
-    rapt_l2 l2 (
+    rapt_l2 #(
+        .Inclusive(rapt_pkg::L2LinkConfig.inclusive)
+    ) l2 (
         .sram_ctrl_i(rapt_pkg::SramCtrlReset),
         .clock,
         .reset,
@@ -696,11 +704,147 @@ module tb_cache_stream #(
     lsu_l1d.walu = 8'({WordBytes{1'b1}});
     $display("PASS: WB preserves older store response ownership RV%0d", XLEN);
   endtask
+  int local_pte_reads, external_pte_reads, pte_cycles, max_pte_cycles;
+  always @(posedge clock) begin
+    if (dut.ptw_inspect) pte_cycles++;
+    if (dut.dptw_return) begin
+      local_pte_reads++;
+      if (pte_cycles + 1 > max_pte_cycles) max_pte_cycles = pte_cycles + 1;
+      pte_cycles = 0;
+    end
+    if (l1d_bus.arvalid && l1d_bus.ar_ptw && l1d_bus.rready) external_pte_reads++;
+  end
+
+  task automatic dirty_pte(input logic [XLEN-1:0] addr, value);
+    load(addr, ram[index_of(addr)]);
+    store_word_for_probe_test(addr, value, 1);
+    if (ram[index_of(addr)] == value) $fatal(1, "PTE setup reached backing RAM");
+  endtask
+
+  task automatic sfence_pages;
+    @(negedge clock);
+    cmu_bcast.sfence_all_vpn = 1;
+    cmu_bcast.sfence_all_asid = 1;
+    cmu_bcast.sfence_valid = 1;
+    @(negedge clock);
+    cmu_bcast.sfence_valid = 0;
+  endtask
+
+  task automatic expect_load_fault(input logic [XLEN-1:0] va, expected_cause);
+    @(negedge clock);
+    lsu_l1d.raddr = va;
+    lsu_l1d.ralu = XLEN == 64 ? 5'b00011 : 5'b00010;
+    lsu_l1d.rvalid = 1;
+    for (int n = 0; n < 200 && !lsu_l1d.rready; n++) @(negedge clock);
+    if (!lsu_l1d.rready || !lsu_l1d.trap || lsu_l1d.cause != expected_cause)
+      $fatal(
+          1, "translated load %h expected cause %0d, got %0d", va, expected_cause, lsu_l1d.cause
+      );
+    @(negedge clock);
+    lsu_l1d.rvalid = 0;
+    idle();
+  endtask
+
+  task automatic ptw_resident_levels;
+    localparam logic [XLEN-1:0] Va = XLEN'('h41083000), Pa = XLEN'('h80005000);
+    localparam logic [XLEN-1:0] Root = XLEN'('h8000a000), Mid = XLEN'('h8000b000);
+    localparam logic [XLEN-1:0] Leaf = XLEN'('h8000c000);
+    localparam logic [XLEN-1:0] LeafWord = Leaf + XLEN'(WordBytes * (int'(Va >> 12) & (XLEN == 64 ? 511 : 1023)));
+    localparam int Levels = XLEN == 64 ? 3 : 2;
+    int accepted;
+    if (XLEN == 64) begin
+      dirty_pte(Root + XLEN'(WordBytes * (int'(Va >> 30) & 511)), (Mid >> 2) | XLEN'(1));
+      dirty_pte(Mid + XLEN'(WordBytes * (int'(Va >> 21) & 511)), (Leaf >> 2) | XLEN'(1));
+    end else begin
+      dirty_pte(Root + XLEN'(WordBytes * (int'(Va >> 22) & 1023)), (Leaf >> 2) | XLEN'(1));
+    end
+    dirty_pte(LeafWord, (Pa >> 2) | XLEN'(7));
+    @(negedge clock);
+    pmp_update.addr_we = 1;
+    pmp_update.addr_idx = 0;
+    pmp_update.raw_addr = '1;
+    pmp_update.napot_mask = '1;
+    pmp_update.cfg_we = '1;
+    pmp_update.mode_off = ~`RAPT_PMP_NUM'(1);
+    pmp_update.mode_napot = 1;
+    pmp_update.cfg_r = 1;
+    @(negedge clock);
+    pmp_update.addr_we = 0;
+    pmp_update.cfg_we = 0;
+    csr_bcast.priv = `RAPT_PRIV_S;
+    csr_bcast.dmmu_en = 1;
+    csr_bcast.satp_ppn = `RAPT_CSR_SATP_PPN_W'(Root >> 12);
+    expect_load_fault(Va, XLEN'(`RAPT_CAUSE_LOAD_PAGE_FAULT));
+    if (local_pte_reads != Levels || external_pte_reads != 0 || max_pte_cycles > 4)
+      $fatal(
+          1,
+          "A=0 walk: hits=%0d external=%0d latency=%0d",
+          local_pte_reads,
+          external_pte_reads,
+          max_pte_cycles
+      );
+    // Software sets A/D in L1D and fences before retrying the original VA.
+    store_word_for_probe_test(LeafWord, (Pa >> 2) | XLEN'('hc7), 1);
+    sfence_pages();
+    load(Va, ram[index_of(Pa)]);
+    if (local_pte_reads != 2 * Levels || external_pte_reads != 0 || max_pte_cycles > 4)
+      $fatal(
+          1,
+          "A/D retry: hits=%0d external=%0d latency=%0d",
+          local_pte_reads,
+          external_pte_reads,
+          max_pte_cycles
+      );
+    accepted = local_pte_reads;
+    @(negedge clock);
+    pmp_update.cfg_we = '1;
+    pmp_update.cfg_r = 0;
+    @(negedge clock);
+    pmp_update.cfg_we = 0;
+    sfence_pages();
+    expect_load_fault(Va, XLEN'(`RAPT_CAUSE_LOAD_ACC_FAULT));
+    if (local_pte_reads != accepted || external_pte_reads != 0)
+      $fatal(1, "PMP denied resident root PTE returned data");
+    $display("PASS: %0d dirty PTE levels, A/D repair, PMP denial, maximum %0d clocks RV%0d",
+             Levels, max_pte_cycles, XLEN);
+  endtask
+
+  task automatic cached_i_pte(input logic [XLEN-1:0] address, expected, input bit dirty);
+    int cycles, reads;
+    reads = read_requests;
+    cycles = 0;
+    l1i_bus.araddr = address;
+    l1i_bus.ar_ptw = 1;
+    l1i_bus.arvalid = 1;
+    do begin
+      @(posedge clock);
+      cycles++;
+      if (cycles > 4) $fatal(1, "resident PTE exceeded four clocks");
+    end while (!l1i_bus.rready);
+    @(negedge clock);
+    l1i_bus.arvalid = 0;
+    while (!l1i_bus.ptw_rvalid && cycles < 5) begin
+      @(negedge clock);
+      cycles++;
+    end
+    if (!l1i_bus.ptw_rvalid || l1i_bus.ptw_rerr || l1i_bus.rdata != expected
+        || cycles > 4 || read_requests != reads || (dirty && ram[index_of(
+            address
+        )] == expected))
+      $fatal(1, "resident PTE failed local lookup, cycles=%0d", cycles);
+    $display("Resident I-PTW dirty=%0d response in %0d clocks RV%0d", dirty, cycles, XLEN);
+    @(posedge clock);
+    @(negedge clock);
+    l1i_bus.ar_ptw = 0;
+    idle();
+  endtask
+
   task automatic ptw_dirty_publication;
     logic [XLEN-1:0] address, expected;
     address = XLEN'('h80009000);
     expected = XLEN'('h12345678);
     load(address, ram[index_of(address)]);
+    cached_i_pte(address, ram[index_of(address)], 0);
     @(negedge clock);
     lsu_l1d.waddr = address;
     lsu_l1d.wdata = expected;
@@ -713,23 +857,7 @@ module tb_cache_stream #(
     repeat (4) @(negedge clock);
     if (writeback_idle || ram[index_of(address)] == expected)
       $fatal(1, "PTE store did not retain dirty ownership");
-    l1i_bus.araddr = address;
-    l1i_bus.ar_ptw = 1;
-    l1i_bus.arvalid = 1;
-    #1;
-    if (l1i_bus.rready) $fatal(1, "PTW accepted before dirty PTE publication");
-    for (int cycle = 0; cycle < 10000 && !l1i_bus.rready; cycle++) @(negedge clock);
-    if (!l1i_bus.rready) $fatal(1, "dirty PTE publication stalled");
-    @(posedge clock);
-    @(negedge clock);
-    l1i_bus.arvalid = 0;
-    for (int cycle = 0; cycle < 10000 && !l1i_bus.ptw_rvalid; cycle++) @(negedge clock);
-    if (!l1i_bus.ptw_rvalid || l1i_bus.ptw_rerr || l1i_bus.rdata != expected)
-      $fatal(1, "I-side PTW read stale dirty PTE data");
-    @(posedge clock);
-    @(negedge clock);
-    l1i_bus.ar_ptw = 0;
-    idle();
+    cached_i_pte(address, expected, 1);
     $display("PASS: WB PTW reads published dirty PTE RV%0d", XLEN);
   endtask
 
@@ -933,6 +1061,52 @@ module tb_cache_stream #(
     end
     $fatal(1, "load timed out addr=%h", addr);
   endtask
+  task automatic evict_shared_line(input logic [XLEN-1:0] base, expected);
+    localparam int SetStride = (1 << `RAPT_L2_LEN) * LineBytes;
+    // The directory prefers a clean victim. Make every competing way dirty.
+    for (int i = 1; i < 64 && ram[index_of(base)] != expected; i++) begin
+      automatic logic [XLEN-1:0] a = base + XLEN'(((i - 1) % 15 + 1) * SetStride);
+      // An ordinary L2 Put allocates without disturbing the private L1 set.
+      lsu_l1d.wzero = 1;
+      store_word_for_probe_test(a, '0);
+      lsu_l1d.wzero = 0;
+    end
+    if (ram[index_of(base)] != expected) $fatal(1, "dirty L2 victim never reached outer AXI");
+  endtask
+
+  // Evict an L2 line that is dirty in both levels. Memory must receive the
+  // L2 version, while L1 retains its newer copy until a targeted CBO.
+  task automatic noninclusive_eviction();
+    localparam logic [XLEN-1:0] Base = XLEN'('h80000000);
+    localparam logic [XLEN-1:0] Private = XLEN'('h76543210);
+    localparam logic [XLEN-1:0] Shared = XLEN'('h13572468);
+    load(Base, ram[index_of(Base)]);
+    store_word_for_probe_test(Base, Shared, 1);
+    writeback_drain = 1;
+    for (int c = 0; c < 10000 && !writeback_idle; c++) @(negedge clock);
+    if (!writeback_idle) $fatal(1, "L1 dirty publication stalled");
+    writeback_drain = 0;
+    store_word_for_probe_test(Base, Private, 1);
+    if (ram[index_of(Base)] == Shared) $fatal(1, "expected dirty resident L2 line");
+    evict_shared_line(Base, Shared);
+    load(Base, Private, 1);
+    invalidate(Base);
+    for (int c = 0; c < 10000 && ram[index_of(Base)] != Private; c++) @(negedge clock);
+    if (ram[index_of(Base)] != Private) $fatal(1, "CBO lost L1's newer version");
+    idle();
+    // A DMA write after software hands off this flushed block is now visible.
+    @(negedge clock);
+    dma_first = Base;
+    dma_last = Base + WordBytes - 1;
+    dma_write = 1;
+    ram[index_of(Base)] = XLEN'('h55aacc33);
+    @(negedge clock);
+    dma_write = 0;
+    invalidate(Base);
+    load(Base, XLEN'('h55aacc33));
+    $display("PASS: independent dirty L1/L2 eviction, CBO publication and DMA readback");
+  endtask
+
   task automatic acquire_after_store_miss(input logic [XLEN-1:0] addr, expected);
     int requests_before;
     requests_before = load_line_requests;
@@ -1098,6 +1272,75 @@ module tb_cache_stream #(
     end
     $fatal(1, "errored fill lost completion");
   endtask
+  // Address the same RAM pages through an architectural root-level leaf. The
+  // next page lies in the same leaf but can have a different PMP verdict.
+  localparam logic [XLEN-1:0] StreamPhys = XLEN'('h80003000);
+  localparam logic [XLEN-1:0] StreamVirt = XLEN'('h40003000);
+  localparam logic [XLEN-1:0] NextPage   = StreamPhys + 4096;
+  int cross_attempts, cross_issues, cross_reads;
+  bit watch_stream;
+  always @(posedge clock) begin
+    if (watch_stream) begin
+      if (dut.pf_probe_en && dut.load_pf_valid && dut.cross_candidate
+          && dut.pf_addr[XLEN-1:12] == NextPage[XLEN-1:12]) begin
+        cross_attempts++;
+        if (dut.pf_accept) cross_issues++;
+      end
+      if (l1d_bus.arvalid && l1d_bus.rready && l1d_bus.araddr[XLEN-1:12] == NextPage[XLEN-1:12])
+        cross_reads++;
+    end
+  end
+  task automatic prefetch_page(input bit permit);
+    localparam logic [XLEN-1:0] Root = XLEN'('h8000e000);
+    int attempts, issues, reads;
+    csr_bcast.satp_ppn = `RAPT_CSR_SATP_PPN_W'(Root >> 12);
+    ram[index_of(Root) + (XLEN == 64 ? 1 : 256)] = XLEN'('h200000cf);
+    // Entry zero describes the destination 4 KiB. Entry one permits RAM.
+    @(negedge clock);
+    pmp_update.addr_we = 1;
+    pmp_update.addr_idx = 0;
+    pmp_update.raw_addr = $bits(pmp_update.raw_addr)'((NextPage >> 2) | XLEN'(511));
+    pmp_update.napot_mask = $bits(pmp_update.napot_mask)'(1023);
+    @(negedge clock);
+    pmp_update.addr_idx = 1;
+    pmp_update.raw_addr = '1;
+    pmp_update.napot_mask = '1;
+    pmp_update.cfg_we = '1;
+    pmp_update.mode_off = ~`RAPT_PMP_NUM'(3);
+    pmp_update.mode_napot = `RAPT_PMP_NUM'(3);
+    pmp_update.cfg_r = `RAPT_PMP_NUM'(2) | `RAPT_PMP_NUM'(permit);
+    @(negedge clock);
+    pmp_update.addr_we = 0;
+    pmp_update.cfg_we = 0;
+    csr_bcast.priv = `RAPT_PRIV_S;
+    csr_bcast.dmmu_en = 1;
+    // The first pass brings the source lines into L1D. Distinct hits on the
+    // second pass train the predictor even with a blocking demand requester.
+    attempts = cross_attempts;
+    issues = cross_issues;
+    reads = cross_reads;
+    watch_stream = 1;
+    repeat (2) begin
+      for (int off = 0; off < 4096; off += LineBytes) begin
+        load(StreamVirt + XLEN'(off), ram[index_of(StreamPhys)+off/WordBytes]);
+      end
+    end
+    repeat (128) @(negedge clock);
+    watch_stream = 0;
+    if (cross_attempts == attempts || (cross_issues != issues) != permit
+        || (cross_reads != reads) != permit)
+      $fatal(
+          1,
+          "cross-page PMP permit=%b attempts=%0d allocations=%0d reads=%0d",
+          permit,
+          cross_attempts - attempts,
+          cross_issues - issues,
+          cross_reads - reads
+      );
+    $display("PASS: cross-page PMP permit=%b candidates=%0d allocations=%0d reads=%0d RV%0d",
+             permit, cross_attempts - attempts, cross_issues - issues, cross_reads - reads, XLEN);
+  endtask
+
   task automatic pmp_boundary(input int kind);
     logic [XLEN-1:0] base;
     int entry_id, requests_before;
@@ -1205,7 +1448,7 @@ module tb_cache_stream #(
     check_narrow = 1;
     load(base, ram[index_of(base)]);
     if (last_l1_len != 0) $fatal(1, "internal PMP boundary did not select word fallback");
-    if (WriteBack && L2WriteBack) begin
+    if (WriteBack && L2WriteBack && dut.L2Inclusive) begin
       requests_before = l1_requests;
       load(base, ram[index_of(base)]);
       if (l1_requests == requests_before)
@@ -1251,11 +1494,39 @@ module tb_cache_stream #(
       for (int i = 1; i <= `RAPT_L1D_N_WAYS + 1; i++)
       load(XLEN'('h80000000) + XLEN'(i * CapacityBytes), ram[index_of(
            XLEN'('h80000000)+XLEN'(i*CapacityBytes))]);
-      if (dirty_releases == 0 || release_acks == 0)
+      if (dut.L2Inclusive && (dirty_releases == 0 || release_acks == 0))
         $fatal(1, "MSHR replacement failed to release inclusive dirty victim");
       load(XLEN'('h80000000), XLEN'('haabbccdd));
-      $display("PASS: RV%0d writeback MSHR acquires inclusive L2 client and releases dirty victim",
-               XLEN);
+      if (!dut.L2Inclusive) begin
+        if (!dut.MergeStores || dirty_releases != 0) $fatal(1, "non-inclusive client contract");
+        // A partial cold store requires a read and dirty-byte merge.
+        @(negedge clock);
+        lsu_l1d.waddr = XLEN'('h8000e040);
+        lsu_l1d.wdata = XLEN'('h5a);
+        lsu_l1d.walu = 1;
+        lsu_l1d.wvalid = 1;
+        for (int c = 0; c < 1000; c++) begin
+          @(posedge clock);
+          if (dut.store_mshr_fire) break;
+          if (lsu_l1d.wready || c == 999) $fatal(1, "partial store missed its MSHR");
+        end
+        @(posedge clock);
+        if (!lsu_l1d.wready) $fatal(1, "missing partial store acknowledgement");
+        @(negedge clock);
+        lsu_l1d.wvalid = 0;
+        idle();
+        load(lsu_l1d.waddr, (ram[index_of(lsu_l1d.waddr)] & ~XLEN'(255)) | XLEN'('h5a));
+      end
+      $display("PASS: RV%0d MSHR victim publication, inclusive=%0d", XLEN, dut.L2Inclusive);
+      $finish;
+    end
+    if ($test$plusargs("PTE_WORDS")) begin
+      ptw_resident_levels();
+      $finish;
+    end
+    if ($test$plusargs("PREFETCH_PAGE")) begin
+      prefetch_page(0);
+      prefetch_page(1);
       $finish;
     end
     if ($test$plusargs("WB_PTW_READ") || $test$plusargs("WB_PTW_PENDING_STORE")) begin
@@ -1315,7 +1586,7 @@ module tb_cache_stream #(
     phase = "capacity hot sweep";
     for (int offset = 0; offset < CapacityBytes; offset += WordBytes)
     load(XLEN'('h80000000) + XLEN'(offset), ram[offset/WordBytes], 1);
-    if (!WriteBack && !Rnp && L2WriteBack) begin
+    if (!WriteBack && !Rnp && L2WriteBack && dut.L2Inclusive) begin
       int before_probe_req;
       load(XLEN'('h80000000), ram[0], 1);
       load(XLEN'('h80001000), ram[4096/WordBytes], 1);
@@ -1345,7 +1616,8 @@ module tb_cache_stream #(
       if (l1_requests != before_probe_req + 1)
         $fatal(1, "actual L2 replacement left a stale L1D copy");
     end
-    if (WriteBack && L2WriteBack) begin
+    if (WriteBack && L2WriteBack && !dut.L2Inclusive) noninclusive_eviction();
+    if (WriteBack && L2WriteBack && dut.L2Inclusive) begin
       int before_probe_req;
       int clean_before, dirty_before, ack_before;
       if (dut.StorePrefetch) store_miss_prefetch();
@@ -1446,18 +1718,19 @@ module tb_cache_stream #(
       lsu_l1d.wvalid = 0;
       load(XLEN'('h80000000), XLEN'('h76543210), 1);
       if (ram[0] == XLEN'('h76543210)) $fatal(1, "dirty L1D store reached outer memory early");
+      // A Get of another word in the owned line must probe its dirty owner.
       watch_real_probe = 1;
-      for (int i = 0; i < 256 && !saw_real_probe; i++)
-      instruction_read(XLEN'('h80000000) + XLEN'(((i % 15) + 1) * 65536));
+      instruction_read(XLEN'('h80000000) + XLEN'(2 * WordBytes));
       watch_real_probe = 0;
-      if (!saw_real_probe || ram[0] != XLEN'('h76543210))
-        $fatal(1, "dirty L1D line was not released and written back on L2 replacement");
+      if (!saw_real_probe) $fatal(1, "Get failed to probe its dirty owner");
+      evict_shared_line(XLEN'('h80000000), XLEN'('h76543210));
       before_probe_req = l1_requests;
       load(XLEN'('h80000000), XLEN'('h76543210));
       if (l1_requests != before_probe_req + 1)
         $fatal(1, "L2 replacement retained a dirty L1D copy");
 
       @(negedge clock);
+      lsu_l1d.waddr = XLEN'('h80000000);
       lsu_l1d.wdata = XLEN'('h13572468);
       lsu_l1d.wvalid = 1;
       for (int cycle = 0; cycle < 10000 && !lsu_l1d.wready; cycle++) @(negedge clock);

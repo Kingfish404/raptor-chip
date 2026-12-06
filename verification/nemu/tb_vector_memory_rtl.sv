@@ -16,6 +16,7 @@ module tb_vector_memory_rtl #(
   logic [8:0] vr_addr;
   logic [1:0] vr_size;
   logic [63:0] vr_wdata, vr_rdata;
+  logic [7:0] vr_byte_enable;
   logic mem_valid, mem_ready, mem_write, mem_probe;
   logic [XLEN-1:0] mem_addr;
   logic [1:0] mem_size;
@@ -68,6 +69,7 @@ module tb_vector_memory_rtl #(
       .vr_addr,
       .vr_size,
       .vr_wdata,
+      .vr_byte_enable,
       .vr_rsp_valid,
       .vr_rsp_ready,
       .vr_rdata,
@@ -121,8 +123,10 @@ module tb_vector_memory_rtl #(
         vr_rdata <= '0;
         for (int byte_index = 0; byte_index < 8; byte_index++) begin
           if (byte_index < (1 << vr_size)) begin
-            if (vr_write) vector_storage[int'(vr_addr)+byte_index] <= vr_wdata[byte_index*8+:8];
-            else vr_rdata[byte_index*8+:8] <= vector_storage[int'(vr_addr)+byte_index];
+            if (vr_write) begin
+              if (vr_byte_enable[byte_index])
+                vector_storage[int'(vr_addr)+byte_index] <= vr_wdata[byte_index*8+:8];
+            end else vr_rdata[byte_index*8+:8] <= vector_storage[int'(vr_addr)+byte_index];
           end
         end
       end

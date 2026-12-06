@@ -823,6 +823,28 @@ linux-build: $(LINUX_MEMPROBE_ELF) ## Build all user-mode suites as static RV64 
 		AGENT_FLOW_TURNS=$(AGENT_LINUX_FLOW_TURNS) \
 		RAGENTBENCH_TIMEBASE_HZ=$(FPGA_TIMEBASE_HZ) \
 		RAGENTBENCH_CORE_CLOCK_MHZ=$(FPGA_CORE_CLOCK_MHZ) build
+	+@$(MAKE) $(Q) -C $(APP_HOME)/benchmarks/sysio \
+		LINUX_CROSS_COMPILE=$(LINUX_CROSS_COMPILE) \
+		LINUX_ARCH=$(LINUX_ARCH) LINUX_OUT_ROOT=$(LINUX_OUT_ROOT) build
+	+@$(MAKE) $(Q) -C $(APP_HOME)/benchmarks/unixbench \
+		LINUX_CROSS_COMPILE=$(LINUX_CROSS_COMPILE) \
+		LINUX_ARCH=$(LINUX_ARCH) LINUX_OUT_ROOT=$(LINUX_OUT_ROOT) build
+
+unixbench-build: ## Cross-compile pinned upstream byte-unixbench for RV64 Linux
+	+@$(MAKE) $(Q) -C $(APP_HOME)/benchmarks/unixbench \
+		LINUX_CROSS_COMPILE=$(LINUX_CROSS_COMPILE) \
+		LINUX_ARCH=$(LINUX_ARCH) LINUX_OUT_ROOT=$(LINUX_OUT_ROOT) build
+
+sysio-build: ## Build RV64 Linux rich-OS memory/IO/network/IPC benchmark (sysio.elf)
+	+@$(MAKE) $(Q) -C $(APP_HOME)/benchmarks/sysio \
+		LINUX_CROSS_COMPILE=$(LINUX_CROSS_COMPILE) \
+		LINUX_ARCH=$(LINUX_ARCH) LINUX_OUT_ROOT=$(LINUX_OUT_ROOT) build
+
+richos-build: sysio-build unixbench-build ## Build all rich-OS Linux benchmarks (UnixBench + SysIO)
+
+richos-test: ## Run native smoke & unit tests for rich-OS benchmarks and report pipeline
+	+@$(MAKE) $(Q) -C $(APP_HOME)/benchmarks/sysio native-smoke
+	@$(PYTHON) -m unittest discover -s $(APP_HOME)/benchmarks/richos -p 'test_*.py' -q
 
 fpga-ubuntu-install: linux-build ## Build and install RV64 Linux app/ suites into UBUNTU_ROOTFS
 	@$(PYTHON) $(APP_HOME)/lib/install_distro_apps.py \
@@ -871,5 +893,6 @@ clean: ## Clean all build artifacts
 		tests-build tests-sim tests-nemu \
 		demos-build demos-sim demos-nemu \
 		chawan-build chawan-verify chawan-install \
+		unixbench-build sysio-build richos-build richos-test \
 		linux-build fpga-ubuntu-install fpga-debian-install fpga-alpine-install \
         all clean

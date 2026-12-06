@@ -1,8 +1,9 @@
 # Friendly module name -> synthesizable SystemVerilog top and clock port.
 # Core hierarchy blocks and selected scalable leaves for isolated comparison.
-MODULES := core frontend backend memory bpu ifu fqu stream_queue l1i idu rnu rename_checkpoint rou prf fpr dpu dispatch_select dispatch_steer issue_select muldiv_fu ieu feu cmu csr lsu l1d bus axi l2
-MODULES += recovery_pending
-MODULES += l2_data_array l2_refill_mshrs l2_subsystem
+MODULES := core frontend backend memory bpu ifu fqu stream_queue l1i idu rnu \
+           rename_checkpoint rou prf fpr dpu dispatch_select dispatch_steer \
+           issue_select muldiv_fu ieu feu cmu csr lsu l1d bus axi l2 \
+           recovery_pending l2_data_array l2_refill_mshrs l2_subsystem
 
 TOP_recovery_pending := rapt_recovery_pending
 TOP_l2_refill_mshrs := rapt_l2_refill_mshrs
@@ -48,15 +49,17 @@ CLOCK_fp_registers := clock
 CLOCK_l2tlb := clock
 
 # Cluster debug, vector, and uncore/top targets.
-MODULES += cluster vpu dm debug_arbiter coherence_hub clint
+MODULES += cluster vpu dtm dm debug_arbiter coherence_hub clint
 TOP_cluster := rapt
 TOP_vpu := rapt_vpu_core
+TOP_dtm := rapt_dtm
 TOP_dm := rapt_dm
 TOP_debug_arbiter := rapt_debug_arbiter
 TOP_coherence_hub := rapt_coherence_hub
 TOP_clint := rapt_clint
 CLOCK_cluster := clock
 CLOCK_vpu := clock
+CLOCK_dtm := clock
 CLOCK_dm := clock
 CLOCK_debug_arbiter := clock
 CLOCK_coherence_hub := clock

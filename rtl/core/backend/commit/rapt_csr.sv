@@ -116,6 +116,7 @@ module rapt_csr #(
     MENVCFGH
   } csr_t;
 
+  wire write_csr = (rou_csr.valid || rou_csr.debug_access) && rou_csr.csr_wen;
   logic [1:0] priv_mode;
 `ifdef RAPT_V_EXTENSION
   localparam logic [XLEN-1:0] VectorStatusMask = XLEN'(3) << 9;
@@ -187,8 +188,7 @@ module rapt_csr #(
   logic [XLEN-1:0] bus_error_addr;
   logic [7:0] bus_error_strb;
   logic bus_error_ack;
-  assign bus_error_ack = rou_csr.valid && rou_csr.csr_wen
-      && rou_csr.csr_addr == `RAPT_CSR_MBERR_STATUS;
+  assign bus_error_ack = write_csr && rou_csr.csr_addr == `RAPT_CSR_MBERR_STATUS;
   always_ff @(posedge clock) begin
     if (reset) begin
       bus_error_pending <= 0;
@@ -437,9 +437,11 @@ module rapt_csr #(
   assign mip_write_mask = MipWmask
       & ~(sstc_en ? (XLEN'(1) << `RAPT_CSR_MIE_STIE) : XLEN'(0));
 
-  assign raddr = exu_csr.raddr;
-  assign eff_raddr = (HypEn64 && virt_q) ? alias_vs_csr(raddr) : raddr;
-  assign eff_waddr = (HypEn64 && virt_q) ? alias_vs_csr(rou_csr.csr_addr) : rou_csr.csr_addr;
+  assign raddr = rou_csr.debug_access ? rou_csr.csr_addr : exu_csr.raddr;
+  assign eff_raddr = (HypEn64 && virt_q && !rou_csr.debug_access)
+      ? alias_vs_csr(raddr) : raddr;
+  assign eff_waddr = (HypEn64 && virt_q && !rou_csr.debug_access)
+      ? alias_vs_csr(rou_csr.csr_addr) : rou_csr.csr_addr;
   always_comb begin
     case (eff_waddr)
       `RAPT_CSR_FFLAGS:    waddr_reg = FFLAGS;
@@ -479,8 +481,50 @@ module rapt_csr #(
       default:             waddr_reg = MNONE__;
     endcase
   end
+  logic trigger_select;
+  logic [1:0][XLEN-1:0] trigger_data;
+  logic [1:0][5:0] trigger_mode;  // VS, VU, M, S, U, execute
+  wire [XLEN-1:0] trigger_control = (XLEN'(6) << (XLEN-4)) | (XLEN'(1) << (XLEN-5))
+      | (HypEn64 ? (XLEN'(trigger_mode[trigger_select][5:4]) << 23) : '0)
+      | (XLEN'(1) << 12) | (XLEN'(trigger_mode[trigger_select][3]) << 6)
+      | (XLEN'(trigger_mode[trigger_select][2:0]) << 2);
+  always_ff @(posedge clock) begin
+    if (reset) begin
+      trigger_select <= 1'b0;
+      trigger_mode <= '0;
+      trigger_data <= '0;
+    end else if (write_csr) begin
+      // Retain the last legal index when the debugger enumerates past it.
+      if (eff_waddr == 12'h7a0 && rou_csr.csr_wdata <= 1) trigger_select <= rou_csr.csr_wdata[0];
+      if (rou_csr.debug_access && eff_waddr == 12'h7a1)
+        trigger_mode[trigger_select] <= rou_csr.csr_wdata[XLEN-1-:4] == 6 ? {
+          HypEn64 ? rou_csr.csr_wdata[24:23] : 2'b00,
+          rou_csr.csr_wdata[6],
+          rou_csr.csr_wdata[4:2]
+        } : '0;
+      if (rou_csr.debug_access && eff_waddr == 12'h7a2)
+        trigger_data[trigger_select] <= rou_csr.csr_wdata;
+    end
+  end
+  for (genvar t = 0; t < 2; t++) begin : g_trigger
+    localparam int PcBits = `RAPT_PC_BITS_OF(XLEN);
+    wire [PcBits-1:0] pc = PcBits'(trigger_data[t]);
+    wire mode_enabled = virt_q
+        ? (priv_mode == `RAPT_PRIV_S ? trigger_mode[t][5] : trigger_mode[t][4])
+        : (priv_mode == `RAPT_PRIV_M ? trigger_mode[t][3]
+           : priv_mode == `RAPT_PRIV_S ? trigger_mode[t][2] : trigger_mode[t][1]);
+    assign csr_bcast.trigger_enable[t] = rou_csr.debug_enable && mode_enabled && trigger_mode[t][0]
+        && trigger_data[t] == `RAPT_PC_SEXT(XLEN, pc);
+    assign csr_bcast.trigger_pc[t] = pc;
+  end
+
   always_comb begin
     case (eff_raddr)
+      12'h7a0: exu_csr.rdata = XLEN'(trigger_select);
+      12'h7a1: exu_csr.rdata = trigger_control;
+      12'h7a2: exu_csr.rdata = trigger_data[trigger_select];
+      12'h7a4: exu_csr.rdata = XLEN'(32'h0100_0040);
+      12'h7a3, 12'h7a5: exu_csr.rdata = '0;
       `RAPT_CSR_FFLAGS: exu_csr.rdata = XLEN'(csr[FCSR][4:0]);
       `RAPT_CSR_FRM: exu_csr.rdata = XLEN'(csr[FCSR][7:5]);
       `RAPT_CSR_FCSR: exu_csr.rdata = XLEN'(csr[FCSR][7:0]);
@@ -714,7 +758,6 @@ module rapt_csr #(
   assign csr_bcast.satp_asid = csr[SATP___][`RAPT_CSR_SATP_ASID_LSB +: 9];
   // Retire the fetch enables on the same edge as translation CSR and privilege changes.
   wire legal_satp_mode = wdata64[63:60] == 4'd0 || wdata64[63:60] == 4'd8;
-  wire write_csr = rou_csr.valid && rou_csr.csr_wen;
   wire write_vsatp = write_csr && HypEn64 && eff_waddr == `RAPT_CSR_VSATP____ && legal_satp_mode;
   wire write_hgatp = write_csr && HypEn64 && eff_waddr == `RAPT_CSR_HGATP;
   wire vsatp_en_next = write_vsatp ? wdata64[63:60] == 4'd8 : vsatp_en;
@@ -727,7 +770,10 @@ module rapt_csr #(
   always_comb begin
     priv_next = priv_mode;
     virt_next = virt_q;
-    if (rou_csr.valid) begin
+    if (rou_csr.debug_resume) begin
+      priv_next = rou_csr.resume_prv;
+      virt_next = virt_q && rou_csr.resume_prv != `RAPT_PRIV_M;
+    end else if (rou_csr.valid) begin
       if (trap_enter) begin
         priv_next = (trap_to_vs || trap_to_s) ? `RAPT_PRIV_S : `RAPT_PRIV_M;
         virt_next = trap_to_vs;
@@ -963,7 +1009,7 @@ module rapt_csr #(
   assign csr_bcast.hgatp_ppn = HypEn64 ? hgatp64[`RAPT_CSR_SATP_PPN_W-1:0] : '0;
   assign csr_bcast.hgatp_en = hgatp_en_q;
   assign csr_bcast.eff_data_guest = eff_data_guest;
-  assign csr_bcast.hgatp_flush = HypEn64 && !reset && rou_csr.valid && rou_csr.csr_wen
+  assign csr_bcast.hgatp_flush = HypEn64 && !reset && write_csr
       && (eff_waddr == `RAPT_CSR_HGATP || eff_waddr == `RAPT_CSR_MENVCFG
           || eff_waddr == `RAPT_CSR_HENVCFG);
 
@@ -1017,7 +1063,7 @@ module rapt_csr #(
       end
     endcase
 
-    if (rou_csr.valid && rou_csr.csr_wen && cfg_write) begin
+    if (write_csr && cfg_write) begin
       for (int i = 0; i < `RAPT_PMP_NUM; i++) begin
         if (i >= cfg_base && i < cfg_base + cfg_count && !pmpcfg_r[i][`RAPT_PMPCFG_L_]) begin
           pmp_update.cfg_we[i]      = 1'b1;
@@ -1039,7 +1085,7 @@ module rapt_csr #(
 
     pidx = rou_csr.csr_addr[3:0];
     addr_locked = pmp_addr_locked(pidx);
-    if (rou_csr.valid && rou_csr.csr_wen
+    if (write_csr
       && rou_csr.csr_addr >= PMPAddrBase
       && rou_csr.csr_addr <= PMPAddrLast
       && int'(pidx) <
@@ -1056,7 +1102,7 @@ module rapt_csr #(
     // Even an ignored (locked or unimplemented) PMP write invalidates cached
     // data-access verdicts. Refresh entry zero unchanged to carry that event
     // over the existing update interface without weakening its lock semantics.
-    if (rou_csr.valid && rou_csr.csr_wen && !pmp_update.addr_we && !(|pmp_update.cfg_we)
+    if (write_csr && !pmp_update.addr_we && !(|pmp_update.cfg_we)
         && ((rou_csr.csr_addr >= `RAPT_CSR_PMPCFG0 && rou_csr.csr_addr <= `RAPT_CSR_PMPCFG3)
             || (rou_csr.csr_addr >= PMPAddrBase && rou_csr.csr_addr <= PMPAddrLast))) begin
       pmp_update.cfg_we[0] = 1'b1;
@@ -1071,6 +1117,15 @@ module rapt_csr #(
     end
   end
 
+  wire retired_fp_dirty = rapt_pkg::FpuEnable && rou_csr.valid && (rou_csr.fp_dirty
+      || (rou_csr.csr_wen && waddr_reg inside {FFLAGS, FRM, FCSR}));
+`ifdef RAPT_V_EXTENSION
+  wire fs_dirty = retired_fp_dirty || vector_fp_dirty_i;
+  wire vs_dirty = vector_dirty_i;
+`else
+  wire fs_dirty = retired_fp_dirty;
+  wire vs_dirty = 1'b0;
+`endif
   always_ff @(posedge clock) begin
     if (reset) begin
       csr_state[MCAUSE_] <= RESET_VAL;
@@ -1136,27 +1191,24 @@ module rapt_csr #(
         pmpaddr_r[i] <= '0;
       end
     end else begin
-`ifdef RAPT_V_EXTENSION
-      if (vector_dirty_i || vector_fp_dirty_i) begin
-        csr_state[MSTATUS] <= csr[MSTATUS] |
-        `RAPT_CSR_MSTATUS_SD
-        | (vector_dirty_i ? VectorStatusMask : XLEN'(0)) |
-            (vector_fp_dirty_i ? (XLEN'(3) << 13) : XLEN'(0));
+      // A vector configuration and scalar FP writer may retire together.
+      if (fs_dirty || vs_dirty) begin
+        csr_state[MSTATUS][XLEN-1] <= 1'b1;
+        if (fs_dirty) csr_state[MSTATUS][14:13] <= 2'b11;
+        if (vs_dirty) csr_state[MSTATUS][10:9] <= 2'b11;
         if (HypEn64 && virt_q) begin
-          vsstatus_q <= vsstatus_q |
-          `RAPT_CSR_MSTATUS_SD
-          | (vector_dirty_i ? VectorStatusMask : XLEN'(0)) |
-              (vector_fp_dirty_i ? (XLEN'(3) << 13) : XLEN'(0));
+          vsstatus_q[XLEN-1] <= 1'b1;
+          if (fs_dirty) vsstatus_q[14:13] <= 2'b11;
+          if (vs_dirty) vsstatus_q[10:9] <= 2'b11;
         end
       end
-`endif
-      csr_state[MCYCLE_] <= csr[MCYCLE_] + 1;
-      if (csr[MCYCLE_] == '1 && !(rou_csr.valid && rou_csr.csr_wen && waddr_reg == MCYCLE_)) begin
+      if (!rou_csr.stopcount) csr_state[MCYCLE_] <= csr[MCYCLE_] + 1;
+      if (!rou_csr.stopcount && csr[MCYCLE_] == '1 && !(write_csr && waddr_reg == MCYCLE_)) begin
         csr_state[MCYCLEH] <= csr[MCYCLEH] + 1;
       end
       csr_state[MINSTRET] <= csr[MINSTRET] + XLEN'(rou_csr.retire_count);
       if (csr[MINSTRET] + XLEN'(rou_csr.retire_count) < csr[MINSTRET]
-          && !(rou_csr.valid && rou_csr.csr_wen && waddr_reg == MINSTRET)) begin
+          && !(write_csr && waddr_reg == MINSTRET)) begin
         csr_state[MINSTRETH] <= csr[MINSTRETH] + 1;
       end
       if (hpm3_inc) begin
@@ -1166,21 +1218,11 @@ module rapt_csr #(
           csr_state[MIP____][`RAPT_CSR_MIE_LCOFIE] <= 1'b1;
         end
       end
-      if (rou_csr.valid) begin
-        if (rapt_pkg::FpuEnable && rou_csr.fp_dirty) begin
-          csr_state[MSTATUS] <= csr[MSTATUS] | `RAPT_CSR_MSTATUS_SD | (XLEN'(3) << 13);
-          if (HypEn64 && virt_q) vsstatus_q <= vsstatus_q | `RAPT_CSR_MSTATUS_SD | (XLEN'(3) << 13);
-        end
-        if (rou_csr.fp_flags_valid) begin
+      if (rou_csr.valid || rou_csr.debug_access) begin
+        if (rou_csr.valid && rou_csr.fp_flags_valid) begin
           csr_state[FCSR][4:0] <= csr[FCSR][4:0] | rou_csr.fp_flags;
         end
         if (rou_csr.csr_wen) begin
-          if (rapt_pkg::FpuEnable
-              && (waddr_reg == FFLAGS || waddr_reg == FRM || waddr_reg == FCSR)) begin
-            csr_state[MSTATUS] <= csr[MSTATUS] | `RAPT_CSR_MSTATUS_SD | (XLEN'(3) << 13);
-            if (HypEn64 && virt_q)
-              vsstatus_q <= vsstatus_q | `RAPT_CSR_MSTATUS_SD | (XLEN'(3) << 13);
-          end
           if (eff_waddr == `RAPT_CSR_MBERR_STATUS) begin
             // No generic CSR storage write for platform W1C status.
           end else if (waddr_reg == FFLAGS) begin
@@ -1405,6 +1447,8 @@ module rapt_csr #(
             endcase
           end
         end
+      end
+      if (rou_csr.valid) begin
         if (trap_enter) begin
           if (trap_to_vs) begin
             vsepc_half_q <= trap_epc[XLEN-1:1];

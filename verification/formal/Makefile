@@ -52,6 +52,10 @@ SBY_RUN := $(FORMAL_SBY) --yosys "$(FORMAL_YOSYS)"
 FORMAL_BUS_PACK := build/formal_bus_pack.sv
 FORMAL_RESULTS_DIR ?= $(or $(TMPDIR),/tmp)/raptor-formal
 
+.PHONY: formal_vset
+formal_vset: check-tools ## Prove rename-stage vector configuration and scalar AVL results
+	$(SBY_RUN) --prefix "$(FORMAL_RESULTS_DIR)/vset" -f vset.sby
+
 .PHONY: zkt-mul
 zkt-mul: ## Prove default RV32/RV64 multiply operand-independent completion timing
 	$(SBY_RUN) -f zkt_mul.sby
@@ -142,7 +146,7 @@ all: formal_ieu_alu formal_ieu_muldiv formal_pmp formal_plru formal_clint formal
 	formal_dtm formal_bus formal_divsqrt formal_memory_progress formal_sram \
 	formal_rvfi_metadata formal_rvfi_platform formal_rou_rvfi formal_cache_nru \
 	formal_recovery_pending formal_stream_queue formal_rou_retire formal_l1d_data formal_prf \
-	formal_ioq_owner formal_ioq_store formal_axi_r_buffer formal_debug
+	formal_ioq_owner formal_ioq_store formal_sq_commit formal_axi_r_buffer formal_debug formal_vset
 
 .PHONY: formal_memory_progress
 formal_memory_progress: ## Check reduced L1D/bus bounded progress and cover collision recovery
@@ -211,6 +215,11 @@ formal_recovery_pending: check-tools ## Prove masked recovery selection and stal
 formal_stream_queue: check-tools ## Prove banked/BRAM stream queue transport against flop reference
 	python3 "$(RAPTOR_HOME)/verification/scripts/unit_contracts.py" stream-queue \
 	  --output "$(FORMAL_RESULTS_DIR)/stream-queue" --jobs "$(FORMAL_JOBS)"
+
+.PHONY: formal_sq_commit
+formal_sq_commit: check-tools ## Prove SQ retirement marks, rollback and resident preservation
+	@mkdir -p "$(FORMAL_RESULTS_DIR)"
+	$(SBY_RUN) -f --prefix "$(FORMAL_RESULTS_DIR)/sq_commit" sq_commit.sby
 
 FORMAL_ROU_RETIRE_PRESETS ?= formal
 .PHONY: formal_rou_retire
@@ -364,6 +373,10 @@ formal_plic_smp: check-tools ## Prove multi-hart PLIC (NCTX=4/8, NDEV=3/31) arbi
 
 formal_coherence_hub: check-tools ## Prove SMP coherence hub invariants (NHARTS=2/4, 16B/64B)
 	$(SBY_RUN) -f -j $(FORMAL_JOBS) coherence_hub.sby
+
+.PHONY: formal_io_coherent_dma
+formal_io_coherent_dma: check-tools ## Check dirty DMA ordering and bounded service on WB and SMP
+	$(SBY_RUN) -f -j $(FORMAL_JOBS) io_coherent_dma.sby
 
 L1D_SMP_PROBE_SRCS := $(RAPTOR_HOME)/rtl/rapt_pkg.sv \
 	$(shell find $(RAPTOR_HOME)/rtl/common $(RAPTOR_HOME)/rtl/sram \

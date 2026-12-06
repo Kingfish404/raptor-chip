@@ -123,19 +123,22 @@ interface mem_link_if #(
   logic              wr_rsp_error;
 
   modport master(
-      output rd_req_valid, rd_req_id, rd_req_addr, rd_req_size, rd_req_len, rd_req_burst, rd_req_pbmt, rd_req_noallocate,
+      output rd_req_valid, rd_req_id, rd_req_addr, rd_req_size, rd_req_len,
+             rd_req_burst, rd_req_pbmt, rd_req_noallocate,
       input rd_req_ready,
       input rd_rsp_valid, rd_rsp_id, rd_rsp_data, rd_rsp_last, rd_rsp_error,
       output rd_rsp_ready,
 
-      output wr_req_valid, wr_req_zero, wr_req_id, wr_req_addr, wr_req_size, wr_req_pbmt, wr_req_data, wr_req_strb,
+      output wr_req_valid, wr_req_zero, wr_req_id, wr_req_addr, wr_req_size,
+             wr_req_pbmt, wr_req_data, wr_req_strb,
       input wr_req_ready,
       input wr_rsp_valid, wr_rsp_id, wr_rsp_error,
       output wr_rsp_ready
   );
 
   modport slave(
-      input rd_req_valid, rd_req_id, rd_req_addr, rd_req_size, rd_req_len, rd_req_burst, rd_req_pbmt, rd_req_noallocate,
+      input rd_req_valid, rd_req_id, rd_req_addr, rd_req_size, rd_req_len,
+            rd_req_burst, rd_req_pbmt, rd_req_noallocate,
       output rd_req_ready,
       output rd_rsp_valid, rd_rsp_id, rd_rsp_data, rd_rsp_last, rd_rsp_error,
       input rd_rsp_ready,
@@ -201,6 +204,8 @@ interface l2_client_if #(
   logic              probe_ready;
   logic [  XLEN-1:0] probe_addr;
   logic              probe_window;
+  logic              dma_hold;
+  logic              dma_busy;
   // C: probe responses carrying dirty data.
   logic              probe_release_valid;
   logic              probe_release_ready;
@@ -235,7 +240,8 @@ interface l2_client_if #(
       input wr_req_ready,
       input wr_rsp_valid, wr_rsp_id, wr_rsp_error,
       output wr_rsp_ready,
-      input probe_valid, probe_addr, probe_window,
+      input probe_valid, probe_addr, probe_window, dma_hold,
+      output dma_busy,
       output probe_ready,
       output probe_release_valid, probe_release_addr, probe_release_data,
       input probe_release_ready,
@@ -257,7 +263,8 @@ interface l2_client_if #(
       output wr_req_ready,
       output wr_rsp_valid, wr_rsp_id, wr_rsp_error,
       input wr_rsp_ready,
-      output probe_valid, probe_addr, probe_window,
+      output probe_valid, probe_addr, probe_window, dma_hold,
+      input dma_busy,
       input probe_ready,
       input probe_release_valid, probe_release_addr, probe_release_data,
       output probe_release_ready,

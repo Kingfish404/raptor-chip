@@ -12,7 +12,7 @@
 /**
  * default-w4-l2 preset: 4-wide decode/rename/dispatch/commit core (3 integer
  * issue ports, ROB 64, PHY 96, 8 L1D MSHRs, write-back L1D) paired with a
- * 512 KiB 8-way inclusive write-back unified L2 cache (1024 sets x 8 ways x
+ * 512 KiB 8-way non-inclusive write-back unified L2 cache (1024 sets x 8 ways x
  * 64 B lines, RAPT_L2_LEN 10). Intended as the flagship KU15P Linux/application
  * configuration.
  *
@@ -75,11 +75,13 @@
 `define RAPT_PHT_SIZE 1024
 `define RAPT_BTB_SIZE 512
 `define RAPT_BTB_WAYS 4
-`define RAPT_RSB_SIZE 16
+`ifndef RAPT_RSB_SIZE
+`define RAPT_RSB_SIZE 8
+`endif
 
 // Direction-predictor (DIRP). The default is TAGE for the best IPC;
 // alternatives are kept for ablation / low-area builds.
-//   RAPT_BPU_DIRP_TAGE     - bimodal base + 3 tagged tables, history 8/16/64
+//   RAPT_BPU_DIRP_TAGE     - bimodal base + 3 tagged tables, history 5/18/64
 //   RAPT_BPU_DIRP_GSHARE   - PC XOR GHR indexed 2-bit counters
 //   RAPT_BPU_DIRP_BIMODAL  - PC-only 2-bit counters (default if none set)
 //   RAPT_BPU_DIRP_STATIC   - always-not-taken (control reference)
@@ -117,7 +119,7 @@
 `define RAPT_MDQ_SIZE 8
 `endif
 `ifndef RAPT_IOQ_SIZE
-`define RAPT_IOQ_SIZE 16
+`define RAPT_IOQ_SIZE 8
 `endif
 `ifndef RAPT_BRANCH_CHECKPOINTS
 `define RAPT_BRANCH_CHECKPOINTS 12
@@ -125,7 +127,7 @@
 
 // A store keeps its SQ entry from execute through committed drain.
 `ifndef RAPT_SQ_SIZE
-`define RAPT_SQ_SIZE 16
+`define RAPT_SQ_SIZE 8
 `endif
 
 // Hit-under-miss (Phase A2): while a load miss waits on the bus refill, the
@@ -225,7 +227,7 @@
 `define RAPT_L2TLB_WAYS 4
 
 // L2 unified cache (between rapt_bus and io_master).
-// 512 KiB = 1024 sets x 8 ways x 64 bytes, inclusive write-back (16 URAM288 on FPGA).
+// 512 KiB = 1024 sets x 8 ways x 64 bytes, non-inclusive write-back (16 URAM288 on FPGA).
 `ifndef RAPT_NO_L2
 `ifndef RAPT_L2_EN
 `define RAPT_L2_EN
@@ -233,6 +235,10 @@
 `endif
 // Let the write-back L2 own cacheable store completion.
 `define RAPT_L2_STORE_WRITEBACK
+// L1D publishes dirty data for walkers, FENCE.I and block maintenance.
+`ifndef RAPT_L2_INCLUSIVE
+`define RAPT_L2_INCLUSIVE 0
+`endif
 `ifndef RAPT_L2_LEN
 `define RAPT_L2_LEN 10           // 1024 sets (512 KiB)
 `endif

@@ -1,0 +1,6 @@
+/include/ "raptor-rva23-uefi.dts"
+
+/ {
+	model = "Raptor RK-XCKU5P-F RVA23S64 EBBR";
+	compatible = "raptor,rk-xcku5p-f", "raptor,rva23";
+};

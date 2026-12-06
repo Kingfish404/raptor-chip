@@ -24,7 +24,8 @@ import "DPI-C" function int unsigned npc_mem_write_outstanding();
 import "DPI-C" function void npc_difftest_mem_diff(
   input longint waddr,
   input longint wdata,
-  input byte    wstrb
+  input byte    wstrb,
+  input int unsigned prefix
 );
 import "DPI-C" function void pmem_read(
   input  longint raddr,
@@ -40,7 +41,8 @@ import "DPI-C" function void pmem_write(
 import "DPI-C" function void npc_difftest_mem_diff(
   input int  waddr,
   input int  wdata,
-  input byte wstrb
+  input byte wstrb,
+  input int unsigned prefix
 );
 import "DPI-C" function void pmem_read(
   input  int raddr,

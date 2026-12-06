@@ -21,8 +21,9 @@ interface rob_completion_owner_if #(
   logic [GENERATION_BITS-1:0] generation[ENTRIES];
   logic [PLEN-1:0] prd[ENTRIES];
   logic [RLEN-1:0] rd[ENTRIES];
-  modport owner(output live, executing, generation, prd, rd);
-  modport guard(input live, executing, generation, prd, rd);
+  rapt_pkg::fp_phys_t fp_prd[ENTRIES];
+  modport owner(output live, executing, generation, prd, rd, fp_prd);
+  modport guard(input live, executing, generation, prd, rd, fp_prd);
 endinterface
 
 interface rou_csr_if #(
@@ -55,7 +56,11 @@ interface rou_csr_if #(
   logic [rapt_pkg::index_bits(rapt_pkg::CommitWidth+1)-1:0] retire_count;
   logic fence_retired;
 
+  logic debug_access, debug_enable, debug_resume, stopcount;
+  logic [1:0] resume_prv;
+
   modport in(
+      input debug_access, debug_enable, debug_resume, stopcount, resume_prv,
       input pc,
       input csr_wen, csr_wdata, csr_addr, fp_flags_valid, fp_flags, fp_dirty,
       input ecall, ebreak, mret, sret,
@@ -64,6 +69,7 @@ interface rou_csr_if #(
       input retire_count, fence_retired
   );
   modport out(
+      output debug_access, debug_enable, debug_resume, stopcount, resume_prv,
       output pc,
       output csr_wen, csr_wdata, csr_addr, fp_flags_valid, fp_flags, fp_dirty,
       output ecall, ebreak, mret, sret,
@@ -76,18 +82,24 @@ endinterface
 interface rou_lsu_if #(
     parameter int XLEN = `RAPT_XLEN
 );
-  logic store;
-  logic [$clog2(`RAPT_ROB_SIZE)-1:0] dest;
+  logic store, second_store;
+  logic [$clog2(`RAPT_ROB_SIZE)-1:0] dest, second_dest;
   // Retirement marks an existing SQ owner; it never transfers store payload.
   // The virtual address remains an independent ownership assertion witness.
-  logic [XLEN-1:0] sq_vaddr;
+  logic [XLEN-1:0] sq_vaddr, second_sq_vaddr;
   logic [`RAPT_PC_BITS_OF(XLEN)-1:0] pc;
   logic valid;
 
   logic sq_ready;
   logic sq_empty;
-  modport in(input store, dest, sq_vaddr, pc, valid, output sq_ready, sq_empty);
-  modport out(output store, dest, sq_vaddr, pc, valid, input sq_ready, sq_empty);
+  modport in(
+      input store, dest, sq_vaddr, pc, valid, second_store, second_dest, second_sq_vaddr,
+      output sq_ready, sq_empty
+  );
+  modport out(
+      output store, dest, sq_vaddr, pc, valid, second_store, second_dest, second_sq_vaddr,
+      input sq_ready, sq_empty
+  );
 endinterface
 
 interface rou_cmu_if #(
@@ -103,6 +115,9 @@ interface rou_cmu_if #(
     logic [`RAPT_PC_BITS_OF(XLEN)-1:0] pc, npc;
     logic [PLEN-1:0] prd, prs;
     logic ebreak, difftest_skip, valid, c, trap, atomic;
+`ifdef RAPT_V_EXTENSION
+    logic vset;
+`endif
     logic ben, jen, jren, branch_mispredict, btaken;
 `ifdef RAPT_RVFI
     logic rvfi_trap;
@@ -113,6 +128,7 @@ interface rou_cmu_if #(
   } slot_t;
   slot_t slot[Width];
   logic [`RAPT_PC_BITS_OF(XLEN)-1:0] next_pc, branch_target_pc, redirect_pc;
+  rapt_pkg::tage_meta_t tage_meta;
   logic btaken, ben, jen, jren, atomic_sc;
   logic fence_time, fence_i, flush_pipe, flush_redirect, time_trap;
   logic sfence_valid, sfence_all_vpn, sfence_all_asid;
@@ -123,15 +139,17 @@ interface rou_cmu_if #(
   logic [XLEN-1:6] cbo_block;
   logic [$clog2(`RAPT_ROB_SIZE)-1:0] rob_head;
   modport out(
-      output slot, next_pc, branch_target_pc, redirect_pc, btaken, ben, jen, jren, atomic_sc,
-      fence_time, fence_i, sfence_valid, sfence_all_vpn, sfence_all_asid, sfence_vpn,
-      sfence_asid, cbo_inval, cbo_block, flush_pipe, flush_redirect,
+      output slot, next_pc, branch_target_pc, tage_meta, redirect_pc, btaken, ben, jen, jren,
+      output atomic_sc, fence_time, fence_i,
+      output sfence_valid, sfence_all_vpn, sfence_all_asid, sfence_vpn, sfence_asid,
+      output cbo_inval, cbo_block, flush_pipe, flush_redirect,
       data_context_change, fetch_context_stable, time_trap, rob_head
   );
   modport in(
-      input slot, next_pc, branch_target_pc, redirect_pc, btaken, ben, jen, jren, atomic_sc,
-      fence_time, fence_i, sfence_valid, sfence_all_vpn, sfence_all_asid, sfence_vpn,
-      sfence_asid, cbo_inval, cbo_block, flush_pipe, flush_redirect,
+      input slot, next_pc, branch_target_pc, tage_meta, redirect_pc, btaken, ben, jen, jren,
+      input atomic_sc, fence_time, fence_i,
+      input sfence_valid, sfence_all_vpn, sfence_all_asid, sfence_vpn, sfence_asid,
+      input cbo_inval, cbo_block, flush_pipe, flush_redirect,
       data_context_change, fetch_context_stable, time_trap, rob_head
   );
 endinterface

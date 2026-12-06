@@ -8,7 +8,7 @@
 `define RAPT_V_EXTENSION
 `endif
 `endif
-// 512 KiB inclusive-L2 preset. Core widths/queues, predictor, TLBs and L1
+// 512 KiB non-inclusive L2 preset. Core widths/queues, predictor, TLBs and L1
 // geometry match `default`; the L1D uses write-back and the unified L2 uses an
 // eight-way, four-bank layout.
 /**
@@ -71,7 +71,7 @@
 
 // Direction-predictor (DIRP). The default is TAGE for the best IPC;
 // alternatives are kept for ablation / low-area builds.
-//   RAPT_BPU_DIRP_TAGE     — bimodal base + 3 tagged tables, history 8/16/64
+//   RAPT_BPU_DIRP_TAGE     — bimodal base + 3 tagged tables, history 5/18/64
 //   RAPT_BPU_DIRP_GSHARE   — PC XOR GHR indexed 2-bit counters
 //   RAPT_BPU_DIRP_BIMODAL  — PC-only 2-bit counters
 //   RAPT_BPU_DIRP_STATIC   — always-not-taken (control reference)
@@ -172,7 +172,9 @@
 `define RAPT_DTLB_ENTRIES 64
 `define RAPT_DTLB_WAYS 2
 // Shared instruction/data second-level translation cache; zero bypasses it.
+`ifndef RAPT_L2TLB_ENTRIES
 `define RAPT_L2TLB_ENTRIES 512
+`endif
 `define RAPT_L2TLB_WAYS 4
 
 // L2 unified cache (between rapt_bus and io_master).
@@ -184,6 +186,10 @@
 `endif
 // Let the BOOM-style write-back L2 own cacheable store completion.
 `define RAPT_L2_STORE_WRITEBACK
+// L1D publishes dirty data for walkers, FENCE.I and block maintenance.
+`ifndef RAPT_L2_INCLUSIVE
+`define RAPT_L2_INCLUSIVE 0
+`endif
 `define RAPT_L2_LEN 10           // 1024 sets
 // 64-byte line (16 x 4B @ RV32, 8 x 8B @ RV64).
 `define RAPT_L2_LINE_LEN $clog2(`RAPT_CACHE_LINE_BYTES / (`RAPT_XLEN / 8))

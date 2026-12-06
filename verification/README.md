@@ -81,6 +81,55 @@ legacy SQ seed unless `VERILATOR_DIRECTED_SEED` is explicitly set.
 XSim/UVM runners require their completion marker and reject tool/UVM errors even
 when the simulator process returns zero.
 
+### Netboot DMA and cache maintenance
+
+```sh
+make -C verification verilator-netboot-dma-rv32 verilator-netboot-dma-rv64
+make -C verification verilator-netboot-dma-rv32 verilator-netboot-dma-rv64 \
+  NETBOOT_DMA_PLUSARGS=+FILE_BYTES=25165824
+make -C verification verilator-l2-hit-stream-rv32 verilator-l2-hit-stream-rv64
+```
+
+The netboot bench drives the memory interfaces used by the firmware's four-slot
+RX ring, descriptor MMIO, CBO retirement, byte copies and CRC-table loads. It
+connects the Ethernet RX DMA and the full `default-w4-l2` memory subsystem to
+a shared byte-addressed DDR model. The default file is 1,114,149 bytes and
+spans at least 17 congruent lines per L2 set. The 24 MiB run includes the terminating
+empty TFTP data block. Each run checks the received bytes, the unaligned
+destination through the CPU, both adjacent bytes and the final contents of DDR.
+Instruction execution, MAC/PHY timing and the board DDR controller are outside
+this bench.
+
+In non-inclusive mode, the L1D writeback queue keeps a physical line dirty through
+its B response. Stores, port-B reads and targeted maintenance consult those line
+matches. Refill installation also checks the victim and yields to invalidation.
+Before publishing an RX descriptor, the firmware drains dirty ownership for that
+slot. After DMA completion the sampled range kills clean speculative MSHRs, and
+the retired CBO orders the L2 lookup behind earlier writes and refills. The bench
+observes publication with an ordered device read and checks DDR byte by byte.
+
+Two concurrent LSU streams exercise dirty writebacks against resident L2 reads.
+The companion hit-stream test stalls a blocking install response, accepts an AW
+to another set and collides its W with the next read bank. It checks every beat
+against the installed way. It also installs two independent MSHRs during dirty
+eviction and checks the nonzero slot's deferred burst across a line boundary.
+The depth-one `l2_rw_order.sby` checks grants over
+symbolic state, including CBO admission, read bypass of AW and selection of a
+late MSHR response. The writeback-MSHR test holds B responses and checks the
+second load port with an independent resident line, a queued line and an
+arriving store. It also checks the walker's value after a merging store sets a
+resident PTE's valid bit and after a dirty PTE leaves L1D for memory.
+
+The netboot runs assume successful DDR responses. An outer write error during
+L2 CBO writeback enters the documented sticky `C_ERROR` state and requires reset.
+
+The RV64 whole-SoC test `verilator-fpga-soc-scene-w4-l2` executes Sv39 and RVV
+code while the board DMA shares the DDR port. Its user-mode `vmor.mm` exposed a
+lost issue when the FPGA queue selected a vector before the VPU could accept
+it. `iq_vector_head.sby` checks the ROB head and VPU readiness at the banked
+queue output. The paired `verilator-iq-vector-head-lutram-rv32` and
+`verilator-iq-vector-head-lutram-rv64` tests check release and scalar bypass.
+
 RTL files resolve by module name, with `rapt_pkg.sv` first and other RTL files as
 Verilator libraries. Testbench tops resolve from their actual `module`
 declarations, including multiple scenarios in one source file. Neither requires

@@ -43,6 +43,12 @@ module rapt_cu08_top (
     output wire cm005_b_mdc,
     inout wire cm005_b_mdio,
 `endif
+`ifdef NATIVE_WITH_JTAG_PINS
+    input wire jtag_tck,
+    input wire jtag_tms,
+    input wire jtag_tdi,
+    output wire jtag_tdo,
+`endif
     output wire [4:0] user_led
 );
   localparam int ClockHz = `NATIVE_CLOCK_HZ;
@@ -322,6 +328,9 @@ module rapt_cu08_top (
 `endif
 `ifdef NATIVE_WITH_IO_SOC
   rapt_native_io_soc #(
+`ifdef NATIVE_WITH_JTAG_DEBUG
+      .WithJtagDebug(1'b1),
+`endif
       .WithDdr(`NATIVE_DDR),
       .WithPeripheral(`NATIVE_CM005_BRIDGE),
       .WithLocalVirtioNet(`NATIVE_LOCAL_VIRTIO_NET),
@@ -366,10 +375,19 @@ module rapt_cu08_top (
       .slip_tx_data_o(),
       .slip_tx_valid_o(),
       .slip_tx_ready_i(1'b1),
+`ifdef NATIVE_WITH_JTAG_PINS
+      .jtag_tck,
+      .jtag_tms,
+      .jtag_tdi,
+      .jtag_tdo,
+`endif
       .ddr(ddr)
   );
 `else
   rapt_native_soc #(
+`ifdef NATIVE_WITH_JTAG_DEBUG
+      .WithJtagDebug(1'b1),
+`endif
       .WithDdr(`NATIVE_DDR),
       .WithPeripheral(`NATIVE_CM005_BRIDGE),
       .RamBytes(`NATIVE_RAM_BYTES),
@@ -378,6 +396,12 @@ module rapt_cu08_top (
   ) soc (
 `ifdef NATIVE_WITH_SAMPLING
       .replay,
+`endif
+`ifdef NATIVE_WITH_JTAG_PINS
+      .jtag_tck,
+      .jtag_tms,
+      .jtag_tdi,
+      .jtag_tdo,
 `endif
       .clk,
       .reset(soc_reset_q),

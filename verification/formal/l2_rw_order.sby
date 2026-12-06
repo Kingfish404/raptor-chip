@@ -1,0 +1,47 @@
+[tasks]
+rv32 prove32
+rv64 prove64
+cover32 rv32
+cover64 rv64
+[options]
+mode bmc
+depth 1
+cover32: mode cover
+cover64: mode cover
+[engines]
+smtbmc bitwuzla
+[script]
+plugin -i slang
+rv32: read_slang --single-unit -DSYNTHESIS -I. rapt_pkg.sv rapt_l*.sv rapt_s*.sv f*.sv
+rv64: read_slang --single-unit -DSYNTHESIS -DRAPT_RV64 -I. rapt_pkg.sv rapt_l*.sv rapt_s*.sv f*.sv
+prep -top formal_l2_rw_order -flatten
+cutpoint t:$dff t:$dffe t:$sdff t:$sdffe t:$adff t:$adffe
+opt_clean
+memory_map
+cutpoint t:$dff t:$dffe t:$sdff t:$sdffe
+setundef -undriven -anyseq
+opt_clean -purge
+[files]
+../../rtl/include/rapt.svh
+../../rtl/include/rapt_types.svh
+../../rtl/include/rapt_fp_ops.svh
+../../rtl/include/rapt_soc_if.svh
+../../rtl/include/npc/rapt_soc.svh
+../../rtl/configs/default-w4-l2/rapt_config.svh
+rapt_sva.svh formal_sva.svh
+../../rtl/rapt_pkg.sv
+../../rtl/sram/rapt_sram_1rw.sv
+../../rtl/uncore/l2cache/rapt_l2_bypass_ctrl.sv
+../../rtl/uncore/l2cache/rapt_l2_data_array.sv
+../../rtl/uncore/l2cache/rapt_l2_directory.sv
+../../rtl/uncore/l2cache/rapt_l2_evict_ctrl.sv
+../../rtl/uncore/l2cache/rapt_l2_hit_ctrl.sv
+../../rtl/uncore/l2cache/rapt_l2_mshr_frontend.sv
+../../rtl/uncore/l2cache/rapt_l2_mshr_scheduler.sv
+../../rtl/common/rapt_stream_queue.sv
+../../rtl/uncore/l2cache/rapt_l2_refill_ctrl.sv
+../../rtl/uncore/l2cache/rapt_l2_refill_mshrs.sv
+../../rtl/uncore/l2cache/rapt_l2_release_buffer.sv
+../../rtl/uncore/l2cache/rapt_l2_secondary_buffer.sv
+../../rtl/uncore/l2cache/rapt_l2.sv
+formal_l2_rw_order.sv

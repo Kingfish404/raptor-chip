@@ -1,6 +1,6 @@
 --- a/rtl/rapt.sv
 +++ b/rtl/rapt.sv
-@@ -47,6 +47,9 @@
+@@ -45,6 +45,9 @@ module rapt #(
  ) (
      input rapt_pkg::sram_ctrl_t sram_ctrl_i,
      input clock,
@@ -10,7 +10,7 @@
      output logic writeback_error_o,
      // Asserted only after core AXI traffic drains; retained integrations may
      // use this boundary to apply a boot setting without resetting the DM.
-@@ -187,6 +190,21 @@
+@@ -193,6 +196,21 @@ module rapt #(
    logic            dm_dbg_gpr_we;
    logic [     4:0] dm_dbg_gpr_addr;
    logic [XLEN-1:0] dm_dbg_gpr_wdata;
@@ -32,9 +32,9 @@
  
    // Per-hart debug mux buses (hart 0 uses direct wires when NHARTS==1).
    logic [`RAPT_PC_BITS_OF(XLEN)-1:0] hart_halt_pc     [NHARTS];
-@@ -278,6 +296,12 @@
-       .NHARTS(NHARTS)
+@@ -296,6 +314,12 @@ module rapt #(
    ) clint_inst (
+       .stop_time_i(&debug.stoptime),
        .clock(clock),
 +`ifdef RAPT_SAMPLING
 +      .restore_i(sample.restore_fire),
@@ -45,7 +45,7 @@
  
        .clint_bus(clint_bus),
  
-@@ -404,6 +428,9 @@
+@@ -444,6 +468,9 @@ module rapt #(
        .L1dWriteBack(CoreL1dWriteBack),
        .L2Link(CoreL2Link)
    ) core (
@@ -55,7 +55,7 @@
        .sram_ctrl_i(sram_ctrl_i),
        .writeback_error_o(hart_wb_err[0]),
        .external_write_valid_i(external_write_valid_i),
-@@ -454,7 +481,7 @@
+@@ -494,7 +521,7 @@ module rapt #(
  
        .hart_id_i({XLEN{1'b0}}),
  
@@ -64,7 +64,7 @@
        .debug        (hart0_debug),
        .halted_o     (dm_halted[0]),
        .halt_pc_o    (hart_halt_pc[0]),
-@@ -462,12 +489,16 @@
+@@ -502,12 +529,16 @@ module rapt #(
  
        .dbg_gpr_rdata_o(hart_dbg_gpr_rdata[0]),
        .dbg_gpr_we_i   (hart_dbg_gpr_we[0]),
@@ -79,12 +79,12 @@
 +  assign sample.gpr_data = hart_dbg_gpr_rdata[0];
 +`endif
 +
-   if (NHARTS == 1) begin : g_single_hart_link
-     assign l2_sub_client.rd_req_valid        = core_l2.rd_req_valid;
-     assign l2_sub_client.rd_req_id           = core_l2.rd_req_id;
+   if (NHARTS == 1 && !WithCoherentDma) begin : g_single_hart_link
+     assign io_dma_o = '0;
+     assign io_mmio_o = '0;
 --- a/rtl/core/rapt_core.sv
 +++ b/rtl/core/rapt_core.sv
-@@ -19,6 +19,9 @@
+@@ -20,6 +20,9 @@ module rapt_core #(
  ) (
      input rapt_pkg::sram_ctrl_t sram_ctrl_i,
      input clock,
@@ -94,7 +94,7 @@
      output logic writeback_error_o,
      // Device writes are reported before a later SC may complete. Pending
      // holds SC while the platform drains a finite batch of notifications.
-@@ -123,6 +126,12 @@
+@@ -125,6 +128,12 @@ module rapt_core #(
    logic memory_data_idle;
    logic unused_writeback_idle;
    logic frontend_empty, backend_empty, sq_empty;
@@ -107,7 +107,7 @@
    logic history_restore;
    logic [63:0] snapshot_ghr, restore_ghr;
    logic [7:0] snapshot_phr, restore_phr;
-@@ -150,8 +159,17 @@
+@@ -155,8 +164,17 @@ module rapt_core #(
  
    logic cache_writeback_done;
    logic cache_writeback_drain;
@@ -125,7 +125,7 @@
  `ifdef RAPT_H_EXTENSION
    logic [XLEN-1:2] ifetch_gpf_gpa_q;
    logic ifetch_gpf_ptw_q;
-@@ -188,6 +206,9 @@
+@@ -194,6 +212,9 @@ module rapt_core #(
            rapt_pkg::CoreConfig
        )))
    ) backend (
@@ -135,7 +135,7 @@
        .writeback_done(cache_writeback_done),
        .writeback_drain(cache_writeback_drain),
        .writeback_clean(cache_writeback_clean),
-@@ -295,10 +316,10 @@
+@@ -314,10 +335,10 @@ module rapt_core #(
        .writeback_idle_o(unused_writeback_idle),
        .writeback_done_o(cache_writeback_done),
        .stores_empty_i(sq_empty),
@@ -152,8 +152,8 @@
        .external_write_valid_i(external_write_valid_i),
 --- a/rtl/core/backend/rapt_backend.sv
 +++ b/rtl/core/backend/rapt_backend.sv
-@@ -30,6 +30,9 @@
-     parameter logic [rapt_pkg::CompletionPorts-1:0] RegisteredOperandWakePorts = '0
+@@ -31,6 +31,9 @@ module rapt_backend #(
+     parameter bit WithCoherentDma = 0
  ) (
      input logic clock,
 +`ifdef RAPT_SAMPLING
@@ -162,7 +162,7 @@
      input rapt_pkg::sram_ctrl_t sram_ctrl_i,
      input logic writeback_done,
      output logic writeback_drain,
-@@ -124,6 +127,21 @@
+@@ -127,6 +130,21 @@ module rapt_backend #(
    rou_cmu_if rou_cmu ();  // Commit
  
    rou_csr_if rou_csr ();
@@ -183,9 +183,9 @@
 +`endif
  
    dpu_iq_if disp_alq ();
-   dpu_iq_if #(.RS_SIZE(rapt_pkg::BranchQueueEntries)) disp_brq ();
-@@ -1683,6 +1701,9 @@
- 
+   rapt_pkg::dispatch_grant_t alu_grant;
+@@ -1884,6 +1902,9 @@ module rapt_backend #(
+   assign debug.csr_rdata = exu_csr.rdata;
    rapt_csr csrs (
        .clock  (clock),
 +`ifdef RAPT_SAMPLING
@@ -196,7 +196,7 @@
        .hart_id_i(hart_id_i),
 --- a/rtl/core/backend/commit/rapt_csr.sv
 +++ b/rtl/core/backend/commit/rapt_csr.sv
-@@ -10,6 +10,9 @@
+@@ -10,6 +10,9 @@ module rapt_csr #(
      parameter bit [XLEN-1:0] RESET_VAL = 0
  ) (
      input clock,
@@ -206,7 +206,7 @@
  
      // Hart identifier injected by the cluster top. Returned verbatim by
      // CSR reads of `mhartid` (RV Priv Sec.3.1.5). Tied to '0 today since the
-@@ -128,6 +131,12 @@
+@@ -129,6 +132,12 @@ module rapt_csr #(
    // Preserve the simulator's legacy observation array while storing shared
    // status bits only once. RESET_VAL reaches SSTATUS through MSTATUS as well.
    wire [XLEN-1:0] csr[64] /* verilator public_flat_rd */;
@@ -219,7 +219,7 @@
    for (genvar i = 0; i < 64; i++) begin : g_csr_view
      if (i == int'(MISA___)) begin : g_misa
        assign csr[i] = XLEN'(rapt_pkg::Misa);
-@@ -1478,7 +1487,21 @@
+@@ -1499,7 +1508,21 @@ module rapt_csr #(
            end
          end
        end
@@ -244,10 +244,10 @@
  
 --- a/rtl/uncore/irq/rapt_clint.sv
 +++ b/rtl/uncore/irq/rapt_clint.sv
-@@ -21,6 +21,12 @@
-     parameter int NHARTS = 1
+@@ -22,6 +22,12 @@ module rapt_clint #(
  ) (
      input clock,
+     input logic stop_time_i,
 +`ifdef RAPT_SAMPLING
 +    input logic restore_i,
 +    input logic [63:0] restore_time_i,
@@ -257,7 +257,7 @@
  
      clint_bus_if.slave clint_bus,
  
-@@ -147,6 +153,14 @@
+@@ -150,6 +156,14 @@ module rapt_clint #(
            msip_reg[h] <= ((h & 1) != 0) ? register_wdata[32] : register_wdata[0];
          end
        end

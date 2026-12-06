@@ -1,14 +1,14 @@
 `include "rapt.svh"
 
 // Ordered instruction stream, not a queue of indivisible fetch/rename groups.
-// Valid inputs and accepted outputs are contiguous prefixes. No fall-through:
-// storage decouples producer data from consumer selection. Flush cancels both.
+// Valid inputs and accepted outputs are contiguous prefixes. Flush cancels both.
 module rapt_stream_queue #(
     parameter type ItemT = logic [31:0],
     parameter int Depth = 8,
     parameter int InWidth = 2,
     parameter int OutWidth = 2,
-    parameter bit ReclaimSameCycle = 1'b1
+    parameter bit ReclaimSameCycle = 1'b1,
+    parameter bit FallThrough = 1'b0
 ) (
     input logic clock,
     reset,
@@ -50,9 +50,19 @@ module rapt_stream_queue #(
   if (!(Depth >= InWidth && Depth >= OutWidth)) begin : g_invalid_config_1
     $error("Invalid rapt_stream_queue configuration");
   end
+  ItemT stored_data[OutWidth];
   for (genvar s = 0; s < OutWidth; s++) begin : g_read
-    assign out_valid[s] = !flush && !reset && int'(occupancy) > s;
+    if (FallThrough && s < InWidth) begin : g_bypass
+      wire bypass = occupancy == 0;
+      assign out_valid[s] = !flush && !reset && (int'(occupancy) > s || (bypass && in_valid[s]));
+      assign out_data[s] = bypass ? in_data[s] : stored_data[s];
+    end else begin : g_stored
+      assign out_valid[s] = !flush && !reset && int'(occupancy) > s;
+      assign out_data[s] = stored_data[s];
+    end
   end
+  // Write every accepted input at tail. When empty, popping the forwarded prefix
+  // advances head past those same entries, leaving any unconsumed suffix resident.
   // Transfers are contiguous prefixes; each count is the leading run length.
   logic [OutWidth-1:0] pop_prefix;
   for (genvar s = 0; s < OutWidth; s++) begin : g_pop_prefix
@@ -129,7 +139,7 @@ module rapt_stream_queue #(
       assign bank_data[b] = forward_q_valid ? forward_q : read_q;
     end
     for (genvar s = 0; s < OutWidth; s++) begin : g_output
-      assign out_data[s] = ItemT'(bank_data[BankBits'(head[BankBits-1:0]+BankBits'(s))]);
+      assign stored_data[s] = ItemT'(bank_data[BankBits'(head[BankBits-1:0]+BankBits'(s))]);
     end
   end else if (BankPayload) begin : g_banked_payload
     localparam int BankBits = rapt_pkg::index_bits(Banks);
@@ -181,7 +191,7 @@ module rapt_stream_queue #(
         assign bank_index = sum >= (BankBits + 1)'(Banks) ?
             BankBits'(sum - (BankBits + 1)'(Banks)) : BankBits'(sum);
       end
-      assign out_data[s] = ItemT'(bank_data[bank_index]);
+      assign stored_data[s] = ItemT'(bank_data[bank_index]);
     end
   end else begin : g_flop_payload
     // Each entry owns its storage update. Accepted slots have distinct indices;
@@ -192,7 +202,7 @@ module rapt_stream_queue #(
       assign push_index[s] = PtrBits'(advance(int'(tail), s));
     end
     for (genvar s = 0; s < OutWidth; s++) begin : g_read
-      assign out_data[s] = storage[advance(int'(head), s)];
+      assign stored_data[s] = storage[advance(int'(head), s)];
     end
     for (genvar e = 0; e < Depth; e++) begin : g_entry
       always_ff @(posedge clock) begin

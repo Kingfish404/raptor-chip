@@ -1,0 +1,32 @@
+[tasks]
+rv32
+rv64
+
+[options]
+mode prove
+depth 1
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+plugin -i slang
+rv32: read_slang --single-unit -Iinclude -Iconfig --top formal_vset -f sources.f
+rv64: read_slang --single-unit -DRAPT_RV64 -Iinclude -Iconfig --top formal_vset -f sources.f
+prep -top formal_vset
+
+[file sources.f]
+rapt_pkg.sv
+rapt_vpu_vtype.sv
+rapt_vset_rename.sv
+rapt_ieu_alu.sv
+formal_vset.sv
+
+[files]
+include ../../rtl/include
+config ../../rtl/configs/default
+rapt_pkg.sv ../../rtl/rapt_pkg.sv
+rapt_vpu_vtype.sv ../../rtl/core/backend/vpu/rapt_vpu_vtype.sv
+rapt_vset_rename.sv ../../rtl/core/backend/rename/rapt_vset_rename.sv
+rapt_ieu_alu.sv ../../rtl/core/backend/ieu/rapt_ieu_alu.sv
+formal_vset.sv

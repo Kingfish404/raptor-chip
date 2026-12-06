@@ -1,6 +1,8 @@
 logic clock = 1'b0;
 logic reset = 1'b1;
 logic pmu_sq_full;
+logic tb_cancel_valid;
+rapt_pkg::rob_index_t tb_cancel_head, tb_cancel_owner;
 logic [XLEN-1:0] sq_waddr_hi;
 logic [XLEN-1:0] sq_waddr_third;
 logic [2:0][1:0] sq_wpbmt;
@@ -36,9 +38,9 @@ assign sq_context = exu_lsu.rcontext;
 rapt_lsu_sq #(.SQ_SIZE(LsuTbSqSize)) dut (
     .clock,
     .cmu_bcast,
-    .cancel_valid(1'b0),
-    .cancel_head('0),
-    .cancel_owner('0),
+    .cancel_valid(tb_cancel_valid),
+    .cancel_head(tb_cancel_head),
+    .cancel_owner(tb_cancel_owner),
     .lsu_l1d,
     .exu_lsu,
     .exu_ioq_bcast,
@@ -69,6 +71,9 @@ task automatic init_lsu_inputs(
     input logic [31:0] default_rdata,
     input logic [5:0] default_ralu_b);
   begin
+    tb_cancel_valid = 0;
+    tb_cancel_head = '0;
+    tb_cancel_owner = '0;
 `ifdef RAPT_LSU_TB_CMU
     rou_cmu.slot = '{default:'0};
     rou_cmu.data_context_change = 0;
@@ -123,6 +128,9 @@ task automatic init_lsu_inputs(
     rou_lsu.dest = '0;
     rou_lsu.sq_vaddr = '0;
     rou_lsu.pc = '0;
+    rou_lsu.second_store = '0;
+    rou_lsu.second_dest = '0;
+    rou_lsu.second_sq_vaddr = '0;
     rou_lsu.valid = 1'b0;
     sq_waddr_hi = '0;
     sq_waddr_third = '0;

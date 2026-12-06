@@ -1,6 +1,7 @@
 # module	config	xlen	min_ramb36	min_lutram	[optional min_ramb18]
 # Pragma-free BTB (128x63) and LVT 2RW FPR (32x64) map cleanly to distributed RAM.
-bpu	default-w4	64	0	5500
+# Four-wide TAGE uses a primary port and two independently indexed conditional reads.
+bpu	default-w4	64	0	4800
 bpu	default-l2	64	0	1500
 fpr	default-w4	*	0	200
 fpr	default-l2	*	0	200

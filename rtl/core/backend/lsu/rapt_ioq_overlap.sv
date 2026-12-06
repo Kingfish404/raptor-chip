@@ -1,7 +1,6 @@
-// Overlap of short, circular word ranges. Each access spans at most
-// four words. Split each word index into a two-bit offset and an upper chunk.
-// A short range can cross at most one chunk boundary; share that successor
-// across comparisons instead of building full-width successors for each offset.
+// Each range touches at most four consecutive words. Within an eight-word
+// period it touches each parity of four-word chunk at most once. Decode the
+// word lanes and both period tags once per entry for the entire matrix.
 module rapt_ioq_overlap #(
     parameter int Xlen = 32,
     parameter int Entries = 8,
@@ -20,48 +19,43 @@ module rapt_ioq_overlap #(
     input logic [Xlen-1:0] col_addr[ColEntries],
     input logic [1:0] col_span[ColEntries]
 );
-  localparam int WordBits = Xlen - WordOffBits;
-  localparam int PageWordBits = PageOffBits - WordOffBits;
-  localparam int UpperBits = WordBits - 2;
-  localparam int PageUpperBits = PageWordBits - 2;
-  wire [UpperBits-1:0] upper[Entries], next_upper[Entries];
-  wire [1:0] low[Entries];
+  localparam int TagLsb = WordOffBits + 3;
+  typedef logic [Xlen-TagLsb-1:0] tag_t;
+  typedef struct packed {
+    tag_t even_tag;
+    tag_t odd_tag;
+    logic [7:0] lanes;
+  } range_t;
+
+  function automatic range_t decode(input logic [Xlen-1:0] address, input logic [1:0] length_m1);
+    range_t r;
+    logic [2:0] first;
+    first = address[WordOffBits+:3];
+    r.odd_tag = address[Xlen-1:TagLsb];
+    // Starting in the odd half places any touched even lanes in the next
+    // period. Truncation also handles wrapping the last word in a page.
+    r.even_tag = r.odd_tag + tag_t'(first[2]);
+    for (int i = 0; i < 8; i++) r.lanes[i] = (3'(i) - first) <= 3'(length_m1);
+    return r;
+  endfunction
+
+  function automatic logic tag_match(input tag_t a, input tag_t b);
+    localparam int PageBits = PageOffBits - TagLsb;
+    return a[PageBits-1:0] == b[PageBits-1:0]
+        && (PageOnly || page_only || (a >> PageBits) == (b >> PageBits));
+  endfunction
+
+  range_t rows[Entries], columns[ColEntries];
   for (genvar e = 0; e < Entries; e++) begin : g_address
-    assign upper[e] = addr[e][Xlen-1:WordOffBits+2];
-    assign next_upper[e] = upper[e] + UpperBits'(1);
-    assign low[e] = addr[e][WordOffBits+:2];
+    assign rows[e] = decode(addr[e], span[e]);
   end
-  // Square mode aliases the column set and keeps self/mirrored pairs as wires.
-  // Rectangular mode compares independent row/column sets, including a == b.
-  wire [UpperBits-1:0] column_upper[ColEntries], column_next[ColEntries];
-  wire [1:0] column_low[ColEntries], column_span[ColEntries];
   for (genvar e = 0; e < ColEntries; e++) begin : g_column_address
-    if (Rectangular) begin : g_independent
-      assign column_upper[e] = col_addr[e][Xlen-1:WordOffBits+2];
-      assign column_next[e] = column_upper[e] + UpperBits'(1);
-      assign column_low[e] = col_addr[e][WordOffBits+:2];
-      assign column_span[e] = col_span[e];
-    end else begin : g_shared
+    if (Rectangular) assign columns[e] = decode(col_addr[e], col_span[e]);
+    else begin : g_shared
       wire unused_column = &{1'b0, col_addr[e], col_span[e]};
-      assign column_upper[e] = upper[e];
-      assign column_next[e] = next_upper[e];
-      assign column_low[e] = low[e];
-      assign column_span[e] = span[e];
+      assign columns[e] = rows[e];
     end
   end
-  // An access touches at most two consecutive chunks. Compute its last word
-  // once and share the carry (crossing) and low endpoint across all pairs.
-  wire [2:0] last[Entries], column_last[ColEntries];
-  for (genvar e = 0; e < Entries; e++) begin : g_last
-    assign last[e] = {1'b0, low[e]} + {1'b0, span[e]};
-  end
-  for (genvar e = 0; e < ColEntries; e++) begin : g_column_last
-    assign column_last[e] = {1'b0, column_low[e]} + {1'b0, column_span[e]};
-  end
-  function automatic logic same_upper(input logic [UpperBits-1:0] a, input logic [UpperBits-1:0] b);
-    return a[PageUpperBits-1:0] == b[PageUpperBits-1:0]
-        && (PageOnly || page_only || a[UpperBits-1:PageUpperBits] == b[UpperBits-1:PageUpperBits]);
-  endfunction
   for (genvar a = 0; a < Entries; a++) begin : g_row
     for (genvar b = 0; b < ColEntries; b++) begin : g_column
       if (!Rectangular && a == b) begin : g_self
@@ -69,15 +63,12 @@ module rapt_ioq_overlap #(
       end else if (!Rectangular && a > b) begin : g_mirror
         assign overlap[a][b] = overlap[b][a];
       end else begin : g_pair
-        wire covers_b = last[a][1:0] >= column_low[b];
-        wire covers_a = column_last[b][1:0] >= low[a];
-        wire same_chunk = same_upper(upper[a], column_upper[b]);
-        wire crosses_a = same_upper(next_upper[a], column_upper[b]);
-        wire crosses_b = same_upper(upper[a], column_next[b]);
-        assign overlap[a][b] = (same_chunk && (last[a][2] || covers_b)
-                && (column_last[b][2] || covers_a))
-            || (crosses_a && last[a][2] && covers_b)
-            || (crosses_b && column_last[b][2] && covers_a);
+        wire [7:0] common = rows[a].lanes & columns[b].lanes;
+        assign overlap[a][b] = ((|common[3:0]) && tag_match(
+            rows[a].even_tag, columns[b].even_tag
+        )) || ((|common[7:4]) && tag_match(
+            rows[a].odd_tag, columns[b].odd_tag
+        ));
       end
     end
   end

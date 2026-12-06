@@ -75,50 +75,27 @@ module rapt_vpu_fma_multi #(
 
   if (Pipelined) begin : g_pipelined
     logic [7:0] double_pipe_q;
-    logic [2:0] pipe_count_q, fifo_count_q;
-    logic [1:0] fifo_head_q, fifo_tail_q;
-    logic [3:0][63:0] fifo_res_q;
-    logic [3:0][4:0] fifo_flags_q;
-    logic [3:0] fifo_illegal_q;
-    wire [3:0] inflight = {1'b0, pipe_count_q} + {1'b0, fifo_count_q};
-    wire accept = req_valid && req_ready;
-    wire launch_pipe = accept && rm <= 3'd4;
-    wire push_illegal = accept && rm > 3'd4;
-    wire push_fifo = valid || push_illegal;
-    wire pop_fifo = rsp_valid && rsp_ready;
-
-    assign req_ready = !reset && ready && inflight < 4'd4;
-    assign rsp_valid = !reset && fifo_count_q != 3'd0;
-    assign result = fifo_res_q[fifo_head_q];
-    assign flags = fifo_flags_q[fifo_head_q];
-    assign illegal = fifo_illegal_q[fifo_head_q];
-
     always_ff @(posedge clock) begin
-      if (reset) begin
-        double_pipe_q <= 8'd0;
-        pipe_count_q <= 3'd0;
-        fifo_count_q <= 3'd0;
-        fifo_head_q <= 2'd0;
-        fifo_tail_q <= 2'd0;
-        fifo_res_q <= '0;
-        fifo_flags_q <= '0;
-        fifo_illegal_q <= '0;
-      end else begin
-        double_pipe_q <= {double_pipe_q[6:0], req_double};
-        pipe_count_q <= pipe_count_q + 3'(launch_pipe) - 3'(valid);
-        fifo_count_q <= fifo_count_q + 3'(push_fifo) - 3'(pop_fifo);
-        if (push_fifo) begin
-          fifo_res_q[fifo_tail_q] <= push_illegal ? 64'd0
-              : (double_pipe_q[7] ? value : {32'b0, value[31:0]});
-          fifo_flags_q[fifo_tail_q] <= push_illegal ? 5'd0 : exceptions;
-          fifo_illegal_q[fifo_tail_q] <= push_illegal;
-          fifo_tail_q <= fifo_tail_q + 2'd1;
-        end
-        if (pop_fifo) begin
-          fifo_head_q <= fifo_head_q + 2'd1;
-        end
-      end
+      double_pipe_q <= {double_pipe_q[6:0], req_double};
     end
+    rapt_vpu_fma_fifo #(
+        .Width(64)
+    ) u_fifo (
+        .clock(clock),
+        .reset(reset),
+        .req_valid(req_valid),
+        .req_ready(req_ready),
+        .pipe_ready(ready),
+        .bad_rm(rm > 3'd4),
+        .pipe_valid(valid),
+        .pipe_result(double_pipe_q[7] ? value : {32'b0, value[31:0]}),
+        .pipe_flags(exceptions),
+        .rsp_valid(rsp_valid),
+        .rsp_ready(rsp_ready),
+        .result(result),
+        .flags(flags),
+        .illegal(illegal)
+    );
   end else begin : g_single
     typedef enum logic [1:0] {
       IDLE,
@@ -218,48 +195,31 @@ module rapt_vpu_fma #(
       .result_valid(valid)
   );
   if (Pipelined) begin : g_pipelined
-    logic [2:0] pipe_count_q, fifo_count_q;
-    logic [1:0] fifo_head_q, fifo_tail_q;
-    logic [3:0][63:0] fifo_res_q;
-    logic [3:0][4:0] fifo_flags_q;
-    logic [3:0] fifo_illegal_q;
-    wire [3:0] inflight = {1'b0, pipe_count_q} + {1'b0, fifo_count_q};
-    wire accept = req_valid && req_ready;
-    wire launch_pipe = accept && rm <= 3'd4;
-    wire push_illegal = accept && rm > 3'd4;
-    wire push_fifo = valid || push_illegal;
-    wire pop_fifo = rsp_valid && rsp_ready;
-
-    assign req_ready = !reset && ready && inflight < 4'd4;
-    assign rsp_valid = !reset && fifo_count_q != 3'd0;
-    assign result = fifo_res_q[fifo_head_q];
-    assign flags = fifo_flags_q[fifo_head_q];
-    assign illegal = fifo_illegal_q[fifo_head_q];
-
-    always_ff @(posedge clock) begin
-      if (reset) begin
-        pipe_count_q <= 3'd0;
-        fifo_count_q <= 3'd0;
-        fifo_head_q <= 2'd0;
-        fifo_tail_q <= 2'd0;
-        fifo_res_q <= '0;
-        fifo_flags_q <= '0;
-        fifo_illegal_q <= '0;
-      end else begin
-        pipe_count_q <= pipe_count_q + 3'(launch_pipe) - 3'(valid);
-        fifo_count_q <= fifo_count_q + 3'(push_fifo) - 3'(pop_fifo);
-        if (push_fifo) begin
-          fifo_res_q[fifo_tail_q] <= push_illegal ? 64'd0
-              : (Double ? value : {32'b0, value[31:0]});
-          fifo_flags_q[fifo_tail_q] <= push_illegal ? 5'd0 : exceptions;
-          fifo_illegal_q[fifo_tail_q] <= push_illegal;
-          fifo_tail_q <= fifo_tail_q + 2'd1;
-        end
-        if (pop_fifo) begin
-          fifo_head_q <= fifo_head_q + 2'd1;
-        end
-      end
+    localparam int ResBits = Double ? 64 : 32;
+    logic [ResBits-1:0] raw_result;
+    if (!Double) begin : g_nan_box
+      // The scalar pipeline NaN-boxes FP32. Vector elements store only the low word.
+      wire [31:0] unused_nan_box = value[63:32];
     end
+    assign result = 64'(raw_result);
+    rapt_vpu_fma_fifo #(
+        .Width(ResBits)
+    ) u_fifo (
+        .clock(clock),
+        .reset(reset),
+        .req_valid(req_valid),
+        .req_ready(req_ready),
+        .pipe_ready(ready),
+        .bad_rm(rm > 3'd4),
+        .pipe_valid(valid),
+        .pipe_result(value[ResBits-1:0]),
+        .pipe_flags(exceptions),
+        .rsp_valid(rsp_valid),
+        .rsp_ready(rsp_ready),
+        .result(raw_result),
+        .flags(flags),
+        .illegal(illegal)
+    );
   end else begin : g_single
     typedef enum logic [1:0] {
       IDLE,
@@ -300,3 +260,60 @@ module rapt_vpu_fma #(
   `RAPT_SVA_NEXT(clock, reset, VPU_FMA_HOLD, rsp_valid && !rsp_ready, rsp_valid && $stable
                  ({result, flags, illegal}))
 endmodule
+
+// Each accepted request reserves a slot through retirement. Forward a completing result when
+// the FIFO is empty so the eighth stage can return its credit on the same edge as a new launch.
+/* verilator lint_off DECLFILENAME */
+module rapt_vpu_fma_fifo #(
+    parameter int Width = 64
+) (
+    input logic clock,
+    input logic reset,
+    input logic req_valid,
+    output logic req_ready,
+    input logic pipe_ready,
+    input logic bad_rm,
+    input logic pipe_valid,
+    input logic [Width-1:0] pipe_result,
+    input logic [4:0] pipe_flags,
+    output logic rsp_valid,
+    input logic rsp_ready,
+    output logic [Width-1:0] result,
+    output logic [4:0] flags,
+    output logic illegal
+);
+  logic [3:0] inflight_q, head_q, tail_q;
+  logic [Width+5:0] fifo_res_q[8];
+  logic [7:0] illegal_pipe_q;
+  wire buffered = head_q != tail_q;
+  wire completing = pipe_valid || illegal_pipe_q[7];
+  wire [Width+5:0] payload = illegal_pipe_q[7] ? {1'b1, 5'b0, {Width{1'b0}}}
+      : {1'b0, pipe_flags, pipe_result};
+  wire retire = rsp_valid && rsp_ready;
+  wire accept = req_valid && req_ready;
+  wire enqueue = completing && (buffered || !rsp_ready);
+
+  assign rsp_valid = !reset && (buffered || completing);
+  assign req_ready = !reset && pipe_ready && (inflight_q < 4'd8 || retire);
+  assign {illegal, flags, result} = buffered ? fifo_res_q[head_q[2:0]] : payload;
+
+  always_ff @(posedge clock) begin
+    if (reset) begin
+      inflight_q <= '0;
+      head_q <= '0;
+      tail_q <= '0;
+      illegal_pipe_q <= '0;
+    end else begin
+      // Illegal requests occupy a pipeline bubble and retire in request order.
+      illegal_pipe_q <= {illegal_pipe_q[6:0], accept && bad_rm};
+      if (accept != retire) inflight_q <= accept ? inflight_q + 1'b1 : inflight_q - 1'b1;
+      if (enqueue) tail_q <= tail_q + 1'b1;
+      if (buffered && retire) head_q <= head_q + 1'b1;
+    end
+  end
+  always_ff @(posedge clock) begin
+    if (enqueue) fifo_res_q[tail_q[2:0]] <= payload;
+  end
+  `RAPT_SVA(clock, reset, VPU_FMA_CREDITS, inflight_q <= 4'd8)
+endmodule
+/* verilator lint_on DECLFILENAME */

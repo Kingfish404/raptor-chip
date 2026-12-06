@@ -197,6 +197,10 @@ module raptSoC #(
       .L1dWriteBack(L1dWriteBack),
       .NHARTS      (NHARTS)
   ) cpu (
+      .io_dma_i('0),
+      .io_dma_o(),
+      .io_mmio_i('0),
+      .io_mmio_o(),
       .sram_ctrl_i      (rapt_pkg::SramCtrlReset),
       .core_reset_o(),
       .writeback_error_o(writeback_error_o),

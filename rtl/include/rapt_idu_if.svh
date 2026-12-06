@@ -11,6 +11,7 @@ interface idu_rnu_if #(
   typedef struct packed {
     UopT uop;
     logic [`RAPT_PC_BITS_OF(XLEN)-1:0] pnpc;
+    rapt_pkg::tage_meta_t tage_meta;
     logic [XLEN-1:0] op1;
     logic [XLEN-1:0] op2;
     logic [RLEN-1:0] rs1;
@@ -19,7 +20,8 @@ interface idu_rnu_if #(
   slot_t slot[Width];
   logic valid[Width];
   logic ready[Width];
-  modport master(output slot, valid, input ready);
-  modport slave(input slot, valid, output ready);
+  logic prior_ghr_msb, prior_phr_msb;
+  modport master(output slot, valid, prior_ghr_msb, prior_phr_msb, input ready);
+  modport slave(input slot, valid, prior_ghr_msb, prior_phr_msb, output ready);
 endinterface
 `endif

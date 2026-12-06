@@ -17,6 +17,7 @@ module rapt_idu #(
     idu_bpu_if.out idu_bpu,
     input logic reset
 );
+  localparam bit DualBranch = Width >= 4 && `RAPT_FETCH_DUAL_BRANCH != 0;
   localparam int PcW = `RAPT_PC_BITS_OF(XLEN);
   rapt_pkg::fetch_slot_t slots[Width], next_slots[Width];
   rapt_pkg::decoded_slot_t decoded[Width];
@@ -34,20 +35,47 @@ module rapt_idu #(
   int ras_slot;
   rapt_pkg::ras_action_t ras_actions[Width];
   logic pmu_early_resteer;
+  logic defer_trigger[Width];
   for (genvar s = 0; s < Width; s++) begin : g_decode
+    // A matching instruction travels through speculation as a precise fault.
+    // ADDI x0,x0,0 has no architectural effects before the ROB intercepts the trap.
+    wire trigger_hit = s == 0 && (
+        (csr_bcast.trigger_enable[0] && slots[s].pc == csr_bcast.trigger_pc[0])
+        || (csr_bcast.trigger_enable[1] && slots[s].pc == csr_bcast.trigger_pc[1]));
+    // The queue consumes a prefix. Delay a younger low-bit match until it reaches
+    // lane zero. Other lanes need only a five-bit comparator for each trigger.
+    assign defer_trigger[s] = s != 0 && (
+        (csr_bcast.trigger_enable[0] && slots[s].pc[5:1] == csr_bcast.trigger_pc[0][5:1])
+        || (csr_bcast.trigger_enable[1] && slots[s].pc[5:1] == csr_bcast.trigger_pc[1][5:1]));
+    rapt_pkg::fetch_slot_t fetched;
+    always_comb begin
+      fetched = slots[s];
+      if (trigger_hit) begin
+        fetched.inst = 32'h0000_0013;
+        fetched.trap = 1'b1;
+        fetched.cause = 6'(`RAPT_CAUSE_BREAKPOINT);
+      end
+    end
     rapt_decode_slot #(
         .XLEN(XLEN),
         .RLEN(RLEN),
         .DerivedConstants(DerivedConstants)
     ) decoder (
-        .fetched(slots[s]),
+        .fetched(fetched),
         .csr_bcast(csr_bcast),
         .decoded(decoded[s])
     );
+`ifdef RAPT_SVA_ACTIVE
+    wire exact_match = (csr_bcast.trigger_enable[0] && slots[s].pc == csr_bcast.trigger_pc[0])
+        || (csr_bcast.trigger_enable[1] && slots[s].pc == csr_bcast.trigger_pc[1]);
+    `RAPT_SVA_IMPLY(clock, reset, IDU_TRIGGER_BEFORE_ISSUE, idu_rnu.valid[s] && exact_match,
+                    decoded[s].uop.trap && decoded[s].uop.cause == `RAPT_CAUSE_BREAKPOINT
+                    && !decoded[s].uop.execute.memory.load && !decoded[s].uop.execute.memory.store)
+`endif
   end
   // For a legal control transfer the displacement is instruction wiring. The
   // general uop immediate also selects CSR metadata, FP encodings and trap tval.
-  // Keep that decode off the redirect comparison and younger-lane enables.
+  // The correction and its comparison use the same target adders in each lane.
   function automatic logic signed [20:0] control_offset(input logic [31:0] inst);
     if (inst[1:0] == 2'b11) begin
       case (inst[6:0])
@@ -67,18 +95,19 @@ module rapt_idu #(
     return idu_bpu.ras_valid && (!PcIsolation || (idu_bpu.ras_addr[PcW-1] == cur_pc[PcW-1]));
   endfunction
   logic redirect_needed[Width];
+  logic [PcW-1:0] target[Width], ras_target[Width], sequential[Width];
   for (genvar s = 0; s < Width; s++) begin : g_redirect_compare
     wire [PcW-1:0] displacement = PcW'(control_offset(slots[s].inst));
-    wire [PcW-1:0] target = slots[s].pc + displacement;
-    wire [PcW-1:0] ras_target = (idu_bpu.ras_addr + displacement) & ~PcW'(1);
-    wire [PcW-1:0] sequential = slots[s].pc + (decoded[s].uop.c ? PcW'(2) : PcW'(4));
-    wire predicted_seq = sequential == slots[s].pnpc;
-    wire direct_miss = target != slots[s].pnpc;
+    assign target[s] = slots[s].pc + displacement;
+    assign ras_target[s] = (idu_bpu.ras_addr + displacement) & ~PcW'(1);
+    assign sequential[s] = slots[s].pc + (decoded[s].uop.c ? PcW'(2) : PcW'(4));
+    wire predicted_seq = sequential[s] == slots[s].pnpc;
+    wire direct_miss = target[s] != slots[s].pnpc;
     always_comb begin
       if (decoded[s].uop.execute.branch.indirect)
         redirect_needed[s] = decoded[s].uop.execute.branch.ras.pop && ras_domain_ok(
           slots[s].pc
-        ) && ras_target != slots[s].pnpc;
+        ) && ras_target[s] != slots[s].pnpc;
       else if (decoded[s].uop.execute.branch.jump) redirect_needed[s] = direct_miss;
       else if (decoded[s].uop.execute.branch.conditional)
         redirect_needed[s] = !predicted_seq && direct_miss;
@@ -94,7 +123,9 @@ module rapt_idu #(
   // registered stage, so flushing FQU cannot form a valid->redirect loop.
   wire idu_flush = (cmu_bcast.flush_pipe && !recovery.preserve_fetch) || recovery.redirect_valid;
   always_comb begin
-    automatic logic control_seen;
+    automatic logic control_seen, after_fallthrough, pair_head;
+    pair_head = 1'b0;
+    after_fallthrough = 1'b0;
     control_seen = 1'b0;
     prefix = !reset && !idu_flush;
     consumed = 0;
@@ -103,13 +134,15 @@ module rapt_idu #(
     redirect_slot = 0;
     ras_slot = -1;
     idu_bpu.history_valid = 0;
+    idu_bpu.prior_valid = 0;
+    idu_bpu.prior_pc_bit = 0;
     idu_bpu.history_taken = 0;
     idu_bpu.history_pc_bit = 0;
     for (int s = 0; s < Width; s++) begin
       automatic logic is_control;
       automatic logic direct_jump;
       automatic logic ras_hold;
-      automatic logic [PcW-1:0] sequential, corrected;
+      automatic logic [PcW-1:0] corrected;
       is_control = decoded[s].uop.execute.branch.conditional
           || decoded[s].uop.execute.branch.jump || decoded[s].uop.execute.branch.indirect;
       direct_jump = decoded[s].uop.execute.branch.jump && !decoded[s].uop.execute.branch.indirect;
@@ -117,22 +150,28 @@ module rapt_idu #(
       // Hold RAS mutating/consuming ops only when no RAS checkpoint restored u_ras.
       ras_hold = recovery.pending && !ras_restored_q && !decoded[s].uop.trap
           && (ras_actions[s].push || ras_actions[s].pop);
-      sequential = slots[s].pc + (decoded[s].uop.c ? PcW'(2) : PcW'(4));
-      corrected = direct_jump ? slots[s].pc + PcW'($signed(decoded[s].uop.imm)) : slots[s].pnpc;
-      if (decoded[s].uop.execute.branch.conditional && slots[s].pnpc != sequential)
-        corrected = slots[s].pc + PcW'($signed(decoded[s].uop.imm));
-      if (!is_control) corrected = sequential;
+      corrected = direct_jump ? target[s] : slots[s].pnpc;
+      if (decoded[s].uop.execute.branch.conditional && slots[s].pnpc != sequential[s])
+        corrected = target[s];
+      if (!is_control) corrected = sequential[s];
       if (decoded[s].uop.execute.branch.indirect && ras_actions[s].pop && ras_domain_ok(
               slots[s].pc
           ))
-        corrected = (idu_bpu.ras_addr + PcW'($signed(decoded[s].uop.imm))) & ~PcW'(1);
+        corrected = ras_target[s];
       idu_rnu.slot[s] = decoded[s];
       idu_rnu.slot[s].pnpc = corrected;
-      idu_rnu.valid[s] = prefix && s < 32'(count) && !(is_control && control_seen) && !ras_hold;
+      // A younger call or return gets its own decode edge so the older
+      // conditional's rename checkpoint retains its pre-call RAS watermark.
+      idu_rnu.valid[s] = !defer_trigger[s] && prefix && s < 32'(count) && !ras_hold
+          && (!is_control || !control_seen || (DualBranch && after_fallthrough
+              && ((direct_jump && !ras_actions[s].push && !ras_actions[s].pop)
+                  || (pair_head && decoded[s].uop.execute.branch.conditional))));
       accept[s] = idu_rnu.valid[s] && idu_rnu.ready[s];
       if (accept[s]) begin
         consumed++;
         if (!decoded[s].uop.trap && decoded[s].uop.execute.branch.conditional) begin
+          idu_bpu.prior_valid = idu_bpu.history_valid;
+          idu_bpu.prior_pc_bit = idu_bpu.history_pc_bit;
           idu_bpu.history_valid = 1;
           idu_bpu.history_taken = decoded[s].uop.execute.branch.predicted_taken;
           idu_bpu.history_pc_bit = slots[s].pc[1];
@@ -145,7 +184,12 @@ module rapt_idu #(
         end
       end
       prefix = prefix && accept[s] && !redirect && !decoded[s].uop.trap;
-      if (accept[s] && is_control) control_seen = 1'b1;
+      if (accept[s] && is_control) begin
+        control_seen = 1'b1;
+        pair_head = slots[s].pair_head;
+        after_fallthrough = decoded[s].uop.execute.branch.conditional
+            && !decoded[s].uop.execute.branch.predicted_taken;
+      end
     end
   end
   always_comb begin
@@ -172,6 +216,8 @@ module rapt_idu #(
   // registered pulse then clears both upstream queues before refill can resume.
   assign ifu_idu.resteer = redirect_q;
   assign idu_bpu.history_recover = redirect_q;
+  assign idu_rnu.prior_ghr_msb = idu_bpu.prior_ghr_msb;
+  assign idu_rnu.prior_phr_msb = idu_bpu.prior_phr_msb;
   assign ifu_idu.resteer_pc = redirect_pc_q;
   always_ff @(posedge clock) begin
     redirect_q <= redirect;

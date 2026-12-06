@@ -2,14 +2,14 @@
 `include "rapt.svh"
 
 // Ordered instruction stream, not a queue of indivisible fetch/rename groups.
-// Valid inputs and accepted outputs are contiguous prefixes. No fall-through:
-// storage decouples producer data from consumer selection. Flush cancels both.
+// Valid inputs and accepted outputs are contiguous prefixes. Flush cancels both.
 module stream_queue_shadow #(
     parameter type ItemT = logic [31:0],
     parameter int Depth = 8,
     parameter int InWidth = 2,
     parameter int OutWidth = 2,
-    parameter bit ReclaimSameCycle = 1'b1
+    parameter bit ReclaimSameCycle = 1'b1,
+    parameter bit FallThrough = 1'b0
 ) (
     input logic clock,
     reset,
@@ -40,7 +40,9 @@ module stream_queue_shadow #(
     $error("Invalid rapt_stream_queue configuration");
   end
   for (genvar s = 0; s < OutWidth; s++) begin : g_read
-    assign out_valid[s] = !flush && !reset && int'(occupancy) > s;
+    wire from_input = FallThrough && occupancy == 0 && s < InWidth;
+    assign out_valid[s] = !flush && !reset && (from_input ? in_valid[s%InWidth]
+                                                          : int'(occupancy) > s);
   end
   // Transfers are contiguous prefixes; each count is the leading run length.
   logic [OutWidth-1:0] pop_prefix;
@@ -85,7 +87,10 @@ module stream_queue_shadow #(
     // enqueue replaces a reclaimed entry after its old value is consumed.
     ItemT storage[Depth];
     for (genvar s = 0; s < OutWidth; s++) begin : g_read
-      assign out_data[s] = storage[advance(int'(head), s)];
+      assign out_data[s] = FallThrough && occupancy == 0 && s < InWidth
+          ? in_data[s%InWidth] : storage[advance(
+          int'(head), s
+      )];
     end
     for (genvar e = 0; e < Depth; e++) begin : g_entry
       always_ff @(posedge clock) begin

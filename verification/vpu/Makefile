@@ -26,11 +26,11 @@ MATRIX_SHARDS ?= 16
 MATRIX_SEED ?= 0x243f6a8885a308d3
 MATRIX_POLICY ?= 0
 GEOMETRY_SHARDS ?= 32
-TOP_SUITES := full fp-mixed fp-divsqrt fp-misc fp-wide fp-convert int-fp estimate transfer \
-  fp-reduce encoding config-encoding memory-encoding geometry geometry-overlap catalog \
+TOP_SUITES := full fp-stream fp-mixed fp-divsqrt fp-misc fp-wide fp-convert int-fp estimate \
+  transfer fp-reduce encoding config-encoding memory-encoding geometry geometry-overlap catalog \
   catalog-matrix indexed-geometry context \
   store-completion \
-  predicate-cache predicate-semantics packed-logic memory move zvkt
+  predicate-cache predicate-semantics packed-logic memory move zvkt row-latency
 ifeq ($(filter $(TOP_SUITE),$(TOP_SUITES)),)
 $(error unsupported TOP_SUITE=$(TOP_SUITE))
 endif
@@ -77,7 +77,8 @@ OPT_SUFFIX := $(OPT_SUFFIX)$(if $(filter 0,$(SHARE_INT_FP)),-unshared,)
 OPT_SUFFIX := $(OPT_SUFFIX)$(if $(filter 1,$(DIFF)),-spike,)
 
 .PHONY: test leaves vtype vrf csr top top-build owner matrix top-matrix opt-check synth
-test: leaves core-adapter owner muldiv mask-write fixed move mask-scan slide fp-decode int-fp-decode fp-reduce-control fp-reduce-decode fp-reduce-engine top
+test: fma-stream leaves core-adapter owner muldiv mask-write fixed move mask-scan slide fp-decode \
+  int-fp-decode fp-reduce-control fp-reduce-decode fp-reduce-engine top
 leaves: vtype vrf csr
 
 vtype:
@@ -310,6 +311,18 @@ slide:
 	  -CFLAGS '-DTEST_XLEN=$(XLEN) -DTEST_VLEN=$(VLEN)' $(VPU)/rapt_vpu_slide.sv $(CURDIR)/test_slide.cpp \
 	  >$(BUILD_DIR)/slide-$(XLEN)-$(VLEN)/build.log 2>&1 || { cat $(BUILD_DIR)/slide-$(XLEN)-$(VLEN)/build.log; exit 1; }
 	$(BUILD_DIR)/slide-$(XLEN)-$(VLEN)/Vrapt_vpu_slide | tee $(BUILD_DIR)/slide-$(XLEN)-$(VLEN)/run.log
+
+FMA_STREAM_BUILD := $(BUILD_DIR)/fma-stream
+.PHONY: fma-stream
+fma-stream:
+	@mkdir -p $(FMA_STREAM_BUILD)
+	$(call write_fma_waiver,$(FMA_STREAM_BUILD))
+	$(VERILATOR) --cc --exe --build --assert -Wall -DRAPT_ASSERT_EN $(VPU_INCLUDES) -j $(JOBS) \
+	  $(FMA_STREAM_BUILD)/fma_legacy.vlt --top-module rapt_vpu_fma_multi -GPipelined=1 \
+	  --Mdir $(FMA_STREAM_BUILD) $(ROOT)/rtl/core/backend/fpu/rapt_fpu_fma.sv \
+	  $(VPU)/rapt_vpu_fma.sv $(CURDIR)/test_fma_stream.cpp >$(FMA_STREAM_BUILD)/build.log 2>&1 \
+	  || { cat $(FMA_STREAM_BUILD)/build.log; exit 1; }
+	$(FMA_STREAM_BUILD)/Vrapt_vpu_fma_multi | tee $(FMA_STREAM_BUILD)/run.log
 
 FMA_DOUBLE ?= 1
 FMA_BUILD := $(BUILD_DIR)/fma-$(FMA_DOUBLE)

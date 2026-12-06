@@ -10,14 +10,19 @@ module rapt_sq_forward #(
     parameter int IndexBits = $clog2(Entries),
     // Use registered neighbour block numbers of each resident store instead
     // of incrementing addresses inside every CAM lane.
-    parameter bit PrecomputedBlocks = 1'b0
+    parameter bit PrecomputedBlocks = 1'b0,
+    // The SQ can store the group tag of a centered 16-word alias window.
+    parameter bit CenteredAddress = 1'b0
 ) (
     input logic [IndexBits-1:0] head,
     input logic [Entries-1:0] valid,
     input logic [Entries-1:0] stale_context,
     input logic [Xlen-1:0] store_addr[Entries],
+    // Only the precomputed-neighbor mode consumes these two optional inputs.
+    /* verilator lint_off UNUSEDSIGNAL */
     input logic [Xlen-$clog2(Xlen/8)-3:0] store_next_block[Entries],
     input logic [Xlen-$clog2(Xlen/8)-3:0] store_prev_block[Entries],
+    /* verilator lint_on UNUSEDSIGNAL */
     input logic [Xlen-1:0] store_data[Entries],
     input logic [4:0] store_alu[Entries],
     input logic store_fp64[Entries],
@@ -32,6 +37,8 @@ module rapt_sq_forward #(
     output logic [ReadPorts-1:0] forward_valid,
     output logic [Xlen-1:0] forward_data[ReadPorts]
 );
+  localparam int GroupSize = Entries < 4 ? Entries : 4;
+  localparam int Groups = Entries / GroupSize;
   localparam int OffsetBits = $clog2(Xlen / 8);
   // Number of additional machine words touched, including RV32 FSD's
   // possible third word. Keep the original VA across split-store drain.
@@ -111,15 +118,43 @@ module rapt_sq_forward #(
     for (genvar entry_idx = 0; entry_idx < Entries; entry_idx++) begin : g_match
       // A retained store can belong to a previous translation context, even
       // when the current load is Bare. Stale VA equality cannot forward data.
-      wire [Xlen-OffsetBits-3:0] block_number = store_addr[entry_idx][Xlen-1:OffsetBits+2];
-      wire [Xlen-OffsetBits-3:0] next_block = PrecomputedBlocks
-          ? store_next_block[entry_idx] : block_number + 1'b1;
-      wire [Xlen-OffsetBits-3:0] previous_block = PrecomputedBlocks
-          ? store_prev_block[entry_idx] : block_number - 1'b1;
-      assign word_match[entry_idx] = valid[entry_idx] && word_in_store(
-          store_addr[entry_idx], next_block, previous_block, load_addr[port_idx],
-          store_words[entry_idx], load_words, mmu_enabled || stale_context[entry_idx]
-      );
+      logic same_word;
+      if (CenteredAddress) begin : g_centered
+        localparam int GroupLsb = OffsetBits + 4;
+        wire [3:0] store_slot = store_addr[entry_idx][OffsetBits+:4];
+        wire [3:0] load_slot = load_addr[port_idx][OffsetBits+:4];
+        wire [3:0] ahead = load_slot - store_slot;
+        wire [3:0] behind = store_slot - load_slot;
+        // The stored word is in slots 4..11 of its chosen window. A span of
+        // at most three words in either direction therefore stays in it.
+        wire shifted = store_slot[3] == store_slot[2];
+        wire increment = shifted && load_slot[3];
+        wire [Xlen-GroupLsb-1:0] load_group = load_addr[port_idx][Xlen-1:GroupLsb];
+        wire [Xlen-GroupLsb-1:0] next_group = load_group + 1'b1;
+        wire [Xlen-GroupLsb-1:0] store_group = store_addr[entry_idx][Xlen-1:GroupLsb];
+        wire low_match = increment
+            ? store_group[11-GroupLsb:0] == next_group[11-GroupLsb:0]
+            : store_group[11-GroupLsb:0] == load_group[11-GroupLsb:0];
+        wire high_match = increment
+            ? store_group[Xlen-GroupLsb-1:12-GroupLsb] == next_group[Xlen-GroupLsb-1:12-GroupLsb]
+            : store_group[Xlen-GroupLsb-1:12-GroupLsb] == load_group[Xlen-GroupLsb-1:12-GroupLsb];
+        assign same_word = low_match && high_match && load_slot == store_slot;
+        assign word_match[entry_idx] = valid[entry_idx] && low_match
+            && (high_match || mmu_enabled || stale_context[entry_idx])
+            && (ahead <= 4'(store_words[entry_idx]) || behind <= 4'(load_words));
+      end else begin : g_neighbors
+        wire [Xlen-OffsetBits-3:0] block_number = store_addr[entry_idx][Xlen-1:OffsetBits+2];
+        wire [Xlen-OffsetBits-3:0] next_block = PrecomputedBlocks
+            ? store_next_block[entry_idx] : block_number + 1'b1;
+        wire [Xlen-OffsetBits-3:0] previous_block = PrecomputedBlocks
+            ? store_prev_block[entry_idx] : block_number - 1'b1;
+        assign same_word = store_addr[entry_idx][Xlen-1:OffsetBits]
+            == load_addr[port_idx][Xlen-1:OffsetBits];
+        assign word_match[entry_idx] = valid[entry_idx] && word_in_store(
+            store_addr[entry_idx], next_block, previous_block, load_addr[port_idx],
+            store_words[entry_idx], load_words, mmu_enabled || stale_context[entry_idx]
+        );
+      end
       // Byte offsets within a word are page-invariant. When NarrowForward is
       // enabled, disjoint byte ranges in the same single-word access do not
       // conflict and never block older covering stores or L1D reads.
@@ -138,17 +173,14 @@ module rapt_sq_forward #(
           && load_end_byte <= store_end_byte;
       assign eligible[entry_idx] = !stale_context[entry_idx]
           && load_words == 0
-          && store_addr[entry_idx][Xlen-1:OffsetBits] == load_addr[port_idx][Xlen-1:OffsetBits]
+          && same_word
           && ((store_addr[entry_idx][OffsetBits-1:0] == '0
                   && 8'(store_alu[entry_idx]) == full_store_mask)
               || narrow_eligible);
       if (entry_idx == Entries - 1) begin : g_last
         assign before_head[entry_idx] = 1'b0;
-        assign winner[entry_idx] = candidates[entry_idx];
       end else begin : g_not_last
         assign before_head[entry_idx] = slot_match[entry_idx] && IndexBits'(entry_idx) < head;
-        assign winner[entry_idx] = candidates[entry_idx]
-            && !(|candidates[Entries-1:entry_idx+1]);
       end
     end
     // Ring order is head..Entries-1, then 0..head-1. The highest matching
@@ -160,13 +192,34 @@ module rapt_sq_forward #(
     // younger than every resident store and cannot supply forwarding data yet.
     assign conflict[port_idx] = zero_pending || alloc_valid || (|slot_match);
     assign forward_valid[port_idx] = !zero_pending && !alloc_valid && (|(winner & eligible));
-    // Select the one-hot winner before the shared byte-alignment shifter.
+    // Resolve priority locally before crossing group boundaries with data.
+    // A group with no match may read any lane; its output is masked below.
+    wire [Groups-1:0] group_hit, group_pick;
+    wire [Xlen-1:0] group_data[Groups];
+    wire [OffsetBits-1:0] group_offset[Groups];
+    for (genvar g = 0; g < Groups; g++) begin : g_group
+      localparam int Base = g * GroupSize;
+      localparam int LaneBits = $clog2(GroupSize);
+      wire [GroupSize-1:0] hits = candidates[Base+:GroupSize];
+      logic [LaneBits-1:0] lane;
+      always_comb begin
+        lane = '0;
+        for (int k = 1; k < GroupSize; k++) if (hits[k]) lane = LaneBits'(k);
+      end
+      assign group_hit[g] = |hits;
+      if (g == Groups - 1) assign group_pick[g] = group_hit[g];
+      else assign group_pick[g] = group_hit[g] && !(|group_hit[Groups-1:g+1]);
+      assign group_data[g] = store_data[Base + int'(lane)];
+      assign group_offset[g] = store_addr[Base + int'(lane)][OffsetBits-1:0];
+      for (genvar k = 0; k < GroupSize; k++)
+        assign winner[Base+k] = group_pick[g] && lane == LaneBits'(k);
+    end
     always_comb begin
       winner_data = '0;
       winner_offset = '0;
-      for (int entry_idx = 0; entry_idx < Entries; entry_idx++) begin
-        winner_data |= store_data[entry_idx] & {Xlen{winner[entry_idx]}};
-        winner_offset |= store_addr[entry_idx][OffsetBits-1:0] & {OffsetBits{winner[entry_idx]}};
+      for (int g = 0; g < Groups; g++) begin
+        winner_data |= group_data[g] & {Xlen{group_pick[g]}};
+        winner_offset |= group_offset[g] & {OffsetBits{group_pick[g]}};
       end
     end
     assign forward_data[port_idx] = NarrowForward

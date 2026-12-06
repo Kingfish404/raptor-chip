@@ -54,6 +54,7 @@ module rapt_bpu #(
     input reset
 );
   localparam int PcW = `RAPT_PC_BITS_OF(XLEN);
+  localparam bit DualCond = rapt_pkg::DualConditionalFetch;
   localparam int BtbEffTagLen = BTB_TAG_LEN + int'(PcIsolation);
   /* verilator lint_off UNUSEDSIGNAL */
   /* verilator lint_off UNUSEDPARAM */
@@ -135,6 +136,11 @@ module rapt_bpu #(
   // the `RAPT_BPU_DIRP_*` define (see rapt_config.svh). All flavors expose
   // the uniform port set in `rapt_bpu_dirp_if.svh`. BTB / RSB / training
   // logic is shared and lives in this wrapper.
+  localparam int IttEntries  = 32;
+  localparam int IttIdxBits  = $clog2(IttEntries);
+  localparam int IttTagBits  = 9;
+  localparam int IttFoldBits = IttIdxBits + IttTagBits;
+  logic [IttFoldBits-1:0] itt_query_fold, itt_commit_fold;
   logic dirp_taken;
   logic dirp_update_mispred;
   logic [GHR_LEN-1:0] dirp_read_ghr;
@@ -143,6 +149,7 @@ module rapt_bpu #(
   logic [PHR_LEN-1:0] unused_decode_phr;
   rapt_predict_history #(
       .GhrBits(GHR_LEN),
+      .FoldBits(IttFoldBits),
       .PhrBits(PHR_LEN)
   ) u_history (
       .clock(clock),
@@ -153,6 +160,10 @@ module rapt_bpu #(
       .execute_recover(execute_recover),
       .execute_ghr(execute_ghr),
       .execute_phr(execute_phr),
+      .fetch_prior_valid(DualCond && ifu_bpu.prior_valid),
+      .fetch_prior_pc_bit(ifu_bpu.prior_pc_bit),
+      .decode_prior_valid(DualCond && idu_bpu.prior_valid),
+      .decode_prior_pc_bit(idu_bpu.prior_pc_bit),
       .fetch_valid(ifu_bpu.history_valid),
       .fetch_taken(ifu_bpu.history_taken),
       .fetch_pc_bit(ifu_bpu.history_pc_bit),
@@ -162,6 +173,8 @@ module rapt_bpu #(
       .commit_valid(cmu_bcast.ben),
       .commit_taken(cmu_bcast.btaken),
       .commit_pc_bit(cmu_bcast.rpc[1]),
+      .query_fold(itt_query_fold),
+      .commit_fold(itt_commit_fold),
       .fetch_ghr(gshare),
       .fetch_phr(phr),
       .decode_ghr(unused_decode_ghr),
@@ -173,15 +186,25 @@ module rapt_bpu #(
       .snapshot_ghr(snapshot_ghr),
       .snapshot_phr(snapshot_phr)
   );
+  // The first of two shifts ejects the old MSB. The second ejects this bit
+  // into rename's bounded history window for the older branch's checkpoint.
+  assign idu_bpu.prior_ghr_msb = unused_decode_ghr[GHR_LEN-2];
+  assign idu_bpu.prior_phr_msb = unused_decode_phr[PHR_LEN-2];
   assign dirp_update_mispred = cmu_bcast.ben && (cmu_bcast.flush_pipe || cmu_bcast.bmispredict);
   // All DIRP flavors share an identical parameter list (XLEN, GHR_LEN,
   // PHR_LEN, DEPTH) and port set (`RAPT_BPU_DIRP_PORTS`), so the only
   // thing the `ifdef` switches is the module name. Keeps the parameter
   // map and port map authoritative in a single place.
+`ifdef RAPT_BPU_DIRP_TAGE
+`ifdef RAPT_FETCH_LOOKAHEAD
+  wire [PcW-1:0] tage_aux_pc = DualCond ? ifu_bpu.aux_exact_pc : ifu_bpu.aux_pc;
+`endif
+`endif
   `RAPT_BPU_DIRP_MODULE #(
 `ifdef RAPT_BPU_DIRP_TAGE
 `ifdef RAPT_FETCH_LOOKAHEAD
-      .AuxPositions(rapt_pkg::DecodeWidth > 1 && !
+      .PairRead(DualCond),
+      .AuxPositions(!DualCond && rapt_pkg::DecodeWidth > 1 && !
       `RAPT_FETCH_RESPONSE_STAGE
                     ? 2 * (rapt_pkg::DecodeWidth - 1) : 0),
 `endif
@@ -194,12 +217,23 @@ module rapt_bpu #(
   ) u_dirp (
 `ifdef RAPT_BPU_DIRP_TAGE
 `ifdef RAPT_FETCH_LOOKAHEAD
-      .aux_pc(ifu_bpu.aux_pc),
+      .aux_meta(ifu_bpu.aux_meta),
+      .aux_pc(tage_aux_pc),
       .aux_position(ifu_bpu.aux_position),
       .request_aux_position(ifu_bpu.request_aux_position),
 `else
-      .aux_pc('0),
+      .aux_meta(ifu_bpu.aux_meta),
+      .aux_pc(ifu_bpu.aux_pc),
+      .aux_position('0),
+      .request_aux_position('0),
 `endif
+      .hold_aux(ifu_bpu.hold_aux),
+      .pair_pc(ifu_bpu.pair_pc),
+      .first_pc_bit(ifu_bpu.first_pc[1]),
+      .pair_meta(ifu_bpu.pair_meta),
+      .pair_taken(ifu_bpu.pair_taken),
+      .rd_meta(ifu_bpu.tage_meta),
+      .update_meta(cmu_bcast.tage_meta),
       .aux_ghr(gshare),
       .aux_phr(phr),
       .aux_taken(dirp_aux_taken),
@@ -222,6 +256,10 @@ module rapt_bpu #(
   );
 
 `ifndef RAPT_BPU_DIRP_TAGE
+  assign ifu_bpu.pair_meta = '0;
+  assign ifu_bpu.pair_taken = 1'b0;
+  assign ifu_bpu.tage_meta = '0;
+  assign ifu_bpu.aux_meta = '0;
   assign dirp_aux_taken = 1'b0;
   assign dirp_request_aux_taken = 1'b0;
 `endif
@@ -335,9 +373,6 @@ module rapt_bpu #(
   // --- Lightweight 32-entry Indirect Target Table (ITT) ---
   // Context-indexed by PC ^ GHR so multi-target switch/vtable JALRs predict
   // accurately without bloating BTB. Synchronous read matches BTB timing.
-  localparam int IttEntries = 32;
-  localparam int IttIdxBits = $clog2(IttEntries);
-  localparam int IttTagBits = 9;
   localparam int IttEffTagBits = IttTagBits + int'(PcIsolation);
   logic [IttEntries-1:0] itt_valid;
   logic [IttEffTagBits-1:0] itt_tag[IttEntries];
@@ -350,15 +385,15 @@ module rapt_bpu #(
   logic [PcW-1:1] itt_rd_target_q;
   // Sample the same post-event context as TAGE. A redirect or a conditional
   // in the preceding packet can change that context on this lookup edge.
-  wire [IttIdxBits-1:0] itt_ridx = ifu_bpu.nextpc[IttIdxBits:1] ^ dirp_read_ghr[IttIdxBits-1:0];
+  wire [IttIdxBits-1:0] itt_ridx = ifu_bpu.nextpc[IttIdxBits:1] ^ itt_query_fold[IttIdxBits-1:0];
   wire [IttTagBits-1:0] itt_rtag_hash = ifu_bpu.nextpc[IttIdxBits+IttTagBits:IttIdxBits+1]
-      ^ dirp_read_ghr[IttIdxBits+IttTagBits-1:IttIdxBits];
+      ^ itt_query_fold[IttFoldBits-1:IttIdxBits];
   wire [IttEffTagBits-1:0] itt_rtag = PcIsolation
       ? IttEffTagBits'({ifu_bpu.nextpc[PcW-1], itt_rtag_hash})
       : IttEffTagBits'(itt_rtag_hash);
-  wire [IttIdxBits-1:0] itt_widx = rpc[IttIdxBits:1] ^ rgshare[IttIdxBits-1:0];
+  wire [IttIdxBits-1:0] itt_widx = rpc[IttIdxBits:1] ^ itt_commit_fold[IttIdxBits-1:0];
   wire [IttTagBits-1:0] itt_wtag_hash = rpc[IttIdxBits+IttTagBits:IttIdxBits+1]
-      ^ rgshare[IttIdxBits+IttTagBits-1:IttIdxBits];
+      ^ itt_commit_fold[IttFoldBits-1:IttIdxBits];
   wire [IttEffTagBits-1:0] itt_wtag = PcIsolation
       ? IttEffTagBits'({rpc[PcW-1], itt_wtag_hash})
       : IttEffTagBits'(itt_wtag_hash);
@@ -499,11 +534,30 @@ module rapt_bpu #(
 `else
   assign lp_hist_pc_hi = lp_fetch_pc_hi_q;
 `endif
+  // A known loop keeps its iteration prediction and checkpoint on its own
+  // edge. A paired fetch then contributes a dummy older F2D record and a
+  // normal younger record; both still advance GHR and PHR in program order.
+`ifdef RAPT_BPU_DIRP_TAGE
+`ifdef RAPT_FETCH_LOOKAHEAD
+  wire [LoopIdxBits-1:0] first_idx = ifu_bpu.first_pc[LoopIdxBits:1]
+      ^ ifu_bpu.first_pc[2*LoopIdxBits:LoopIdxBits+1];
+  wire [LoopIdxBits-1:0] pair_idx = ifu_bpu.pair_pc[LoopIdxBits:1]
+      ^ ifu_bpu.pair_pc[2*LoopIdxBits:LoopIdxBits+1];
+  assign ifu_bpu.pair_ok = DualCond && !lp_valid[first_idx] && !lp_valid[pair_idx]
+      && f2d_count < (F2dBits+1)'(F2dDepth-3);
+`else
+  assign ifu_bpu.pair_ok = 1'b0;
+`endif
+`else
+  assign ifu_bpu.pair_ok = 1'b0;
+`endif
+  logic lp_prior_q;
   logic lp_upd_valid_q, lp_upd_taken_q, lp_upd_pc_hi_q;
   logic [LoopTagBits+LoopIdxBits:1] lp_upd_pc_q;
   always_ff @(posedge clock) begin
     if (reset || bpu_clear) lp_fetch_pc_hi_q <= 1'b0;
     else if (ifu_bpu.pc_update) lp_fetch_pc_hi_q <= ifu_bpu.nextpc[PcW-1];
+    lp_prior_q <= DualCond && ifu_bpu.prior_valid;
     lp_upd_valid_q <= ifu_bpu.history_valid;
     if (reset || bpu_clear || lp_full_flush || execute_recover || idu_bpu.history_recover)
       lp_upd_valid_q <= 1'b0;
@@ -518,7 +572,7 @@ module rapt_bpu #(
   wire [LoopEffTagBits-1:0] lp_upd_tag = PcIsolation
       ? LoopEffTagBits'({lp_upd_pc_hi_q, lp_upd_tag_low})
       : LoopEffTagBits'(lp_upd_tag_low);
-  wire lp_upd_hit = lp_valid[lp_upd_idx] && (lp_tag[lp_upd_idx] == lp_upd_tag);
+  wire lp_upd_hit = !lp_prior_q && lp_valid[lp_upd_idx] && (lp_tag[lp_upd_idx] == lp_upd_tag);
 
   logic lp_upd_act_hit;
   logic [ActBits-1:0] lp_upd_act_slot;
@@ -533,7 +587,7 @@ module rapt_bpu #(
     end
   end
 
-  wire lp_push = lp_upd_valid_q && f2d_count < (F2dBits + 1)'(F2dDepth);
+  wire lp_push = lp_upd_valid_q && f2d_count < (F2dBits + 1)'(F2dDepth) - (F2dBits + 1)'(lp_prior_q);
   wire [ActBits-1:0] lp_push_slot = lp_upd_act_hit ? lp_upd_act_slot : act_rr_ptr;
   wire [LoopCntBits-1:0] lp_push_base = lp_upd_act_hit
       ? fetch_iter[lp_upd_act_slot] : lp_arch_iter[lp_upd_idx];
@@ -663,9 +717,13 @@ module rapt_bpu #(
   // Combinational next decode_iter (used for checkpoint write and decode_recover)
   logic [LoopCntBits-1:0] decode_iter_next[ActiveLoops];
   wire f2d_empty = f2d_count == '0;
-  wire f2d_pop_valid = idu_bpu.history_valid && (!f2d_empty || lp_push);
-  wire f2d_pop_has_loop = f2d_pop_valid && (f2d_empty ? lp_upd_hit : f2d_has_loop[f2d_head]);
-  wire [ActBits-1:0] f2d_pop_slot = f2d_empty ? lp_push_slot : f2d_slot[f2d_head];
+  wire dual_pop = DualCond && idu_bpu.prior_valid;
+  wire [F2dBits-1:0] pop_index = f2d_head + F2dBits'(dual_pop);
+  wire [F2dBits-1:0] push_index = f2d_tail + F2dBits'(lp_prior_q);
+  wire bypass_pop = f2d_count == (F2dBits+1)'(dual_pop);
+  wire f2d_pop_valid = idu_bpu.history_valid && (!bypass_pop || (lp_push && (!dual_pop || !f2d_empty || lp_prior_q)));
+  wire f2d_pop_has_loop = f2d_pop_valid && (bypass_pop ? lp_upd_hit : f2d_has_loop[pop_index]);
+  wire [ActBits-1:0] f2d_pop_slot = bypass_pop ? lp_push_slot : f2d_slot[pop_index];
   wire allocate_active = lp_push_loop && !lp_upd_act_hit;
   wire [LoopCntBits-1:0] pop_iter_before = (f2d_empty && allocate_active)
       ? lp_push_base : decode_iter[f2d_pop_slot];
@@ -675,6 +733,7 @@ module rapt_bpu #(
       decode_iter_next[f2d_pop_slot] = advance_iter(pop_iter_before, idu_bpu.history_taken);
   end
 
+  logic [CkptDepth-1:0] ckpt_pair, ckpt_older_bit;
   // Match execute_recover against checkpoint table (newest match wins)
   wire [15:0] exec_match_ghr = {execute_ghr[15:1], !execute_ghr[0]};
   logic exec_ckpt_hit;
@@ -684,7 +743,8 @@ module rapt_bpu #(
     exec_ckpt_idx = '0;
     for (int k = 0; k < CkptDepth; k++) begin
       automatic logic [CkptBits-1:0] idx = ckpt_wptr - CkptBits'(1) - CkptBits'(k);
-      if (!exec_ckpt_hit && ckpt_valid[idx] && (ckpt_ghr[idx] == exec_match_ghr)) begin
+      if (!exec_ckpt_hit && ckpt_valid[idx] && (ckpt_ghr[idx] == exec_match_ghr
+          || (DualCond && ckpt_pair[idx] && {ckpt_older_bit[idx],ckpt_ghr[idx][15:1]} == exec_match_ghr))) begin
         exec_ckpt_hit = 1'b1;
         exec_ckpt_idx = idx;
       end
@@ -810,17 +870,20 @@ module rapt_bpu #(
           ckpt_slot[ckpt_wptr] <= f2d_pop_slot;
           ckpt_iter_before[ckpt_wptr] <= pop_iter_before;
           ckpt_wptr <= ckpt_wptr + CkptBits'(1);
+          ckpt_pair[ckpt_wptr] <= dual_pop;
+          ckpt_older_bit[ckpt_wptr] <= snapshot_ghr[16];
         end
       end else begin
         automatic logic pop_en = f2d_pop_valid;
         if (pop_en) begin
-          f2d_head <= f2d_head + F2dBits'(1);
+          f2d_head <= pop_index + F2dBits'(1);
           for (int a = 0; a < ActiveLoops; a++) decode_iter[a] <= decode_iter_next[a];
         end
         if (lp_push) begin
-          f2d_has_loop[f2d_tail] <= lp_upd_hit;
-          f2d_slot[f2d_tail] <= lp_push_slot;
-          f2d_tail <= f2d_tail + F2dBits'(1);
+          if (lp_prior_q) f2d_has_loop[f2d_tail] <= 1'b0;
+          f2d_has_loop[push_index] <= lp_upd_hit;
+          f2d_slot[push_index] <= lp_push_slot;
+          f2d_tail <= push_index + F2dBits'(1);
           if (lp_upd_hit) begin
             if (!lp_upd_act_hit) begin
               act_valid[lp_push_slot] <= 1'b1;
@@ -839,8 +902,11 @@ module rapt_bpu #(
           ckpt_slot[ckpt_wptr] <= f2d_pop_slot;
           ckpt_iter_before[ckpt_wptr] <= pop_iter_before;
           ckpt_wptr <= ckpt_wptr + CkptBits'(1);
+          ckpt_pair[ckpt_wptr] <= dual_pop;
+          ckpt_older_bit[ckpt_wptr] <= snapshot_ghr[16];
         end
-        f2d_count <= f2d_count + (F2dBits + 1)'(lp_push) - (F2dBits + 1)'(pop_en);
+        f2d_count <= f2d_count + (F2dBits + 1)'(lp_push) + (F2dBits + 1)'(lp_push && lp_prior_q)
+            - (F2dBits + 1)'(pop_en) - (F2dBits + 1)'(pop_en && dual_pop);
       end
     end
   end
@@ -911,6 +977,7 @@ module rapt_bpu #(
       .commit_push(cmu_bcast.call),
       .commit_pop(cmu_bcast.ret),
       .commit_addr(rsb_push_addr),
+      .fetch_full(ifu_bpu.ras_full),
       .fetch_top_valid(fetch_ras_valid),
       .fetch_top_addr(fetch_ras_addr),
       .top_valid(idu_bpu.ras_valid),

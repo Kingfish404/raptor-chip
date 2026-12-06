@@ -15,7 +15,8 @@ module rapt_core #(
     parameter int XLEN = `RAPT_XLEN,
     parameter bit L1dWriteBack = `RAPT_L1D_WRITEBACK,
     // Capabilities of the L2 subsystem behind this hart.
-    parameter rapt_pkg::l2_link_config_t L2Link = rapt_pkg::L2LinkConfig
+    parameter rapt_pkg::l2_link_config_t L2Link = rapt_pkg::L2LinkConfig,
+    parameter bit WithCoherentDma = 0
 ) (
     input rapt_pkg::sram_ctrl_t sram_ctrl_i,
     input clock,
@@ -119,6 +120,7 @@ module rapt_core #(
   rapt_recovery_if recovery ();
   pmp_update_if pmp_update ();
   lsu_l1d_if lsu_l1d ();
+  lsu_l1d_if cache_l1d ();
   lsu_l1d_mmu_if exu_l1d ();
   logic memory_data_idle;
   logic unused_writeback_idle;
@@ -169,6 +171,7 @@ module rapt_core #(
   end
 `endif
   rapt_backend #(
+      .WithCoherentDma(WithCoherentDma),
       .XLEN(XLEN),
       .RegisteredDrainCompletion(1'b1),
       .CompactFpOperands(1'b1),
@@ -278,8 +281,19 @@ module rapt_core #(
       .io_start(ifetch_io_start),
       .authorized(ifetch_io_authorized)
   );
+  rapt_debug_l1d #(
+      .XLEN(XLEN)
+  ) debug_memory (
+      .clock(clock),
+      .reset(reset),
+      .debug(debug),
+      .core(lsu_l1d),
+      .cache(cache_l1d)
+  );
   rapt_memory #(
+      .DebugPort(1'b1),
       .XLEN(XLEN),
+      .WithCoherentDma(WithCoherentDma),
       .L1dWriteBack(L1dWriteBack),
       .L2Link(L2Link)
   ) memory_subsystem (
@@ -287,7 +301,7 @@ module rapt_core #(
       .clock(clock),
       .reset(reset),
       .ifu_l1i(ifu_l1i),
-      .lsu_l1d(lsu_l1d),
+      .lsu_l1d(cache_l1d),
       .exu_l1d(exu_l1d),
       .cmu_bcast(cmu_bcast),
       .csr_bcast(csr_bcast),

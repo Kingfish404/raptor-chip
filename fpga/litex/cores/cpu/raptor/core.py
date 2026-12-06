@@ -101,6 +101,9 @@ class Raptor(CPU):
             # Route all sources: forwarding only bit 0 loses SDCard/Ethernet.
             i_io_interrupt=0,
             i_ext_irq_i=self.interrupt[:31],
+            # Optional coherent DMA requester and remote MMIO return path.
+            i_io_dma_i=0,
+            i_io_mmio_i=0,
             # Unused external-write observation inputs.
             i_external_write_valid_i=0,
             i_external_write_pending_i=0,

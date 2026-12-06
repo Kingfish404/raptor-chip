@@ -21,6 +21,7 @@ module rapt_clint #(
     parameter int NHARTS = 1
 ) (
     input clock,
+    input logic stop_time_i,
 
     clint_bus_if.slave clint_bus,
 
@@ -124,7 +125,9 @@ module rapt_clint #(
       msip_reg      <= '0;
       mtime_div_cnt <= '0;
     end else begin
-      if (MTIME_DIV <= 1) begin
+      if (stop_time_i) begin
+        // Retain the divider phase while all harts request stopped time.
+      end else if (MTIME_DIV <= 1) begin
         if (!mtime_write) mtime <= mtime + 64'h1;
       end else if (mtime_div_cnt == MTIMEdivW'(MTIME_DIV - 1)) begin
         if (!mtime_write) mtime <= mtime + 64'h1;

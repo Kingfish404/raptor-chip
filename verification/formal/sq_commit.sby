@@ -1,0 +1,44 @@
+[tasks]
+prove32 prove rv32
+cover32 cover rv32
+prove64 prove rv64
+cover64 cover rv64
+
+[options]
+prove: mode prove
+prove: depth 4
+cover: mode cover
+cover: depth 16
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+plugin -i slang
+rv32: tcl read_sq.tcl 32
+rv64: tcl read_sq.tcl 64
+prep -top rapt_lsu_sq -flatten
+async2sync
+memory_map
+opt
+check -assert
+select -assert-count 1 t:$assume
+select -assert-any t:$assert
+select -assert-count 4 t:$cover
+
+[file read_sq.tcl]
+set defines [list -DSYNTHESIS]
+if {[lindex $argv 0] eq "64"} { lappend defines -DRAPT_RV64 }
+yosys read_slang --single-unit --allow-toplevel-iface-ports --top rapt_lsu_sq {*}$defines \
+    -I. -Iinclude -Iinclude/npc -Iinclude/dpic_mock rapt_pkg.sv rapt_pmp.sv rapt_sq_forward.sv \
+    rapt_store_beats.sv rapt_lsu_sq.sv formal_sq_commit.sv
+
+[files]
+include ../../rtl/include
+rapt_config.svh ../../rtl/configs/formal/rapt_config.svh
+../../rtl/rapt_pkg.sv
+../../rtl/core/pmp/rapt_pmp.sv
+../../rtl/core/backend/lsu/rapt_sq_forward.sv
+../../rtl/core/backend/lsu/rapt_store_beats.sv
+../../rtl/core/backend/lsu/rapt_lsu_sq.sv
+formal_sq_commit.sv

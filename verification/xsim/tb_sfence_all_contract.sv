@@ -373,6 +373,7 @@ module sfence_tlb_case #(
         .ptag,
         .pte_flags,
         .pbmt,
+        .superpage(),
         .verdict,
         .fill_valid,
         .fill_ptag,
@@ -433,7 +434,7 @@ module sfence_tlb_case #(
     fill_ptag = test_ppn(vpn);
     fill_asid = 9'(asid);
     fill_pte = 7'h63 | (global_bit ? 7'h10 : 0);
-    fill_pbmt = 2'(vpn % 3);
+    fill_pbmt = test_pbmt(vpn, level);
     fill_verdict = 10'h2bf;
     fill_level = 2'(level);
     fill_valid = 1;
@@ -446,7 +447,12 @@ module sfence_tlb_case #(
     flush = 0;
   endtask
   task automatic probe(input int unsigned vpn, input int asid, input bit expected,
-                       input bit global_bit, input int level);
+                       input bit global_bit, input int level, input bit sibling = 0);
+    bit fragment;
+    fragment = sibling;
+`ifdef RAPT_H_EXTENSION
+    fragment &= mode != 2'b01;
+`endif
     lookup_valid = 1;
     lookup_vtag  = tag(vpn);
     lookup_asid  = 9'(asid);
@@ -456,8 +462,8 @@ module sfence_tlb_case #(
     if (expected) begin
       check(ptag == test_ppn(vpn), "PPN changed");
       check(pte_flags == (7'h63 | (global_bit ? 7'h10 : 0)), "PTE flags changed");
-      check(pbmt == 2'(vpn % 3), "PBMT changed");
-      if (DataTlb) check(verdict == 10'h2bf, "PMP verdict changed");
+      check(pbmt == test_pbmt(vpn, level), "PBMT changed");
+      if (DataTlb) check(verdict == (fragment ? '0 : 10'h2bf), "incorrect physical PMP verdict");
     end
     tick();
     lookup_valid = 0;
@@ -542,6 +548,7 @@ endmodule
 
 module tb_sfence_selective_l2;
   localparam int XLEN = `RAPT_XLEN;
+  localparam int LeafPages = XLEN == 64 ? 512 : 1024;
   localparam bit CanKeepSameVpn = 1;
   localparam bit BulkInvalidate = 0;
   logic clock = 0, reset = 1, flush = 0, cancel = 0;
@@ -588,7 +595,7 @@ module tb_sfence_selective_l2;
     req[0].ptag = test_ppn(vpn);
     req[0].asid = 9'(asid);
     req[0].pte = 7'h63 | (global_bit ? 7'h10 : 0);
-    req[0].pbmt = 2'(vpn % 3);
+    req[0].pbmt = test_pbmt(vpn, level);
     req[0].level = 2'(level);
     req[0].root = context_root;
     sfence_valid = with_fence;
@@ -602,7 +609,7 @@ module tb_sfence_selective_l2;
     flush = 0;
   endtask
   task automatic probe(input int unsigned vpn, input int asid, input bit expected,
-                       input bit global_bit, input int level);
+                       input bit global_bit, input int level, input bit sibling = 0);
     while (ready == 0) tick();
     @(negedge clock);
     req[1] = '0;
@@ -619,8 +626,9 @@ module tb_sfence_selective_l2;
     if (expected) begin
       check(rsp[1].ptag == test_ppn(vpn), "PPN changed");
       check(rsp[1].pte == (7'h63 | (global_bit ? 7'h10 : 0)), "PTE flags changed");
-      check(rsp[1].pbmt == 2'(vpn % 3), "PBMT changed");
+      check(rsp[1].pbmt == test_pbmt(vpn, level), "PBMT changed");
       check(rsp[1].level == 2'(level), "leaf level changed");
+      if (sibling) check(rsp[1].level != 0, "sibling hit a base-page entry");
     end
     @(negedge clock);
     req[1] = '0;
@@ -657,17 +665,17 @@ module tb_sfence_selective_l2;
     probe(1, 8, 1, 1, 0);
     probe(1, 7, 1, 1, 0);
 
-    // Sixteen distinct resolved fragments fit. Refreshing one cannot
-    // consume another slot, even when every fragment has the same leaf.
+    // Sixteen distinct leaves fit. Refresh one from a different subpage,
+    // then force eviction and fence only the selected surviving leaf.
     clear_all();
-    for (int n = 0; n < 16; n++) put(n, 7, 0, 1);
-    put(1, 7, 0, 1);
-    for (int n = 0; n < 16; n++) probe(n, 7, 1, 0, 1);
-    put(16, 7, 0, 1);
+    for (int n = 0; n < 16; n++) put(n * LeafPages, 7, 0, 1);
+    put(LeafPages + 1, 7, 0, 1);
+    for (int n = 0; n < 16; n++) probe(n * LeafPages + 7, 7, 1, 0, 1);
+    put(16 * LeafPages, 7, 0, 1);
     probe(0, 7, 0, 0, 1);
-    for (int n = 1; n <= 16; n++) probe(n, 7, 1, 0, 1);
-    fence(0, 0, 31, 7);
-    for (int n = 1; n <= 16; n++) probe(n, 7, 0, 0, 1);
+    for (int n = 1; n <= 16; n++) probe(n * LeafPages + 7, 7, 1, 0, 1);
+    fence(0, 0, 27'(LeafPages + 31), 7);
+    for (int n = 1; n <= 16; n++) probe(n * LeafPages, 7, n != 1, 0, 1);
 
     // Populate all four ways, including identical VPNs in two ASIDs.
     clear_all();

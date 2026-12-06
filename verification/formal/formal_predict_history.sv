@@ -10,6 +10,10 @@ module formal_predict_history #(
     input logic execute_recover = 1'b0,
     input logic [GhrBits-1:0] execute_ghr = '0,
     input logic [PhrBits-1:0] execute_phr = '0,
+    input logic fetch_prior_valid,
+    fetch_prior_pc_bit,
+    decode_prior_valid,
+    decode_prior_pc_bit,
     input logic fetch_valid,
     fetch_taken,
     fetch_pc_bit,
@@ -23,7 +27,10 @@ module formal_predict_history #(
 );
   logic [GhrBits-1:0] fetch_ghr, decode_ghr, commit_ghr, query_ghr, snapshot_ghr;
   logic [PhrBits-1:0] fetch_phr, decode_phr, commit_phr, query_phr, snapshot_phr;
+  localparam int FoldBits = 14;
+  logic [FoldBits-1:0] query_fold, commit_fold;
   rapt_predict_history #(
+      .FoldBits(FoldBits),
       .GhrBits(GhrBits),
       .PhrBits(PhrBits)
   ) dut (
@@ -36,10 +43,12 @@ module formal_predict_history #(
   wire [2:0] pc_bit = {commit_pc_bit, decode_pc_bit, fetch_pc_bit};
   always_comb begin
     for (int s = 0; s < 3; s++) begin
-      for (int b = 0; b < GhrBits; b++)
-      ng[s][b] = !valid[s] ? g[s][b] : b == 0 ? taken[s] : g[s][b-1];
-      for (int b = 0; b < PhrBits; b++)
-      np[s][b] = !valid[s] ? p[s][b] : b == 0 ? pc_bit[s] : p[s][b-1];
+      automatic logic prior = s == 0 ? fetch_prior_valid : s == 1 && decode_prior_valid;
+      automatic logic prior_bit = s == 0 ? fetch_prior_pc_bit : decode_prior_pc_bit;
+      automatic logic [GhrBits-1:0] pg = prior ? GhrBits'(g[s] << 1) : g[s];
+      automatic logic [PhrBits-1:0] pp = prior ? PhrBits'((p[s] << 1) | PhrBits'(prior_bit)) : p[s];
+      for (int b = 0; b < GhrBits; b++) ng[s][b] = !valid[s] ? pg[b] : b == 0 ? taken[s] : pg[b-1];
+      for (int b = 0; b < PhrBits; b++) np[s][b] = !valid[s] ? pp[b] : b == 0 ? pc_bit[s] : pp[b-1];
     end
     snap_g = ng[1];
     snap_p = np[1];
@@ -66,8 +75,21 @@ module formal_predict_history #(
     g <= ng;
     p <= np;
   end
-  assign correct = fetch_ghr == g[0] && decode_ghr == g[1] && commit_ghr == g[2]
-      && fetch_phr == p[0] && decode_phr == p[1] && commit_phr == p[2]
-      && query_ghr == ng[0] && query_phr == np[0]
-      && snapshot_ghr == snap_g && snapshot_phr == snap_p;
+  function automatic logic [FoldBits-1:0] reference_fold(input logic [GhrBits-1:0] hist);
+    logic [FoldBits-1:0] result;
+    result = '0;
+    for (int i = 0; i < GhrBits && i < 2 * FoldBits; i++) result[i%FoldBits] ^= hist[i];
+    return result;
+  endfunction
+  assign correct = query_fold == reference_fold(
+      ng[0]
+  ) && commit_fold == reference_fold(
+      g[2]
+  ) && dut.fetched.fold == reference_fold(
+      g[0]
+  ) && dut.decoded.fold == reference_fold(
+      g[1]
+  ) && fetch_ghr == g[0] && decode_ghr == g[1] && commit_ghr == g[2] && fetch_phr == p[0] &&
+      decode_phr == p[1] && commit_phr == p[2] && query_ghr == ng[0] && query_phr == np[0] &&
+      snapshot_ghr == snap_g && snapshot_phr == snap_p;
 endmodule

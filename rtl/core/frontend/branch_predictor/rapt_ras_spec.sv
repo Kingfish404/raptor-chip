@@ -37,6 +37,7 @@ module rapt_ras_spec #(
     input logic commit_push,
     input logic commit_pop,
     input logic [Xlen-1:0] commit_addr,
+    output logic fetch_full,
     output logic fetch_top_valid,
     output logic [Xlen-1:0] fetch_top_addr,
     output logic top_valid,
@@ -66,6 +67,7 @@ module rapt_ras_spec #(
   logic [CountBits-1:0] decode_after_pop_count, next_decode_count;
 
   // Fetch-ordered delta NOS stack (loc: 2'b10=fetch_buf, 2'b01=spec_q, 2'b00=commit).
+  localparam logic [1:0] LocCommit = 2'b00, LocSpec = 2'b01, LocFetch = 2'b10;
   logic [Xlen-1:1] fetch_buf_addr[FetchBufDepth];
   logic [1:0] fetch_buf_nos_loc[FetchBufDepth];
   logic [SpecBits-1:0] fetch_buf_nos_idx[FetchBufDepth];
@@ -73,6 +75,17 @@ module rapt_ras_spec #(
   logic [SpecBits-1:0] fetch_tos_idx, fetch_after_pop_idx, next_fetch_idx;
   logic [FetchBufBits-1:0] fetch_alloc, next_fetch_alloc;
   logic [CountBits-1:0] fetch_count, fetch_after_pop_count, next_fetch_count;
+
+  // Fetch and decode accept calls in program order, including repeated calls
+  // with identical link PCs. A pop changes the stack but does not retire a push.
+  logic [FetchBufDepth-1:0] fetch_pending;
+  logic [FetchBufBits-1:0] fetch_confirm;
+  wire decode_retag = spec_push && fetch_pending[fetch_confirm];
+  assign fetch_full = fetch_pending[fetch_alloc];
+
+  function automatic logic [FetchBufBits-1:0] advance_fetch(input logic [FetchBufBits-1:0] idx);
+    return idx == FetchBufBits'(FetchBufDepth - 1) ? '0 : idx + 1'b1;
+  endfunction
 
   function automatic logic [IndexBits-1:0] previous(input logic [IndexBits-1:0] ptr);
     return ptr == 0 ? IndexBits'(Depth - 1) : ptr - 1'b1;
@@ -146,14 +159,14 @@ module rapt_ras_spec #(
   wire [FetchBufBits-1:0] fetch_tos_buf_idx = fetch_tos_idx[FetchBufBits-1:0];
   always_comb begin
     if (fetch_pop && fetch_count != 0) begin
-      if (fetch_tos_loc == 2'b10) begin
+      if (fetch_tos_loc == LocFetch) begin
         fetch_after_pop_loc = fetch_buf_nos_loc[fetch_tos_buf_idx];
         fetch_after_pop_idx = fetch_buf_nos_idx[fetch_tos_buf_idx];
-      end else if (fetch_tos_loc == 2'b01) begin
+      end else if (fetch_tos_loc == LocSpec) begin
         fetch_after_pop_loc = {1'b0, spec_nos_in_spec[fetch_tos_idx]};
         fetch_after_pop_idx = spec_nos_idx[fetch_tos_idx];
       end else begin
-        fetch_after_pop_loc = 2'b00;
+        fetch_after_pop_loc = LocCommit;
         fetch_after_pop_idx = SpecBits'(previous(fetch_tos_idx[IndexBits-1:0]));
       end
       fetch_after_pop_count = fetch_count - 1'b1;
@@ -162,14 +175,20 @@ module rapt_ras_spec #(
       fetch_after_pop_idx = fetch_tos_idx;
       fetch_after_pop_count = fetch_count;
     end
-    if (commit_retag && fetch_after_pop_loc == 2'b01 && fetch_after_pop_idx == spec_head) begin
-      fetch_after_pop_loc = 2'b00;
+    if (commit_retag && fetch_after_pop_loc == LocSpec && fetch_after_pop_idx == spec_head) begin
+      fetch_after_pop_loc = LocCommit;
       fetch_after_pop_idx = SpecBits'(commit_write_index);
     end
+    // Retag the post-pop pointer before a simultaneous push saves its NOS.
+    if (decode_retag && fetch_after_pop_loc == LocFetch
+        && fetch_after_pop_idx == SpecBits'(fetch_confirm)) begin
+      fetch_after_pop_loc = LocSpec;
+      fetch_after_pop_idx = spec_tail;
+    end
     if (fetch_push) begin
-      next_fetch_loc = 2'b10;
+      next_fetch_loc = LocFetch;
       next_fetch_idx = SpecBits'(fetch_alloc);
-      next_fetch_alloc = fetch_alloc + FetchBufBits'(1);
+      next_fetch_alloc = advance_fetch(fetch_alloc);
       next_fetch_count = (fetch_after_pop_count < CountBits'(Depth))
           ? (fetch_after_pop_count + 1'b1) : CountBits'(Depth);
     end else begin
@@ -193,9 +212,9 @@ module rapt_ras_spec #(
 
   assign fetch_top_valid = fetch_count != 0;
   assign fetch_top_addr = fetch_top_valid
-      ? {(fetch_tos_loc == 2'b10
+      ? {(fetch_tos_loc == LocFetch
               ? fetch_buf_addr[fetch_tos_buf_idx]
-              : fetch_tos_loc == 2'b01
+              : fetch_tos_loc == LocSpec
                   ? spec_addr_q[fetch_tos_idx]
                   : commit_data[fetch_tos_idx[IndexBits-1:0]]),
           1'b0}
@@ -223,11 +242,26 @@ module rapt_ras_spec #(
         fetch_buf_addr[f] <= payload(fetch_addr);
         fetch_buf_nos_loc[f] <= fetch_after_pop_loc;
         fetch_buf_nos_idx[f] <= fetch_after_pop_idx;
-      end else if (commit_retag && fetch_buf_nos_loc[f] == 2'b01
+      end else if (decode_retag && fetch_buf_nos_loc[f] == LocFetch
+          && fetch_buf_nos_idx[f] == SpecBits'(fetch_confirm)) begin
+        fetch_buf_nos_loc[f] <= LocSpec;
+        fetch_buf_nos_idx[f] <= spec_tail;
+      end else if (commit_retag && fetch_buf_nos_loc[f] == LocSpec
           && fetch_buf_nos_idx[f] == spec_head) begin
-        fetch_buf_nos_loc[f] <= 2'b00;
+        fetch_buf_nos_loc[f] <= LocCommit;
         fetch_buf_nos_idx[f] <= SpecBits'(commit_write_index);
       end
+    end
+
+    if (reset || clear || flush || execute_recover || decode_recover) begin
+      fetch_confirm <= '0;
+      fetch_pending <= '0;
+    end else begin
+      if (decode_retag) begin
+        fetch_pending[fetch_confirm] <= 1'b0;
+        fetch_confirm <= advance_fetch(fetch_confirm);
+      end
+      if (fetch_push) fetch_pending[fetch_alloc] <= 1'b1;
     end
 
     committed <= next_committed;
@@ -237,7 +271,7 @@ module rapt_ras_spec #(
       decode_tos_in_spec <= 1'b0;
       decode_tos_idx <= SpecBits'(commit_top_idx);
       decode_count <= next_committed.count;
-      fetch_tos_loc <= 2'b00;
+      fetch_tos_loc <= LocCommit;
       fetch_tos_idx <= SpecBits'(commit_top_idx);
       fetch_alloc <= '0;
       fetch_count <= next_committed.count;
@@ -277,7 +311,7 @@ module rapt_ras_spec #(
       decode_tos_in_spec <= 1'b0;
       decode_tos_idx <= '0;
       decode_count <= '0;
-      fetch_tos_loc <= 2'b00;
+      fetch_tos_loc <= LocCommit;
       fetch_tos_idx <= '0;
       fetch_alloc <= '0;
       fetch_count <= '0;

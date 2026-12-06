@@ -8,12 +8,9 @@
 //
 // It always exists. Without an L2 cache it is the management-only L2: AXI4
 // protocol conversion, AXI IDs and the outstanding read/write budgets. With
-// RAPT_L2_EN it also holds the inclusive L2 cache, which probes the client's
-// L1D and accepts its victim releases.
-//
-// One client today. A multi-hart cluster adds a client arbiter here that
-// extends request IDs with the client index and routes D/B traffic back;
-// cores and the router stay unchanged.
+// RAPT_L2_EN it holds the shared cache. An inclusive link tracks L1D owners
+// and accepts victim releases. A non-inclusive link evicts to outer memory
+// independently. The multi-hart coherence hub handles peer invalidations.
 module rapt_l2_subsystem #(
     parameter int XLEN = `RAPT_XLEN,
     parameter rapt_pkg::l2_link_config_t L2Link = rapt_pkg::L2LinkConfig,
@@ -72,6 +69,7 @@ module rapt_l2_subsystem #(
   assign client.wr_rsp_id = memory_link.wr_rsp_id;
   assign client.wr_rsp_error = memory_link.wr_rsp_error;
   assign memory_link.wr_rsp_ready = client.wr_rsp_ready;
+  assign client.dma_hold = 1'b0;
   assign client.atomic_lock_stall = 1'b0;
 
   rapt_axi_master #(

@@ -12,6 +12,109 @@ static uint64_t fp_bits(int value, unsigned sew) {
     }
     return bits;
 }
+// A masked scan must consume the predicate left by the preceding FP write to v0.
+static void test_fp_stream_predicate() {
+    if (TEST_VLEN != 128 || TEST_ELEN < 32) return;
+    constexpr unsigned row_bytes = 16;
+    for (unsigned off = 0; off < row_bytes; off += 8)
+        host(true, 16 * row_bytes + off, 3, UINT64_MAX);
+    const auto scan = [](unsigned operation) {
+        const auto result = command(integer(0x10, 2, 5, 16, operation, false));
+        require(!result.trap, "masked scan after FP write");
+        return result.value;
+    };
+    configure(0, 16);
+    require(!command(integer(0x17, 3, 0, 0, 31, true)).trap, "prime v0 with ones");
+    configure(3, 128);
+    require(scan(16) == 128, "initial cached predicate");
+
+    for (unsigned lanes : {4u, 1u}) {
+        configure(2u << 3, lanes);
+        for (unsigned lane = 0; lane < lanes; ++lane) {
+            host(true, 8 * row_bytes + 4 * lane, 2, fp_bits(1, 2));
+            host(true, 12 * row_bytes + 4 * lane, 2, fp_bits(lanes == 4 ? 1 : 2, 2));
+        }
+        require(!command(integer(0, 1, 0, 8, 12, true)).trap, "vfadd.vv into v0");
+        configure(3, 128);
+        // Four 2.0f words each set bit 30. Replacing just word zero with
+        // 3.0f sets bit 22 as well, preserving the three disabled words.
+        require(scan(17) == (lanes == 4 ? 30u : 22u), "first predicate bit after vfadd");
+        require(scan(16) == (lanes == 4 ? 4u : 5u), "predicate population after vfadd");
+    }
+    std::puts("PASS FP stream full and partial v0 writes followed by masked scans");
+}
+
+// Exercise dense rows and partial writes with the same top-level command timing as other suites.
+static void test_vector_fp_stream() {
+    const unsigned rb = TEST_VLEN / 8;
+    unsigned cases = 0;
+    for (unsigned sew = 2; (8u << sew) <= TEST_ELEN; ++sew) {
+        const unsigned bytes = 1u << sew;
+        for (unsigned lm : {2u, 3u}) {
+            const unsigned capacity = (rb << lm) / bytes;
+            for (unsigned fn : {0x2cu, 0u, 0x24u}) {
+                for (unsigned scenario = 0; scenario < 9; ++scenario) {
+                    initialize();
+                    const unsigned vs2 = scenario == 5 ? 0 : 16;
+                    const unsigned vs1 = scenario == 6 ? vs2 : 24;
+                    const unsigned vd = scenario == 1 ? vs1 : scenario == 2 ? vs2
+                        : scenario == 3 || scenario == 7 ? 0 : 8;
+                    const bool masked = scenario == 1 || scenario == 2 || scenario == 4
+                        || scenario == 5 || scenario == 7 || scenario == 8;
+                    const unsigned start = scenario == 8 ? capacity / 2 + 1 : masked ? 1u : 0u;
+                    const unsigned vl = configure((sew << 3) | lm | ((scenario % 4) << 6),
+                                                  masked ? capacity - 1 : capacity);
+                    for (unsigned reg : {vd, vs2, vs1}) {
+                        for (unsigned i = 0; i < capacity; ++i) {
+                            const auto value = fp_bits(1 + int((reg + i) % 7), sew);
+                            host(true, reg * rb + bytes * i, sew, value);
+                            put(reg * rb + bytes * i, bytes, value);
+                        }
+                    }
+                    // With v0 as a source, leave the two overwritten FP32 lanes disabled.
+                    // The remaining bytes of v0 are both source data and predicate bits.
+                    if (masked) {
+                        const uint32_t pattern = scenario == 4 ? 0 : 0xf72d00bc;
+                        unsigned count = (capacity + 7) / 8;
+                        if (vs2 == 0) count = std::min(count, 8u);
+                        for (unsigned b = 0; b < count; ++b) {
+                            const uint8_t bits = uint8_t(pattern >> (8 * (b % 4)));
+                            host(true, b, 0, bits);
+                            put(b, 1, bits);
+                        }
+                    }
+                    write_csr(8, start);
+                    const auto r = command(integer(fn, 1, vd, vs2, vs1, !masked));
+                    if (masked && vd == 0) {
+                        require(r.trap && !r.fp_dirty && !r.fflags, "masked FP destination v0");
+                        require(read_csr(8) == start, "illegal FP command changed vstart");
+                    } else {
+                        require(!r.trap && r.dirty && r.fp_dirty && !r.fflags, "FP stream status");
+                        for (unsigned i = start; i < vl; ++i) {
+                            if (masked && !((get(i / 8, 1) >> (i % 8)) & 1)) continue;
+                            const int a = 1 + int((vs2 + i) % 7);
+                            const int b = 1 + int((vs1 + i) % 7);
+                            const int c = 1 + int((vd + i) % 7);
+                            const int value = fn == 0 ? a + b : fn == 0x24 ? a * b : a * b + c;
+                            put(vd * rb + bytes * i, bytes, fp_bits(value, sew));
+                        }
+                        require(read_csr(8) == 0, "FP stream restart");
+                    }
+                    compare_memory("FP row stream");
+                    if (scenario == 0) {
+                        const char* name = fn == 0 ? "vfadd" : fn == 0x24 ? "vfmul" : "vfmacc";
+                        std::printf("FP stream %s.vv e%u,m%u vl=%u command_cycles=%llu\n",
+                                    name, bytes * 8, 1u << lm, vl,
+                                    (unsigned long long)r.latency);
+                    }
+                    ++cases;
+                }
+            }
+        }
+    }
+    std::printf("PASS fp_stream cases=%u commands=%llu\n", cases, (unsigned long long)commands);
+}
+
 static void test_vector_fp() {
     uint64_t cases = 0, negative = 0;
     const unsigned rb = TEST_VLEN / 8;

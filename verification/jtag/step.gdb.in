@@ -16,6 +16,13 @@ end
 if (($dcsr >> 6) & 7) != 4
   error "stepi did not use precise DM stepping"
 end
+set $pc = &alu
+hbreak *alu_next
+continue
+if $pc != &alu_next || $t2 != 2 || (($dcsr >> 6) & 7) != 2
+  error "hardware breakpoint failed"
+end
+delete breakpoints
 set $pc = &call_test
 set $sp = 0x80010000
 break callee_body

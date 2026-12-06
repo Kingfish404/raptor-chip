@@ -13,24 +13,24 @@ sec_cover
 put_bmc: mode bmc
 put_bmc: depth 20
 put_prove: mode prove
-put_prove: depth 14
+put_prove: depth 3
 put_cover: mode cover
 put_cover: depth 16
 rel_bmc: mode bmc
 rel_bmc: depth 20
 rel_prove: mode prove
-rel_prove: depth 14
+rel_prove: depth 3
 rel_cover: mode cover
 rel_cover: depth 16
 sec_bmc: mode bmc
 sec_bmc: depth 20
 sec_prove: mode prove
-sec_prove: depth 14
+sec_prove: depth 3
 sec_cover: mode cover
 sec_cover: depth 16
 
 [engines]
-smtbmc bitwuzla
+smtbmc --unroll bitwuzla
 
 [script]
 plugin -i slang

@@ -341,6 +341,12 @@ module rapt_tb_top;
 `ifdef RAPT_V_EXTENSION
   int vector_issued_count, vector_completed_count, vector_wait_store_cycles;
   int vector_branch_recoveries, vector_poison_issues;
+  int vector_configs;
+  logic [rapt_pkg::CommitWidth-1:0] vector_config_commit;
+  for (genvar c = 0; c < rapt_pkg::CommitWidth; c++) begin : g_vector_config_commit
+    assign vector_config_commit[c] = u_dut.cpu.core.backend.rou_cmu.slot[c].valid
+        && u_dut.cpu.core.backend.rou_cmu.slot[c].vset;
+  end
   logic vector_hold_test_done = 1'b0;
   initial begin
     if ($test$plusargs("VECTOR_HOLD")) begin
@@ -367,21 +373,20 @@ module rapt_tb_top;
     if (reset) begin
       vector_issued_count <= 0;
       vector_completed_count <= 0;
+      vector_configs <= 0;
       vector_wait_store_cycles <= 0;
       vector_branch_recoveries <= 0;
       vector_poison_issues <= 0;
     end else begin
-      if (u_dut.cpu.core.backend.recovery.redirect_valid
-          && u_dut.cpu.core.backend.recovery.target == 32'h8000002c)
+      if (u_dut.cpu.core.recovery.redirect_valid && u_dut.cpu.core.recovery.target == 32'h8000002c)
         vector_branch_recoveries <= vector_branch_recoveries + 1;
       if (u_dut.cpu.core.backend.vector_issue.valid
           && u_dut.cpu.core.backend.vector_issue.uop.imm == 32'h0280b457)
         vector_poison_issues <= vector_poison_issues + 1;
       if (u_dut.cpu.core.backend.vector_issue.valid && u_dut.cpu.core.backend.vector_command_ready)
         vector_issued_count <= vector_issued_count + 1;
-      if (u_dut.cpu.core.backend.vector_response_valid
-          && u_dut.cpu.core.backend.g_completion_guard[rapt_pkg::IntegerSystemPort].accepted)
-        vector_completed_count <= vector_completed_count + 1;
+      vector_configs <= vector_configs + $countones(vector_config_commit);
+      if (u_dut.cpu.core.backend.vector_wb) vector_completed_count <= vector_completed_count + 1;
       if (u_dut.cpu.core.backend.vector_busy && !u_dut.cpu.core.backend.rou_lsu.sq_empty)
         vector_wait_store_cycles <= vector_wait_store_cycles + 1;
     end
@@ -397,7 +402,7 @@ module rapt_tb_top;
 `ifdef RAPT_V_EXTENSION
       if ($test$plusargs("VECTOR_TRAP")) begin
         if (u_dut.cpu.core.backend.rf[10] != 10 || u_dut.cpu.core.backend.rf[20] != 3
-            || vector_issued_count != 4 || vector_completed_count != 4)
+            || vector_configs != 1 || vector_issued_count != 1 || vector_completed_count != 1)
           $fatal(
               1,
               "RVV trap program result=%h traps=%h issued=%0d completed=%0d",
@@ -409,7 +414,7 @@ module rapt_tb_top;
         $display("PASS vector VS/CSR traps=3 and mret");
       end
       if ($test$plusargs("VECTOR_PROGRAM")) begin
-        if (u_dut.cpu.core.backend.rf[10] != 10 || vector_issued_count < 9
+        if (u_dut.cpu.core.backend.rf[10] != 10 || vector_configs + vector_issued_count < 9
             || vector_issued_count != vector_completed_count)
           $fatal(
               1,
@@ -431,7 +436,7 @@ module rapt_tb_top;
               u_dut.cpu.core.backend.rf[10],
               u_dut.cpu.core.backend.rf[11]
           );
-        if (vector_issued_count != 4 || vector_completed_count != 4)
+        if (vector_configs + vector_issued_count != 4 || vector_completed_count != vector_issued_count)
           $fatal(
               1,
               "vector core lifetime issued=%0d completed=%0d",
@@ -602,6 +607,14 @@ module tb_vector_axi;
   logic [31:0] sim_exit_code;
   axi4_if #(.XLEN(XLEN)) axi ();
   int unsigned cycles, max_cycles, issued, completed, device_reads, device_writes;
+  int unsigned configs;
+`ifdef RAPT_V_EXTENSION
+  logic [rapt_pkg::CommitWidth-1:0] config_commit;
+  for (genvar c = 0; c < rapt_pkg::CommitWidth; c++) begin : g_config_commit
+    assign config_commit[c] = dut.core.backend.rou_cmu.slot[c].valid
+        && dut.core.backend.rou_cmu.slot[c].vset;
+  end
+`endif
   logic [15:0] device_read_mask, device_write_mask, device_read_error_mask;
   logic [15:0] device_write_error_mask;
   int unsigned device_repeat;
@@ -610,6 +623,10 @@ module tb_vector_axi;
   always #5 clock = ~clock;
 
   rapt dut (
+      .io_dma_i('0),
+      .io_dma_o(),
+      .io_mmio_i('0),
+      .io_mmio_o(),
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock(clock),
       .reset(reset),
@@ -765,6 +782,7 @@ module tb_vector_axi;
     if (reset) begin
       cycles <= 0;
       issued <= 0;
+      configs <= 0;
       completed <= 0;
       device_reads <= 0;
       device_writes <= 0;
@@ -777,9 +795,8 @@ module tb_vector_axi;
 `ifdef RAPT_V_EXTENSION
       if (dut.core.backend.vector_issue.valid && dut.core.backend.vector_command_ready)
         issued <= issued + 1;
-      if (dut.core.backend.vector_response_valid
-          && dut.core.backend.g_completion_guard[rapt_pkg::IntegerSystemPort].accepted)
-        completed <= completed + 1;
+      configs <= configs + $countones(config_commit);
+      if (dut.core.backend.vector_wb) completed <= completed + 1;
 `endif
       if (cycles >= max_cycles) $fatal(1, "RVV AXI core timeout after %0d cycles", cycles);
       if ($test$plusargs("VECTOR_ACT4") && cycles[15:0] == 0) begin
@@ -810,13 +827,15 @@ module tb_vector_axi;
                 issued,
                 completed
             );
-          if ($test$plusargs("VECTOR_TRAP") && (dut.core.backend.rf[20] != XLEN'(3) || issued != 4))
+          if ($test$plusargs(
+                  "VECTOR_TRAP"
+              ) && (dut.core.backend.rf[20] != XLEN'(3) || configs != 1 || issued != 1))
             $fatal(1, "RVV AXI trap count=%h issued=%0d", dut.core.backend.rf[20], issued);
           if ($test$plusargs(
                   "VECTOR_DISABLED"
               ) && (rapt_pkg::VectorEnable || issued != 0 || dut.core.backend.rf[20] != XLEN'(4)))
             $fatal(1, "disabled V did not trap all four vector instruction classes");
-          if ($test$plusargs("VECTOR_PROGRAM") && issued < 20)
+          if ($test$plusargs("VECTOR_PROGRAM") && configs + issued < 20)
             $fatal(1, "RVV AXI program issued only %0d vector commands", issued);
           if ($test$plusargs("VECTOR_RESTART") && dut.core.backend.rf[20] != XLEN'(1))
             $fatal(1, "RVV AXI restart trap count=%h", dut.core.backend.rf[20]);

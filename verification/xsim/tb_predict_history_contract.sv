@@ -5,6 +5,11 @@ module tb_predict_history;
   logic fetch_valid = 0, fetch_taken = 0, fetch_pc_bit = 0;
   logic decode_valid = 0, decode_taken = 0, decode_pc_bit = 0;
   logic commit_valid = 0, commit_taken = 0, commit_pc_bit = 0;
+  int unsigned rng;
+  wire fetch_prior_valid = fetch_valid && rng[18];
+  wire decode_prior_valid = decode_valid && rng[19];
+  wire fetch_prior_pc_bit = rng[20];
+  wire decode_prior_pc_bit = rng[21];
   wire [2:0] correct;
   formal_predict_history #(
       .GhrBits(1),
@@ -34,7 +39,7 @@ module tb_predict_history;
       .correct(correct[2])
   );
   int seed;
-  int unsigned rng;
+
   initial begin
     if (!$value$plusargs("SEED=%d", seed)) seed = 1;
     rng = 32'(seed);
@@ -95,6 +100,12 @@ module tb_predict_history_pipeline;
   csr_bcast_if csr_bcast ();
   rou_cmu_if rou_cmu ();
   ifu_bpu_if ifu_bpu ();
+`ifdef RAPT_FETCH_LOOKAHEAD
+  assign ifu_bpu.aux_exact_pc = `RAPT_FETCH_RESPONSE_STAGE ? ifu_bpu.aux_pc
+      : ifu_bpu.aux_pc + ($bits(
+      ifu_bpu.aux_pc
+  )'({ifu_bpu.aux_position, 1'b0}) + 2);
+`endif
   ifu_idu_if ifu_idu ();
   idu_rnu_if idu_rnu ();
   idu_bpu_if idu_bpu ();
@@ -351,13 +362,13 @@ module tb_predict_history_pipeline;
     check_indirect_target('h10040, 'h10040);
     check_indirect_target('h10000, 'h10000);
     check_indirect_target('h10000, 'h10000);
-    execute_ghr = 64'h1aaf;
+    execute_ghr = 64'habe_5aaf;
     execute_recover = 1;
     tick(1);
     execute_recover = 0;
     check(bpu.repeat_hit_q && ifu_bpu.npc == 'h10000,
           "stable indirect site spans fetched history contexts");
-    check(bpu.itt_rtag_q == (indirect_pc[14:6] ^ execute_ghr[13:5]),
+    check(bpu.itt_rtag_q == (indirect_pc[14:6] ^ execute_ghr[13:5] ^ execute_ghr[27:19]),
           "ITT samples post-redirect history on the BTB lookup edge");
     // A younger instruction retires with a correctly predicted JALR. The
     // commit-group successor lies past the jump target.

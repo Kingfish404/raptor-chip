@@ -94,7 +94,6 @@ module rapt_rename_checkpoint #(
 
   // The map and free bitmap are consumed only on a restore hit.
   assign restore_map = selected_snapshot.map;
-  assign restore_free = free_q[restore_id] | commit_free_mask;
   assign {restore_ghr, restore_phr, restore_ras, restore_conditional} = restore_hit ?
       {
         selected_snapshot.ghr,
@@ -108,26 +107,44 @@ module rapt_rename_checkpoint #(
     // allocated the requested ID, including reuse after release or flush.
     localparam int LaneBits = rapt_pkg::index_bits(RenameWidth);
     logic [LaneBits-1:0] owner[Entries];
-    snapshot_t read_data[RenameWidth];
+    typedef struct packed {
+      snapshot_t snapshot;
+      logic [FreeBits-1:0] free_at_alloc;
+    } row_t;
+    row_t read_data[RenameWidth], selected;
+    logic [FreeBits-1:0] released_q[Entries];
     for (genvar s = 0; s < RenameWidth; s++) begin : g_lane
-      logic [$bits(snapshot_t)-1:0] words[Entries];
+      logic [$bits(row_t)-1:0] words[Entries];
       always_ff @(posedge clock) begin
         if (allocate_valid[s] && int'(allocate_id[s]) < Entries)
-          words[allocate_id[s]] <= allocate_snapshot[s];
+          words[allocate_id[s]] <= {allocate_snapshot[s], allocate_free[s]};
       end
       assign read_data[s] = words[restore_id];
     end
-    assign selected_snapshot = read_data[owner[restore_id]];
+    assign selected = read_data[owner[restore_id]];
+    assign selected_snapshot = selected.snapshot;
+    assign restore_free = selected.free_at_alloc | released_q[restore_id] | commit_free_mask;
     for (genvar e = 0; e < Entries; e++) begin : g_owner
+      // The RAM captures each lane's initial bitmap. Only frees that arrive
+      // after this allocation need a write port in every checkpoint.
+      wire [RenameWidth-1:0] writers;
+      for (genvar s = 0; s < RenameWidth; s++) begin : g_writer
+        assign writers[s] = allocate_target[s][e];
+      end
+      always_ff @(posedge clock) begin
+        if (|writers) released_q[e] <= '0;
+        else released_q[e] <= released_q[e] | commit_free_mask;
+      end
       always_ff @(posedge clock) begin
         for (int s = 0; s < RenameWidth; s++) if (allocate_target[s][e]) owner[e] <= LaneBits'(s);
       end
 `ifdef FORMAL
-      snapshot_t stored[RenameWidth];
+      row_t stored[RenameWidth];
       for (genvar s = 0; s < RenameWidth; s++) begin : g_view
         assign stored[s] = g_lane[s].words[e];
       end
-      assign snapshot_q[e] = stored[owner[e]];
+      assign snapshot_q[e] = stored[owner[e]].snapshot;
+      assign free_q[e] = stored[owner[e]].free_at_alloc | released_q[e];
 `endif
     end
   end else begin : g_snapshot_flops
@@ -138,23 +155,23 @@ module rapt_rename_checkpoint #(
       end
     end
     assign selected_snapshot = snapshot_q[restore_id];
-  end
-
-  // Per-checkpoint free bitmap stays in flops so older commits can reclaim
-  // registers into every live snapshot in one cycle without extra RAM ports.
-  for (genvar e = 0; e < Entries; e++) begin : g_free_word
-    always_ff @(posedge clock) begin
-      automatic logic allocated;
-      automatic logic [FreeBits-1:0] next_free;
-      allocated = 1'b0;
-      next_free = free_q[e] | commit_free_mask;
-      for (int s = 0; s < RenameWidth; s++) begin
-        if (allocate_target[s][e]) begin
-          allocated = 1'b1;
-          next_free = allocate_free[s];
+    assign restore_free = free_q[restore_id] | commit_free_mask;
+    // Per-checkpoint free bitmap stays in flops so older commits can reclaim
+    // registers into every live snapshot in one cycle without extra RAM ports.
+    for (genvar e = 0; e < Entries; e++) begin : g_free_word
+      always_ff @(posedge clock) begin
+        automatic logic allocated;
+        automatic logic [FreeBits-1:0] next_free;
+        allocated = 1'b0;
+        next_free = free_q[e] | commit_free_mask;
+        for (int s = 0; s < RenameWidth; s++) begin
+          if (allocate_target[s][e]) begin
+            allocated = 1'b1;
+            next_free = allocate_free[s];
+          end
         end
+        if (allocated || (|commit_free_mask)) free_q[e] <= next_free;
       end
-      if (allocated || (|commit_free_mask)) free_q[e] <= next_free;
     end
   end
 

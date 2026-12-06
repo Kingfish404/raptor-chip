@@ -125,7 +125,7 @@ static void test_coalesced_memory() {
     // peeling and the first wide request on each side of a page boundary.
     for (unsigned mode : {0u, 1u, 2u})
     for (unsigned width : {0u, 1u, 2u})
-    for (unsigned displacement : {0u, 1u, 2u, 4u, 4088u, 4094u})
+    for (unsigned displacement : {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 4088u, 4094u})
     for (unsigned start : {0u, 3u}) {
         memory_fixture();
         const bool store = mode == 1;
@@ -143,7 +143,8 @@ static void test_coalesced_memory() {
             const unsigned offset = i * bytes;
             const auto addr = base + offset;
             unsigned expected = beat_bytes;
-            while (expected > bytes && ((addr | offset) % expected || (vl - i) * bytes < expected))
+            const auto alignment = width == 0 ? addr : (addr | offset);
+            while (expected > bytes && (alignment % expected || (vl - i) * bytes < expected))
                 expected /= 2;
             require(req.index == i && req.addr == addr && req.write == store
                         && (1u << req.size) == expected, "coalesced beat geometry");
@@ -172,7 +173,8 @@ static void test_coalesced_memory() {
         for (const auto& req : bus_log) {
             require(req.index == i && req.addr == base + i, "device replay prefix");
             if (req.probe) {
-                require((i == 0 || i == 4) && req.size == 2, "device page probe");
+                const unsigned length = i == 0 ? 4 : beat_bytes;
+                require((i == 0 || i == 4) && (1u << req.size) == length, "device page probe");
                 ++probes;
             } else {
                 require(req.size == (i == 0 ? 2u : 0u), "device access must retain EEW");
@@ -226,8 +228,74 @@ static void test_coalesced_memory() {
     }
 }
 
+// Restart and fault in either side of a split VRF word, including at a page edge.
+static void test_byte_stream_faults() {
+    const unsigned reg_base = 8 * (TEST_VLEN / 8);
+    // The final byte can fault on the same edge as the previous VRF spill write.
+    // Completion must also drain that write's acknowledgement before host readback.
+    for (bool fof : {false, true}) {
+        memory_fixture();
+        const uint64_t base = data_base + 1;
+        const unsigned vl = configure(3, 16);
+        set_memory_fault(base + vl - 1, true);
+        for (unsigned i = 0; i + 1 < vl; ++i)
+            transfer_expected(false, reg_base+i, base+i, 1);
+        fixed_bus_delay = 0;
+        const auto r = command(mem_insn(false, 0, 1, 0, fof ? 16 : 0), base);
+        fixed_bus_delay = -1;
+        require(r.trap == !fof && (fof || (r.cause == 5 && r.tval == base+vl-1)),
+                "zero-cycle tail fault");
+        require(read_csr(8) == (fof ? 0 : vl-1) && read_csr(0xc20) == (fof ? vl-1 : vl),
+                "zero-cycle tail fault CSRs");
+        compare_data("zero-cycle tail fault prefix");
+    }
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        const bool store = mode == 1, fof = mode == 2;
+        for (unsigned trial = 0; trial < 64; ++trial) {
+            memory_fixture();
+            const uint64_t base = data_base + 4080 + (trial % 8);
+            const unsigned vl = configure(3 | ((trial % 4) << 6), 1 + random64() % 64);
+            const unsigned start = trial % 3 ? random64() % vl : 0;
+            const unsigned fail = trial % 4 ? start + random64() % (vl-start) : start;
+            const bool masked = trial % 3 == 1;
+            if (masked) {
+                const unsigned addr = fail / 8;
+                const unsigned byte = memory[addr] | (1u << (fail % 8));
+                host(true, addr, 0, byte);
+                put(addr, 1, byte);
+            }
+            write_csr(8, start);
+            const bool page = trial & 1;
+            set_memory_fault(base + fail, trial & 2, false, page);
+            const auto active = [&](unsigned i) {
+                return !masked || ((memory[i / 8] >> (i % 8)) & 1u);
+            };
+            for (unsigned i = start; i < fail; ++i) {
+                if (active(i)) transfer_expected(store, reg_base + i, base + i, 1);
+            }
+            const auto insn = mem_insn(store, 0, 1, 0, fof ? 16 : 0, !masked);
+            const auto r = command(insn, base);
+            const bool trim = fof && fail != 0;
+            const unsigned cause = page ? (store ? 15 : 13) : (store ? 7 : 5);
+            require(r.trap == !trim && (trim || (r.cause == cause && r.tval == base+fail)),
+                    "unaligned fault or trim");
+            require(read_csr(8) == (trim ? 0 : fail) && read_csr(0xc20) == (trim ? fail : vl),
+                    "unaligned restart CSRs");
+            compare_data("unaligned fault prefix");
+            if (!trim) {
+                set_memory_fault(UINT64_MAX);
+                for (unsigned i = fail; i < vl; ++i) {
+                    if (active(i)) transfer_expected(store, reg_base + i, base + i, 1);
+                }
+                check_success(insn, base);
+            }
+        }
+    }
+}
+
 static void test_vector_memory() {
     test_coalesced_memory();
+    test_byte_stream_faults();
     const unsigned rb = TEST_VLEN/8;
     // Memory EEW and SEW are deliberately independent; indexed EEW is the
     // index width. Fields occupy max(1, EMUL) architectural registers each.

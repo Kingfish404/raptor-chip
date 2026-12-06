@@ -3,7 +3,7 @@
 // RTLCheck-style microarchitectural RVWMO ordering & forwarding proof for
 // `rapt_sq_forward` (store-to-load forwarding, youngest-store dominance,
 // younger partial/stale blocking, CBO.ZERO/alloc barriers, and precomputed
-// block-number equivalence).
+// block-number and centered-window equivalence).
 module formal_rtlcheck_lsu #(
     parameter int Xlen = `RAPT_XLEN,
     parameter int Entries = 4,
@@ -36,6 +36,17 @@ module formal_rtlcheck_lsu #(
     assign store_prev_block[i] = store_addr[i][Xlen-1:OffsetBits+2] - BlockBits'(1);
   end
 
+  localparam int GroupBits = OffsetBits + 4;
+  logic [Xlen-1:0] centered_addr[Entries];
+  for (genvar i = 0; i < Entries; i++) begin : g_centered_address
+    // Add half a window when the unshifted word is outside its middle eight slots.
+    wire [Xlen-1:0] shifted = store_addr[i]
+        + ((store_addr[i][GroupBits-1] == store_addr[i][GroupBits-2]) ? Xlen'(1 << (GroupBits-1))
+                                                                       : '0);
+    assign centered_addr[i] = {shifted[Xlen-1:GroupBits], store_addr[i][GroupBits-1:0]};
+  end
+  logic [ReadPorts-1:0] conflict_centered, forward_valid_centered;
+  logic [Xlen-1:0] forward_data_centered[ReadPorts];
   logic [ReadPorts-1:0] conflict_live, forward_valid_live;
   logic [Xlen-1:0] forward_data_live[ReadPorts];
   logic [ReadPorts-1:0] conflict_pre, forward_valid_pre;
@@ -95,6 +106,34 @@ module formal_rtlcheck_lsu #(
       .conflict(conflict_pre),
       .forward_valid(forward_valid_pre),
       .forward_data(forward_data_pre)
+  );
+
+  rapt_sq_forward #(
+      .Xlen(Xlen),
+      .Entries(Entries),
+      .ReadPorts(ReadPorts),
+      .NarrowForward(NarrowForward),
+      .CenteredAddress(1'b1)
+  ) dut_centered (
+      .head(head),
+      .valid(valid),
+      .stale_context(stale_context),
+      .store_addr(centered_addr),
+      .store_next_block(store_next_block),
+      .store_prev_block(store_prev_block),
+      .store_data(store_data),
+      .store_alu(store_alu),
+      .store_fp64(store_fp64),
+      .full_store_mask(FullStoreMask),
+      .mmu_enabled(mmu_enabled),
+      .narrow_allowed(narrow_allowed),
+      .alloc_valid(alloc_valid),
+      .alloc_alu(alloc_alu),
+      .load_addr(load_addr),
+      .load_size_m1(load_size_m1),
+      .conflict(conflict_centered),
+      .forward_valid(forward_valid_centered),
+      .forward_data(forward_data_centered)
   );
 
   // Independent RVWMO reference model walking entries strictly in program order:
@@ -217,6 +256,10 @@ module formal_rtlcheck_lsu #(
       // Axiom 4: Forwarding implies conflict and no CBO.ZERO/alloc barrier
       axiom_barrier :
       assert (!forward_valid_live[p] || (conflict_live[p] && !ref_zero_pending && !alloc_valid));
+      centered_address_equivalence :
+      assert (conflict_centered[p] == conflict_live[p]
+              && forward_valid_centered[p] == forward_valid_live[p]
+              && forward_data_centered[p] == forward_data_live[p]);
       // Axiom 5: Precomputed block-number variant is bit-identical
       axiom_pre_equiv :
       assert (conflict_pre[p] == conflict_live[p]

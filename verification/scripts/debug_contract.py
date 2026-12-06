@@ -23,14 +23,17 @@ MUTATIONS = {
     'dm': [
         ('halt', 'haltreq_vec_q[h] | dm_halt_vec_q[h]',
          'dm_halt_vec_q[h]'),
-        ('dpc', 'dpc_q <= halt_pc_i[XLEN-1:1];', "dpc_q <= '0;"),
+        ('dpc', 'hart_dpc[h] <= halt_pc_i[h][XLEN-1:1];', "hart_dpc[h] <= '0;"),
         ('drain', 'reset || (!dmactive_q && !sb_busy)', 'reset || !dmactive_q'),
-        ('busy', "if (sb_busy && (sb_address_write || sb_data_access)) sbbusyerror_q <= 1'b1;",
+        ('busy', "if ((sb_busy || mem_start) && (sb_address_write || sb_data_access)) "
+                 "sbbusyerror_q <= 1'b1;",
          "if (1'b0) sbbusyerror_q <= 1'b1;"),
         ('error', "== 2'b11 ? 3'd2 : 3'd7;", "== 2'b11 ? 3'd7 : 3'd2;"),
         ('increment', "sbaddress_q + (PAddrBits'(1) << sbaccess_q)",
          "sbaddress_q + PAddrBits'(1)"),
-        ('mask', 'sb_byte_mask << sbaddress_q[ByteOffBits-1:0]', 'sb_byte_mask'),
+        ('mask', 'sb_byte_mask << lane', 'sb_byte_mask'),
+        ('cache-drain', 'if (reset || sb_complete) begin',
+         'if (reset || sb_complete || !dmactive_q) begin'),
     ],
     'arbiter': [
         ('read-lock', 'read_lock_q ? read_owner_q', "1'b0 ? read_owner_q"),
@@ -44,6 +47,7 @@ MUTATIONS = {
          "if (1'b0) debug_step_issued_q <= 1'b1;"),
         ('lane', 'enq_fire[s-1] && !debug.step', 'enq_fire[s-1]'),
         ('gate', '&& !debug_step_issued_q;', ';'),
+        ('trigger-cause', "debug_trigger ? 3'd2", "debug_trigger ? 3'd1"),
     ],
     'reset': [
         ('early', 'if (core_bus_idle) ndmreset_active_q', "if (1'b1) ndmreset_active_q"),

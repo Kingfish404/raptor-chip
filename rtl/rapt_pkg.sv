@@ -85,27 +85,40 @@ package rapt_pkg;
     logic [1:0] level;
   } l2tlb_rsp_t;
 
-  // A superpage may occupy several resolved 4 KiB cache entries. A fence
-  // naming any address in that leaf must invalidate every such fragment.
-  // RV64 level 3 encodes a 64 KiB Svnapot leaf (VPN[3:0] ignored).
+  // Low VPN bits supplied by the lookup address for each PTW leaf encoding.
+  // RV64 level 3 is the 64 KiB Svnapot leaf.
+  function automatic logic [17:0] tlb_offset_mask(input logic [1:0] level, input logic rv64);
+    if (!rv64) return level == 1 ? 18'h003ff : '0;
+    case (level)
+      2'd1: return 18'h001ff;
+      2'd2: return '1;
+      2'd3: return 18'h0000f;
+      default: return '0;
+    endcase
+  endfunction
+
+  function automatic logic tlb_vpn_match(input logic [26:0] entry_vpn, query_vpn,
+                                         input logic [1:0] level, input logic rv64);
+    logic [26:0] mask;
+    mask = {rv64 ? 7'b0 : 7'h7f, 2'b0, tlb_offset_mask(level, rv64)};
+    return ((entry_vpn ^ query_vpn) & ~mask) == '0;
+  endfunction
+
+  typedef logic [`RAPT_PADDR_BITS-13:0] tlb_ppn_t;
+  function automatic tlb_ppn_t tlb_resolve_ppn(input tlb_ppn_t ppn, input logic [17:0] vpn_low,
+                                               input logic [1:0] level, input logic rv64);
+    tlb_ppn_t mask;
+    mask = tlb_ppn_t'(tlb_offset_mask(level, rv64));
+    return (ppn & ~mask) | (tlb_ppn_t'(vpn_low) & mask);
+  endfunction
+
+  // A fence naming any address in a leaf invalidates all its cached fragments.
   function automatic logic tlb_sfence_match(
       input logic [26:0] entry_vpn, input logic [1:0] entry_level, input logic [8:0] entry_asid,
       input logic entry_global, input logic [26:0] fence_vpn, input logic [8:0] fence_asid,
       input logic all_vpn, input logic all_asid, input logic rv64);
-    logic vpn_match;
-    if (rv64) begin
-      case (entry_level)
-        2'd3: vpn_match = entry_vpn[26:4] == fence_vpn[26:4];
-        2'd2: vpn_match = entry_vpn[26:18] == fence_vpn[26:18];
-        2'd1: vpn_match = entry_vpn[26:9] == fence_vpn[26:9];
-        default: vpn_match = entry_vpn == fence_vpn;
-      endcase
-    end else begin
-      vpn_match = entry_level == 2'd1
-          ? entry_vpn[19:10] == fence_vpn[19:10]
-          : entry_vpn[19:0] == fence_vpn[19:0];
-    end
-    return (all_vpn || vpn_match) && (all_asid || (!entry_global && entry_asid == fence_asid));
+    return (all_vpn || tlb_vpn_match(entry_vpn, fence_vpn, entry_level, rv64)) &&
+        (all_asid || (!entry_global && entry_asid == fence_asid));
   endfunction
 
   // Recognize RV64 Hypervisor virtual-machine memory instructions (HLV/HLVX/HSV).
@@ -220,8 +233,8 @@ package rapt_pkg;
   // The L2 cache owns write ordering; clients wait for every B response.
   localparam l2_link_config_t L2LinkConfig = '{
       cache: 1'b1,
-      inclusive: 1'b1,
-      victim_release: L2VictimRelease,
+      inclusive: `RAPT_L2_INCLUSIVE,
+      victim_release: `RAPT_L2_INCLUSIVE && L2VictimRelease,
       store_writeback: L2StoreWriteBack,
       line_offset: `RAPT_L2_LINE_LEN + $clog2(`RAPT_XLEN / 8),
       posted_writes: 0
@@ -298,8 +311,56 @@ package rapt_pkg;
   localparam int unsigned BranchCheckpoints = CoreConfig.branch_checkpoints;
   typedef logic [BranchCheckpointBits-1:0] branch_checkpoint_t;
   typedef logic [PLENPkg-1:0] phys_reg_t;
+  localparam int FpPhysRegs = 64;
+  typedef logic [$clog2(FpPhysRegs)-1:0] fp_phys_t;
+  typedef fp_phys_t [2:0] fp_sources_t;
+  typedef logic [$bits(fp_phys_t):0] fp_wait_t;
+  function automatic fp_wait_t fp_wait_tag(input fp_phys_t pr);
+    return {1'b1, pr};
+  endfunction
   typedef logic [RLENPkg-1:0] arch_reg_t;
   typedef logic [XLENPkg-1:0] xlen_t;
+  // Optional cluster DMA slave. AXI byte strobes/data use physical bus lanes.
+  typedef struct packed {
+    xlen_t addr;
+    logic [3:0] id;
+    logic [7:0] len;
+    logic [2:0] size;
+    logic [1:0] burst;
+    logic [3:0] cache;
+    logic valid;
+  } axi_addr_t;
+
+  typedef struct packed {
+    axi_addr_t ar, aw;
+    xlen_t wdata;
+    logic [XLENPkg/8-1:0] wstrb;
+    logic wvalid, wlast, rready, bready;
+  } io_dma_req_t;
+
+  typedef struct packed {
+    logic arready, awready, wready;
+    xlen_t rdata;
+    logic [3:0] rid, bid;
+    logic [1:0] rresp, bresp;
+    logic rvalid, rlast, bvalid;
+  } io_dma_rsp_t;
+
+  // A device may perform synchronous DMA while servicing MMIO. Its selected
+  // scalar MMIO request stays here until completion, leaving the L2 port free.
+  typedef struct packed {
+    xlen_t read_addr, write_addr;
+    xlen_t addr, data;
+    logic [XLENPkg/8-1:0] strb;
+    logic [2:0] size;
+    logic valid, write;
+  } io_mmio_req_t;
+
+  typedef struct packed {
+    logic select_read, select_write, done, error;
+    xlen_t data;
+  } io_mmio_rsp_t;
+
   // Stored PC/fetch-target width; see RAPT_PC_BITS_OF.
   localparam int unsigned PcBitsPkg = `RAPT_PC_BITS_OF(XLENPkg);
   typedef logic [PcBitsPkg-1:0] pc_t;
@@ -449,7 +510,22 @@ package rapt_pkg;
   localparam bit VectorEnable = 1'b0;
 `endif
   localparam int unsigned VectorLength = `RAPT_VLEN;
-  localparam int unsigned VectorElen = 64;
+  localparam int unsigned VectorElen   = 64;
+  localparam int unsigned VectorVlBits = $clog2(VectorLength) + 1;
+  typedef struct packed {
+    logic vill;
+    logic [7:0] vtype;
+    logic [VectorVlBits-1:0] vl;
+  } vector_config_t;
+  typedef struct packed {
+    logic known;
+    vector_config_t cfg;
+  } vector_snapshot_t;
+  // The rename pipe reuses the instruction immediate for a scalar vset operation.
+  typedef struct packed {
+    logic dynamic_avl;
+    vector_config_t cfg;
+  } vset_operand_t;
   localparam int unsigned VectorBankBits = `RAPT_VRF_BANK_BITS;
   localparam int unsigned VectorBanks = `RAPT_VRF_BANKS;
 `ifdef RAPT_ZVBB
@@ -508,6 +584,16 @@ package rapt_pkg;
   localparam int unsigned DispatchWidth = CoreConfig.dispatch_width;
   localparam int unsigned SteerScanEntries = CoreConfig.steer_scan_entries;
   localparam int unsigned DecodeWidth = CoreConfig.decode_width;
+`ifdef RAPT_FETCH_LOOKAHEAD
+`ifdef RAPT_BPU_DIRP_TAGE
+  localparam bit DualConditionalFetch = DecodeWidth >= 4 && `RAPT_FETCH_DUAL_BRANCH != 0
+      && `RAPT_FETCH_DUAL_COND != 0;
+`else
+  localparam bit DualConditionalFetch = 0;
+`endif
+`else
+  localparam bit DualConditionalFetch = 0;
+`endif
   localparam int unsigned RenameWidth = CoreConfig.rename_width;
   localparam int unsigned CommitWidth = CoreConfig.commit_width;
   localparam int unsigned IntegerIssuePorts = CoreConfig.integer_issue_ports;
@@ -650,7 +736,7 @@ package rapt_pkg;
     fp_uop_t fp;
     sys_uop_t sys;
 `ifdef RAPT_V_EXTENSION
-    logic vector;
+    logic vector, vset;
 `endif
   } execution_payload_t;
 
@@ -665,10 +751,21 @@ package rapt_pkg;
   endfunction
   /* verilator lint_on UNUSEDSIGNAL */
 
+  // The hit mask encodes both provider ranks. Keeping each counter also lets
+  // a cold update train shorter matches. Retirement computes the write addresses.
+  typedef struct packed {
+    logic epoch;
+    logic [2:0] hit;
+    logic [2:0][2:0] ctr;
+    logic [2:0] useful;
+    logic [1:0] base;
+  } tage_meta_t;
+
   typedef struct packed {
     logic [31:0] inst;
     pc_t pc, pnpc;
-    logic trap, predicted_taken;
+    tage_meta_t tage_meta;
+    logic trap, predicted_taken, pair_head;
     logic auxiliary;
     logic [$clog2(`RAPT_PHT_SIZE)-1:0] auxiliary_index;
     logic [5:0] cause;
@@ -677,6 +774,7 @@ package rapt_pkg;
   typedef struct packed {
     uop_t uop;
     pc_t pnpc;
+    tage_meta_t tage_meta;
     xlen_t op1, op2;
     arch_reg_t rs1, rs2;
   } decoded_slot_t;
@@ -788,6 +886,9 @@ package rapt_pkg;
   // branch resolves on the Branch pipe as before, with trap info already in the
   // ROB from dispatch.)
   function automatic logic uop_requires_alu_csr(input rapt_pkg::uop_t u);
+`ifdef RAPT_V_EXTENSION
+    if (u.execute.vector || u.execute.vset) return 1'b1;
+`endif
     return u.execute.sys.valid || u.trap || u.execute.sys.ecall || u.execute.sys.ebreak
         || u.execute.sys.mret || u.execute.sys.sret || (u.execute.sys.csr_csw != '0);
   endfunction
@@ -1314,4 +1415,81 @@ package rapt_pkg;
     return selector[0] ? XLENPkg'($signed(imm)) : '0;
   endfunction
   /* verilator lint_on UNUSEDSIGNAL */
+  // CSR address validity check - returns 1 if the CSR address is legal.
+  // Extend this function when adding new CSR registers.
+  function automatic logic csr_addr_valid(input logic [11:0] addr, input int xlen);
+    if (addr >= 12'h7a0 && addr <= 12'h7a5) return 1'b1;
+    // RV64 packs eight PMP entries per even pmpcfg CSR; odd encodings do
+    // not exist. All sixteen implemented pmpaddr CSRs exist at either XLEN.
+    if (addr >= `RAPT_CSR_PMPCFG0 && addr <= `RAPT_CSR_PMPCFG3) return xlen == 32 || !addr[0];
+    if (addr >= `RAPT_CSR_PMPADDR0 && addr <= `RAPT_CSR_PMPADDR15) return 1'b1;
+    if (addr == `RAPT_CSR_MSTATUSH || addr == (`RAPT_CSR_MENVCFGH) || addr == `RAPT_CSR_STIMECMPH)
+      return xlen == 32;
+    if (SscofpmfEnable) begin
+      if (addr == `RAPT_CSR_SCOUNTOVF) return 1'b1;
+      if (xlen == 32 && addr >= `RAPT_CSR_MHPMEVENT3H && addr <= `RAPT_CSR_MHPMEVENT31H)
+        return 1'b1;
+    end
+    if (SmstateenEnable) begin
+      if (addr >= `RAPT_CSR_SSTATEEN0 && addr <= `RAPT_CSR_SSTATEEN3) return 1'b1;
+      if (addr >= `RAPT_CSR_MSTATEEN0 && addr <= `RAPT_CSR_MSTATEEN3) return 1'b1;
+      if (xlen == 32 && addr >= `RAPT_CSR_MSTATEEN0H && addr <= `RAPT_CSR_MSTATEEN3H) return 1'b1;
+      if (HypervisorEnable && xlen == 64
+          && addr >= `RAPT_CSR_HSTATEEN0 && addr <= `RAPT_CSR_HSTATEEN3)
+        return 1'b1;
+    end
+    if (HypervisorEnable && xlen == 64) begin
+      case (addr)
+        `RAPT_CSR_VSSTATUS, `RAPT_CSR_VSIE_____, `RAPT_CSR_VSTVEC___, `RAPT_CSR_VSSCRATCH,
+        `RAPT_CSR_VSEPC____, `RAPT_CSR_VSCAUSE__, `RAPT_CSR_VSTVAL___, `RAPT_CSR_VSIP_____,
+        `RAPT_CSR_VSTIMECMP, `RAPT_CSR_VSATP____, `RAPT_CSR_HSTATUS, `RAPT_CSR_HEDELEG,
+        `RAPT_CSR_HIDELEG, `RAPT_CSR_HIE____, `RAPT_CSR_HTIMEDELTA, `RAPT_CSR_HCOUNTEREN,
+        `RAPT_CSR_HGEIE, `RAPT_CSR_HENVCFG, `RAPT_CSR_HTVAL, `RAPT_CSR_HIP____,
+        `RAPT_CSR_HVIP___, `RAPT_CSR_HTINST, `RAPT_CSR_HGATP, `RAPT_CSR_HGEIP,
+        `RAPT_CSR_MTINST, `RAPT_CSR_MTVAL2:
+          return 1'b1;
+        default: begin
+        end
+      endcase
+    end
+    // Zihpm zero-counter implementation: all standard machine/user counter
+    // and event-selector CSRs exist and read zero.  RV32 additionally exposes
+    // the high-half aliases; those encodings remain illegal in RV64.
+    if (addr >= `RAPT_CSR_MHPMCOUNTER3 && addr <= `RAPT_CSR_MHPMCOUNTER31) return 1'b1;
+    if (addr >= `RAPT_CSR_MHPMEVENT3 && addr <= `RAPT_CSR_MHPMEVENT31) return 1'b1;
+    if (addr >= `RAPT_CSR_HPMCOUNTER3 && addr <= `RAPT_CSR_HPMCOUNTER31) return 1'b1;
+    if (xlen == 32 && addr >= (`RAPT_CSR_MHPMCOUNTER3H) && addr <= `RAPT_CSR_MHPMCOUNTER31H)
+      return 1'b1;
+    if (xlen == 32 && addr >= (`RAPT_CSR_HPMCOUNTER3H) && addr <= `RAPT_CSR_HPMCOUNTER31H)
+      return 1'b1;
+    if (xlen == 32 && (addr == `RAPT_CSR_MCYCLEH || addr == (`RAPT_CSR_CYCLEH_)
+        || addr == `RAPT_CSR_TIMEH__ || addr == (`RAPT_CSR_MINSTRETH)
+        || addr == `RAPT_CSR_INSTRETH))
+      return 1'b1;
+    case (addr)
+      `RAPT_CSR_FFLAGS, `RAPT_CSR_FRM, `RAPT_CSR_FCSR: return FpuEnable;
+      // Supervisor-level CSRs
+      `RAPT_CSR_SSTATUS,  `RAPT_CSR_SIE____,  `RAPT_CSR_STVEC__,  `RAPT_CSR_SCOUNTE,
+      `RAPT_CSR_SENVCFG,
+      `RAPT_CSR_SSCRATC,  `RAPT_CSR_SEPC___,  `RAPT_CSR_SCAUSE_,  `RAPT_CSR_STVAL__,
+      `RAPT_CSR_SIP____,  `RAPT_CSR_STIMECMP, `RAPT_CSR_SATP___,
+      // Machine Trap Setup
+      `RAPT_CSR_MSTATUS,  `RAPT_CSR_MISA___,  `RAPT_CSR_MEDELEG,  `RAPT_CSR_MIDELEG,
+      `RAPT_CSR_MIE____,  `RAPT_CSR_MTVEC__,  `RAPT_CSR_MCOUNTE,
+      `RAPT_CSR_MENVCFG,
+      `RAPT_CSR_MBERR_STATUS, `RAPT_CSR_MBERR_ADDR,
+      // Machine Trap Handling
+      `RAPT_CSR_MSCRATCH, `RAPT_CSR_MEPC___,  `RAPT_CSR_MCAUSE_,  `RAPT_CSR_MTVAL__,
+      `RAPT_CSR_MIP____,
+      // Machine Counters
+      `RAPT_CSR_MCYCLE_, `RAPT_CSR_CYCLE__, `RAPT_CSR_TIME___,
+      `RAPT_CSR_MINSTRET, `RAPT_CSR_INSTRET_,
+      // Machine Information
+      `RAPT_CSR_MVENDORID, `RAPT_CSR_MARCHID__, `RAPT_CSR_IMPID____,
+      `RAPT_CSR_MHARTID__, `RAPT_CSR_MCONFIGPTR:
+      return 1'b1;
+      default: return 1'b0;
+    endcase
+  endfunction
+
 endpackage

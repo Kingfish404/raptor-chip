@@ -1,3 +1,6 @@
+`include "rapt.svh"
+`include "rapt_if.svh"
+
 // ---- tb_csr_architectural ----
 `include "rapt.svh"
 `include "rapt_if.svh"
@@ -2234,6 +2237,250 @@ module tb_csr_interrupt_route;
     check(preempt_cases != 0, "no M-target interrupt preempted a ready S-target one");
     $display("PASS: RV%0d S-level interrupt routing, %0d cases (%0d to M, %0d preempting S)", XLEN,
              checked, to_m_cases, preempt_cases);
+    $finish;
+  end
+endmodule
+`undef TB_CSR_TIME
+`undef TB_CSR_BUS_ERROR
+`undef TB_CSR_HART_ID
+
+// ---- tb_csr_pmp_flush ----
+// Ignored PMP writes still invalidate data verdicts through the existing
+// distributed update event. Read-only CSR operations must not do so.
+module tb_csr_pmp_flush;
+  localparam int XLEN = `RAPT_XLEN;
+  logic clock = 0, reset = 1;
+  always #5 clock = ~clock;
+  logic external_s = 0;
+  `include "tb_csr_execute_dut.svh"
+  `include "tb_core_bcast_defaults.svh"
+  `include "tb_csr_clear_commit.svh"
+  `include "tb_csr_execute_tasks.svh"
+pmp_state_if replica ();
+  rapt_pmp_state replica_dut (
+      .clock,
+      .reset,
+      .update(pmp_update),
+      .state(replica)
+  );
+  int writes = 0, reads = 0;
+  always @(posedge clock) begin
+    if (!reset && rou_csr.valid) begin
+      if (rou_csr.csr_wen) begin
+        if (!(pmp_update.addr_we || |pmp_update.cfg_we))
+          $fatal(1, "PMP write did not invalidate verdicts: CSR=%h", rou_csr.csr_addr);
+        writes++;
+      end else begin
+        if (pmp_update.addr_we || |pmp_update.cfg_we)
+          $fatal(1, "read-only PMP CSR operation emitted an update");
+        reads++;
+      end
+    end
+  end
+  initial begin
+    iss = '0;
+    clear_commit();
+    init_cmu_bcast_defaults();
+    repeat (2) @(negedge clock);
+    reset = 0;
+    write_csr(12'h3b0, XLEN'('h1003));
+    write_csr(12'h3a0, XLEN'('h99));  // Locked NAPOT, read-only.
+    write_csr(12'h3b0, XLEN'('h2007));
+    write_csr(12'h3a0, 0);
+    expect_csr(12'h3b0, XLEN'('h1003) | ((XLEN'(1) << (`RAPT_PMP_GRANULARITY_LOG2 - 2)) - 1) >> 1);
+    expect_csr(12'h3a0, XLEN'('h99));
+    if (replica.pmp_raw_addr[0] != (`RAPT_PADDR_BITS - 2)'('h1003)
+        || !replica.pmp_cfg_l[0] || !replica.pmp_cfg_r[0]
+        || replica.pmp_cfg_w[0] || !replica.pmp_mode_napot[0])
+      $fatal(1, "ignored write changed locked replica");
+    for (int entry = `RAPT_PMP_NUM; entry < `RAPT_PMP_CSR_NUM; entry++) begin
+      write_csr(12'h3b0 + 12'(entry), XLEN'('h3000 + entry));
+      expect_csr(12'h3b0 + 12'(entry), 0);
+    end
+    // The upper implemented CSR bank contains no active PMP entries in default.
+    write_csr(12'h3a2, '1);
+    expect_csr(12'h3a2, 0);
+    if (writes != 5 + `RAPT_PMP_CSR_NUM -
+        `RAPT_PMP_NUM
+        || reads != 3 + `RAPT_PMP_CSR_NUM - `RAPT_PMP_NUM)
+      $fatal(1, "PMP flush-event coverage incomplete");
+    $display("PASS: PMP ignored-write flush events XLEN=%0d writes=%0d reads=%0d", XLEN, writes,
+             reads);
+    $finish;
+  end
+  initial begin
+    #20000;
+    $fatal(1, "PMP flush-event timeout");
+  end
+endmodule
+
+// ---- tb_counter_permissions ----
+module tb_counter_permissions;
+  localparam int XLEN = `RAPT_XLEN;
+  rapt_pkg::fetch_slot_t fetched;
+  rapt_pkg::decoded_slot_t decoded;
+  csr_bcast_if #(.XLEN(XLEN)) csr_bcast ();
+  rapt_decode_slot #(.XLEN(XLEN)) dut (.*);
+  int checks = 0;
+  logic [11:0] addresses [12] = '{12'hc00,12'hc01,12'hc02,
+      12'hc80,12'hc81,12'hc82,12'hb00,12'hb02,12'hb80,12'hb82,
+      12'hb01,12'hb81};
+  initial begin
+    fetched = '0;
+    fetched.pc = XLEN'(32'h80000000);
+    fetched.pnpc = fetched.pc + XLEN'(4);
+    csr_bcast.fs = 3;
+    csr_bcast.tvm = 0;
+    csr_bcast.tw = 0;
+    csr_bcast.tsr = 0;
+    csr_bcast.menvcfg_stce = 0;
+    for (int priv = 0; priv < 4; priv++)
+    if (priv != 2)
+      for (int men = 0; men < 8; men++)
+      for (int sen = 0; sen < 8; sen++)
+      for (int a = 0; a < 12; a++)
+      for (int op = 1; op < 8; op++)
+      if (op != 4)
+        for (int src = 0; src < 32; src++)
+        for (int dst = 0; dst < 2; dst++) begin
+          bit legal, write_intent;
+          logic [31:0] inst;
+          write_intent = op == 1 || op == 5 || src != 0;
+          if (a < 6) begin
+            legal = (a < 3 || XLEN == 32) && !write_intent;
+            if (priv == 1) legal &= ((men >> (a % 3)) & 1) != 0;
+            if (priv == 0) legal &= ((men >> (a % 3)) & (sen >> (a % 3)) & 1) != 0;
+          end else if (a < 10) legal = priv == 3 && (a < 8 || XLEN == 32);
+          else legal = 0;  // No architectural mtime/mtimeh CSR at b01/b81.
+          csr_bcast.priv = 2'(priv);
+          csr_bcast.mcounteren = 3'(men);
+          csr_bcast.scounteren = 3'(sen);
+          inst = {addresses[a],5'(src),3'(op),dst ? 5'd31 : 5'd0,7'h73};
+          fetched.inst = inst;
+          #1;
+          if (decoded.uop.trap !== !legal || (!legal && (decoded.uop.cause != XLEN'(2) ||
+              `RAPT_UOP_TVAL(XLEN, decoded.uop)
+              != XLEN'(inst))))
+            $fatal(
+                1,
+                "counter permissions RV%0d priv=%0d men=%0d sen=%0d inst=%h legal=%b trap=%b cause=%h tval=%h",
+                XLEN,
+                priv,
+                men,
+                sen,
+                inst,
+                legal,
+                decoded.uop.trap,
+                decoded.uop.cause,
+                `RAPT_UOP_TVAL(XLEN, decoded.uop)
+            );
+          checks++;
+        end
+    $display("PASS: RV%0d counter permission/illegal-tval %0d checks", XLEN, checks);
+    $finish;
+  end
+endmodule
+
+// ---- tb_status_view ----
+// Exercise the ROU's separate retirement edges for FP updates and returns,
+// and the shared status reset semantics for zero and nonzero RESET_VAL.
+module tb_status_view;
+  localparam int XLEN = `RAPT_XLEN;
+  logic clock = 0, reset = 1;
+  always #5 clock = ~clock;
+  rou_csr_if rou_csr ();
+  logic [1:0] checked;
+  for (genvar n = 0; n < 2; n++) begin : g_reset
+    localparam logic [XLEN-1:0] ResetValue = n == 0 ? '0 : XLEN'(32'h800c6122);
+    exu_csr_if exu_csr ();
+    csr_bcast_if csr_bcast ();
+    pmp_update_if pmp_update ();
+    rapt_csr #(
+        .RESET_VAL(ResetValue)
+    ) dut (
+        .clock,
+        .reset,
+        .hart_id_i('0),
+        .mtime_i('0),
+        .rou_csr,
+        .exu_csr,
+        .csr_bcast,
+        .pmp_update,
+        .s_int_pending(),
+        .s_int_cause(),
+        .timer_irq_i(1'b0),
+        .sw_irq_i(1'b0),
+        .m_ext_irq_i(1'b0),
+        .s_ext_irq_i(1'b0),
+`ifdef RAPT_V_EXTENSION
+        .vector_dirty_i(1'b0),
+        .vector_fp_dirty_i(1'b0),
+`endif
+        .store_error_i(1'b0),
+        .store_error_addr_i('0),
+        .store_error_strb_i('0)
+    );
+    logic [XLEN-1:0] status;
+    initial begin
+      checked[n] = 0;
+      exu_csr.raddr = `RAPT_CSR_SSTATUS;
+      @(negedge clock);
+      if (exu_csr.rdata !== ((ResetValue & `RAPT_CSR_SSTATUS_CMASK) | `RAPT_CSR_SSTATUS_HW))
+        $fatal(1, "sstatus RESET_VAL view mismatch");
+      repeat (5) @(negedge clock);
+      #1;
+      status = exu_csr.rdata;
+      if (status[14:13] != 2'b11 || !status[XLEN-1])
+        $fatal(1, "FP dirtiness lost across separate FP/MRET/SRET retirements");
+      exu_csr.raddr = `RAPT_CSR_MSTATUS;
+      #1;
+      if (status !== ((exu_csr.rdata & `RAPT_CSR_SSTATUS_CMASK) | `RAPT_CSR_SSTATUS_HW))
+        $fatal(1, "sstatus/mstatus view mismatch after returns");
+      checked[n] = 1;
+    end
+  end
+  initial begin
+    rou_csr.pc = '0;
+    rou_csr.csr_wen = 0;
+    rou_csr.csr_wdata = '0;
+    rou_csr.csr_addr = '0;
+    rou_csr.fp_flags_valid = 0;
+    rou_csr.fp_flags = '0;
+    rou_csr.fp_dirty = 0;
+    rou_csr.ecall = 0;
+    rou_csr.ebreak = 0;
+    rou_csr.mret = 0;
+    rou_csr.sret = 0;
+    rou_csr.trap = 0;
+    rou_csr.tval = '0;
+    rou_csr.tval2 = '0;
+    rou_csr.htinst = '0;
+    rou_csr.explicit_guest_trap = 0;
+    rou_csr.cause = '0;
+    rou_csr.valid = 0;
+    rou_csr.retire_count = '0;
+    rou_csr.fence_retired = 0;
+    repeat (2) @(negedge clock);
+    reset = 0;
+    rou_csr.valid = 1;
+    // Return to M first so the following SRET is legal as well.
+    rou_csr.csr_wen = 1;
+    rou_csr.csr_addr = `RAPT_CSR_MSTATUS;
+    rou_csr.csr_wdata = XLEN'(3) << 11;
+    @(negedge clock);
+    rou_csr.csr_wen = 0;
+    rou_csr.fp_dirty = 1;
+    @(negedge clock);
+    rou_csr.fp_dirty = 0;
+    rou_csr.mret = 1;
+    @(negedge clock);
+    rou_csr.mret = 0;
+    rou_csr.sret = 1;
+    @(negedge clock);
+    rou_csr.sret = 0;
+    rou_csr.valid = 0;
+    wait (&checked);
+    $display("PASS: RV%0d status view reset and serialized FP/return retirement", XLEN);
     $finish;
   end
 endmodule

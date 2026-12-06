@@ -46,6 +46,7 @@ module tb_frontend_trace;
   int gap_left;
   int event_head, event_tail;
   int event_due[MaxEvents];
+  rapt_pkg::tage_meta_t event_meta[MaxEvents];
   logic [XLEN-1:0] event_pc[MaxEvents], event_npc[MaxEvents];
   logic event_cond[MaxEvents], event_jump[MaxEvents], event_indirect[MaxEvents];
   logic event_taken[MaxEvents], event_flush[MaxEvents], event_serial[MaxEvents];
@@ -203,6 +204,7 @@ module tb_frontend_trace;
         cmu_bcast.rpc = event_pc[event_head];
         cmu_bcast.cpc = event_npc[event_head];
         cmu_bcast.ben = event_cond[event_head];
+        cmu_bcast.tage_meta = event_meta[event_head];
         cmu_bcast.jen = event_jump[event_head];
         cmu_bcast.jren = event_indirect[event_head];
         cmu_bcast.btaken = event_taken[event_head];
@@ -220,7 +222,11 @@ module tb_frontend_trace;
         end
         event_head = (event_head + 1) % MaxEvents;
       end
-      foreach (idu_rnu.ready[s]) idu_rnu.ready[s] = !recovery_pending && s < sink_width;
+      // Multiple controls can arrive together. The feedback model retires one
+      // per cycle, so reserve room before accepting each decode lane.
+      foreach (idu_rnu.ready[s])
+      idu_rnu.ready[s] = !recovery_pending && s < sink_width
+          && s < (event_head - event_tail + 2 * MaxEvents - 1) % MaxEvents;
       #1;
       if (!idu_rnu.valid[0]) empty_cycles++;
       if (gap_left != 0) gap_cycles++;
@@ -311,6 +317,7 @@ module tb_frontend_trace;
               event_due[event_tail] = cycles + feedback_delay;
               event_pc[event_tail] = trace_pc[idx];
               event_npc[event_tail] = trace_npc[idx];
+              event_meta[event_tail] = idu_rnu.slot[s].tage_meta;
               event_cond[event_tail] = idu_rnu.slot[s].uop.execute.branch.conditional;
               event_jump[event_tail] = idu_rnu.slot[s].uop.execute.branch.jump;
               event_indirect[event_tail] = idu_rnu.slot[s].uop.execute.branch.indirect;

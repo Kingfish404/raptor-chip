@@ -592,6 +592,21 @@ MEMORY := $(strip $(MEMORY))
 ifeq ($(filter $(MEMORY),sram dff),)
 $(error MEMORY must be sram or dff)
 endif
+STA_REPORT_ONLY ?= 0 ## Skip large SDC/SDF/timing-model/JSON/src-netlist exports (0|1)
+STA_REPORT_ONLY := $(strip $(STA_REPORT_ONLY))
+ifeq ($(filter $(STA_REPORT_ONLY),0 1),)
+$(error STA_REPORT_ONLY must be 0 or 1)
+endif
+SYNTH_GENERIC_ABC ?= 1 ## Run generic ABC inside yosys synth before Liberty mapping (0|1)
+SYNTH_GENERIC_ABC := $(strip $(SYNTH_GENERIC_ABC))
+ifeq ($(filter $(SYNTH_GENERIC_ABC),0 1),)
+$(error SYNTH_GENERIC_ABC must be 0 or 1)
+endif
+SYNTH_ABC_SCRIPT ?= default ## Liberty ABC mapping preset: default or fast
+SYNTH_ABC_SCRIPT := $(strip $(SYNTH_ABC_SCRIPT))
+ifeq ($(filter $(SYNTH_ABC_SCRIPT),default fast),)
+$(error SYNTH_ABC_SCRIPT must be default or fast)
+endif
 STA_WORK_DIR ?= $(abspath $(BUILD_DIR))/sta/$(MEMORY)/$(RAPT_CONFIG)/$(ISA_NAME)/$(STA_PLATFORM)/$(CLK_FREQ_MHZ)MHz
 STA_PACK_NAME = $(if $(filter sram,$(MEMORY)),rapt_pack_sram.sv,rapt_pack.sv)
 .PHONY: sta sta-detail sta-check
@@ -603,6 +618,8 @@ sta sta-detail: sta-check sta-deps $(if $(filter sram,$(MEMORY)),sram-ensure-lib
 		--work-dir "$(STA_WORK_DIR)/backend" --rtl "$(STA_WORK_DIR)/rtl/$(STA_PACK_NAME)" \
 		--platform "$(STA_PLATFORM)" --frequency "$(CLK_FREQ_MHZ)" --memory "$(MEMORY)" \
 		$(if $(filter 1,$(STA_REPORT_ONLY)),--report-only,) \
+		$(if $(filter 0,$(SYNTH_GENERIC_ABC)),--no-generic-abc,) \
+		--abc-script "$(SYNTH_ABC_SCRIPT)" \
 		$(if $(filter sram,$(MEMORY)),$(foreach lib,$(RAPT_SRAM_LIBS),--lib "$(lib)"),) \
 		$(if $(filter sta-detail,$@),--detail,)
 

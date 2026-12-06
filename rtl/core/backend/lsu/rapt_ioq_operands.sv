@@ -43,6 +43,9 @@ module rapt_ioq_operands #(
     output logic [PhysBits-1:0] read_address[ReadPorts],
     input logic [Xlen-1:0] read_value[ReadPorts],
     input logic read_valid[ReadPorts],
+    output logic [ReadPorts-1:0] agu_valid,
+    output logic [IndexBits-1:0] agu_index[ReadPorts],
+    output logic [Xlen-1:0] agu_address[ReadPorts],
     output logic [Xlen-1:0] addr_storage[Entries],
     output logic [Xlen-1:0] addr[Entries],
     output logic [Entries-1:0] addr_ready,
@@ -61,16 +64,16 @@ module rapt_ioq_operands #(
 
   logic [StoreValues-1:0] cache_valid;
   logic [IndexBits-1:0] cache_owner[StoreValues];
-  logic [Xlen-1:0] cache_data[StoreValues];
+  localparam int PortBits = ReadPorts > 1 ? $clog2(ReadPorts) : 1;
+  logic [PortBits-1:0] cache_port[StoreValues];
   logic [Entries-1:0] cached;
   logic [ReadPorts-1:0] request_valid, request_addr, request_alloc;
   logic [IndexBits-1:0] request_index[ReadPorts];
   logic [11:0] request_imm[ReadPorts];
   logic [CacheBits-1:0] request_cache[ReadPorts];
-  wire [Xlen-1:0] request_sum[ReadPorts];
   logic [StoreValues-1:0] cache_write;
   logic [IndexBits-1:0] cache_write_owner[StoreValues];
-  logic [Xlen-1:0] cache_write_data[StoreValues];
+  logic [PortBits-1:0] cache_write_port[StoreValues];
 
   localparam int AllocationBanks = 1 << $clog2(Slots);
   logic [AllocationBanks-1:0] bank_alloc_valid, bank_addr_valid;
@@ -101,9 +104,24 @@ module rapt_ioq_operands #(
     assign head_match[c] = cache_valid[c] && cache_owner[c] == head;
   end
   assign head_data_ready = data_source[head] == '0 || (|head_match);
+  // Each PRF port owns a single-write data RAM. The eviction directory
+  // identifies which copy belongs to the head, so only one word per port
+  // crosses the directory and eviction never moves a data word.
+  logic [Xlen-1:0] port_head_data[ReadPorts];
+  for (genvar p = 0; p < ReadPorts; p++) begin : g_store_data
+    logic [Xlen-1:0] values[Entries];
+    wire [StoreValues-1:0] from_port;
+    for (genvar c = 0; c < StoreValues; c++)
+      assign from_port[c] = head_match[c] && cache_port[c] == PortBits'(p);
+    always_ff @(posedge clock) begin
+      if (request_valid[p] && !request_addr[p] && read_valid[p])
+        values[request_index[p]] <= read_value[p];
+    end
+    assign port_head_data[p] = values[head] & {Xlen{|from_port}};
+  end
   always_comb begin
     head_data = '0;
-    for (int c = 0; c < StoreValues; c++) head_data |= cache_data[c] & {Xlen{head_match[c]}};
+    for (int p = 0; p < ReadPorts; p++) head_data |= port_head_data[p];
   end
   for (genvar e = 0; e < Entries; e++) begin : g_cached
     logic [StoreValues-1:0] matches_entry;
@@ -294,39 +312,39 @@ module rapt_ioq_operands #(
     cache_write = '0;
     for (int c = 0; c < StoreValues; c++) begin
       cache_write_owner[c] = '0;
-      cache_write_data[c] = '0;
+      cache_write_port[c] = '0;
     end
     for (int p = 0; p < ReadPorts; p++) begin
       if (request_valid[p] && !request_addr[p] && read_valid[p]) begin
         cache_write[request_cache[p]] = 1'b1;
         cache_write_owner[request_cache[p]] = request_index[p];
-        cache_write_data[request_cache[p]] = read_value[p];
+        cache_write_port[request_cache[p]] = PortBits'(p);
       end
     end
   end
 
   // A grant transfers the PRF value and its owner together. Store values land
-  // directly in the selected cache register. Address reads feed next-cycle AGUs.
+  // in the port RAM. Address reads feed next-cycle AGUs.
   typedef struct packed {
     logic [IndexBits-1:0] index;
     logic [11:0] immediate;
     logic [Xlen-1:0] base;
   } address_operand_t;
   address_operand_t operand_q[ReadPorts];
-  logic [ReadPorts-1:0] operand_valid_q;
   for (genvar p = 0; p < ReadPorts; p++) begin : g_operand
+    assign agu_index[p] = operand_q[p].index;
     wire granted = request_valid[p] && request_addr[p] && read_valid[p];
     wire retired = retiring(request_index[p]);
     wire relayed = relay_valid && relay_index == request_index[p];
     always_ff @(posedge clock) begin
-      operand_valid_q[p] <= !reset && !flush && granted && !retired && !relayed;
+      agu_valid[p] <= !reset && !flush && granted && !retired && !relayed;
       if (granted) begin
         operand_q[p].index <= request_index[p];
         operand_q[p].immediate <= request_alloc[p] ? request_imm[p] : immediate[request_index[p]];
         operand_q[p].base <= read_address[p] == '0 ? '0 : read_value[p];
       end
     end
-    assign request_sum[p] = operand_q[p].base + Xlen'($signed(operand_q[p].immediate));
+    assign agu_address[p] = operand_q[p].base + Xlen'($signed(operand_q[p].immediate));
   end
   // Direct per-entry address storage: allows both Load AGU (Port 0) and
   // Store AGU (Port 1) to commit prepared addresses in the same cycle without
@@ -341,7 +359,15 @@ module rapt_ioq_operands #(
     for (int m = 0; m < PmaModes; m++) begin
       automatic logic [Xlen-1:0] effective;
       effective = Xlen'(rapt_pkg::mask_pointer(64'(raw), 2'(m >> 1), 1'(m)));
-      options[m] = rapt_pkg::addr_cacheable(effective);
+      // Pointer masking changes only bits 48 and above. The implemented
+      // PMA range decode can be shared whenever it uses only lower bits.
+      if (rapt_pkg::PmaAddrW <= 48)
+        options[m] = rapt_pkg::addr_upper_valid(
+            effective
+        ) && rapt_pkg::pma_has_attr(
+            rapt_pkg::PmaAddrW'(raw), rapt_pkg::PmaCacheable, 1'b1
+        );
+      else options[m] = rapt_pkg::addr_cacheable(effective);
     end
     return options;
   endfunction
@@ -353,7 +379,7 @@ module rapt_ioq_operands #(
     assign bank_cacheable[b] = pma_options(bank_addr[b]);
   end
   for (genvar p = 0; p < ReadPorts; p++) begin : g_read_pma
-    assign read_cacheable[p] = pma_options(request_sum[p]);
+    assign read_cacheable[p] = pma_options(agu_address[p]);
   end
   for (genvar e = 0; e < Entries; e++) begin : g_address
     logic stored_prepared;
@@ -363,41 +389,33 @@ module rapt_ioq_operands #(
     logic [Xlen-1:0] agu_value;
     pma_options_t agu_cacheable;
     for (genvar p = 0; p < ReadPorts; p++) begin : g_owner
-      assign agu_match[p] = operand_valid_q[p] && operand_q[p].index == IndexBits'(e);
+      assign agu_match[p] = entry_valid[e] && agu_valid[p] && operand_q[p].index == IndexBits'(e);
     end
     always_comb begin
       agu_value = '0;
       agu_cacheable = '0;
       for (int p = 0; p < ReadPorts; p++) begin
-        agu_value |= request_sum[p] & {Xlen{agu_match[p]}};
+        agu_value |= agu_address[p] & {Xlen{agu_match[p]}};
         agu_cacheable |= read_cacheable[p] & {PmaModes{agu_match[p]}};
       end
     end
-    wire bypass_valid = entry_valid[e] && (|agu_match);
-    logic entry_write;
-    pma_options_t entry_cacheable;
-    logic [Xlen-1:0] entry_write_val;
-    always_comb begin
-      entry_write = bypass_valid && !allocating;
-      entry_write_val = agu_value;
-      entry_cacheable = agu_cacheable;
-      if (allocating && bank_addr_valid[e%AllocationBanks]) begin
-        entry_write = 1'b1;
-        entry_write_val = bank_addr[e % AllocationBanks];
-        entry_cacheable = bank_cacheable[e % AllocationBanks];
-      end
-      if (relay_valid && relay_index == IndexBits'(e)) begin
-        entry_write = 1'b1;
-        entry_write_val = relay_addr;
-        entry_cacheable = relay_cacheable;
-      end
-    end
+    wire bypass_valid = |agu_match;
+    wire relay_write = relay_valid && relay_index == IndexBits'(e);
+    wire alloc_write = allocating && bank_addr_valid[e % AllocationBanks] && !relay_write;
+    wire agu_write = bypass_valid && !allocating && !relay_write;
+    wire entry_write = relay_write || alloc_write || agu_write;
+    wire [Xlen-1:0] entry_write_val = (relay_addr & {Xlen{relay_write}})
+        | (bank_addr[e % AllocationBanks] & {Xlen{alloc_write}})
+        | (agu_value & {Xlen{agu_write}});
+    wire pma_options_t entry_cacheable = (relay_cacheable & {PmaModes{relay_write}})
+        | (bank_cacheable[e % AllocationBanks] & {PmaModes{alloc_write}})
+        | (agu_cacheable & {PmaModes{agu_write}});
     assign stored_prepared_o[e] = stored_prepared;
     assign addr_storage[e] = entry_addr_q[e];
-    assign addr[e] = bypass_valid ? agu_value : addr_storage[e];
+    assign addr[e] = agu_value | (addr_storage[e] & {Xlen{!bypass_valid}});
     assign prepared[e] = bypass_valid || stored_prepared;
     for (genvar m = 0; m < PmaModes; m++) begin : g_pma_mode
-      assign addr_cacheable[m][e] = bypass_valid ? agu_cacheable[m] : entry_cacheable_q[e][m];
+      assign addr_cacheable[m][e] = agu_cacheable[m] || (!bypass_valid && entry_cacheable_q[e][m]);
     end
     assign addr_ready[e] = entry_valid[e] && base_ready[e] && prepared[e];
     always_ff @(posedge clock) begin
@@ -420,7 +438,7 @@ module rapt_ioq_operands #(
       if (cache_write[c] && !retiring(cache_write_owner[c])) begin
         cache_valid[c] <= 1'b1;
         cache_owner[c] <= cache_write_owner[c];
-        cache_data[c] <= cache_write_data[c];
+        cache_port[c] <= cache_write_port[c];
       end
       if (reset || flush) cache_valid[c] <= 1'b0;
     end

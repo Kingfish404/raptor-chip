@@ -59,9 +59,9 @@ analogue here: gem5 refills full lines. Presets that define `RAPT_L2_EN`
 `large` 128 KiB 1-way) automatically instantiate the shared L2 unless `--no-l2`
 is passed.
 
-The gem5 FP register count is a modeling choice. RTL uses ROB-backed FP
-renaming and speculative results plus a committed 32 × 64-bit FPR bank; it
-does not allocate FP destinations from gem5's free-list-style physical file.
+RTL maps 32 architectural FPRs onto 64 physical 64-bit registers on RV32 and RV64.
+The gem5 model defaults to `max(PHY_SIZE, 64)`. Set `phys_fp=64` to match RTL
+when exploring a larger integer register file.
 RV64 DSE results from before the XLEN-aware cache fix used half the configured
 L1D capacity and require new runs for comparison with current RTL.
 

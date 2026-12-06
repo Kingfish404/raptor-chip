@@ -188,6 +188,8 @@ module tb_qemu_io_bridge;
       .bridge_resp_valid_i(bridge_resp_valid),
       .bridge_resp_rdata_i(bridge_resp_rdata),
       .bridge_resp_err_i(bridge_resp_err),
+      .io_mmio_i('0),
+      .io_mmio_o(),
       .external_write_valid_o(ext_wr_valid),
       .external_write_pending_o(ext_wr_pending),
       .external_write_first_o(ext_wr_first),
@@ -410,6 +412,32 @@ module tb_qemu_io_bridge;
     send_eth_frame(16'h0800, pkt, 20);
     repeat (25) @(posedge clk);
     if (vnet_rx_bytes != 34) $fatal(1, "Expected 34B routed to vnet, got %0d", vnet_rx_bytes);
+
+    // Probe the end of the second block aperture through the native CPU bus.
+    eth_cap_len = 0;
+    eth_cap_done = 0;
+    fork
+      begin
+        cpu_read32(X'(64'h1000_4ffc), rval);
+      end
+      begin
+        wait (eth_cap_done);
+        if (eth_cap[17] != 8'h01 || {eth_cap[25], eth_cap[24], eth_cap[23], eth_cap[22]}
+                                      != 32'h1000_4ffc)
+          $fatal(1, "lost blk1 MMIO address");
+        for (int i = 0; i < 20; i++) pkt[i] = 0;
+        pkt[0] = 8'h52;
+        pkt[1] = 8'h51;
+        pkt[2] = 8'h01;
+        pkt[3] = 8'h02;
+        pkt[4] = eth_cap[18];
+        pkt[5] = eth_cap[19];
+        pkt[8] = 8'h88;  // Both disks have pending completions.
+        pkt[16] = 8'h42;  // Upper 32-bit MMIO lane
+        send_eth_frame(16'h88b5, pkt, 20);
+      end
+    join
+    if (rval != 32'h42 || irq_mask != 32'h88) $fatal(1, "blk1 MMIO response or IRQ mask");
 
     // Deadlock-free concurrent test over L2 Ethernet (0x88B5):
     // Fork a CPU MMIO write to NVMe Doorbell (0x5000_1000). While CPU waits on
