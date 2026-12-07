@@ -24,6 +24,12 @@ SYNTH_WRAPPER = """proc synth {args} {
     }
     yosys synth {*}$args
 }
+proc insbuf {args} {
+    # Collapse post-ABC wire aliases before inserting pass-through buffers so
+    # internal $abc$ connections do not become hundreds of thousands of BUF cells.
+    yosys opt_clean
+    yosys insbuf {*}$args
+}
 if {[info exists ::env(STA_REPORT_ONLY)] && $::env(STA_REPORT_ONLY) eq "1"} {
     proc write_json {args} {}
     proc write_verilog {args} {

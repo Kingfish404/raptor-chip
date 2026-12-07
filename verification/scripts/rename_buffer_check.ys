@@ -1,9 +1,0 @@
-# From the repository root: yosys -m slang -s verification/scripts/rename_buffer_check.ys
-read_slang --single-unit -DFORMAL --top formal_rename_buffer \
-    -Irtl/configs/default -Irtl/include rtl/rapt_pkg.sv \
-    rtl/core/backend/rename/rapt_rename_buffer.sv verification/formal/formal_rename_buffer.sv
-chformal -assume -lower
-prep -top formal_rename_buffer -flatten
-memory_map
-opt
-sat -verify -tempinduct -seq 2 -maxsteps 8 -set-at 1 reset 1 -set-assumes -prove correct 1

@@ -36,7 +36,9 @@ module rapt_vpu_int_fp_decode #(
     destination_size = int'(sew) + int'(up);
     fp_size = direction ? destination_size : source_size;
     int_size = direction ? source_size : destination_size;
-    legal = recognized && enabled && !vill && frm <= 4
+    // Explicit-RTZ and exact widening int-to-FP conversions ignore dynamic frm.
+    legal = recognized && enabled && !vill
+        && (insn[17] || (direction && up) || frm <= 4)
         && fp_size >= 2 && fp_size <= 3 && int_size >= 1 && int_size <= 3
         && (8 << source_size) <= ELEN && (8 << destination_size) <= ELEN;
     to_float = 0;

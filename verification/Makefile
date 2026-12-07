@@ -24,13 +24,26 @@ sim-build-isolation-check: ## Check build-local Kconfig and non-destructive mode
 	python3 "$(VERIFY_HOME)/scripts/test_sim_build_isolation.py"
 
 # Tool-free unit tests for helper scripts that have no dedicated check target.
-SCRIPT_UNITTESTS := test_config_macro_check test_paddr_config test_fp_test_makefile \
-	test_fpga_synth_options \
-	test_litex_sdcard_linux_override \
-	test_lrsc_trace_check test_run_act4 \
-	test_sta.SummaryStatusTest test_subsystem_build_cache \
-	test_execution_port_workloads test_width_evaluate \
-	test_external_drivers test_logic_check $(addprefix test_formal_drivers.,SnapshotOutputTests \
+SCRIPT_UNITTESTS := \
+	test_sim_build_flags.ConfigMacroCheckTest \
+	test_sim_build_flags.PaddrConfigTest \
+	test_sim_build_flags.FpMakefileTest \
+	test_sim_build_flags.LinuxBiosOverrideTests \
+	test_sim_build_flags.SimulationCompileTests \
+	test_sta.FpgaSynthOptionsTests \
+	test_sta.SummaryStatusTest \
+	test_sta.SubsystemBuildCacheTest \
+	test_external_drivers.TraceChecks \
+	test_external_drivers.ResultClassification \
+	test_external_drivers.UpstreamRunnerTest \
+	test_external_drivers.HtifMemoryTest \
+	test_external_drivers.PonoOutcomes \
+	test_external_drivers.CascadeChecks \
+	test_external_drivers.ExtendedCampaignChecks \
+	test_run_act4 \
+	test_width_evaluate \
+	test_logic_check \
+	$(addprefix test_formal_drivers.,SnapshotOutputTests \
 	AbcCompatibilityTest StateAbstractionAudit QualificationEvidenceTests WitnessTests \
 	PrimaryReplayTests)
 

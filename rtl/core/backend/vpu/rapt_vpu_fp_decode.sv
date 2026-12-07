@@ -43,7 +43,7 @@ module rapt_vpu_fp_decode #(
   logic fused, reverse_subtract, accumulator, division, square_root;
   logic [63:0] operand;
   logic [1:0] selected_operation;
-  logic misc, classify, estimate, widening, wide_input, conversion, narrowing, odd;
+  logic misc, classify, estimate, widening, wide_input, conversion, narrowing, odd, uses_frm;
   logic [3:0] selected_misc;
   always_comb begin
     recognized = 0;
@@ -185,7 +185,10 @@ module rapt_vpu_fp_decode #(
         default: ;
       endcase
     end
-    legal = recognized && enabled && !vill && frm <= 4 && ELEN >= 32;
+    // Non-rounding FP ops (min/max, sgnj, compare, class, rsqrt7, widening
+    // f2f, and round-to-odd narrowing f2f) do not trap on dynamic frm > 4.
+    uses_frm = !(misc && selected_misc != 4'd12) && !(conversion && (widening || odd));
+    legal = recognized && enabled && !vill && (!uses_frm || frm <= 4) && ELEN >= 32;
     if (conversion) legal &= (sew == 2 && ELEN >= 64) || (Zvfhmin && sew == 1 && !odd);
     else if (widening) legal &= sew == 2 && ELEN >= 64;
     else legal &= sew == 2 || (sew == 3 && ELEN >= 64);

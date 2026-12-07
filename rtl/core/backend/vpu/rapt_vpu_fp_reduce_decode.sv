@@ -37,7 +37,9 @@ module rapt_vpu_fp_reduce_decode #(
         default: ;
       endcase
     end
-    legal = recognized && enabled && !vill && frm <= 4 && ELEN >= 32
+    // vfredmin/vfredmax do not round and do not trap on dynamic frm > 4.
+    legal = recognized && enabled && !vill
+        && (selected_operation != 0 || frm <= 4) && ELEN >= 32
         && (sew == 2 || (sew == 3 && ELEN >= 64))
         && (!selected_widen || (sew == 2 && ELEN >= 64));
     operation = legal ? selected_operation : 2'd0;

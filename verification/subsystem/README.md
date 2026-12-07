@@ -132,7 +132,7 @@ defines, replay settings, raw counts, accuracies, MPKI and baseline deltas.
 config, XLEN, `EXTRA_DEFINES`, compiler path and shared headers;
 separate `BUILD_DIR` values keep A/B outputs easy to inspect. The `structure`
 target also forwards `EXTRA_DEFINES`. Run
-`python3 verification/scripts/test_subsystem_build_cache.py` from the repository root
+`python3 verification/scripts/test_sta.py SubsystemBuildCacheTest` from the repository root
 to check rebuild behavior without compiling RTL.
 
 The denominator is every accepted, trace-matched control instruction. A

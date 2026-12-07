@@ -586,11 +586,10 @@ All NEMU checks are `make -C verification nemu-*-check` targets defined in
 `verification/nemu/check.py NAME` (`check.py NAME --help` lists its options).
 
 Tests are grouped by responsibility rather than adding one wrapper per feature:
-`tests/test_application.py` covers build/install/launch; `test_storage.py` covers
-block replay, host images, virtio completions and Linux storage supervision;
-`test_platform.py` covers clocks and the RVA23 Linux platform; `test_difftest.py`
-covers state capture/deltas and replay fault injection. Dedicated network,
-journal and stream suites remain separate.
+`tests/test_runtime.py` covers build/install/launch, state capture/deltas,
+journal replay and distro DiffTest; `tests/test_devices.py` covers console,
+network, RNG, block/storage and stream supervision; `tests/test_platform.py`
+covers clocks, the RVA23 Linux platform and vector Spike comparisons.
 `isa/vector_units_rtl.py` shares reference setup, Verilator execution and result
 reporting for eight vector unit checks, while preserving their independent
 case generators, RTL testbenches, command names and result directories.

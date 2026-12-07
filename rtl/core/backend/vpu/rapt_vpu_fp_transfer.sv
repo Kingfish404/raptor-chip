@@ -10,9 +10,9 @@ module rapt_vpu_fp_transfer #(
 ) (
     /* verilator lint_off UNUSEDSIGNAL */
     input logic [31:0] insn,
+    input logic [2:0] frm,
     /* verilator lint_on UNUSEDSIGNAL */
     input logic [2:0] sew,
-    frm,
     input logic enabled,
     vill,
     mask_bit,
@@ -86,7 +86,8 @@ module rapt_vpu_fp_transfer #(
     end
   end
   always_comb begin
-    legal = recognized && enabled && !vill && frm <= 4
+    // FP move/merge/slide instructions do not round and never trap on frm > 4.
+    legal = recognized && enabled && !vill
         && (sew == 2 || (sew == 3 && ELEN >= 64)) && ELEN >= 32;
     operation = legal ? selected : 3'd0;
     scalar_value = sew == 2 ? (scalar[63:32] == 32'hffffffff
@@ -107,7 +108,7 @@ module rapt_vpu_fp_transfer #(
           result = sew == 2 ? {32'hffffffff,vector_element[31:0]} : vector_element;
         end
         3:
-        if (vstart < vl) begin
+        if (vstart == 0 && vl != 0) begin
           write_vector = 1;
           result = scalar_value;
         end

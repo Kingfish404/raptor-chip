@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Reject false passes from riscv-tests/HTIF, Pono, Cascade and the extended campaign drivers."""
+
+
+"""Consolidated unit tests for verification/scripts/test_external_drivers.py."""
+
+
 import argparse
 import copy
 import json
@@ -15,8 +19,15 @@ from pathlib import Path
 from unittest.mock import patch
 from patch_riscv_dv_npc import replace_once
 from run_riscv_tests import ROOT, npc_passed, select_tests
+import ast_mutator
+from lrsc_trace_check import check_trace
+from lrsc_constrained_progress import classify
+import rvv_hyp_fuzz
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "litmus"))
+import rvwmo_litmus  # noqa: E402
 
 
+# --- test_external_drivers.py ---
 class UpstreamRunnerTest(unittest.TestCase):
     def test_failed_preflight_invalidates_a_previous_success(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -341,5 +352,266 @@ class ExtendedCampaignChecks(unittest.TestCase):
             self.assertFalse(runner.report['complete'])
 
 
-if __name__ == '__main__':
+# --- test_ast_mutator.py ---
+SAMPLE_SV = """\
+module demo (
+    input  logic       clock,
+    input  logic       reset,
+    input  logic       valid,
+    input  logic [3:0] a,
+    input  logic [3:0] b,
+    output logic       hit,
+    output logic [3:0] out_q
+);
+  logic match;
+  always_comb begin
+    match = (a == b) && valid;
+    if (match) hit = 1'b1;
+    else hit = 1'b0;
+  end
+  always_ff @(posedge clock) begin
+    if (reset) out_q <= 4'd0;
+    else if (valid) out_q   <=   a;
+  end
+endmodule
+"""
+
+
+class AstMutatorTest(unittest.TestCase):
+    def test_replace_token_sequence_is_whitespace_invariant(self):
+        # Pattern has single spaces, source has aligned multi-space NBA
+        mutated = ast_mutator.replace_token_sequence(
+            SAMPLE_SV,
+            "out_q <= a;",
+            "out_q <= b;",
+        )
+        self.assertIn("out_q <= b;", mutated)
+        self.assertNotIn("out_q   <=   a;", mutated)
+
+    def test_replace_token_sequence_rejects_missing_or_duplicate(self):
+        with self.assertRaises(ValueError):
+            ast_mutator.replace_token_sequence(SAMPLE_SV, "nonexistent <= 0;", "x <= 1;")
+        with self.assertRaises(ValueError):
+            ast_mutator.replace_token_sequence(SAMPLE_SV, "valid", "1'b0")
+
+    def test_discover_mutations_skips_nba_and_reset(self):
+        cands = ast_mutator.discover_mutations(SAMPLE_SV)
+        kinds = {c.kind for c in cands}
+        self.assertEqual(kinds, {"op_flip", "cond_invert", "const_flip"})
+        # Non-blocking assignments `out_q <=` must not be mutated to `<`
+        for c in cands:
+            if c.kind == "op_flip":
+                self.assertNotEqual(c.original, "<=")
+            if c.kind == "cond_invert":
+                self.assertNotIn("reset", c.original)
+
+    def test_filter_signal_and_batch_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "demo.sv"
+            src.write_text(SAMPLE_SV)
+            out_dir = tmp_path / "mutants"
+            rc = ast_mutator.main(
+                [
+                    "batch",
+                    str(src),
+                    "--output",
+                    str(out_dir),
+                    "--filter-signal",
+                    "match",
+                    "--limit",
+                    "10",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            manifest = json.loads((out_dir / "manifest.json").read_text())
+            self.assertGreaterEqual(len(manifest["mutants"]), 3)
+            for m in manifest["mutants"]:
+                self.assertTrue((out_dir / m["file"]).exists())
+
+
+# --- test_debug_observers.py ---
+ROOT = Path(__file__).resolve().parents[2]
+HDL = ROOT / "rtl"
+
+
+@unittest.skipUnless(shutil.which("verilator"), "requires Verilator")
+class DebugObserversTest(unittest.TestCase):
+    def elaborate(self, top, preset, sources, defines):
+        with tempfile.TemporaryDirectory(prefix="raptor-observers-") as output:
+            command = ["verilator", "--lint-only", "--timing", "-Wno-fatal",
+                       "--timescale", "1ns/1ps", "--top-module", top,
+                       "--Mdir", output]
+            command += ["-D" + define for define in defines]
+            command += ["-I" + str(path) for path in (
+                HDL / "configs" / preset, HDL / "include",
+                HDL / "include/dpic_mock", HDL / "include/npc",
+                ROOT / "sim/include", ROOT / "sim/rtl")]
+            command += [str(HDL / "rapt_pkg.sv")]
+            command += [str(path) for path in sorted(HDL.rglob("*.sv"))
+                        if path.name != "rapt_pkg.sv"]
+            command += [str(ROOT / path) for path in sources]
+            result = subprocess.run(command, cwd=ROOT, capture_output=True,
+                                    text=True, timeout=180)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_npc_axi_speculation_and_lrsc_observers(self):
+        for xlen in (32, 64):
+            with self.subTest(xlen=xlen):
+                defines = ["RAPT_AXI_OBSERVE", "RAPT_SPEC_OBSERVE", "RAPT_LRSC_OBSERVE"]
+                if xlen == 64:
+                    defines.append("RAPT_RV64")
+                self.elaborate("raptSoC", "default", ["sim/rtl/rapt_npc_soc.sv"], defines)
+
+    def test_pin_level_heartbeat_and_commit_observers(self):
+        # The physical RNP interface is RV32 only; exercise one and two commit slots.
+        for preset in ("small", "middle"):
+            with self.subTest(preset=preset):
+                self.elaborate("rapt_tb_top", preset, [
+                    "sim/rtl/wrap_rnp.sv", "sim/rtl/wrap_rnp_soc.sv",
+                    "sim/tb/rapt_tb_mem.sv", "sim/tb/rapt_tb_top.sv",
+                ], ["RAPT_TB_EBREAK_HALT"])
+
+
+# --- test_lrsc_trace_check.py ---
+SUCCESS = '''LRSC_EVT 0 A 100 1 0 1 1 1 0 1 0 1 0
+LRSC_EVT 0 Q 1 0 0 0 100 1 0 200
+LRSC_EVT 1 F 1 0
+LRSC_EVT 1 R 100 1800202f 1 0 0 1
+LRSC_EVT 1 Q 0 1 0 0 0 0 0 0
+LRSC_EVT 2 Q 0 0 1 0 0 0 0 0
+'''
+
+
+class TraceChecks(unittest.TestCase):
+    def test_success_requires_commit_and_drain(self):
+        self.assertEqual(check_trace(SUCCESS, 1)['drained_sc'], 1)
+        for text in (SUCCESS.replace('Q 0 1 0 0', 'Q 0 0 0 0'),
+                     SUCCESS.replace('LRSC_EVT 1 F 1 0\n', ''),
+                     SUCCESS.replace('LRSC_EVT 2 Q 0 0 1 0 0 0 0 0\n', ''),
+                     SUCCESS.replace('1800202f 1 0 0 1', '1800202f 1 0 0 0')):
+            with self.subTest(text=text), self.assertRaises((AssertionError, KeyError)):
+                check_trace(text, 1)
+
+    def test_flush_cancels_without_retirement(self):
+        text = '''LRSC_EVT 0 F 1 0
+LRSC_EVT 0 A 100 1 0 1 1 1 0 1 0 1 1
+'''
+        counts = check_trace(text, 0)
+        self.assertEqual(counts['canceled_sc'], 1)
+        self.assertEqual(counts['retired_success'], 0)
+
+    def test_rejected_identity_is_not_an_acceptance(self):
+        text = 'LRSC_EVT 0 A 100 1 0 1 1 0 0 1 0 0 0\n'
+        self.assertEqual(check_trace(text, 0)['accepted_sc'], 0)
+
+    def test_empty_log_rejected(self):
+        with self.assertRaises(ValueError):
+            check_trace('', 0)
+
+    def test_cycle_regression_rejected(self):
+        with self.assertRaises(ValueError):
+            check_trace('LRSC_EVT 2 F 1 0\nLRSC_EVT 1 F 1 0\n', 0)
+
+
+class ResultClassification(unittest.TestCase):
+    def test_positive_requires_finisher_and_successful_exit(self):
+        good = 'Finisher: poweroff (0x5555)'
+        self.assertTrue(classify(0, good, False, 0x1000, 0x1040))
+        for status, log in ((0, ''), (1, good), (0, good + '\nFinisher: fail')):
+            self.assertFalse(classify(status, log, False, 0x1000, 0x1040))
+
+    def test_negative_requires_observed_execution_inside_loop(self):
+        timeout = 'Wall-clock timeout (120s) exceeded at pc: 00001020, 800000 cycles, 40000 insts.'
+        self.assertTrue(classify(1, timeout, True, 0x1000, 0x1040))
+        self.assertTrue(classify(1, timeout + '\nHIT BAD TRAP', True, 0x1000, 0x1040))
+        for status, log, killed in (
+            (124, '', True), (1, 'cannot open shared object file', False),
+            (0, timeout, False), (1, timeout, True),
+            (1, timeout.replace('00001020', '00001040'), False),
+            (1, timeout.replace('40000 insts', '0 insts'), False),
+            (1, timeout + '\nFinisher: poweroff (0x5555)', False),
+            (1, timeout + '\nAssertion failed', False),
+            (1, timeout + '\nFinisher: fail (0x3333)', False),
+            (1, 'HIT BAD TRAP', False),
+        ):
+            with self.subTest(status=status, log=log, killed=killed):
+                self.assertFalse(classify(status, log, True, 0x1000, 0x1040, killed))
+
+
+# --- test_rvv_hyp_fuzz.py ---
+class RvvHypFuzzTest(unittest.TestCase):
+    def test_generate_rvv_suite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "rvv"
+            rc = rvv_hyp_fuzz.main(
+                ["--mode", "rvv", "--seed", "7", "--num", "5", "--blocks", "4", "--outdir", str(out)]
+            )
+            self.assertEqual(rc, 0)
+            names = (out / "manifest.txt").read_text().strip().splitlines()
+            self.assertEqual(len(names), 5)
+            asm = (out / f"{names[0]}.S").read_text()
+            self.assertIn("vsetivli", asm)
+            self.assertIn("ebreak", asm)
+
+    def test_generate_hypervisor_suite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "hyp"
+            rc = rvv_hyp_fuzz.main(
+                [
+                    "--mode",
+                    "hypervisor",
+                    "--seed",
+                    "9",
+                    "--num",
+                    "4",
+                    "--blocks",
+                    "3",
+                    "--outdir",
+                    str(out),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            names = (out / "manifest.txt").read_text().strip().splitlines()
+            self.assertEqual(len(names), 4)
+            asm = (out / f"{names[0]}.S").read_text()
+            self.assertIn("hs_trap:", asm)
+            self.assertIn("vs_guest:", asm)
+            self.assertIn("sret", asm)
+            self.assertIn("ebreak", asm)
+
+
+# --- test_rvwmo_litmus.py ---
+LITMUS_DIR = Path(__file__).resolve().parents[1] / "litmus"
+sys.path.insert(0, str(LITMUS_DIR))
+
+
+class RvwmoLitmusTest(unittest.TestCase):
+    def test_generate_rv32_and_rv64(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for xlen, expected_min in ((32, 15), (64, 16)):
+                out = Path(tmp) / f"rv{xlen}"
+                rc = rvwmo_litmus.main(["generate", "--xlen", str(xlen), "--outdir", str(out)])
+                self.assertEqual(rc, 0)
+                names = (out / "manifest.txt").read_text().strip().splitlines()
+                self.assertGreaterEqual(len(names), expected_min)
+                for name in names:
+                    asm = (out / f"{name}.S").read_text()
+                    self.assertIn("ebreak", asm)
+                    self.assertIn("_litmus_mem:", asm)
+
+    def test_export_herd7(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "herd7"
+            rc = rvwmo_litmus.main(["export-herd7", "--outdir", str(out)])
+            self.assertEqual(rc, 0)
+            summary = json.loads((out / "herd7_summary.json").read_text())
+            self.assertGreaterEqual(len(summary["exported"]), 5)
+            for fname in summary["exported"]:
+                text = (out / fname).read_text()
+                self.assertTrue(text.startswith("RISCV "))
+                self.assertIn("exists (", text)
+
+
+if __name__ == "__main__":
     unittest.main()

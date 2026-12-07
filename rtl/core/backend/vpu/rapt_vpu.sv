@@ -2062,7 +2062,7 @@ module rapt_vpu #(
             result_q.cause <= XLEN'(2);
             result_q.tval <= XLEN'(command_q.insn);
             state <= COMPLETE;
-          end else if (command_q.insn[14] && XLEN'(vstart) >= vl) state <= FINISH;
+          end else if (command_q.insn[14] && (vstart != 0 || vl == 0)) state <= FINISH;
           else state <= SCALAR_REQ;
         end
         SCALAR_REQ: if (elem_valid && elem_ready) state <= SCALAR_RSP;

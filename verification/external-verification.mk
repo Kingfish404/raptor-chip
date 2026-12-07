@@ -138,7 +138,9 @@ rvv-hyp-fuzz-gen: ## Generate constrained-random RVV 1.0 or Hypervisor stress su
 
 p1-unittests: ## Run unit tests for AST mutator, RVWMO litmus, and RVV/H fuzzer
 	PYTHONPATH="$(VERIFY_HOME)/scripts" $(PYTHON) -m unittest -v \
-		test_ast_mutator test_rvwmo_litmus test_rvv_hyp_fuzz
+		test_external_drivers.AstMutatorTest \
+		test_external_drivers.RvwmoLitmusTest \
+		test_external_drivers.RvvHypFuzzTest
 
 force-riscv-check: ## Check external FORCE-RISCV checkout availability for RVV/H fuzzing
 	@test -d "$(FORCE_RISCV_ROOT)" || { \

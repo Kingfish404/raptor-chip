@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+
+
+"""Consolidated unit tests for verification/scripts/test_sta.py."""
+
+
 import os
 from pathlib import Path
 import subprocess
@@ -7,8 +12,10 @@ import tempfile
 import unittest
 import shutil
 import importlib.util
+import json
 
 
+# --- test_sta.py ---
 RUNNER = Path(__file__).resolve().parents[2] / "sim/scripts/sta.py"
 
 
@@ -104,6 +111,8 @@ class DffFlowTest(unittest.TestCase):
         self.assertIn("abc=[+strash;&get,-n;&fraig,-x;", fast.stdout)
         wrapper = (self.work / "synth-scripts/yosys.tcl").read_text()
         self.assertIn("lappend args -noabc", wrapper)
+        self.assertIn("proc insbuf {args}", wrapper)
+        self.assertIn("yosys opt_clean", wrapper)
         self.assertIn("proc write_json {args} {}", wrapper)
         self.assertNotEqual(self.run_flow("--abc-script", "unknown").returncode, 0)
 
@@ -259,6 +268,220 @@ class SummaryStatusTest(unittest.TestCase):
             self.assertEqual(module.collect_module(root),{'status':'invalid'})
             summary.write_text('status ok\nwns_ns 1.0\nperiod_ns 10\n')
             self.assertEqual(module.collect_module(root)['status'],'ok')
+
+
+# --- test_sta_memory_collect.py ---
+RUNNER = Path(__file__).resolve().parents[2] / "sim/scripts/sta.py"
+SPEC = importlib.util.spec_from_file_location("sta_runner", RUNNER)
+sta = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(sta)
+
+
+class MemoryCollectTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.backend = self.root / "backend"
+        self.work = self.root / "work"
+        for name in ("scripts", "platforms/nangate45", "third_party"):
+            (self.backend / name).mkdir(parents=True)
+        (self.backend / "platforms/nangate45/platform.mk").touch()
+        (self.backend / "Makefile").touch()
+        self.script = self.backend / "scripts/yosys.tcl"
+        self.script.write_text("yosys -import\nsynth -top memory_top -run begin\n")
+        (self.backend / "scripts/ppa_summary.py").write_text("print('summary')\n")
+
+    def test_isolated_adapter_preserves_backend_and_reuses_workspace(self):
+        original = self.script.read_bytes()
+        sta.prepare(self.backend, self.work, "nangate45")
+        wrapper = self.work / "synth-scripts/yosys.tcl"
+        self.assertEqual(wrapper.read_text(), sta.SYNTH_WRAPPER)
+        timestamp = wrapper.stat().st_mtime_ns
+        sta.prepare(self.backend, self.work, "nangate45")
+        self.assertEqual(wrapper.stat().st_mtime_ns, timestamp)
+        self.assertEqual(self.script.read_bytes(), original)
+        self.assertEqual((self.work / "synth-scripts/ppa_summary.py").resolve(),
+                         self.backend / "scripts/ppa_summary.py")
+
+    def test_wrapper_symlink_is_not_overwritten(self):
+        directory = self.work / "synth-scripts"
+        directory.mkdir(parents=True)
+        (directory / "yosys.tcl").symlink_to(self.script)
+        original = self.script.read_bytes()
+        with self.assertRaises(SystemExit):
+            sta.prepare(self.backend, self.work, "nangate45")
+        self.assertEqual(self.script.read_bytes(), original)
+
+    @unittest.skipUnless(shutil.which("yosys"), "Yosys is not installed")
+    def test_backend_reimport_still_collects_memory_before_synth(self):
+        rtl = self.root / "memory.v"
+        rtl.write_text("""module memory_top(input clock, enable,
+    input [1:0] address, input [7:0] data, output [7:0] result);
+  reg [7:0] memory [0:3];
+  always @(posedge clock) if (enable) memory[address] <= data;
+  assign result = memory[address];
+endmodule
+""")
+        self.script.write_text(
+            f"yosys -import\nyosys read_verilog {rtl}\nyosys proc\n"
+            "synth -top memory_top -run begin\n"
+            "yosys select -assert-none {t:$memrd*} {t:$memwr*} {t:$meminit*}\n"
+            "yosys select -assert-count 1 {t:$mem_v2}\n"
+            "yosys check -assert\n")
+        (self.backend / "Makefile").write_text(
+            ".PHONY: sta show\nsta:\n"
+            '\tyosys -Q -T -p "tcl $(SCRIPT_DIR)/yosys.tcl"\n'
+            "\tmkdir -p result/nangate45-rapt-50MHz\n"
+            "\techo passed > result/nangate45-rapt-50MHz/sta.log\nshow:\n\t@:\n")
+        result = subprocess.run(
+            [sys.executable, str(RUNNER), "--backend", str(self.backend),
+             "--work-dir", str(self.work), "--rtl", str(rtl),
+             "--platform", "nangate45", "--frequency", "50"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertLess(result.stdout.index("Executing MEMORY_COLLECT"),
+                        result.stdout.index("Executing SYNTH"))
+
+
+# --- test_fpga_synth_options.py ---
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "synth/yosys/scripts/fpga_synth.tcl"
+
+
+class FpgaSynthOptionsTests(unittest.TestCase):
+    def run_tcl(self, value):
+        if not shutil.which("tclsh"):
+            self.skipTest("tclsh required")
+        with tempfile.TemporaryDirectory() as directory:
+            env = dict(os.environ, FPGA_OUT=directory, FPGA_PERIOD="20", FPGA_IO_FRAC="0.2",
+                       FPGA_THREADS="4", FPGA_PART="xcku15p-ffva1156-2-e", FPGA_CLOCK="clock",
+                       FPGA_TOP="test_top", FPGA_SYNTH_DIRECTIVE="default", SYNTH_SCRIPT=str(SCRIPT))
+            env.pop("FPGA_NO_TIMING_DRIVEN", None)
+            if value is not None:
+                env["FPGA_NO_TIMING_DRIVEN"] = value
+            bootstrap = '''
+proc unknown {args} { return {} }
+proc synth_design {args} {
+    puts [join $args "\\n"]
+    exit 0
+}
+if {[catch {source $::env(SYNTH_SCRIPT)} message]} {
+    puts stderr $message
+    exit 1
+}
+'''
+            result = subprocess.run(["tclsh"], input=bootstrap, text=True, env=env,
+                                    capture_output=True, check=False)
+            constraints = (Path(directory) / "module.xdc").read_text()
+            return result, constraints
+
+    def test_board_option_preserves_constraints_and_area_options(self):
+        original_constraints = None
+        for value in (None, "0", "1"):
+            with self.subTest(value=value):
+                result, constraints = self.run_tcl(value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = result.stdout.splitlines()
+                self.assertEqual(args.count("-no_timing_driven"), int(value == "1"))
+                self.assertEqual(args[args.index("-directive") + 1], "default")
+                self.assertEqual(args[args.index("-resource_sharing") + 1], "off")
+                self.assertIn("-no_lc", args)
+                self.assertIn("-mode", args)
+                self.assertIn("create_clock -name module_clock -period 20", constraints)
+                self.assertIn("set_input_delay 4.0 -clock module_clock", constraints)
+                self.assertIn("set_output_delay 4.0 -clock module_clock", constraints)
+                if original_constraints is None:
+                    original_constraints = constraints
+                self.assertEqual(constraints, original_constraints)
+
+    def test_tcl_rejects_invalid_option(self):
+        result, _ = self.run_tcl("2")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FPGA_NO_TIMING_DRIVEN must be 0 or 1", result.stderr)
+        self.assertNotIn("out_of_context", result.stdout)
+
+    def test_make_records_and_forwards_option(self):
+        if not shutil.which("make"):
+            self.skipTest("make required")
+        for value in ("0", "1", "2"):
+            with self.subTest(value=value):
+                result = subprocess.run([
+                    "make", "--no-print-directory", "-n", "-C", str(ROOT / "synth/yosys"),
+                    "fpga-syn-locked", "SRAM_MODE=flops", "MODULE=lsu",
+                    "RAPT_CONFIG=default-w4", "FPGA_NO_TIMING_DRIVEN=" + value,
+                ], text=True, capture_output=True, check=False)
+                if value == "2":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("FPGA_NO_TIMING_DRIVEN must be 0 or 1", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("'no_timing_driven=" + value + "'", result.stdout)
+                    self.assertIn("FPGA_NO_TIMING_DRIVEN='" + value + "'", result.stdout)
+
+
+# --- test_subsystem_build_cache.py ---
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class SubsystemBuildCacheTest(unittest.TestCase):
+    def test_all_scopes_track_xlen_config_defines_and_headers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hdl = root / "rtl"
+            (hdl / "include").mkdir(parents=True)
+            for config in ("default", "default-l2"):
+                directory = hdl / "configs" / config
+                directory.mkdir(parents=True)
+                (directory / "rapt_config.svh").write_text("// configuration\n")
+            header = hdl / "include" / "rapt.svh"
+            header.write_text("// common header\n")
+            (hdl / "rapt_pkg.sv").write_text("package rapt_pkg; endpackage\n")
+            calls = root / "calls.jsonl"
+            compiler = root / "fake-verilator"
+            compiler.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json,sys\nfrom pathlib import Path\n"
+                f"with Path({str(calls)!r}).open('a') as f: f.write(json.dumps(sys.argv[1:])+'\\n')\n"
+                "args=sys.argv[1:]\n"
+                "out=Path(args[args.index('--Mdir')+1])\n"
+                "top=args[args.index('--top-module')+1]\n"
+                "(out/('V'+top)).write_text('compiled')\n"
+            )
+            compiler.chmod(0o755)
+            build = root / "build"
+            targets = [str(build / scope / ("Vtb_" + top + "_trace"))
+                       for scope, top in (("fe", "frontend"), ("mem", "memory"),
+                                          ("be", "backend"))]
+
+            def compile_scopes(config="default", xlen=32, defines=""):
+                command = ["make", "--no-print-directory", "-C", str(ROOT / "verification/subsystem"),
+                           *targets, f"BUILD_DIR={build}", f"HDL_HOME={hdl}",
+                           f"VERILATOR={compiler}", f"CONFIG={config}", f"XLEN={xlen}",
+                           f"EXTRA_DEFINES={defines}"]
+                result = subprocess.run(command, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return [json.loads(line) for line in calls.read_text().splitlines()]
+
+            self.assertEqual(len(compile_scopes()), 3)
+            self.assertEqual(len(compile_scopes()), 3)
+            records = compile_scopes(xlen=64)
+            self.assertEqual(len(records), 6)
+            self.assertTrue(all("-DRAPT_RV64" in args for args in records[-3:]))
+            records = compile_scopes(xlen=64, defines="-DRAPT_FETCH_RESPONSE_STAGE=1")
+            self.assertEqual(len(records), 9)
+            self.assertTrue(all("-DRAPT_FETCH_RESPONSE_STAGE=1" in args for args in records[-3:]))
+            records = compile_scopes(config="default-l2", xlen=64,
+                                     defines="-DRAPT_FETCH_RESPONSE_STAGE=1")
+            self.assertEqual(len(records), 12)
+            self.assertTrue(all(f"-I{hdl}/configs/default-l2" in args for args in records[-3:]))
+            # Set a newer timestamp deterministically, including on file systems
+            # that round two quick writes to the same timestamp.
+            newer = max(Path(target).stat().st_mtime_ns for target in targets) + 1
+            header.write_text("// changed common header\n")
+            os.utime(header, ns=(newer, newer))
+            self.assertEqual(len(compile_scopes(config="default-l2", xlen=64,
+                                               defines="-DRAPT_FETCH_RESPONSE_STAGE=1")), 15)
 
 
 if __name__ == "__main__":

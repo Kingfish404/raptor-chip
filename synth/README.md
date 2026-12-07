@@ -271,7 +271,7 @@ recorded in `run_config.txt`; compare RTL alternatives with the same directive.
 the timing constraints and reports. It defaults to `0` and is also recorded in
 `run_config.txt`. KU15P RV64 W4 netboot profiles use `1` to avoid Vivado's synthesis
 timing-optimization blowup; match that setting for board-profile comparisons.
-Run `python3 verification/scripts/test_fpga_synth_options.py` to check option
+Run `python3 verification/scripts/test_sta.py FpgaSynthOptionsTests` to check option
 forwarding and constraint preservation without Vivado.
 The flow defines `RAPT_FPGA_DSP=1` and defaults `RAPT_FPGA_LUTRAM=1`
 (overridable with `EXTRA_DEFINES`) and uses behavioral memories (`SRAM_MODE=flops`
