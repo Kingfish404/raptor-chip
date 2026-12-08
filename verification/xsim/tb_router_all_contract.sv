@@ -16,6 +16,7 @@ module tb_router_clint_subword;
   axi4_if core_axi (), offchip_axi ();
   clint_bus_if clint_bus ();
   plic_bus_if plic_bus ();
+  wdt_bus_if wdt_bus ();
   rapt_router router (.*);
   rapt_clint #(
       .MTIME_DIV(1024)
@@ -155,6 +156,7 @@ module tb_router_clint_width;
   axi4_if core_axi (), offchip_axi ();
   clint_bus_if clint_bus ();
   plic_bus_if plic_bus ();
+  wdt_bus_if wdt_bus ();
   rapt_router router (.*);
   rapt_clint #(
       .MTIME_DIV(1024)
@@ -291,6 +293,7 @@ module tb_router_clint_strobe;
   axi4_if core_axi (), offchip_axi ();
   clint_bus_if clint_bus ();
   plic_bus_if plic_bus ();
+  wdt_bus_if wdt_bus ();
   rapt_router dut (.*);
   rapt_clint clint (
       .stop_time_i(1'b0),
@@ -409,6 +412,7 @@ module tb_router_plic_contract;
   axi4_if core_axi (), offchip_axi ();
   clint_bus_if clint_bus ();
   plic_bus_if plic_bus ();
+  wdt_bus_if wdt_bus ();
   rapt_router router (.*);
   rapt_plic plic (
       .clock,
@@ -1156,6 +1160,7 @@ module tb_plic_network;
   axi4_if core_axi (), offchip_axi ();
   clint_bus_if clint_bus ();
   plic_bus_if plic_bus ();
+  wdt_bus_if wdt_bus ();
   rapt_router router (.*);
   rapt_plic plic (
       .clock,
@@ -2432,10 +2437,12 @@ module tb_chip_router_early_write #(
   axi4_if core_axi (), offchip_axi ();
   clint_bus_if clint_bus ();
   plic_bus_if plic_bus ();
+  wdt_bus_if wdt_bus ();
   rapt_router #(.WriteOutstanding(WriteOutstanding)) dut (.*);
   `include "tb_common.svh"
   assign clint_bus.rdata='0;
   assign plic_bus.rdata='0;
+  assign wdt_bus.rdata='0;
 
   task automatic write_case(input int aw_delay, input int w_delay, input logic [1:0] response);
     bit aw_done, w_done;

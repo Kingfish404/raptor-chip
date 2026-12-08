@@ -1,14 +1,14 @@
 .section .text.start, "ax"
 .global _start
 _start:
-#ifdef NATIVE_SAMPLING
+#ifdef FPGA_SAMPLING
     # Host holds reset until sparse RAM, SRAM restore code and state are ready.
     li t0, 0x0f000000
     jr t0
 #endif
     csrw mie, zero
     csrw satp, zero
-#if defined(NATIVE_NHARTS) && (NATIVE_NHARTS > 1)
+#if defined(FPGA_NHARTS) && (FPGA_NHARTS > 1)
     csrr t0, mhartid
     bnez t0, secondary_park
 #endif
@@ -42,7 +42,7 @@ trap_entry:
 boot_jump:
     # a0 = entry, a1 = DTB; next stage sees hart ID in a0 and DTB in a1.
     mv t0, a0
-#if defined(NATIVE_NHARTS) && (NATIVE_NHARTS > 1)
+#if defined(FPGA_NHARTS) && (FPGA_NHARTS > 1)
     la t1, _smp_mailbox
 #if __riscv_xlen == 64
     sd a0, 0(t1)
@@ -53,7 +53,7 @@ boot_jump:
 #endif
     fence rw, rw
     li t1, 0x02000004
-    li t2, NATIVE_NHARTS - 1
+    li t2, FPGA_NHARTS - 1
     li t3, 1
 4:  sw t3, 0(t1)
     addi t1, t1, 4
@@ -73,7 +73,7 @@ boot_jump:
     li a0, 0
     jr t0
 
-#if defined(NATIVE_NHARTS) && (NATIVE_NHARTS > 1)
+#if defined(FPGA_NHARTS) && (FPGA_NHARTS > 1)
 secondary_park:
     li t1, 8
     csrw mie, t1

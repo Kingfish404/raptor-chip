@@ -1,5 +1,5 @@
 `timescale 1ns / 1ps
-`include "native_ddr_model.svh"
+`include "ddr_model.svh"
 
 module tb_virtio_mmio_net;
   localparam int X = `RAPT_XLEN;
@@ -61,21 +61,27 @@ module tb_virtio_mmio_net;
       .tx_axis_tready_i(tx_tready)
   );
 
-  rapt_native_io_bus #(
+  rapt_soc_bus #(
       .XLEN(X),
-      .WithDdr(`NATIVE_DDR),
+      .WithDdr(`FPGA_DDR),
       .WithPeripheral(0),
       .WithLocalVirtioNet(1),
       .WithQemuBridge(0),
+      .CoherentDma(0),
       .RamBytes(131072),
       .RomFile("")
   ) u_bus (
       .clk(clk),
       .reset(reset),
+      .cold_reset_i(reset),
+      .quiesce_req_i(1'b0),
+      .reset_cause_i(32'd0),
       .uart_rx(1'b1),
       .uart_tx(),
       .uart_irq(),
       .rtc_irq(),
+      .sw_reset_req_o(),
+      .sw_poweroff_o(),
       .peripheral_rd(),
       .peripheral_wr(),
       .peripheral_raddr(),
@@ -113,7 +119,7 @@ module tb_virtio_mmio_net;
       .ddr(ddr)
   );
 
-  native_ddr_model #(
+  ddr_model #(
       .XLEN(X)
   ) u_ddr (
       .clk(clk),
@@ -512,6 +518,33 @@ module tb_virtio_mmio_net;
     wait (captured_tx_len == 54);
     for (int i = 0; i < 18; i++) begin
       if (captured_tx[i+36] != 8'(8'ha0 + i)) $fatal(1, "buffered TX byte %0d", i);
+    end
+
+    // Verify multi-frame RX ring buffering (4 back-to-back frames) and multi-cache-line
+    // 160-byte unaligned RX/TX burst transfers after re-negotiating.
+    negotiate(1);
+    rx_avail += X'('h100);
+    tx_avail += X'('h100);
+    rx_used += X'('h100);
+    tx_used += X'('h100);
+    init_queue(0, rx_desc, rx_avail, rx_used);
+    init_queue(1, tx_desc, tx_avail, tx_used);
+    axi_write(VnetBase + X'('h070), 3'd2, 64'd15);
+    // Post 4 RX descriptors (each 200B, intentionally 2B-aligned across >2 cache lines)
+    for (int f = 0; f < 4; f++) begin
+      write_desc(rx_desc, f, 64'(rx_buf + X'(f * 'h100)), 32'd200, 16'h0002, 16'd0);
+      axi_write(rx_avail + X'(4 + f * 2), 3'd1, 64'(f));
+    end
+    axi_write(rx_avail + X'(2), 3'd1, 64'd4);
+    // Inject 4 back-to-back 160B frames immediately without waiting for DMA between frames
+    for (int f = 0; f < 4; f++) receive_frame(160, 8'(8'h10 + f * 8'h20));
+    do axi_read(rx_used + X'(2), 3'd1, v); while (v[15:0] != 16'd4);
+    for (int f = 0; f < 4; f++) begin
+      for (int i = 0; i < 160; i++) begin
+        axi_read(rx_buf + X'(f * 'h100 + 12 + i), 3'd0, v);
+        if (v[7:0] != 8'(8'h10 + f * 8'h20 + i))
+          $fatal(1, "multi-frame RX f=%0d byte=%0d got=%h", f, i, v[7:0]);
+      end
     end
 
     $display("PASS: tb_virtio_mmio_net (XLEN=%0d, ext_wr_events=%0d)", X, ext_wr_events);

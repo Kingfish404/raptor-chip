@@ -140,7 +140,8 @@ module rapt_csr #(
   end
 
   // MISA must advertise F and D exactly when the FEU exists.
-  if (rapt_pkg::FpuEnable != (`RAPT_MISA >> 5 & 1) || rapt_pkg::FpuEnable != (`RAPT_MISA >> 3 & 1))
+  if (rapt_pkg::FpuEnable != 1'(`RAPT_MISA >> 5)
+      || rapt_pkg::FpuEnable != 1'(`RAPT_MISA >> 3))
   begin : g_misa_fpu_mismatch
     $error("RAPT_MISA F/D bits disagree with RAPT_NO_FPU");
   end
@@ -301,7 +302,11 @@ module rapt_csr #(
       rapt_pkg::SscofpmfEnable ? (XLEN'(1) << `RAPT_CSR_MIE_LCOFIE) : '0;
   localparam logic [XLEN-1:0] CounterenWmask =
       XLEN'(rapt_pkg::SscofpmfEnable ? 32'h0000_000f : `RAPT_CSR_COUNTEREN_WMASK);
+  // Priv v1.11 mcountinhibit: CY(0), IR(2), and HPM3(3) when Sscofpmf is enabled;
+  // bit 1 (time) and unimplemented HPM bits [31:4] are hardwired zero.
+  localparam logic [3:0] McountinhibitWmask = rapt_pkg::SscofpmfEnable ? 4'b1101 : 4'b0101;
   localparam logic [4:0] HpmEvent3InhMask = HypEn64 ? 5'b11111 : 5'b11100;
+  logic [3:0] mcountinhibit_q;
   logic [63:0] mhpmcounter3_q;
   logic mhpmevent3_of_q;
   logic [4:0] mhpmevent3_inh_q;
@@ -314,7 +319,8 @@ module rapt_csr #(
         ? ((priv_mode == `RAPT_PRIV_S) ? mhpmevent3_inh_q[1] : mhpmevent3_inh_q[0])
         : ((priv_mode == `RAPT_PRIV_S) ? mhpmevent3_inh_q[3] : mhpmevent3_inh_q[2]);
   assign hpm3_inc = rapt_pkg::SscofpmfEnable && rou_csr.fence_retired
-      && (mhpmevent3_sel_q == 8'd1) && !hpm3_inhibited;
+      && (mhpmevent3_sel_q == 8'd1) && !hpm3_inhibited
+      && !mcountinhibit_q[`RAPT_CSR_MCOUNTINHIBIT_HPM3];
   assign scountovf_en = (priv_mode == `RAPT_PRIV_M) ? 1'b1
       : (HypEn64 && virt_q) ? (csr[MCOUNTE][3] & hcounteren_q[3]) : csr[MCOUNTE][3];
   localparam logic [XLEN-1:0] VirtIrqMask = HypEn64 ? XLEN'(12'h444) : '0;
@@ -442,6 +448,8 @@ module rapt_csr #(
       ? alias_vs_csr(raddr) : raddr;
   assign eff_waddr = (HypEn64 && virt_q && !rou_csr.debug_access)
       ? alias_vs_csr(rou_csr.csr_addr) : rou_csr.csr_addr;
+  wire [3:0] mcountinhibit_next = (write_csr && eff_waddr == `RAPT_CSR_MCOUNTINHIBIT)
+      ? (rou_csr.csr_wdata[3:0] & McountinhibitWmask) : mcountinhibit_q;
   always_comb begin
     case (eff_waddr)
       `RAPT_CSR_FFLAGS:    waddr_reg = FFLAGS;
@@ -534,6 +542,7 @@ module rapt_csr #(
       `RAPT_CSR_SCOUNTE: exu_csr.rdata = csr[SCOUNTE];
       `RAPT_CSR_SENVCFG: exu_csr.rdata = csr[SENVCFG];
       `RAPT_CSR_MCOUNTE: exu_csr.rdata = csr[MCOUNTE];
+      `RAPT_CSR_MCOUNTINHIBIT: exu_csr.rdata = XLEN'(mcountinhibit_q);
       `RAPT_CSR_SSCRATC: exu_csr.rdata = csr[SSCRATC];
       `RAPT_CSR_SEPC___: exu_csr.rdata = sepc_value;
       `RAPT_CSR_SCAUSE_: exu_csr.rdata = csr[SCAUSE_];
@@ -1157,6 +1166,7 @@ module rapt_csr #(
       csr_state[SCOUNTE] <= '0;
       csr_state[SENVCFG] <= '0;
       csr_state[MIDELEG] <= VirtIrqMask;
+      mcountinhibit_q <= '0;
       mhpmcounter3_q <= '0;
       mhpmevent3_of_q <= 1'b0;
       mhpmevent3_inh_q <= '0;
@@ -1202,14 +1212,19 @@ module rapt_csr #(
           if (vs_dirty) vsstatus_q[10:9] <= 2'b11;
         end
       end
-      if (!rou_csr.stopcount) csr_state[MCYCLE_] <= csr[MCYCLE_] + 1;
-      if (!rou_csr.stopcount && csr[MCYCLE_] == '1 && !(write_csr && waddr_reg == MCYCLE_)) begin
-        csr_state[MCYCLEH] <= csr[MCYCLEH] + 1;
+      mcountinhibit_q <= mcountinhibit_next;
+      if (!rou_csr.stopcount && !mcountinhibit_next[`RAPT_CSR_MCOUNTINHIBIT_CY]) begin
+        csr_state[MCYCLE_] <= csr[MCYCLE_] + 1;
+        if (csr[MCYCLE_] == '1 && !(write_csr && waddr_reg == MCYCLE_)) begin
+          csr_state[MCYCLEH] <= csr[MCYCLEH] + 1;
+        end
       end
-      csr_state[MINSTRET] <= csr[MINSTRET] + XLEN'(rou_csr.retire_count);
-      if (csr[MINSTRET] + XLEN'(rou_csr.retire_count) < csr[MINSTRET]
-          && !(write_csr && waddr_reg == MINSTRET)) begin
-        csr_state[MINSTRETH] <= csr[MINSTRETH] + 1;
+      if (!mcountinhibit_next[`RAPT_CSR_MCOUNTINHIBIT_IR]) begin
+        csr_state[MINSTRET] <= csr[MINSTRET] + XLEN'(rou_csr.retire_count);
+        if (csr[MINSTRET] + XLEN'(rou_csr.retire_count) < csr[MINSTRET]
+            && !(write_csr && waddr_reg == MINSTRET)) begin
+          csr_state[MINSTRETH] <= csr[MINSTRETH] + 1;
+        end
       end
       if (hpm3_inc) begin
         mhpmcounter3_q <= mhpmcounter3_q + 64'd1;
@@ -1266,6 +1281,8 @@ module rapt_csr #(
                 pmpaddr_r[pi] <= rou_csr.csr_wdata[PMPAddrW-1:0];
               end
             end
+          end else if (eff_waddr == `RAPT_CSR_MCOUNTINHIBIT) begin
+            // Updated above via mcountinhibit_next so CY/IR take effect on this cycle.
           end else if (rapt_pkg::SscofpmfEnable && eff_waddr == `RAPT_CSR_MHPMCOUNTER3) begin
             if (XLEN == 64) mhpmcounter3_q <= wdata64;
             else mhpmcounter3_q[31:0] <= rou_csr.csr_wdata[31:0];

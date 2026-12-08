@@ -14,7 +14,7 @@
 // L2 client connection.
 //
 //   core(s) ---- coherence hub ---- L2 ---- debug arbiter ---- router
-//   DMA ---------/                              /             |-- CLINT / PLIC
+//   DMA ---------/                              /             |-- CLINT / PLIC / WDT
 //   DM SBA ------------------------------------/              +-- io_master
 //
 //   - A core holds only its private L1 memory block. The L2 subsystem lives
@@ -41,7 +41,8 @@ module rapt #(
     parameter int NHARTS = `RAPT_NHARTS,
     parameter bit WithCoherentDma = 0,
     parameter logic [63:0] DmaRamBase = 64'h8000_0000,
-    parameter logic [63:0] DmaRamBytes = rapt_pkg::PmemBytes
+    parameter logic [63:0] DmaRamBytes = rapt_pkg::PmemBytes,
+    parameter int WdtTickDiv = 1
 ) (
     input rapt_pkg::sram_ctrl_t sram_ctrl_i,
     input clock,
@@ -55,7 +56,6 @@ module rapt #(
     input logic external_write_pending_i,
     input logic [XLEN-1:0] external_write_first_i,
     input logic [XLEN-1:0] external_write_last_i,
-
 
     input rapt_pkg::io_dma_req_t io_dma_i,
     output rapt_pkg::io_dma_rsp_t io_dma_o,
@@ -141,6 +141,11 @@ module rapt #(
     input  logic jtag_tdi,
     output logic jtag_tdo,
 
+    // Cold reset clears the WDT Sticky Flight Recorder and reset pulse;
+    // platforms without warm/cold separation connect it to `reset`.
+    input  logic cold_reset_i,
+    output logic wdt_reset_req_o,
+
     input reset
 );
 
@@ -178,6 +183,7 @@ module rapt #(
   logic [                NHARTS-1:0] dm_halted;
   logic [`RAPT_PC_BITS_OF(XLEN)-1:0] dm_halt_pc;
   logic                              dm_commit_fire;
+  logic                              cluster_commit_fire;
   rapt_debug_if #(
       .XLEN(XLEN),
       .NHARTS(NHARTS)
@@ -316,10 +322,13 @@ module rapt #(
       .NCTX(PlicNctx)
   ) plic_bus ();
 
+  wdt_bus_if #(.XLEN(XLEN)) wdt_bus ();
+
   always_comb begin
     plic_bus.ext_irq = '0;
     plic_bus.ext_irq[`RAPT_PLIC_NDEV:1] = ext_irq_i;
     plic_bus.ext_irq[1] = ext_irq_i[1] | io_interrupt;
+    plic_bus.ext_irq[`RAPT_WDT_PLIC_IRQ] = ext_irq_i[`RAPT_WDT_PLIC_IRQ] | wdt_bus.irq;
   end
 
   rapt_plic #(
@@ -331,6 +340,23 @@ module rapt #(
 
       .plic_bus(plic_bus)
   );
+
+  // ------------------------------------------------------------------
+  // Cluster-shared DesignWare APB Watchdog + Sticky Flight Recorder
+  // ------------------------------------------------------------------
+  rapt_dw_wdt #(
+      .XLEN(XLEN),
+      .TickDiv(WdtTickDiv)
+  ) wdt_inst (
+      .clock(clock),
+      .reset(core_reset),
+      .cold_reset_i(cold_reset_i),
+      .pause_i(&dm_halted),
+      .commit_fire_i(cluster_commit_fire),
+      .writeback_error_i(writeback_error_o),
+      .wdt_bus(wdt_bus)
+  );
+  assign wdt_reset_req_o = wdt_bus.reset_req;
 
   rapt_debug_arbiter #(
       .XLEN(XLEN),
@@ -361,7 +387,8 @@ module rapt #(
       .core_axi(merged_axi),
       .offchip_axi(offchip_axi),
       .clint_bus(clint_bus),
-      .plic_bus(plic_bus)
+      .plic_bus(plic_bus),
+      .wdt_bus(wdt_bus)
   );
 
   // ------------------------------------------------------------------
@@ -564,6 +591,7 @@ module rapt #(
     assign l2_sub_client.cbo_block           = core_l2.cbo_block;
     assign l2_sub_client.atomic_lock_req     = core_l2.atomic_lock_req;
     assign core_l2.atomic_lock_stall         = l2_sub_client.atomic_lock_stall;
+    assign cluster_commit_fire               = dm_commit_fire;
   end else begin : g_multi_hart
     logic [NHARTS-1:0] hart_rd_req_valid;
     logic [NHARTS-1:0] hart_rd_req_ready;
@@ -658,13 +686,14 @@ module rapt #(
     assign hart_atomic_lock_req[0]     = core_l2.atomic_lock_req;
     assign core_l2.atomic_lock_stall   = !hart_atomic_lock_grant[0];
 
+    logic [NHARTS-1:0] hart_commit_fire;
+    assign hart_commit_fire[0] = dm_commit_fire;
+    assign cluster_commit_fire = |hart_commit_fire;
+
     // Secondary harts (1 .. NHARTS-1)
     for (genvar h = 1; h < NHARTS; h++) begin : g_hart
       l2_client_if #(.XLEN(XLEN)) hart_l2 ();
       rapt_debug_if #(.XLEN(XLEN)) hart_debug ();
-      /* verilator lint_off UNUSEDSIGNAL */
-      logic unused_commit_fire;
-      /* verilator lint_on UNUSEDSIGNAL */
 
       assign hart_debug.enable = debug.enable;
       assign hart_debug.step = debug.step[h];
@@ -761,7 +790,7 @@ module rapt #(
           .debug(hart_debug),
           .halted_o(dm_halted[h]),
           .halt_pc_o(hart_halt_pc[h]),
-          .commit_fire_o(unused_commit_fire),
+          .commit_fire_o(hart_commit_fire[h]),
           .dbg_gpr_rdata_o(hart_dbg_gpr_rdata[h]),
           .dbg_gpr_we_i(hart_dbg_gpr_we[h]),
           .dbg_gpr_addr_i(dm_dbg_gpr_addr),

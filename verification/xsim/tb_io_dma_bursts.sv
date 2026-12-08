@@ -135,8 +135,16 @@ module tb_io_dma_bursts;
     read_beat(3 * Bytes, 0, 0);
     read_beat(0, 0, 0);
     read_beat(Bytes, 1, 0);
-    if (!rsp.bvalid || writes != 2 || reads != 4 || probes != 6 || hold)
-      $fatal(1, "independent response backpressure");
+    // M1 same-cache-line fast path merges back-to-back beats in one line:
+    // 1 probe for paused WRAP beat 0 + 1 for 2-beat FIXED write + 1 for WRAP beats 1..3 = 3.
+    if (!rsp.bvalid || writes != 2 || reads != 4 || probes != 3 || hold)
+      $fatal(
+          1,
+          "independent response backpressure (writes=%0d reads=%0d probes=%0d)",
+          writes,
+          reads,
+          probes
+      );
     req.bready = 1;
 
     issue_read(1, 2, 1);
@@ -148,16 +156,29 @@ module tb_io_dma_bursts;
     issue_read(4096 - Bytes, 2, 1);
     read_beat(0, 0, 3);
     read_beat(0, 1, 3);
-    if (probes != 8 || reads != 6) $fatal(1, "invalid burst reached RAM");
+    if (probes != 4 || reads != 6)
+      $fatal(1, "invalid burst reached RAM (probes=%0d reads=%0d)", probes, reads);
+
+    // Verify M1: continuous same-cache-line INCR read burst probes only once.
+    req.rready = 1;
+    issue_read(0, 4, 1);
+    repeat (4) begin
+      do @(posedge clk); while (!rsp.rvalid);
+      if (rsp.rresp != 0) $fatal(1, "same-line read burst error");
+    end
+    @(negedge clk);
+    req.rready = 0;
+    if (probes != 5 || reads != 10)
+      $fatal(1, "same-line INCR read burst probed %0d times (expected 5)", probes);
 
     inject_error = 1;
     issue_read(0, 1, 1);
     read_beat(0, 1, 2);
-    if (!wb_error || !released || !hold || writes != 3 || reads != 6)
+    if (!wb_error || !released || !hold || writes != 3 || reads != 10)
       $fatal(1, "dirty writeback error lost");
     issue_read(Bytes, 1, 1);
     read_beat(0, 1, 2);
-    if (writes != 3 || reads != 6) $fatal(1, "escaped failed writeback");
+    if (writes != 3 || reads != 10) $fatal(1, "escaped failed writeback");
     $display("PASS: coherent DMA burst shapes, backpressure, aperture and WB errors RV%0d", X);
     $finish;
   end

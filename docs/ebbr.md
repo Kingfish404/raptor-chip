@@ -1,14 +1,21 @@
-# RV64 EBBR boot on Raptor
+# RV64 Mainline EBBR & U-Boot Netboot Guide (Zero to SSH)
 
-The FPGA supplies two board-specific artifacts. The reset ROM loads generic OpenSBI, S-mode
-U-Boot and a static hardware DTB into DDR. The DTB describes the board to every later stage.
-The KU15P tree describes 4 GiB, the KU5P and unified trees describe 2 GiB. All three describe
-one RVA23 hart, a 50 MHz UART clock and a 1 MHz timebase.
+Raptor boots mainline Linux, Ubuntu, Debian, Alpine, NetBSD, and FreeBSD through
+one unified **EBBR firmware stack** with **zero custom Ethernet/TFTP bootloaders
+and zero out-of-tree kernel drivers**:
 
-OpenSBI enters the stock `qemu-riscv64_smode` U-Boot at supervisor privilege. U-Boot discovers
-the EFI System Partition (ESP) by GPT type and runs `EFI/BOOT/BOOTRISCV64.EFI`. Ubuntu's GRUB
-loads the distribution's generic kernel and initrd. The initrd mounts the image's ext4 root.
-Cloud-init reads its NoCloud configuration from a separate disk labelled `CIDATA`.
+```text
+ebbr_bootrom (416 B / 504 B SMP) -> Stock OpenSBI (fw_dynamic) -> Stock U-Boot (S-mode)
+  ├─ Path A (Netboot): VirtIO-Net DHCP -> TFTP boot.scr.uimg -> Image (+ initrd/NFS) -> SSH
+  └─ Path B (Disk):    GPT ESP -> GRUB (BOOTRISCV64.EFI) -> Upstream Ubuntu .img + CIDATA -> SSH
+```
+
+The FPGA supplies only two board-specific artifacts: the tiny reset ROM
+(`ebbr_bootrom.hex`) and a static hardware DTB (`raptor-ku15p-ebbr.dts`,
+`raptor-ku15p-ebbr-smp2.dts`, or `raptor-ku5p-ebbr.dts`). KU15P maps 4 GiB DDR4
+and KU5P maps 2 GiB DDR4. Both expose IO-coherent `dma-coherent` VirtIO/SDHCI/NVMe
+devices, a 50 MHz NS16550 UART, a 1 MHz CLINT timebase, a Goldfish RTC, and a
+DesignWare APB watchdog (`snps,dw-wdt`).
 [OpenSBI handoff ABI][sbi] · [S-mode U-Boot][uboot] · [Ubuntu RISC-V images][ubuntu]
 
 | Hardware | Physical address | PLIC IRQ |
@@ -17,110 +24,271 @@ Cloud-init reads its NoCloud configuration from a separate disk labelled `CIDATA
 | CLINT / PLIC (31 sources) | `0x02000000` / `0x0c000000` | |
 | NS16550 UART | `0x10000000` | 1 |
 | Syscon finisher / Goldfish RTC | `0x00100000` / `0x00101000` | RTC 6 |
+| Watchdog (`snps,dw-wdt`, FPGA boards) | `0x1000a000` | 8 |
 | VirtIO block 0 (Ubuntu) / net | `0x10001000` / `0x10002000` | 3 / 2 |
 | VirtIO RNG / block 1 (seed) | `0x10003000` / `0x10004000` | 5 / 7 |
 | SDHCI | `0x42000000` | 4 |
 | PCIe ECAM / MMIO (NVMe) | `0x41000000` / `0x50000000` | INTx 11–14 |
 
-All six DMA devices declare `dma-coherent` and require the IO-coherent hardware path. Syscon
-writes of `0x7777` reboot and `0x5555` power off.
+All six DMA devices declare `dma-coherent` and use the hardware IO-coherent path,
+so stock `u-boot-qemu` and upstream Linux kernels work unmodified with L1/L2
+write-back caches enabled. Syscon writes of `0x7777` reboot and `0x5555` power off.
 
-## Prepare and verify
+## 1. Host Setup From Zero
 
-From the repository root, use Python 3.11+, GNU Make 4.3+, RV64 bare-metal GCC and binutils,
-`dtc`, `curl`, `dpkg-deb`, mtools and `blkid`. QEMU tests also use `qemu-system-riscv64` with
-`rva23s64` support, `qemu-img` for QCOW2, and `genisoimage` for the legacy ISO test.
+### 1.1 Install host packages (Ubuntu / Debian host)
+
+```sh
+sudo apt update
+sudo apt install -y \
+  python3 make curl device-tree-compiler gcc-riscv64-unknown-elf \
+  binutils-riscv64-unknown-elf openssh-client util-linux \
+  qemu-system-riscv64 qemu-utils
+
+# Optional: needed for FPGA LAN netboot (DHCP/NFS) and JTAG loading
+sudo apt install -y dnsmasq nfs-kernel-server openocd mtools
+```
+
+Generate an Ed25519 SSH key if you do not already have one:
+
+```sh
+test -f ~/.ssh/id_ed25519 || ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519
+```
+
+### 1.2 Configure the board LAN (`192.168.50.1/24`) for FPGA Netboot
+
+Assign a static IP to the host Ethernet interface connected to the board (replace
+`<HOST_IFACE>` with your NIC name, e.g. `eth0` or `enp3s0`):
+
+```sh
+sudo ip addr replace 192.168.50.1/24 dev <HOST_IFACE>
+sudo ip link set <HOST_IFACE> up
+```
+
+Configure `dnsmasq` (for example in `/etc/dnsmasq.d/raptor.conf`) so stock U-Boot
+receives its IP address, TFTP server address, and `boot.scr.uimg` filename via
+standard DHCP:
+
+```ini
+interface=<HOST_IFACE>
+bind-interfaces
+dhcp-range=192.168.50.80,192.168.50.120,255.255.255.0,12h
+dhcp-host=02:52:41:50:05:01,192.168.50.88
+dhcp-host=02:52:41:50:15:01,192.168.50.90
+dhcp-boot=boot.scr.uimg,raptor-host,192.168.50.1
+```
+
+If booting with an NFS root filesystem, export it in `/etc/exports` (use `async`
+and `no_root_squash` to avoid per-write stalls):
+
+```text
+/srv/nfs/raptor 192.168.50.0/24(rw,async,no_subtree_check,no_root_squash)
+```
+
+```sh
+sudo systemctl restart dnsmasq
+sudo exportfs -ra
+```
+
+## 2. Fetch Latest Upstream OpenSBI & U-Boot
+
+`linux/uboot_efi.py` pins the latest official Ubuntu archive stock packages and
+verifies every `.deb` and unpacked binary by SHA-256:
+- **OpenSBI**: `opensbi 1.9-1` (`fw_dynamic.bin`, SBI v3.0)
+- **U-Boot**: `u-boot-qemu 2025.10-0ubuntu6` (`u-boot.bin`, S-mode with `EFI_LOADER`,
+  `virtio-net`, `virtio-blk`, `nvme`, `sdhci`, DHCP/TFTP/PXE)
 
 ```sh
 make -C linux ebbr-fetch ebbr-verify-upstream
-make -C linux ebbr-bootrom ebbr-dtb ebbr-cidata ebbr-test
-make -C linux prepare-ebbr EBBR_DTS=dts/raptor-ku15p-ebbr.dts
-make -C linux verify-image EBBR_IMAGE=/path/to/ubuntu.img
+make -C linux ebbr-bootrom ebbr-dtb ebbr-test
 ```
 
-The fetch target checks pinned Ubuntu package and binary SHA-256 digests. Preparation copies
-`opensbi` 1.8.1-1 and `u-boot-qemu` 2025.10-0ubuntu2.2 byte for byte and writes
-`linux/build/ebbr/manifest.json`. For another stock release, supply `EBBR_FW`, `EBBR_UBOOT`,
-`EBBR_OPENSBI_SHA256` and `EBBR_UBOOT_SHA256` from a trusted package. Set `EBBR_MIRROR` to
-use another Ubuntu archive. Select `dts/raptor-ku5p-ebbr.dts` for KU5P.
+For multi-hart SMP bitstreams (`default-smp2` / `default-w4-l2-smp2`), pass
+`EBBR_SMP=1` and `EBBR_DTS=dts/raptor-ku15p-ebbr-smp2.dts` so `ebbr_bootrom`
+releases all secondary harts into OpenSBI HSM instead of parking them.
 
-To provision an SSH key, create a seed and pass its path as `EBBR_CIDATA` when preparing or
-booting. The QEMU acceptance test uses the serial report enabled below.
+To pin another stock release (for example an LTS package or a future U-Boot
+release), override `EBBR_FW`, `EBBR_UBOOT`, `EBBR_OPENSBI_SHA256`, and
+`EBBR_UBOOT_SHA256` without editing any repository files. Set `EBBR_MIRROR` to
+use a regional mirror.
+
+## 3. Path A: Mainline U-Boot Netboot to SSH (Zero `netboot.c`)
+
+Stock `u-boot-qemu` automatically performs `DHCP -> TFTP boot.scr.uimg` over
+`virtio-net#0` whenever no local UEFI disk takes precedence. This replaces the
+legacy custom `netboot.c` ARP/IPv4/TFTP loader.
+
+### 3.1 Prepare the TFTP root (`boot.scr.uimg` + `pxelinux.cfg/default` + `Image`)
+
+For **NFS root** on a real FPGA board:
 
 ```sh
-python3 linux/uboot_efi.py cidata --format fat16 --no-serial-autologin --report-boot \
-    --ssh-key ~/.ssh/id_ed25519.pub -o /tmp/cidata.img
+make -C linux ebbr-netboot-prepare \
+  EBBR_KERNEL=/path/to/Image \
+  EBBR_NETBOOT_MODE=nfs \
+  EBBR_NFS_SERVER=192.168.50.1 \
+  EBBR_NFS_ROOT=/srv/nfs/raptor
 ```
 
-Use an official generic RISC-V preinstalled server image or server cloud image. For an
-`.img.xz`, check the archive against Ubuntu's signed `SHA256SUMS` before decompression.
-`verify-image` checks the protective MBR, primary GPT and table CRCs, an ext4 Linux partition
-and the RV64 PE32+ EFI application inside the FAT ESP. It hashes the input before and after.
-Set `EBBR_IMAGE_SHA256` to check a published digest of the actual input file.
-[Ubuntu server release][release] · [Ubuntu cloud release][cloud]
-
-## Run in QEMU
+Or for an **initrd / ramroot** or **VirtIO disk** root:
 
 ```sh
-make -C linux boot-qemu-ebbr EBBR_IMAGE=/path/to/ubuntu.img
+make -C linux ebbr-netboot-prepare \
+  EBBR_KERNEL=/path/to/Image \
+  EBBR_INITRD=/path/to/initrd.img \
+  EBBR_NETBOOT_MODE=initrd
 ```
 
-The test starts the actual reset ROM at `0x20000000`. QEMU supplies its own hardware DTB because
-its timer and IRQ wiring differ from the FPGA. Both disks use disposable QEMU snapshots. The
-test checks serial evidence for EFI, the generic kernel and initrd, and compares the fallback
-loader with Ubuntu's GRUB or looks for a GRUB banner. Cloud-init reports its selected seed
-and the mounted ext4 root through sysfs. Success requires block 0 for Ubuntu, block 1 for
-NoCloud and an unchanged image SHA-256. Linux device letters depend on probe order.
+### 3.2 Serve TFTP on the host and boot the board
 
-## Load an FPGA
-
-Use an RV64 bitstream with `ebbr_bootrom.hex` as the native bus `RomFile` and the device map
-above. The hex file contains little-endian 64-bit ROM words. Attach a working copy or a
-copy-on-write backing of the Ubuntu disk to block 0 and `cidata.img` to block 1. For a raw-only
-disk backend, use the decompressed server image or convert the cloud disk to a separate raw file.
-On a dual-block RQIO build, start the host bridge and leave it running during the JTAG load.
+Start the built-in RFC 2348 (`blksize=1468`) read-only TFTP server:
 
 ```sh
-python3 tools/qemu_io_bridge/raptor_qemu_bridge.py --transport udp --backend qemu \
-    --disk /path/to/working.raw --cidata linux/build/ebbr/cidata.img --blk-irq 3
+sudo make -C linux ebbr-tftp-serve EBBR_TFTP_PORT=69
 ```
+
+Load the EBBR firmware bundle once onto the board (Section 5 below). U-Boot will
+automatically obtain its IP via DHCP, download `boot.scr.uimg` and `Image`, boot
+Linux, mount the root filesystem, and start `sshd`.
+
+### 3.3 Quick verification in QEMU (no FPGA hardware required)
+
+Verify the exact `ebbr_bootrom (SMP=2) -> OpenSBI -> U-Boot -> TFTP -> Linux`
+chain locally in QEMU before touching hardware:
+
+```sh
+make -C linux boot-qemu-netboot \
+  EBBR_SMP=1 \
+  EBBR_DTS=dts/raptor-ku15p-ebbr-smp2.dts \
+  EBBR_DISK=/path/to/rootfs.ext4 \
+  EBBR_LOG=/tmp/raptor-netboot.log
+```
+
+## 4. Path B: Unmodified Upstream Ubuntu `.img` (UEFI + `cidata` -> SSH)
+
+Download an official Ubuntu 26.04 LTS (`resolute`) or 26.10 RISC-V server/cloud
+image and verify it without modifying a single byte:
+
+```sh
+make -C linux verify-image EBBR_IMAGE=/path/to/ubuntu-26.04-server-cloudimg-riscv64.img
+```
+
+Create a NoCloud `cidata.img` seed disk that injects your SSH public key and
+optional serial autologin (leaving the Ubuntu `.img` untouched):
+
+```sh
+python3 linux/uboot_efi.py cidata \
+  --format fat16 \
+  --ssh-key ~/.ssh/id_ed25519.pub \
+  --report-boot \
+  -o /tmp/cidata.img
+```
+
+Assemble the EBBR firmware bundle (add `EBBR_SMP=1` and
+`EBBR_DTS=dts/raptor-ku15p-ebbr-smp2.dts` for dual-hart SMP):
+
+```sh
+make -C linux prepare-ebbr \
+  EBBR_DTS=dts/raptor-ku15p-ebbr.dts \
+  EBBR_CIDATA=/tmp/cidata.img
+```
+
+Verify the full chain (`ebbr_bootrom -> OpenSBI -> U-Boot -> GRUB -> upstream
+vmlinuz/initrd -> cloud-init`) in a disposable QEMU snapshot:
+
+```sh
+make -C linux boot-qemu-ebbr \
+  EBBR_IMAGE=/path/to/ubuntu-26.04-server-cloudimg-riscv64.img \
+  EBBR_CIDATA=/tmp/cidata.img
+```
+
+## 5. Load Firmware onto the FPGA and SSH In
+
+### 5.1 Attach RQIO dual-disk bridge (for Path B `.img` + `cidata.img` only)
+
+Path A (pure NFS/initrd netboot) does **not** need RQIO. For Path B (booting a
+disk `.img` over RQIO), leave the host bridge running during boot:
+
+```sh
+python3 tools/qemu_io_bridge/raptor_qemu_bridge.py \
+  --transport udp --backend qemu \
+  --disk /path/to/working.raw \
+  --cidata /tmp/cidata.img \
+  --blk-irq 3
+```
+
+### 5.2 Load `fw_dynamic.bin` + `u-boot.bin` + `ebbr.dtb` via JTAG SBA
+
+Use a bitstream built with `ebbr_bootrom.hex` as `RomFile`:
 
 ```sh
 make -C linux jtag-load-script EBBR_DTS=dts/raptor-ku15p-ebbr.dts
 openocd -f /path/to/board-target.cfg -f linux/build/ebbr/load.tcl
 ```
 
-The board config selects the adapter and hart 0. The script resets and halts the hart, loads and
-verifies the three DDR slots over physical SBA, publishes the header last and resumes at reset.
-`boot-fpga-ebbr` runs both steps with `OPENOCD_CFG` and the selected `EBBR_DTS`.
+Or run both steps together with `make -C linux boot-fpga-ebbr OPENOCD_CFG=...`.
+Attach a serial terminal (`115200 8N1`) to watch OpenSBI, U-Boot, and Linux:
+
+```sh
+picocom -b 115200 /dev/serial/by-id/<BOARD-UART>
+```
+
+Alternative loading modes supported by `ebbr_bootrom.S`:
+- **Memory-mapped Flash**: pass `EBBR_FLASH_HEADER=<aligned-phys-addr>` to
+  `prepare-ebbr` and program `ebbr.flash` once for standalone cold boot.
+- **UART fallback**: on a cold board without a DDR/Flash header, the ROM prints
+  `EBBR\r\n` at 115200 8N1; send the bundle directly:
+  ```sh
+  stty -F "$UART" 115200 raw -echo -crtscts
+  cat ebbr.header fw_dynamic.bin u-boot.bin ebbr.dtb > "$UART"
+  ```
 
 | DDR destination | Contents |
 | --- | --- |
 | `0x80000000` | Generic `fw_dynamic.bin` |
 | `0x80200000` | S-mode `u-boot.bin` |
 | `0x82000000` | `ebbr.dtb` |
-| `0x82200000` | 32-byte `ebbr.header` |
+| `0x82200000` | 32-byte `ebbr.header` (offset `+24` carries `"SMP0"` when `EBBR_SMP=1`) |
 
-The header is little-endian `<4sIIIQQ`. Bytes 0–3 are ASCII `EBBR`. Bytes 4–15 hold the
-three payload lengths in slot order. Bytes 16–23 hold the packed source address (zero commits
-preloaded DDR). Bytes 24–31 are reserved and zero. A previous stage can also enter with
-preloaded slots, `a1 = 0x82000000` and a valid `a2`. Hart 0 checks the DTB magic, executes
-`fence.i`, and jumps to OpenSBI with `a0 = mhartid`, `a1 = DTB` and `a2` pointing into ROM.
-The six aligned RV64 words are `0x4942534f, 2, 0x80200000, 1, 0, 0`. Other harts park in WFI.
+### 5.3 Connect over SSH (with fast multiplexing)
 
-For mapped flash, set `EBBR_FLASH_HEADER` to its readable, 8-byte-aligned physical address
-when preparing the bundle. Program the emitted `ebbr.flash` there and use the matching ROM.
-The ROM copies the three packed payloads to their slots. SDHCI block storage is available to
-U-Boot and Linux. The reset ROM's flash mode reads a memory-mapped byte stream.
+Add connection sharing to `~/.ssh/config` so repeated commands on 50–100 MHz FPGA
+cores reuse a single SSH handshake:
 
-On a cold board without a committed image, the UART prints `EBBR\r\n`. After the banner, send
-the header followed immediately by the three raw payloads at 115200 8N1. For example, with
-`UART` set to the serial device, run the following from the bundle directory.
+```sshconfig
+Host raptor-fpga
+    HostName 192.168.50.90
+    User ubuntu
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+    Compression no
+    ConnectTimeout 600
+    ControlMaster auto
+    ControlPersist 30m
+    ControlPath ~/.ssh/raptor-%C
+```
+
+Then connect (use `User root` for NFS/Alpine roots, `User ubuntu` for `cidata`
+Ubuntu cloud images; KU5P defaults to `192.168.50.88`):
 
 ```sh
-stty -F "$UART" 115200 raw -echo -crtscts
-cat ebbr.header fw_dynamic.bin u-boot.bin ebbr.dtb > "$UART"
+ssh raptor-fpga "uname -a && nproc && ip -brief addr"
 ```
+
+## 6. Troubleshooting Checklist
+
+- **NFS mount fails with `Unknown parameter`**: keep `nfsroot=` strictly to
+  `vers=3,tcp,nolock,rsize=32768,wsize=32768` (`pxe-prepare` generates this
+  automatically; never put `noatime` inside `nfsroot=`).
+- **U-Boot DHCP succeeds but TFTP says `File not found`**: confirm `dnsmasq`
+  advertises `dhcp-boot=boot.scr.uimg,raptor-host,192.168.50.1` and
+  `ebbr-tftp-serve` is running on UDP port 69 of `192.168.50.1`.
+- **`apt` / TLS certificate errors after cold reset**: the FPGA Goldfish RTC is
+  volatile across power cycles; sync the clock from the host if NTP has not yet
+  converged:
+  ```sh
+  ssh raptor-fpga "sudo date -u -s '@$(date +%s)'"
+  ```
 
 [sbi]: https://github.com/riscv-software-src/opensbi/blob/master/include/sbi/fw_dynamic.h
 [uboot]: https://docs.u-boot.org/en/latest/board/emulation/qemu-riscv.html

@@ -61,29 +61,20 @@ def build(directory, firmware, dtb, server, client, port, cross="riscv64-unknown
         config += (f"#define INITRD_ADDRESS {INITRD_ADDRESS}u\n"
                    f"#define INITRD_SIZE {len(initrd)}u\n"
                    f"#define INITRD_CRC {zlib.crc32(initrd)}u\n")
-    network = network or {"driver": "raptor", "mac": "02:52:41:50:05:01"}
-    if network["driver"] not in (
-        "raptor", "raptor_dma", "native", "native_dma", "liteeth", "virtio_net"
-    ):
+    network = network or {"driver": "virtio_net", "mac": "02:52:41:50:05:01"}
+    if network["driver"] not in ("raptor", "liteeth", "virtio_net"):
         raise ValueError("unsupported TFTP Ethernet backend")
-    is_dma = network["driver"] in ("raptor_dma", "native_dma")
     is_vnet = network["driver"] == "virtio_net"
     mac = bytes.fromhex(network["mac"].replace(":", ""))
     if len(mac) != 6 or mac[0] & 1:
         raise ValueError("a unicast six-byte loader MAC is required")
     config += "#define NETBOOT_MAC " + ", ".join(str(value) for value in mac) + "\n"
     config += f'#define NETBOOT_LITEETH {int(network["driver"] == "liteeth")}\n'
-    config += f"#define NETBOOT_ETH_DMA {int(is_dma)}\n"
     config += f"#define NETBOOT_VIRTIO_NET {int(is_vnet)}\n"
     if is_vnet:
         vnet_base = network.get("vnet_base", 0x10002000)
         vnet_base = int(vnet_base, 0) if isinstance(vnet_base, str) else int(vnet_base)
         config += f"#define NETBOOT_VNET_BASE {vnet_base}u\n"
-    if is_dma:
-        dma_base = network.get("dma_base", 0x18000000)
-        dma_base = int(dma_base, 0) if isinstance(dma_base, str) else int(dma_base)
-        config += f"#define NETBOOT_DMA_BASE {dma_base}u\n"
-        config += f'#define NETBOOT_DMA_FIXED_LINK {int(bool(network.get("fixed_link", False)))}\n'
     if network["driver"] == "liteeth":
         for key in ("csr_base", "buffer_base", "rx_slots", "tx_slots", "slot_size"):
             value = network[key]
@@ -109,15 +100,13 @@ SECTIONS {
 }
 ''')
     march = f"rv{xlen}imac_zicsr_zifencei"
-    if is_dma:
-        march += "_zicbom"
     nharts = sum(
         1 for name in subprocess.check_output(
             ["fdtget", "-l", "/dev/stdin", "/cpus"], input=dtb
         ).decode().splitlines()
         if name.startswith("cpu@")
     )
-    extra = [f"-DNATIVE_NHARTS={nharts}"] if nharts > 1 else []
+    extra = [f"-DFPGA_NHARTS={nharts}"] if nharts > 1 else []
     subprocess.run([cross + "gcc", f"-march={march}", f"-mabi={abi}", "-mcmodel=medany",
                     "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-msmall-data-limit=0",
                     "-nostdlib", "-Wall", "-Wextra", "-Werror", "-Wl,--build-id=none", "-Wl,--no-relax",

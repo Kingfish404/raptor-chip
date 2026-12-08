@@ -16,6 +16,7 @@ import selectors
 from pathlib import Path
 import shlex
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -33,19 +34,19 @@ HEADER = struct.Struct('<4sIIIQQ')
 EFI_FALLBACK = 'EFI/BOOT/BOOTRISCV64.EFI'
 FW_SOURCE = HOME.parent / 'fpga/common/firmware'
 PACKAGE_MIRROR = 'https://archive.ubuntu.com/ubuntu'
-# Ubuntu 26.04 archive Packages SHA256, member path and SHA256 of the unpacked binary.
+# Latest Ubuntu archive Packages SHA256, member path and SHA256 of the unpacked binary.
 UPSTREAM = {
     'fw_dynamic.bin': (
-        'pool/main/o/opensbi/opensbi_1.8.1-1_all.deb',
-        'ba78a00c48dfc5d2adf2ea5f6d01dcbfe7019e132ff02d3c7207ead51d645a32',
+        'pool/main/o/opensbi/opensbi_1.9-1_all.deb',
+        'e2fceb4dd4ce04047b2920777c29416216e76d407137d07c38ce621421ea791e',
         'usr/lib/riscv64-linux-gnu/opensbi/generic/fw_dynamic.bin',
-        'b296d711ecb879489689109c0fd7e0698b5b9550725b4e50fac456bbd3ecbcdf',
+        '1f86f0e54245801ef3774e162202dfb8ff2da36bfd7fe5be4aecff944c6361c9',
     ),
     'u-boot.bin': (
-        'pool/main/u/u-boot/u-boot-qemu_2025.10-0ubuntu2.2_all.deb',
-        'ac050a654bc606cc408a33575dcf7396c3f12f32dd7a86b1d1b6bab077eaf802',
+        'pool/main/u/u-boot/u-boot-qemu_2025.10-0ubuntu6_all.deb',
+        '4ec0fe846a6eb0a25328c9dec6ce2a0471d6791780ff2054fea7484680a4e69f',
         'usr/lib/u-boot/qemu-riscv64_smode/u-boot.bin',
-        '4584a232fadc45386af0d81f19f3369eebfa18189c9fa9c6ea270dd2a0907fe8',
+        'aeac338f9c2b7dff1d81efdb8f2d4995cdf8ea069149bc754ce890859259832a',
     ),
 }
 
@@ -918,7 +919,7 @@ def fetch_upstream(output, mirror=PACKAGE_MIRROR):
             binary.replace(output / name)
 
 
-def build_bootrom(output, cross='riscv64-unknown-elf-', flash_header=0):
+def build_bootrom(output, cross='riscv64-unknown-elf-', flash_header=0, smp=False):
     if not 0 <= flash_header < 2**64 - HEADER.size or flash_header % 8:
         raise ValueError('flash header must be an aligned physical address')
     output = Path(output)
@@ -929,7 +930,9 @@ def build_bootrom(output, cross='riscv64-unknown-elf-', flash_header=0):
         subprocess.run([
             cross + 'gcc', '-march=rv64i_zicsr_zifencei', '-mabi=lp64', '-nostdlib',
             '-static', '-no-pie', '-Wl,--no-relax,--build-id=none',
-            f'-DEBBR_FLASH_HEADER={flash_header:#x}', '-T', FW_SOURCE / 'ebbr_bootrom.ld',
+            f'-DEBBR_FLASH_HEADER={flash_header:#x}',
+            f'-DEBBR_SMP={1 if smp else 0}',
+            '-T', FW_SOURCE / 'ebbr_bootrom.ld',
             FW_SOURCE / 'ebbr_bootrom.S', '-o', elf,
         ], check=True)
         rom = stage / 'ebbr_bootrom.bin'
@@ -960,15 +963,61 @@ def boot_header(sizes, source=0):
     return HEADER.pack(b'EBBR', *sizes, source, 0)
 
 
+def _fat_root_names(seed):
+    """Return lowercase filenames from a FAT12/16 root directory (8.3 + VFAT LFN)."""
+    raw = Path(seed).read_bytes()
+    if len(raw) < 512:
+        return set()
+    bps, spc, rsvd, nfats, root_ents = struct.unpack_from('<HBHBH', raw, 11)
+    spf = struct.unpack_from('<H', raw, 22)[0]
+    if bps < 512 or root_ents == 0 or spf == 0:
+        return set()
+    root_off = (rsvd + nfats * spf) * bps
+    root_end = min(len(raw), root_off + root_ents * 32)
+    names = set()
+    lfn_parts = []
+    for off in range(root_off, root_end, 32):
+        ent = raw[off:off + 32]
+        if len(ent) < 32 or ent[0] == 0x00:
+            break
+        if ent[0] == 0xe5:
+            lfn_parts.clear()
+            continue
+        attr = ent[11]
+        if attr == 0x0f:
+            chars = ent[1:11] + ent[14:26] + ent[28:32]
+            text = chars.decode('utf-16-le', 'ignore').split('\x00', 1)[0]
+            lfn_parts.insert(0, text)
+            continue
+        if attr & 0x08:
+            lfn_parts.clear()
+            continue
+        if lfn_parts:
+            names.add(''.join(lfn_parts).lower())
+            lfn_parts.clear()
+        stem = ent[0:8].decode('ascii', 'ignore').rstrip(' ')
+        ext = ent[8:11].decode('ascii', 'ignore').rstrip(' ')
+        short_name = f'{stem}.{ext}' if ext else stem
+        names.add(short_name.lower())
+    return names
+
+
 def verify_cidata(seed):
     probe = subprocess.run(['blkid', '-p', '-o', 'export', seed], capture_output=True, text=True)
     fields = dict(line.split('=', 1) for line in probe.stdout.splitlines() if '=' in line)
     if fields.get('LABEL', '').upper() != 'CIDATA':
         raise ValueError('NoCloud seed must have the CIDATA volume label')
     if fields.get('TYPE') == 'vfat':
-        for name in ('user-data', 'meta-data'):
-            if subprocess.run(['mdir', '-i', seed, '::/' + name], capture_output=True).returncode:
-                raise ValueError(f'NoCloud seed lacks {name}')
+        if shutil.which('mdir'):
+            for name in ('user-data', 'meta-data'):
+                if subprocess.run(['mdir', '-i', seed, '::/' + name],
+                                  capture_output=True).returncode:
+                    raise ValueError(f'NoCloud seed lacks {name}')
+        else:
+            names = _fat_root_names(seed)
+            for name in ('user-data', 'meta-data'):
+                if name not in names:
+                    raise ValueError(f'NoCloud seed lacks {name}')
     elif fields.get('TYPE') == 'iso9660':
         for extension in ('-R', '-J'):
             listing = subprocess.run(['isoinfo', extension, '-f', '-i', seed],
@@ -982,7 +1031,7 @@ def verify_cidata(seed):
 
 def prepare_ebbr(output, firmware, uboot, *, dts=DEFAULT_DTS, cidata=None,
                  opensbi_sha256=None, uboot_sha256=None, cross='riscv64-unknown-elf-',
-                 flash_header=0):
+                 flash_header=0, smp=False):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as tmp:
@@ -994,7 +1043,7 @@ def prepare_ebbr(output, firmware, uboot, *, dts=DEFAULT_DTS, cidata=None,
         compile_dtb(dts, stage / 'ebbr.dtb')
         sizes = [(stage / name).stat().st_size for name in SLOTS]
         (stage / 'ebbr.header').write_bytes(boot_header(sizes))
-        build_bootrom(stage, cross, flash_header)
+        build_bootrom(stage, cross, flash_header, smp=smp)
         if flash_header:
             with (stage / 'ebbr.flash').open('wb') as stream:
                 stream.write(boot_header(sizes, flash_header + HEADER.size))
@@ -1009,7 +1058,7 @@ def prepare_ebbr(output, firmware, uboot, *, dts=DEFAULT_DTS, cidata=None,
             verify_cidata(stage / 'cidata.img')
         files = {p.name: sha256_file(p) for p in sorted(stage.iterdir())}
         manifest = {'schema': 'raptor-ebbr-v1', 'dts': Path(dts).name, 'files': files,
-                    'flash_header': flash_header}
+                    'flash_header': flash_header, 'smp': bool(smp)}
         (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
         # Publish one writer's files and commit its manifest last.
         with bundle_lock(output, fcntl.LOCK_EX):
@@ -1188,6 +1237,388 @@ def boot_qemu_ebbr(bundle, disk, *, cpu='rva23s64', timeout=600):
             'sha256_after_boot': report['sha256_before']}
 
 
+UBOOT_IMG_MAGIC = 0x27051956
+UBOOT_IMG_HEADER = struct.Struct('>7I4B32s')
+IH_OS_LINUX = 5
+IH_ARCH_RISCV = 26
+IH_TYPE_SCRIPT = 6
+IH_COMP_NONE = 0
+
+
+def make_uboot_script_image(script_text, name='raptor-netboot'):
+    """Build a standard U-Boot legacy IH_TYPE_SCRIPT image (boot.scr.uimg)."""
+    body = script_text.encode('utf-8')
+    if not body.endswith(b'\n'):
+        body += b'\n'
+    payload = struct.pack('>II', len(body), 0) + body
+    dcrc = zlib.crc32(payload) & 0xffffffff
+    raw_name = name.encode('ascii', 'ignore')[:32].ljust(32, b'\x00')
+    blank = UBOOT_IMG_HEADER.pack(
+        UBOOT_IMG_MAGIC, 0, 0, len(payload), 0, 0, dcrc,
+        IH_OS_LINUX, IH_ARCH_RISCV, IH_TYPE_SCRIPT, IH_COMP_NONE, raw_name,
+    )
+    hcrc = zlib.crc32(blank) & 0xffffffff
+    header = UBOOT_IMG_HEADER.pack(
+        UBOOT_IMG_MAGIC, hcrc, 0, len(payload), 0, 0, dcrc,
+        IH_OS_LINUX, IH_ARCH_RISCV, IH_TYPE_SCRIPT, IH_COMP_NONE, raw_name,
+    )
+    return header + payload
+
+
+def build_netboot_bootargs(root_mode='initrd', *, nfs_server='192.168.50.1',
+                           nfs_root='/srv/nfs/raptor', root_device='/dev/vda1',
+                           extra_bootargs=''):
+    """Construct standard Linux kernel bootargs for U-Boot netboot."""
+    parts = ['console=ttyS0,115200n8', 'earlycon=sbi']
+    if root_mode == 'nfs':
+        nfs_opt = f'{nfs_server}:{nfs_root},vers=3,tcp,nolock,rsize=32768,wsize=32768'
+        parts += ['root=/dev/nfs', f'nfsroot={nfs_opt}', 'ip=dhcp', 'rw']
+    elif root_mode == 'disk':
+        parts += [f'root={root_device}', 'rw', 'rootwait']
+    elif root_mode == 'initrd':
+        parts += ['root=/dev/ram0', 'rw']
+    else:
+        raise ValueError(f'unsupported root_mode: {root_mode}')
+    if extra_bootargs:
+        parts.append(extra_bootargs.strip())
+    return ' '.join(parts)
+
+
+def render_netboot_script(root_mode='initrd', *, initrd=False, dtb=False,
+                          nfs_server='192.168.50.1', nfs_root='/srv/nfs/raptor',
+                          root_device='/dev/vda1', extra_bootargs=''):
+    """Render a stock U-Boot boot.cmd script loaded automatically via TFTP."""
+    bootargs = build_netboot_bootargs(
+        root_mode, nfs_server=nfs_server, nfs_root=nfs_root,
+        root_device=root_device, extra_bootargs=extra_bootargs,
+    )
+    lines = [
+        'echo "Raptor mainline U-Boot netboot (boot.scr.uimg)"',
+        'tftpboot ${kernel_addr_r} Image',
+    ]
+    ramdisk_arg = '-'
+    if initrd:
+        lines.append('tftpboot ${ramdisk_addr_r} initrd.img')
+        ramdisk_arg = '${ramdisk_addr_r}:${filesize}'
+    fdt_arg = '${fdtcontroladdr}'
+    if dtb:
+        lines.append('tftpboot ${fdt_addr_r} raptor.dtb')
+        fdt_arg = '${fdt_addr_r}'
+    lines.append(f'setenv bootargs "{bootargs}"')
+    lines.append(f'booti ${{kernel_addr_r}} {ramdisk_arg} {fdt_arg}')
+    return '\n'.join(lines) + '\n'
+
+
+def render_pxe_config(root_mode='initrd', *, initrd=False, dtb=False,
+                      nfs_server='192.168.50.1', nfs_root='/srv/nfs/raptor',
+                      root_device='/dev/vda1', extra_bootargs=''):
+    """Render a standard pxelinux.cfg/default entry for U-Boot PXE / extlinux."""
+    bootargs = build_netboot_bootargs(
+        root_mode, nfs_server=nfs_server, nfs_root=nfs_root,
+        root_device=root_device, extra_bootargs=extra_bootargs,
+    )
+    lines = [
+        'DEFAULT raptor',
+        'TIMEOUT 10',
+        'PROMPT 0',
+        '',
+        'LABEL raptor',
+        '    MENU LABEL Raptor Mainline Linux (U-Boot Netboot)',
+        '    LINUX /Image',
+    ]
+    if initrd:
+        lines.append('    INITRD /initrd.img')
+    if dtb:
+        lines.append('    FDT /raptor.dtb')
+    lines.append(f'    APPEND {bootargs}')
+    return '\n'.join(lines) + '\n'
+
+
+def prepare_netboot(output, kernel, *, initrd=None, dtb=None, dts=None,
+                    root_mode='initrd', nfs_server='192.168.50.1',
+                    nfs_root='/srv/nfs/raptor', root_device='/dev/vda1',
+                    extra_bootargs=''):
+    """Stage a standard U-Boot TFTP/PXE netboot root directory."""
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    kernel = Path(kernel)
+    if not kernel.is_file():
+        raise ValueError(f'kernel Image not found: {kernel}')
+    if dtb is not None and dts is not None:
+        raise ValueError('specify at most one of --dtb and --dts')
+    pxe_dir = output / 'pxelinux.cfg'
+    pxe_dir.mkdir(parents=True, exist_ok=True)
+
+    shutil.copyfile(kernel, output / 'Image')
+    has_initrd = initrd is not None
+    if has_initrd:
+        shutil.copyfile(initrd, output / 'initrd.img')
+    elif (output / 'initrd.img').exists():
+        (output / 'initrd.img').unlink()
+
+    has_dtb = dtb is not None or dts is not None
+    if dts is not None:
+        compile_dtb(dts, output / 'raptor.dtb')
+    elif dtb is not None:
+        shutil.copyfile(dtb, output / 'raptor.dtb')
+    elif (output / 'raptor.dtb').exists():
+        (output / 'raptor.dtb').unlink()
+
+    script = render_netboot_script(
+        root_mode, initrd=has_initrd, dtb=has_dtb, nfs_server=nfs_server,
+        nfs_root=nfs_root, root_device=root_device, extra_bootargs=extra_bootargs,
+    )
+    (output / 'boot.cmd').write_text(script, encoding='utf-8')
+    (output / 'boot.scr.uimg').write_bytes(make_uboot_script_image(script))
+
+    pxe = render_pxe_config(
+        root_mode, initrd=has_initrd, dtb=has_dtb, nfs_server=nfs_server,
+        nfs_root=nfs_root, root_device=root_device, extra_bootargs=extra_bootargs,
+    )
+    (pxe_dir / 'default').write_text(pxe, encoding='utf-8')
+
+    files = {}
+    for rel in ('Image', 'initrd.img', 'raptor.dtb', 'boot.cmd',
+                'boot.scr.uimg', 'pxelinux.cfg/default'):
+        path = output / rel
+        if path.is_file():
+            files[rel] = sha256_file(path)
+    manifest = {
+        'schema': 'raptor-uboot-netboot-v1',
+        'root_mode': root_mode,
+        'files': files,
+    }
+    (output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+    return manifest
+
+
+def _tftp_error(code, message):
+    return struct.pack('>HH', 5, code) + message.encode('ascii', 'ignore') + b'\x00'
+
+
+def _tftp_resolve(root, filename):
+    rel = filename.lstrip('/')
+    if not rel or '\x00' in rel:
+        return None
+    target = (root / rel).resolve()
+    try:
+        target.relative_to(root.resolve())
+    except ValueError:
+        return None
+    return target if target.is_file() else None
+
+
+def _tftp_serve_file(target, client, options, timeout=5.0):
+    data = target.read_bytes()
+    blksize = 512
+    oack_opts = []
+    if 'blksize' in options:
+        try:
+            req = int(options['blksize'])
+            blksize = max(8, min(1468, req))
+            oack_opts += [b'blksize', str(blksize).encode('ascii')]
+        except ValueError:
+            pass
+    if 'tsize' in options:
+        oack_opts += [b'tsize', str(len(data)).encode('ascii')]
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as xfer:
+        xfer.settimeout(timeout)
+        if oack_opts:
+            pkt = struct.pack('>H', 6) + b'\x00'.join(oack_opts) + b'\x00'
+            for _ in range(5):
+                xfer.sendto(pkt, client)
+                try:
+                    reply, peer = xfer.recvfrom(512)
+                except socket.timeout:
+                    continue
+                if peer == client and len(reply) >= 4 and struct.unpack('>HH', reply[:4]) == (4, 0):
+                    break
+            else:
+                return False
+
+        total_blocks = (len(data) // blksize) + 1
+        t0 = time.monotonic()
+        for idx in range(total_blocks):
+            block_num = (idx + 1) & 0xffff
+            chunk = data[idx * blksize:(idx + 1) * blksize]
+            pkt = struct.pack('>HH', 3, block_num) + chunk
+            for _ in range(6):
+                xfer.sendto(pkt, client)
+                deadline = time.monotonic() + timeout
+                acked = False
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    xfer.settimeout(rem)
+                    try:
+                        reply, peer = xfer.recvfrom(512)
+                    except socket.timeout:
+                        break
+                    if peer != client or len(reply) < 4:
+                        continue
+                    op, ack = struct.unpack('>HH', reply[:4])
+                    if op == 5:
+                        return False
+                    if op == 4 and ack == block_num:
+                        acked = True
+                        break
+                    # Ignore stale/duplicate ACKs per RFC 1123 (avoid Sorcerer's Apprentice).
+                if acked:
+                    break
+            else:
+                return False
+        elapsed = max(time.monotonic() - t0, 1e-6)
+        print(f'TFTP sent {target.name}: {len(data)} bytes in {elapsed:.2f}s '
+              f'({len(data) / elapsed / 1024:.1f} KiB/s)', flush=True)
+        return True
+
+
+def serve_tftp(root, host='0.0.0.0', port=69, max_requests=0):
+    """Run a minimal read-only RFC 1350/2348 TFTP server for stock U-Boot."""
+    root = Path(root).resolve()
+    if not root.is_dir():
+        raise ValueError(f'TFTP root directory does not exist: {root}')
+    served = 0
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+        print(f'TFTP serving {root} on {host}:{port}', flush=True)
+        while max_requests <= 0 or served < max_requests:
+            pkt, client = sock.recvfrom(2048)
+            if len(pkt) < 4:
+                continue
+            opcode = struct.unpack('>H', pkt[:2])[0]
+            if opcode != 1:
+                sock.sendto(_tftp_error(4, 'read-only TFTP server'), client)
+                continue
+            fields = pkt[2:].split(b'\x00')
+            filename = fields[0].decode('ascii', 'ignore') if fields else ''
+            options = {}
+            opt_fields = [f.decode('ascii', 'ignore').lower() for f in fields[2:] if f]
+            for i in range(0, len(opt_fields) - 1, 2):
+                options[opt_fields[i]] = opt_fields[i + 1]
+            target = _tftp_resolve(root, filename)
+            if target is None:
+                sock.sendto(_tftp_error(1, 'File not found'), client)
+                continue
+            _tftp_serve_file(target, client, options)
+            served += 1
+    return {'served': served}
+
+
+def boot_qemu_netboot(bundle, tftp_root, *, cpu='rv64', smp=2, memory='2G',
+                      disk=None, ssh_port=0, log_path=None, timeout=180,
+                      ready_pattern=rb'(?i)(login:|~ #|/ #)'):
+    """Boot ebbr_bootrom -> stock OpenSBI -> stock U-Boot -> TFTP netboot in QEMU."""
+    bundle = Path(bundle)
+    tftp_root = Path(tftp_root).resolve()
+    if not (tftp_root / 'boot.scr.uimg').is_file():
+        raise ValueError(f'missing boot.scr.uimg in {tftp_root}; run pxe-prepare first')
+    netdev = f'user,id=net0,tftp={tftp_root},bootfile=boot.scr.uimg'
+    if ssh_port:
+        netdev += f',hostfwd=tcp:127.0.0.1:{ssh_port}-:22'
+    base = [
+        'qemu-system-riscv64', '-M', 'virt', '-cpu', cpu, '-m', str(memory),
+        '-smp', str(smp), '-display', 'none', '-serial', 'stdio',
+        '-monitor', 'none', '-bios', 'none', '-no-reboot',
+        '-netdev', netdev, '-device', 'virtio-net-device,netdev=net0',
+        '-device', 'virtio-rng-device',
+    ]
+    with bundle_lock(bundle, fcntl.LOCK_SH), tempfile.TemporaryDirectory() as tmp:
+        verify_bundle(bundle)
+        manifest = json.loads((bundle / 'manifest.json').read_text(encoding='utf-8'))
+        if smp > 1 and not manifest.get('smp'):
+            raise ValueError(
+                f'bundle {bundle} was built without --smp; rebuild with EBBR_SMP=1 for smp={smp}'
+            )
+        tmp_dir = Path(tmp)
+        if disk is not None:
+            disk_path = Path(disk).resolve()
+            disk_fmt = detect_image_format(disk_path)
+            if shutil.which('qemu-img'):
+                overlay = tmp_dir / 'disk-overlay.qcow2'
+                subprocess.run([
+                    'qemu-img', 'create', '-q', '-f', 'qcow2',
+                    '-b', str(disk_path), '-F', disk_fmt, str(overlay),
+                ], check=True)
+                base += [
+                    '-drive', f'file={overlay},format=qcow2,if=none,id=hd0',
+                    '-device', 'virtio-blk-device,drive=hd0',
+                ]
+            else:
+                base += [
+                    '-snapshot',
+                    '-drive', f'file={disk_path},format={disk_fmt},if=none,id=hd0',
+                    '-device', 'virtio-blk-device,drive=hd0',
+                ]
+        dtb = tmp_dir / 'virt.dtb'
+        dump = base.copy()
+        dump[dump.index('virt')] += f',dumpdtb={dtb}'
+        subprocess.run(dump, stdin=subprocess.DEVNULL, check=True, timeout=30)
+        paths = {name: dtb if name == 'ebbr.dtb' else bundle / name for name in SLOTS}
+        header = tmp_dir / 'ebbr.header'
+        header.write_bytes(boot_header([p.stat().st_size for p in paths.values()]))
+        cmd = base.copy()
+        cmd += qemu_loader(bundle / 'ebbr_bootrom.bin', ROM_BASE, reset_pc=True)
+        for hart in range(1, smp):
+            cmd += ['-device', f'loader,addr={ROM_BASE:#x},cpu-num={hart}']
+        for name, addr in SLOTS.items():
+            cmd += qemu_loader(paths[name], addr)
+        cmd += qemu_loader(header, HEADER_ADDR)
+
+        milestones = {
+            'opensbi': rb'OpenSBI v\d',
+            'uboot': rb'U-Boot \d{4}\.\d{2}',
+            'dhcp': rb'DHCP client bound to address',
+            'tftp_script': rb"Filename 'boot\.scr\.uimg'",
+            'linux': rb'Linux version \d+\.\d+',
+            'ready': ready_pattern,
+        }
+        seen = {}
+        captured = bytearray()
+        t0 = time.monotonic()
+        deadline = t0 + timeout
+        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as proc:
+            try:
+                sel = selectors.DefaultSelector()
+                sel.register(proc.stdout, selectors.EVENT_READ)
+                while len(seen) < len(milestones):
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    if not sel.select(min(left, 1.0)):
+                        if proc.poll() is not None:
+                            break
+                        continue
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    if not chunk:
+                        break
+                    captured.extend(chunk)
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+                    now = round(time.monotonic() - t0, 2)
+                    for key, pat in milestones.items():
+                        if key not in seen and re.search(pat, captured):
+                            seen[key] = now
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        if log_path is not None:
+            Path(log_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(log_path).write_bytes(captured)
+        missing = [k for k in milestones if k not in seen]
+        if missing:
+            raise RuntimeError('QEMU netboot missing milestones: ' + ', '.join(missing))
+        return {'milestones_s': seen, 'bytes_logged': len(captured),
+                'smp': smp, 'tftp_root': str(tftp_root)}
+
+
 def _cmd_cidata(args):
     keys = _load_ssh_keys(args.ssh_key, args.ssh_key_text)
     net_cfg = None
@@ -1357,7 +1788,9 @@ def build_parser():
         p.add_argument('-o', '--output', type=Path, required=True)
         p.add_argument('--cross', default='riscv64-unknown-elf-')
         p.add_argument('--flash-header', type=lambda s: int(s, 0), default=0)
-    rom.set_defaults(func=lambda a: build_bootrom(a.output, a.cross, a.flash_header))
+        p.add_argument('--smp', action='store_true',
+                       help='Release secondary harts into OpenSBI HSM after hart 0 loads slots')
+    rom.set_defaults(func=lambda a: build_bootrom(a.output, a.cross, a.flash_header, smp=a.smp))
 
     upstream = sub.add_parser('verify-upstream', help='Check both stock firmware binaries')
     for p in (prep, upstream):
@@ -1373,7 +1806,8 @@ def build_parser():
     prep.add_argument('--cidata', type=Path)
     prep.set_defaults(func=lambda a: prepare_ebbr(
         a.output, a.firmware, a.uboot, dts=a.dts, cidata=a.cidata, cross=a.cross,
-        flash_header=a.flash_header, opensbi_sha256=a.opensbi_sha256, uboot_sha256=a.uboot_sha256))
+        flash_header=a.flash_header, opensbi_sha256=a.opensbi_sha256,
+        uboot_sha256=a.uboot_sha256, smp=a.smp))
 
     verify = sub.add_parser('verify-image', help='Check GPT, ext4, fallback RV64 EFI and SHA-256')
     verify.add_argument('image', type=Path)
@@ -1391,6 +1825,45 @@ def build_parser():
     boot.add_argument('--cpu', default='rva23s64')
     boot.add_argument('--timeout', type=int, default=600)
     boot.set_defaults(func=lambda a: boot_qemu_ebbr(a.bundle, a.disk, cpu=a.cpu, timeout=a.timeout))
+
+    pxe = sub.add_parser('pxe-prepare',
+                         help='Stage stock U-Boot TFTP/PXE netboot root (boot.scr.uimg)')
+    pxe.add_argument('-o', '--output', type=Path, required=True, help='TFTP root directory')
+    pxe.add_argument('--kernel', type=Path, required=True, help='Linux Image path')
+    pxe.add_argument('--initrd', type=Path, help='Optional initrd.img path')
+    pxe.add_argument('--dtb', type=Path, help='Optional override DTB path')
+    pxe.add_argument('--dts', type=Path, help='Optional override DTS path to compile')
+    pxe.add_argument('--root-mode', choices=('initrd', 'nfs', 'disk'), default='initrd')
+    pxe.add_argument('--nfs-server', default='192.168.50.1')
+    pxe.add_argument('--nfs-root', default='/srv/nfs/raptor')
+    pxe.add_argument('--root-device', default='/dev/vda1')
+    pxe.add_argument('--bootargs', default='', help='Extra kernel command-line parameters')
+    pxe.set_defaults(func=lambda a: prepare_netboot(
+        a.output, a.kernel, initrd=a.initrd, dtb=a.dtb, dts=a.dts,
+        root_mode=a.root_mode, nfs_server=a.nfs_server, nfs_root=a.nfs_root,
+        root_device=a.root_device, extra_bootargs=a.bootargs))
+
+    tftp = sub.add_parser('tftp-serve',
+                          help='Serve a prepared U-Boot netboot root over RFC 2348 TFTP')
+    tftp.add_argument('--root', type=Path, required=True, help='TFTP root directory')
+    tftp.add_argument('--host', default='0.0.0.0')
+    tftp.add_argument('--port', type=int, default=69)
+    tftp.set_defaults(func=lambda a: serve_tftp(a.root, host=a.host, port=a.port))
+
+    qnet = sub.add_parser('boot-qemu-netboot',
+                          help='Boot ebbr_bootrom -> OpenSBI -> U-Boot TFTP netboot in QEMU')
+    qnet.add_argument('--bundle', type=Path, required=True)
+    qnet.add_argument('--tftp-root', type=Path, required=True)
+    qnet.add_argument('--disk', type=Path, help='Optional snapshot VirtIO-Blk root disk')
+    qnet.add_argument('--cpu', default='rv64')
+    qnet.add_argument('--smp', type=int, default=2)
+    qnet.add_argument('--memory', default='2G')
+    qnet.add_argument('--ssh-port', type=int, default=0)
+    qnet.add_argument('--log', type=Path, help='Save verbatim serial output to this file')
+    qnet.add_argument('--timeout', type=int, default=180)
+    qnet.set_defaults(func=lambda a: boot_qemu_netboot(
+        a.bundle, a.tftp_root, cpu=a.cpu, smp=a.smp, memory=a.memory,
+        disk=a.disk, ssh_port=a.ssh_port, log_path=a.log, timeout=a.timeout))
 
     return parser
 

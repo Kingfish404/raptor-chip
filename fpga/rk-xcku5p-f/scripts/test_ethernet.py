@@ -26,9 +26,9 @@ def main():
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    for top in ("tb_native_eth", "tb_native_eth_mac"):
-        files = [BOARD / "rtl/rapt_native_eth.sv"]
-        if top.endswith("_mac"):
+    for top in ("tb_eth_mac", "tb_eth_mac_rxtx"):
+        files = [BOARD / "rtl/rapt_eth_mac.sv"]
+        if top.endswith("_rxtx"):
             files += sorted((BOARD / "vendor/ethernet").glob("*.sv"))
         files += [BOARD / "tests" / (top + ".sv")]
         run(["verilator", "--binary", "--timing", "--assert", "--timescale", "1ns/1ps", "-Wno-fatal",

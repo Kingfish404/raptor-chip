@@ -51,7 +51,7 @@ def rtl_sources(repo, *, pin_limited=False, io25=False):
         sources += sorted((repo / "synth/configs/pin-limited/rtl").glob("*.sv"))
     if io25:
         sources += sorted((repo / "synth/configs/io25/rtl").glob("*.sv"))
-        sources += [repo / "fpga/common/rtl/rapt_native_uart.sv"]
+        sources += [repo / "fpga/common/rtl/rapt_uart.sv"]
     for source in sources:
         if not source.is_file():
             raise ValueError(f"Missing {source}; generate decoders with make verilog "

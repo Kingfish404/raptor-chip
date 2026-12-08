@@ -105,6 +105,8 @@ module wrap_ysyxsoc (
       .clock(clock),
       .core_reset_o(),
       .writeback_error_o(unused_writeback_error),
+      .cold_reset_i(reset),
+      .wdt_reset_req_o(),
       .reset(reset),
       .io_interrupt(io_interrupt),
       .external_write_valid_i(1'b0),

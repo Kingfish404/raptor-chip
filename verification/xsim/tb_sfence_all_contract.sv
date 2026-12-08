@@ -995,7 +995,9 @@ module tb_sfence_data_remap;
     csr_bcast.dmmu_en = 1;
     csr_bcast.satp_ppn = 'h80008;
     load(VA, XLEN'('h11223344));
-    check(walks == Levels, "initial walk did not reach the page leaf");
+    // LeafAddr was pre-loaded into L1D above, so the resident leaf PTE is served
+    // directly from L1D without a bus read; the upper levels miss L1D.
+    check(walks == Levels - 1, "initial walk did not match expected non-leaf bus reads");
     // LSU stores already carry a translated physical address at this interface.
     lsu_l1d.waddr  = LeafAddr;
     lsu_l1d.wdata  = XLEN'('h200004cf);
@@ -1020,7 +1022,7 @@ module tb_sfence_data_remap;
     before_reads = data_reads;
     before_walks = walks;
     load(VA, XLEN'('h55667788));
-    check(walks == before_walks + Levels, "SFENCE kept a stale TLB entry");
+    check(walks == before_walks + Levels - 1, "SFENCE kept a stale TLB entry");
     check(data_reads == before_reads, "SFENCE lost the resident replacement physical line");
     csr_bcast.dmmu_en = 0;
     csr_bcast.priv = `RAPT_PRIV_M;

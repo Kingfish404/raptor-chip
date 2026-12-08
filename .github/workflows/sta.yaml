@@ -1,8 +1,10 @@
 name: STA (PPA matrix)
 
 # Static Timing Analysis across {rv32, rv64} × {nangate45, asap7, sky130hd}.
-# Runs on RTL/simulator changes, weekly to refresh tool and PDK revisions, and
-# on manual dispatch. Logs are uploaded; ci_report.py renders the summary.
+# Runs `small` first as a fast gate (`sta-analysis`), then evaluates `default`
+# (`sta-default`) once `small` succeeds. Runs on RTL/simulator changes, weekly
+# to refresh tool and PDK revisions, and on manual dispatch. Logs are uploaded;
+# ci_report.py renders the summary.
 
 on:
   push:
@@ -89,7 +91,8 @@ jobs:
     name: sta-${{ matrix.xlen }}-${{ matrix.platform }}
     timeout-minutes: 300
     env:
-      STA_LOG: /tmp/sta-${{ matrix.xlen }}-${{ matrix.platform }}.log
+      RAPT_CONFIG: small
+      STA_LOG: /tmp/sta-small-${{ matrix.xlen }}-${{ matrix.platform }}.log
     steps:
       - uses: actions/checkout@v6
       - name: Setup environment
@@ -101,23 +104,91 @@ jobs:
         with:
           platform: ${{ matrix.platform }}
 
-      - name: Run STA (${{ matrix.xlen }}, ${{ matrix.platform }})
+      - name: Run STA (small, ${{ matrix.xlen }}, ${{ matrix.platform }})
         run: |
           make sta STA_PLATFORM=${{ matrix.platform }} CLK_FREQ_MHZ=${{ matrix.clk_freq_mhz }} \
             STA_REPORT_ONLY=1 SYNTH_GENERIC_ABC=0 SYNTH_ABC_SCRIPT=fast \
             VFLAGS="${{ matrix.vflags }}" 2>&1 | tee "$STA_LOG" | tail -256
 
-      - name: STA summary (${{ matrix.xlen }}, ${{ matrix.platform }})
+      - name: STA summary (small, ${{ matrix.xlen }}, ${{ matrix.platform }})
         if: always()
         run: |
           python3 .github/scripts/ci_report.py sta ${{ matrix.xlen }} ${{ matrix.platform }} "$STA_LOG" \
-            >> "$GITHUB_STEP_SUMMARY"
+            --config small >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload STA log
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: sta-${{ matrix.xlen }}-${{ matrix.platform }}
+          path: ${{ env.STA_LOG }}
+          if-no-files-found: warn
+          retention-days: 14
+
+  sta-default:
+    needs: sta-analysis
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - xlen: rv32
+            platform: nangate45
+            vflags: ""
+            clk_freq_mhz: 50
+          - xlen: rv64
+            platform: nangate45
+            vflags: "-DRAPT_RV64"
+            clk_freq_mhz: 25
+          - xlen: rv32
+            platform: asap7
+            vflags: ""
+            clk_freq_mhz: 50
+          - xlen: rv64
+            platform: asap7
+            vflags: "-DRAPT_RV64"
+            clk_freq_mhz: 25
+          - xlen: rv32
+            platform: sky130hd
+            vflags: ""
+            clk_freq_mhz: 25
+          - xlen: rv64
+            platform: sky130hd
+            vflags: "-DRAPT_RV64"
+            clk_freq_mhz: 25
+    name: sta-default-${{ matrix.xlen }}-${{ matrix.platform }}
+    timeout-minutes: 360
+    env:
+      RAPT_CONFIG: default
+      STA_LOG: /tmp/sta-default-${{ matrix.xlen }}-${{ matrix.platform }}.log
+    steps:
+      - uses: actions/checkout@v6
+      - name: Setup environment
+        uses: ./.github/actions/setup-environment
+        with:
+          profile: sta
+      - name: Setup STA tools (${{ matrix.platform }})
+        uses: ./.github/actions/setup-sta
+        with:
+          platform: ${{ matrix.platform }}
+
+      - name: Run STA (default, ${{ matrix.xlen }}, ${{ matrix.platform }})
+        run: |
+          make sta STA_PLATFORM=${{ matrix.platform }} CLK_FREQ_MHZ=${{ matrix.clk_freq_mhz }} \
+            STA_REPORT_ONLY=1 SYNTH_GENERIC_ABC=0 SYNTH_ABC_SCRIPT=fast \
+            VFLAGS="${{ matrix.vflags }}" 2>&1 | tee "$STA_LOG" | tail -256
+
+      - name: STA summary (default, ${{ matrix.xlen }}, ${{ matrix.platform }})
+        if: always()
+        run: |
+          python3 .github/scripts/ci_report.py sta ${{ matrix.xlen }} ${{ matrix.platform }} "$STA_LOG" \
+            --config default >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload STA log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sta-default-${{ matrix.xlen }}-${{ matrix.platform }}
           path: ${{ env.STA_LOG }}
           if-no-files-found: warn
           retention-days: 14

@@ -234,6 +234,7 @@ module formal_memory_progress #(
       no_duplicate_ptw : assert (!(ptw_done && l1i_bus.ptw_rvalid));
       owned_store_order :
       assert (!(dut.lsu_bus_write_pending_q && l1d_bus.arvalid && !l1d_bus.ar_ptw));
+      wr_req_stable : assert (!(aw_wait && !mem.wr_req_valid));
 
       ar_wait <= mem.rd_req_valid && !mem.rd_req_ready && !read_pending;
       aw_wait <= mem.wr_req_valid && !mem.wr_req_ready && !write_pending;

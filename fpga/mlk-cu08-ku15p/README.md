@@ -271,7 +271,7 @@ peripheral bus. The block has no CPU packet interface or interrupt source.
 With the ROM waiting at `RAPT ready`, capture a diagnostic snapshot:
 
 ```sh
-python3 fpga/mlk-cu08-ku15p/scripts/cm005_native_probe.py \
+python3 fpga/mlk-cu08-ku15p/scripts/cm005_probe.py \
   --build "$out" --port /dev/ttyUSB1 --output /tmp/cu08-before
 ```
 

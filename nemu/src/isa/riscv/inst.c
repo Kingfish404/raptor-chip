@@ -370,7 +370,10 @@ static inline word_t csrw_warl(uint16_t c, word_t v)
 {
   c &= 0xfff;
 #ifdef CONFIG_RV_MCOUNTINHIBIT
-  if (c == CSR_MCOUNTINHIBIT) return 0;
+  if (c == CSR_MCOUNTINHIBIT)
+  {
+    return v & (word_t)(riscv_sscofpmf_enabled() ? 0xd : 0x5);
+  }
 #endif
   if (c == CSR_MTVEC || c == CSR_STVEC || c == CSR_VSTVEC)
   {
@@ -1690,7 +1693,11 @@ static int decode_exec(Decode *s)
           (cpu.virt && riscv_h_gstage_preview_enabled())
               ? (cpu.priv == PRV_S ? 27 : 26)
               : (cpu.priv == PRV_S ? 29 : 28);
-      if (!((ev_hi >> inh_bit) & 1))
+      bool hpm3_inhibited = ((ev_hi >> inh_bit) & 1) != 0;
+#ifdef CONFIG_RV_MCOUNTINHIBIT
+      hpm3_inhibited = hpm3_inhibited || ((CSR(CSR_MCOUNTINHIBIT) & 0x8) != 0);
+#endif
+      if (!hpm3_inhibited)
       {
 #ifdef CONFIG_RV64
         CSR(0xb03) += 1;
@@ -2147,15 +2154,23 @@ static int decode_exec(Decode *s)
 #endif
       ;
   word_t inst_advance = 1;
+#ifdef CONFIG_RV_MCOUNTINHIBIT
+  const bool inhibit_cy = (CSR(CSR_MCOUNTINHIBIT) & 0x1) != 0;
+  const bool inhibit_ir = (CSR(CSR_MCOUNTINHIBIT) & 0x4) != 0;
+#else
+  const bool inhibit_cy = false;
+  const bool inhibit_ir = false;
+#endif
 #ifndef CONFIG_RV64
   word_t old_mcycle = CSR(CSR_MCYCLE);
   word_t old_minstret = CSR(CSR_MINSTRET);
 #endif
-  if (!wrote_mcycle) CSR(CSR_MCYCLE) += inst_advance;
-  if (!wrote_minstret && !cpu.instruction_trapped) CSR(CSR_MINSTRET) += inst_advance;
+  if (!wrote_mcycle && !inhibit_cy) CSR(CSR_MCYCLE) += inst_advance;
+  if (!wrote_minstret && !cpu.instruction_trapped && !inhibit_ir) CSR(CSR_MINSTRET) += inst_advance;
 #ifndef CONFIG_RV64
-  if (CSR(CSR_MCYCLE) < old_mcycle) CSR(CSR_MCYCLEH)++;
-  if (CSR(CSR_MINSTRET) < old_minstret) CSR(CSR_MINSTRETH)++;
+  if (!wrote_mcycle && !inhibit_cy && CSR(CSR_MCYCLE) < old_mcycle) CSR(CSR_MCYCLEH)++;
+  if (!wrote_minstret && !cpu.instruction_trapped && !inhibit_ir &&
+      CSR(CSR_MINSTRET) < old_minstret) CSR(CSR_MINSTRETH)++;
 #endif
   /* See RV32 sibling for the deadlock-safety rationale of this gate. */
 #define TIMER_TICK_INTERVAL 1024u
@@ -2722,16 +2737,23 @@ L_EXIT:
   cpu.pc = pc;
   if (batch != 0)
   {
+#ifdef CONFIG_RV_MCOUNTINHIBIT
+    const bool inhibit_cy = (CSR(CSR_MCOUNTINHIBIT) & 0x1) != 0;
+    const bool inhibit_ir = (CSR(CSR_MCOUNTINHIBIT) & 0x4) != 0;
+#else
+    const bool inhibit_cy = false;
+    const bool inhibit_ir = false;
+#endif
 #ifndef CONFIG_RV64
     word_t old_mc = CSR(CSR_MCYCLE);
     word_t old_mi = CSR(CSR_MINSTRET);
-    CSR(CSR_MCYCLE) += (word_t)batch;
-    CSR(CSR_MINSTRET) += (word_t)batch;
-    if (CSR(CSR_MCYCLE) < old_mc) CSR(CSR_MCYCLEH)++;
-    if (CSR(CSR_MINSTRET) < old_mi) CSR(CSR_MINSTRETH)++;
+    if (!inhibit_cy) CSR(CSR_MCYCLE) += (word_t)batch;
+    if (!inhibit_ir) CSR(CSR_MINSTRET) += (word_t)batch;
+    if (!inhibit_cy && CSR(CSR_MCYCLE) < old_mc) CSR(CSR_MCYCLEH)++;
+    if (!inhibit_ir && CSR(CSR_MINSTRET) < old_mi) CSR(CSR_MINSTRETH)++;
 #else
-    CSR(CSR_MCYCLE) += batch;
-    CSR(CSR_MINSTRET) += batch;
+    if (!inhibit_cy) CSR(CSR_MCYCLE) += batch;
+    if (!inhibit_ir) CSR(CSR_MINSTRET) += batch;
 #endif
   }
   return batch;
@@ -2740,16 +2762,23 @@ L_EXIT:
 void isa_fast_batch_commit_counters(uint64_t count)
 {
   if (count == 0) return;
+#ifdef CONFIG_RV_MCOUNTINHIBIT
+  const bool inhibit_cy = (CSR(CSR_MCOUNTINHIBIT) & 0x1) != 0;
+  const bool inhibit_ir = (CSR(CSR_MCOUNTINHIBIT) & 0x4) != 0;
+#else
+  const bool inhibit_cy = false;
+  const bool inhibit_ir = false;
+#endif
 #ifndef CONFIG_RV64
   word_t old_mc = CSR(CSR_MCYCLE);
   word_t old_mi = CSR(CSR_MINSTRET);
-  CSR(CSR_MCYCLE) += (word_t)count;
-  CSR(CSR_MINSTRET) += (word_t)count;
-  if (CSR(CSR_MCYCLE) < old_mc) CSR(CSR_MCYCLEH)++;
-  if (CSR(CSR_MINSTRET) < old_mi) CSR(CSR_MINSTRETH)++;
+  if (!inhibit_cy) CSR(CSR_MCYCLE) += (word_t)count;
+  if (!inhibit_ir) CSR(CSR_MINSTRET) += (word_t)count;
+  if (!inhibit_cy && CSR(CSR_MCYCLE) < old_mc) CSR(CSR_MCYCLEH)++;
+  if (!inhibit_ir && CSR(CSR_MINSTRET) < old_mi) CSR(CSR_MINSTRETH)++;
 #else
-  CSR(CSR_MCYCLE) += count;
-  CSR(CSR_MINSTRET) += count;
+  if (!inhibit_cy) CSR(CSR_MCYCLE) += count;
+  if (!inhibit_ir) CSR(CSR_MINSTRET) += count;
 #endif
 }
 

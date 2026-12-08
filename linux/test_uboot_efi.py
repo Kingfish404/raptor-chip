@@ -4,10 +4,12 @@ import os
 import json
 from pathlib import Path
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import zlib
 import unittest
 from contextlib import redirect_stdout
@@ -632,6 +634,199 @@ class BootromTest(unittest.TestCase):
                     self.assertEqual(run.returncode, 0, run.stderr)
                     banner = b'EBBR\r\n' * 2 if mode == 'uart' else b''
                     self.assertEqual(run.stdout, banner + b'K')
+
+
+class NetbootAndSmpTest(unittest.TestCase):
+    def test_smp2_ebbr_dts_compiles_with_two_harts(self):
+        dts = DEFAULT_DTS.parent / 'raptor-ku15p-ebbr-smp2.dts'
+        with tempfile.TemporaryDirectory() as tmp:
+            dtb = Path(tmp) / 'smp2.dtb'
+            compile_dtb(dts, dtb)
+            for cpu in ('/cpus/cpu@0', '/cpus/cpu@1'):
+                res = subprocess.run(['fdtget', str(dtb), cpu, 'mmu-type'],
+                                     capture_output=True, text=True, check=True)
+                self.assertEqual(res.stdout.strip(), 'riscv,sv39')
+
+    @unittest.skipUnless(shutil.which('qemu-system-riscv64'), 'QEMU virt is required')
+    def test_qemu_smp_handoff(self):
+        # Both hart 0 and hart 1 must reach OpenSBI (0x80000000) with their own
+        # mhartid, DTB=0x82000000, and valid fw_dynamic_info in ROM.
+        probe = """
+            .global _start
+        _start:
+            li t0, 0x82000000
+            bne a1, t0, fail
+            li t0, 0x20000000
+            sub t0, a2, t0
+            li t1, 512-48
+            bgtu t0, t1, fail
+            li t0, 1
+            sll t0, t0, a0
+            li t1, 0x82400000
+            amoor.w.aqrl zero, t0, (t1)
+            bnez a0, wait_done
+        wait_both:
+            fence r, r
+            lw t2, 0(t1)
+            li t3, 3
+            bne t2, t3, wait_both
+            li t0, 0x10000000
+            li t1, 83           /* 'S' */
+            sb t1, 0(t0)
+            li t1, 0x5555
+            j finish
+        wait_done:
+            wfi
+            j wait_done
+        fail:
+            li t1, 0x13333
+        finish:
+            li t0, 0x100000
+            sw t1, 0(t0)
+            j finish
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            src = work / 'smp_probe.S'
+            src.write_text(probe)
+            elf = work / 'smp_probe.elf'
+            subprocess.run(['riscv64-unknown-elf-gcc', '-march=rv64ia', '-mabi=lp64', '-nostdlib',
+                            '-Wl,--build-id=none,--no-relax,-Ttext=0x80000000', src, '-o', elf],
+                           check=True)
+            fw = work / 'fw_dynamic.bin'
+            subprocess.run(['riscv64-unknown-elf-objcopy', '-O', 'binary', '-j', '.text', elf, fw],
+                           check=True)
+            (work / 'u-boot.bin').write_bytes(b'UB\xff')
+            (work / 'ebbr.dtb').write_bytes(bytes.fromhex('d00dfeed99'))
+            uboot_efi.build_bootrom(work, smp=True)
+            rom = (work / 'ebbr_bootrom.bin').read_bytes()
+            self.assertLess(len(rom), 512)
+            sizes = [(work / name).stat().st_size for name in uboot_efi.SLOTS]
+            (work / 'header').write_bytes(uboot_efi.boot_header(sizes))
+            cmd = ['qemu-system-riscv64', '-M', 'virt', '-m', '64M', '-smp', '2',
+                   '-display', 'none', '-serial', 'stdio', '-monitor', 'none',
+                   '-bios', 'none', '-no-reboot']
+            cmd += uboot_efi.qemu_loader(work / 'ebbr_bootrom.bin', 0x20000000, reset_pc=True)
+            cmd += ['-device', 'loader,addr=0x20000000,cpu-num=1']
+            for name, addr in uboot_efi.SLOTS.items():
+                cmd += uboot_efi.qemu_loader(work / name, addr)
+            cmd += uboot_efi.qemu_loader(work / 'header', 0x82200000)
+            run = subprocess.run(cmd, capture_output=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout, b'S')
+
+    def test_uboot_script_image_and_netboot_prepare(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            kernel = work / 'Image.src'
+            initrd = work / 'initrd.src'
+            kernel.write_bytes(b'KERNEL_BYTES' * 16)
+            initrd.write_bytes(b'INITRD_BYTES' * 8)
+
+            out_nfs = work / 'tftp-nfs'
+            manifest = uboot_efi.prepare_netboot(
+                out_nfs, kernel, root_mode='nfs',
+                nfs_server='192.168.50.1', nfs_root='/srv/nfs/ubuntu',
+            )
+            self.assertEqual(manifest['schema'], 'raptor-uboot-netboot-v1')
+            self.assertEqual(manifest['root_mode'], 'nfs')
+            script = (out_nfs / 'boot.cmd').read_text()
+            self.assertIn('tftpboot ${kernel_addr_r} Image', script)
+            self.assertIn('vers=3,tcp,nolock,rsize=32768,wsize=32768', script)
+            self.assertNotIn('noatime', script)
+            self.assertIn('booti ${kernel_addr_r} - ${fdtcontroladdr}', script)
+
+            img = (out_nfs / 'boot.scr.uimg').read_bytes()
+            hdr = uboot_efi.UBOOT_IMG_HEADER.unpack(img[:64])
+            self.assertEqual(hdr[0], uboot_efi.UBOOT_IMG_MAGIC)
+            self.assertEqual(hdr[7:11], (5, 26, 6, 0))
+            blank = uboot_efi.UBOOT_IMG_HEADER.pack(hdr[0], 0, *hdr[2:])
+            self.assertEqual(hdr[1], zlib.crc32(blank) & 0xffffffff)
+            self.assertEqual(hdr[6], zlib.crc32(img[64:]) & 0xffffffff)
+
+            out_rd = work / 'tftp-initrd'
+            uboot_efi.prepare_netboot(out_rd, kernel, initrd=initrd, root_mode='initrd')
+            rd_script = (out_rd / 'boot.cmd').read_text()
+            self.assertIn('tftpboot ${ramdisk_addr_r} initrd.img', rd_script)
+            self.assertIn('booti ${kernel_addr_r} ${ramdisk_addr_r}:${filesize}', rd_script)
+            pxe = (out_rd / 'pxelinux.cfg/default').read_text()
+            self.assertIn('INITRD /initrd.img', pxe)
+
+    def test_tftp_server_roundtrip_and_traversal_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = bytes((i * 37) & 0xff for i in range(3200))
+            (root / 'sample.bin').write_bytes(payload)
+
+            probe_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            probe_sock.bind(('127.0.0.1', 0))
+            port = probe_sock.getsockname()[1]
+            probe_sock.close()
+
+            server = threading.Thread(
+                target=uboot_efi.serve_tftp,
+                args=(root, '127.0.0.1', port, 1),
+                daemon=True,
+            )
+            server.start()
+            # Give server thread a brief moment to bind
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as cli:
+                cli.settimeout(3.0)
+                # 1. Path traversal must be rejected with TFTP ERROR 1
+                bad_rrq = struct.pack('>H', 1) + b'../etc/passwd\x00octet\x00'
+                for _ in range(10):
+                    cli.sendto(bad_rrq, ('127.0.0.1', port))
+                    try:
+                        pkt, _ = cli.recvfrom(512)
+                        break
+                    except socket.timeout:
+                        continue
+                self.assertEqual(struct.unpack('>HH', pkt[:4]), (5, 1))
+
+                # 2. Valid RFC 2348 blksize=1468 + tsize download
+                rrq = (struct.pack('>H', 1)
+                       + b'sample.bin\x00octet\x00blksize\x001468\x00tsize\x000\x00')
+                cli.sendto(rrq, ('127.0.0.1', port))
+                oack, peer = cli.recvfrom(512)
+                self.assertEqual(struct.unpack('>H', oack[:2])[0], 6)
+                self.assertIn(b'blksize\x001468\x00', oack[2:])
+                self.assertIn(f'tsize\x00{len(payload)}\x00'.encode(), oack[2:])
+                cli.sendto(struct.pack('>HH', 4, 0), peer)
+                received = bytearray()
+                seen_blocks = []
+                while True:
+                    pkt, data_peer = cli.recvfrom(2048)
+                    op, blk = struct.unpack('>HH', pkt[:4])
+                    self.assertEqual(op, 3)
+                    seen_blocks.append(blk)
+                    chunk = pkt[4:]
+                    received.extend(chunk)
+                    # Inject a duplicate ACK for block 1 to verify RFC 1123 handling.
+                    if blk == 1:
+                        cli.sendto(struct.pack('>HH', 4, blk), data_peer)
+                    cli.sendto(struct.pack('>HH', 4, blk), data_peer)
+                    if len(chunk) < 1468:
+                        break
+                self.assertEqual(seen_blocks, [1, 2, 3])
+                self.assertEqual(bytes(received), payload)
+            server.join(timeout=3.0)
+
+    def test_fpga_ebbr_dts_includes_default_dw_wdt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ('raptor-ku15p-ebbr.dts', 'raptor-ku15p-ebbr-smp2.dts',
+                         'raptor-ku5p-ebbr.dts'):
+                dtb = Path(tmp) / (name + '.dtb')
+                compile_dtb(DEFAULT_DTS.with_name(name), dtb)
+                compat = subprocess.check_output(
+                    ['fdtget', '-t', 's', dtb, '/soc/watchdog@1000a000', 'compatible'],
+                    text=True,
+                ).strip()
+                irq = subprocess.check_output(
+                    ['fdtget', '-t', 'u', dtb, '/soc/watchdog@1000a000', 'interrupts'],
+                    text=True,
+                ).strip()
+                self.assertEqual(compat, 'snps,dw-wdt')
+                self.assertEqual(irq, '8')
 
 
 if __name__ == '__main__':

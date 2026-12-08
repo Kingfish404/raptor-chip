@@ -2,7 +2,7 @@
 
 本目录提供 RV64 特权测试配置，覆盖 S/U、Sv39/Svade 等能力。支持范围应以当前 RTL、配置和本次测试结果为准。
 
-首次验证集合为上游 `Svade` 目录中的 Sv39 S-mode/U-mode 两例；Sv32、Sv48、 Sv57 因目标配置不支持而排除。测试源码不修改，保留上游 NORUN 标签。 Sail 0.13.1 生成期望签名，DUT 执行自检查 ELF，无需 NEMU 差分。
+首次验证集合为上游 `Svade` 目录中的 Sv39 S-mode/U-mode 两例；Sv32、Sv48、 Sv57 因目标配置不支持而排除。测试源码不修改，保留上游 NORUN 标签。主线 Sail 0.16 生成期望签名，DUT 执行自检查 ELF，无需 NEMU 差分。
 
 ```sh
 make -C verification riscof-gen ISA=rv64 \
@@ -29,13 +29,9 @@ UDB 0.1.16 使用 Sv39 1.0.0、STVEC_MODES 和 STVEC_BASE_ALIGNMENT_VECTORED； 
 
 此配置的外部/软件中断注入宏尚未实现；PMA 使用测试 RAM 投影。其他特权测试及参数可逐项审核后扩展集合，并保留上游 NORUN 标签。
 
-### Configurable-ASID Sail model (phase 40)
+### Sail 0.16 configuration
 
-`sail-asid9.json` targets upstream sail-riscv commit `803f192b5906e39eeff2d31269d2e88a3baf7326`, built with Sail compiler 0.20.2. The model still reports version `0.13.1`; record its source commit and binary hash rather than identifying it by that version string alone. Keep `sail.json` for the previously installed model: the two configuration schemas differ.
-
-To use the new model, copy this configuration directory to an isolated build location and copy `sail-asid9.json` over that copy's `sail.json`. Set `ACT4_CONFIG` to the copied `test_config.yaml` and `ACT4_SAIL_DIR` to the new model binary directory. Validate that copied configuration using `--config-override <copied-sail.json> --validate-config` before generation. Use `ACT4_EXTENSIONS=Sv,Svbare,SvPMP,ExceptionsSm,ExceptionsZc` and explicitly clear `EXCLUDE_EXTENSIONS` for the 39-test phase-40 selection. The NPC runner requires `--trap-on-ebreak` with this platform's finisher halt macros.
-
-The new override sets `memory.asidlen=9`, migrates LR/SC exception fields, disables newly inherited extensions outside this verification projection, retains Sstvecd, and fixes delegation masks to the RTL's implemented masks. It selects the supervisor tests for this phase.
+`sail.json` targets mainline Sail 0.16 directly (with `memory.asidlen = 9`, `writable_fiom = true`, and Raptor's implemented delegation masks). Validate it with `sail_riscv_sim --config verification/riscof/raptor-rv64s/sail.json --validate-config`. Use `ACT4_EXTENSIONS=Sv,Svbare,SvPMP,ExceptionsSm,ExceptionsZc` and explicitly clear `EXCLUDE_EXTENSIONS` when running supervisor subsets. The NPC runner requires `--trap-on-ebreak` with this platform's finisher halt macros.
 
 
 ## Archived whole-access PMP experiment

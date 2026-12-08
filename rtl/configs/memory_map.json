@@ -11,6 +11,7 @@
     "virtio": {"base": "0x10001000", "size": "0x00001000"},
     "virtio_net": {"base": "0x10002000", "size": "0x00001000"},
     "virtio_rng": {"base": "0x10003000", "size": "0x00001000"},
+    "wdt": {"base": "0x1000a000", "size": "0x00001000"},
     "litex_csr": {"base": "0x11000000", "size": "0x01000000"},
     "litex_uart": {"base": "0x11001800", "size": "0x00000100"},
     "liteeth_buffers": {"base": "0x18000000", "size": "0x01000000"},

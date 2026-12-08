@@ -15,15 +15,10 @@ The default CPU NIC on both boards is the RTL VirtIO-MMIO network device at
 (`02:52:41:50:15:01`), alongside the A/B forwarding ports. U-Boot, Ubuntu
 `linux-image-generic`, Debian, Alpine, FreeBSD and NetBSD can use their standard
 VirtIO drivers. The distribution targets build mainline Linux `7.3.5` from the
-RISC-V defconfig and the common configuration fragment. The three Linux
-distributions share the resulting VirtIO kernel. [Kernel configuration](linux/distro.config)
-
-**Legacy Ethernet controllers (deprecated).** To build a board image and kernel
-using the older Ethernet drivers, pass `VIRTIO_NET=0` to both Make invocations or
-`--virtio-net 0` to both Python tools. KU5P uses the Raptor packet SRAM driver at
-`0x18000000`. KU15P uses LiteEth with the aligned PIO patch at `0x18002000`. Explicit
-`ETH_DMA=1` selects the older ring-DMA driver. Legacy builds report their
-selection on stderr. [Raptor driver](linux/raptor_eth.c) · [LiteEth patch](linux/liteeth-native-pio.patch)
+RISC-V defconfig and the common configuration fragment with standard mainline
+`virtio_mmio` / `virtio_net` and `snps,dw-wdt` drivers (no out-of-tree NIC
+drivers or kernel patches). The three Linux distributions share the resulting
+VirtIO kernel. [Kernel configuration](linux/distro.config)
 
 Programming KU15P reconfigures the FPGA and temporarily interrupts any network
 using its A/B bridge. Schedule that operation after dependent KU5P work has
@@ -123,7 +118,7 @@ hardware or service dependencies.
 DNS uses the configured server directly through `/etc/resolv.conf` and the
 distribution's `files dns` NSS configuration; `systemd-resolved` is masked.
 
-The SoC instantiates a volatile `rapt_goldfish_rtc` (`0x00101000`, PLIC IRQ 6),
+The SoC instantiates a volatile `rapt_goldfish_rtc` (`0x10009000`, PLIC IRQ 6),
 and `distro.py boot` stamps `/chosen/raptor,host-epoch` (plus optional
 `--http-proxy` / `UBUNTU_HTTP_PROXY` and `--apt-mirror` / `UBUNTU_APT_MIRROR`
 settings) into the temporary DTB for early `raptor-boot-env` synchronization
@@ -332,7 +327,7 @@ the RNG, SDHCI and PCIe/NVMe windows. [RQIO host and device map](../../tools/qem
 ## 5-OS Footprint, SSH Interactivity, and Microbenchmark Comparison (50 MHz KU15P)
 
 Controlled measurements on MLK-CU08-KU15P (`rv64-default-w4` @ 50 MHz, no L2,
-`rapt_native_io_soc` with `VirtIO-Net`, 5 trials per SSH metric):
+`rapt_fpga_soc` with `VirtIO-Net`, 5 trials per SSH metric):
 
 | OS (`riscv64`) | Init & Libc | Idle RAM | Cold SSH | Warm SSH (`ControlMaster`) | `fork+exec` (`/bin/true`) | CoreMark (`CM/MHz` / IPC) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |

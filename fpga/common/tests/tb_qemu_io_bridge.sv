@@ -1,5 +1,5 @@
 `timescale 1ns / 1ps
-`include "native_ddr_model.svh"
+`include "ddr_model.svh"
 
 module tb_qemu_io_bridge;
   localparam int X = `RAPT_XLEN;
@@ -148,21 +148,27 @@ module tb_qemu_io_bridge;
       .out(dma_bus)
   );
 
-  rapt_native_io_bus #(
+  rapt_soc_bus #(
       .XLEN(X),
-      .WithDdr(`NATIVE_DDR),
+      .WithDdr(`FPGA_DDR),
       .WithPeripheral(0),
       .WithLocalVirtioNet(0),
       .WithQemuBridge(1),
+      .CoherentDma(0),
       .RamBytes(131072),
       .RomFile("")
   ) u_bus (
       .clk(clk),
       .reset(reset),
+      .cold_reset_i(reset),
+      .quiesce_req_i(1'b0),
+      .reset_cause_i(32'd0),
       .uart_rx(1'b1),
       .uart_tx(),
       .uart_irq(),
       .rtc_irq(),
+      .sw_reset_req_o(),
+      .sw_poweroff_o(),
       .peripheral_rd(),
       .peripheral_wr(),
       .peripheral_raddr(),
@@ -200,7 +206,7 @@ module tb_qemu_io_bridge;
       .ddr(ddr)
   );
 
-  native_ddr_model #(
+  ddr_model #(
       .XLEN(X)
   ) u_ddr (
       .clk(clk),
@@ -574,7 +580,7 @@ module tb_qemu_io_bridge;
     if (irq_mask != 32'h0000_0010) $fatal(1, "SLIP IRQ mismatch: %h", irq_mask);
 
     // Multi-outstanding CPU DDR4 burst reads (MLP >= 5) interleaved with DMA & MMIO.
-    if (`NATIVE_DDR) begin
+    if (`FPGA_DDR) begin
       int beat_cnt[16];
       int total_r;
       use_slip = 1'b0;
@@ -617,8 +623,8 @@ module tb_qemu_io_bridge;
       @(negedge clk);
       cpu.arvalid = 1'b0;
       repeat (3) @(posedge clk);
-      if (u_bus.cpu_ddr_rd_cnt_q < 4'd4)
-        $fatal(1, "expected >=4 in-flight CPU DDR4 reads, got %0d", u_bus.cpu_ddr_rd_cnt_q);
+      if (u_bus.ddr_rd_count < 4'd4)
+        $fatal(1, "expected >=4 in-flight CPU DDR4 reads, got %0d", u_bus.ddr_rd_count);
 
       // Concurrently launch a host DMA_READ_REQ while draining the 5 CPU bursts + MMIO!
       eth_cap_len  = 0;

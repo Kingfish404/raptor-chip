@@ -20,8 +20,8 @@ def main():
     p.add_argument('--reference', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--profile', choices=('none', 'rva23'), default='none')
-    p.add_argument('--mcountinhibit', choices=('absent', 'zero'), default='zero',
-                   help='Expected optional CSR policy: standalone profile zero, Raptor reference absent')
+    p.add_argument('--mcountinhibit', choices=('absent', 'zero', 'writable'), default='writable',
+                   help='Expected Priv v1.11 mcountinhibit CSR policy')
     a = p.parse_args()
     if a.profile == 'rva23':
         if a.xlen != 64:
@@ -124,7 +124,37 @@ def main():
                     if csr in (0xc03,0xc1f) and priv!=3: allowed=False
                     check('csr-access',[s.pc[0],s.mcause[0]],[pc+4,0] if allowed else [0x80ff0000,2])
                     if allowed and csr in (0xc03,0xc1f,0xb03,0xb1f,0x323,0x33f):check('hpm-zero',s.gpr[3],0)
-    if x==64:
+    if a.mcountinhibit == 'writable':
+        wmask = 0xd if a.profile == 'rva23' else 0x5
+        ref.reset(); s.gpr[1] = mask
+        pc = ref.run([0x32009073, 0x320021f3])  # csrw mcountinhibit, x1; csrr x3, mcountinhibit
+        check('mcountinhibit-warl-mask', [s.gpr[3], s.pc[0], s.mcycle[0], s.minstret[0]],
+              [wmask, pc + 8, 100, 100])
+        # Inhibit CY only: mcycle freezes, minstret increments.
+        ref.reset(); s.gpr[1] = 0x1
+        pc = ref.run([0x32009073, 0x00100193, 0x32002273])
+        check('mcountinhibit-cy', [s.gpr[4], s.mcycle[0], s.minstret[0], s.pc[0]],
+              [0x1, 100, 103, pc + 12])
+        # Inhibit IR only: minstret freezes, mcycle increments.
+        ref.reset(); s.gpr[1] = 0x4
+        pc = ref.run([0x32009073, 0x00100193, 0x32002273])
+        check('mcountinhibit-ir', [s.gpr[4], s.mcycle[0], s.minstret[0], s.pc[0]],
+              [0x4, 103, 100, pc + 12])
+        # Explicit writes to mcycle/minstret succeed while inhibited; clearing resumes counting.
+        ref.reset(); s.gpr[1] = 0x5; s.gpr[2] = 0x1234; s.gpr[5] = 0x5678
+        ref.run([0x32009073, 0xb0011073, 0xb0229073, 0x00000013])
+        check('mcountinhibit-explicit-write', [s.mcycle[0], s.minstret[0]], [0x1234, 0x5678])
+        ref.run([0x32001073, 0x00000013])  # csrw mcountinhibit, x0; nop
+        check('mcountinhibit-resume', [s.mcycle[0], s.minstret[0]], [0x1236, 0x567a])
+        # M-mode only: S-mode and U-mode accesses must trap with illegal instruction.
+        for priv in (0, 1):
+            ref.reset(); s.priv[0] = bytes([priv])
+            pc = ref.run([0x320021f3])
+            check('mcountinhibit-priv-trap', [s.mcause[0], s.mepc[0], s.pc[0]],
+                  [2, pc, 0x80ff0000])
+        # Leave counters uninhibited for subsequent checks.
+        ref.reset(); ref.run([0x32001073])
+    elif x == 64:
         ref.reset();s.gpr[1]=mask
         if a.mcountinhibit == 'zero':
             pc=ref.run([0x32009073,0x320021f3])

@@ -30,7 +30,7 @@ def rtl_sources():
     rtl = sorted(p for p in (ROOT / "rtl").rglob("*.sv") if p != package)
     chip = sorted((ROOT / "synth/configs/pin-limited/rtl").glob("*.sv"))
     chip += sorted((ROOT / "synth/configs/io25/rtl").glob("*.sv"))
-    return [package] + rtl + chip + [ROOT / "fpga/common/rtl/rapt_native_uart.sv"]
+    return [package] + rtl + chip + [ROOT / "fpga/common/rtl/rapt_uart.sv"]
 
 
 def board_sources():

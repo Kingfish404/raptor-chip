@@ -50,7 +50,8 @@ MUTATIONS = {
         ('trigger-cause', "debug_trigger ? 3'd2", "debug_trigger ? 3'd1"),
     ],
     'reset': [
-        ('early', 'if (core_bus_idle) ndmreset_active_q', "if (1'b1) ndmreset_active_q"),
+        ('early', 'if (core_bus_idle && dma_idle) ndmreset_active_q',
+         "if (1'b1) ndmreset_active_q"),
         ('pulse', 'dm_ndmreset || ndmreset_pending_q) begin', 'dm_ndmreset) begin'),
     ],
 }
@@ -74,6 +75,7 @@ def main():
     parser.add_argument('--jobs', type=int, default=4)
     parser.add_argument('--timeout', type=int, default=180)
     parser.add_argument('--depth', type=int, default=24)
+    parser.add_argument('--solver', choices=['bitwuzla', 'yices', 'z3'], default='bitwuzla')
     parser.add_argument('--controls', choices=['run', 'skip'], default='run')
     args = parser.parse_args()
     if min(args.jobs, args.timeout, args.depth) < 1:
@@ -154,9 +156,9 @@ def main():
             fragment = text[first:last]
             cone = directory / 'debug_reset_cone.sv'
             cone.write_text('module debug_reset_cone(\n'
-                'input logic clock, reset, dm_ndmreset, core_bus_idle,\n'
+                'input logic clock, reset, dm_ndmreset, core_bus_idle, dma_idle,\n'
                 'output logic core_block, core_reset);\n'
-                'logic ndmreset_pending_q, ndmreset_active_q;\n'
+                'logic ndmreset_pending_q, ndmreset_active_q, core_reset_o;\n'
                 + fragment + '\nendmodule\n')
             provenance = dict(source=dut_name, source_sha256=sha(ROOT / dut_name),
                               selected_source_sha256=sha(dut), first_byte=first,
@@ -182,7 +184,7 @@ def main():
                   + '[options]\nprove: mode ' + ('bmc\n' if mutation else 'prove\n')
                   + ('' if mutation else f'cover: mode cover\ncover: depth {args.depth}\n')
                   + f'prove: depth {proof_depth}\ntimeout {args.timeout}\n'
-                  + '[engines]\nsmtbmc yices\n[script]\n' + script)
+                  + f'[engines]\nsmtbmc {args.solver}\n[script]\n' + script)
         (directory / 'contract.sby').write_text(config)
         child = run_sby_task(directory, args.timeout, os.environ.get('RAPTOR_YOSYS_REAL'))
         log = (directory / 'run.log').read_text()

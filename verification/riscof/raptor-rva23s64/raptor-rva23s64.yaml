@@ -235,7 +235,14 @@ params:
     ]
   HPM_COUNTER3_WIDTH: 64
   HPM_EVENTS: [1]
-  MCOUNTINHIBIT_IMPLEMENTED: false
+  MCOUNTINHIBIT_IMPLEMENTED: true
+  COUNTINHIBIT_EN:
+    [
+      true, false, true, true, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+    ]
   MCOUNTENABLE_EN:
     [
       true, true, true, true, false, false, false, false,

@@ -386,22 +386,32 @@ EBBR_DTS ?= $(LINUX_HOME)/dts/raptor-rva23-uefi.dts
 EBBR_CIDATA ?= $(PWD_DIR)/build/ebbr-seed/cidata.img
 EBBR_CROSS ?= riscv64-unknown-elf-
 EBBR_FLASH_HEADER ?= 0
+EBBR_SMP ?= 0
 EBBR_CPU ?= rva23s64
 EBBR_TIMEOUT ?= 600
+EBBR_NETBOOT_DIR ?= $(PWD_DIR)/build/ebbr-tftp
+EBBR_NETBOOT_MODE ?= initrd
+EBBR_NFS_SERVER ?= 192.168.50.1
+EBBR_NFS_ROOT ?= /srv/nfs/raptor
+EBBR_TFTP_HOST ?= 0.0.0.0
+EBBR_TFTP_PORT ?= 69
 _ebbr_fw_args = --firmware "$(EBBR_FW)" --uboot "$(EBBR_UBOOT)" \
 	$(if $(EBBR_OPENSBI_SHA256),--opensbi-sha256 "$(EBBR_OPENSBI_SHA256)") \
 	$(if $(EBBR_UBOOT_SHA256),--uboot-sha256 "$(EBBR_UBOOT_SHA256)")
-_ebbr_rom_args = --cross "$(EBBR_CROSS)" --flash-header "$(EBBR_FLASH_HEADER)"
+_ebbr_rom_args = --cross "$(EBBR_CROSS)" --flash-header "$(EBBR_FLASH_HEADER)" \
+	$(if $(filter 1 true yes,$(EBBR_SMP)),--smp)
 
 .PHONY: ebbr-bootrom ebbr-dtb ebbr-cidata ebbr-fetch ebbr-verify-upstream prepare-ebbr \
-	verify-image jtag-load-script boot-qemu-ebbr boot-fpga-ebbr ebbr-test
+	verify-image jtag-load-script boot-qemu-ebbr boot-fpga-ebbr ebbr-test \
+	ebbr-netboot-prepare ebbr-tftp-serve boot-qemu-netboot
 
 ebbr-bootrom: ## Build the reset ROM, RV64 readmemh file and OpenSBI dynamic info
 	$(EBBR_TOOL) ebbr-bootrom -o "$(EBBR_DIR)" $(_ebbr_rom_args)
 
-ebbr-dtb: ## Compile all three static hardware trees
+ebbr-dtb: ## Compile all static EBBR hardware trees (single-hart and SMP2)
 	@mkdir -p "$(EBBR_DIR)"
-	@set -e; for board in raptor-rva23-uefi raptor-ku15p-ebbr raptor-ku5p-ebbr; do \
+	@set -e; for board in raptor-rva23-uefi raptor-ku15p-ebbr raptor-ku15p-ebbr-smp2 \
+			raptor-ku5p-ebbr; do \
 		dtc -I dts -O dtb -o "$(EBBR_DIR)/$$board.dtb" "$(LINUX_HOME)/dts/$$board.dts"; done
 
 ebbr-cidata: $(EBBR_CIDATA) ## Build the reproducible FAT NoCloud seed
@@ -436,6 +446,24 @@ boot-qemu-ebbr: prepare-ebbr ## Boot the stock disk in a QEMU snapshot and test 
 	@test -f "$(EBBR_IMAGE)" || { echo 'Set EBBR_IMAGE to the Ubuntu disk image'; exit 1; }
 	$(EBBR_TOOL) boot-qemu-ebbr --bundle "$(EBBR_DIR)" --disk "$(EBBR_IMAGE)" \
 		--cpu "$(EBBR_CPU)" --timeout "$(EBBR_TIMEOUT)"
+
+ebbr-netboot-prepare: ## Stage stock U-Boot TFTP/PXE netboot root (boot.scr.uimg + Image)
+	@test -f "$(EBBR_KERNEL)" || { echo 'Set EBBR_KERNEL to the Linux Image path'; exit 1; }
+	$(EBBR_TOOL) pxe-prepare -o "$(EBBR_NETBOOT_DIR)" --kernel "$(EBBR_KERNEL)" \
+		$(if $(EBBR_INITRD),--initrd "$(EBBR_INITRD)") \
+		--root-mode "$(EBBR_NETBOOT_MODE)" \
+		--nfs-server "$(EBBR_NFS_SERVER)" --nfs-root "$(EBBR_NFS_ROOT)" \
+		$(if $(EBBR_BOOTARGS),--bootargs "$(EBBR_BOOTARGS)")
+
+ebbr-tftp-serve: ## Serve the prepared U-Boot netboot root over RFC 2348 TFTP
+	$(EBBR_TOOL) tftp-serve --root "$(EBBR_NETBOOT_DIR)" \
+		--host "$(EBBR_TFTP_HOST)" --port "$(EBBR_TFTP_PORT)"
+
+boot-qemu-netboot: prepare-ebbr ## Run ebbr_bootrom -> OpenSBI -> U-Boot TFTP netboot in QEMU
+	$(EBBR_TOOL) boot-qemu-netboot --bundle "$(EBBR_DIR)" --tftp-root "$(EBBR_NETBOOT_DIR)" \
+		--smp "$(if $(filter 1 true yes,$(EBBR_SMP)),2,1)" \
+		$(if $(EBBR_DISK),--disk "$(EBBR_DISK)") \
+		$(if $(EBBR_LOG),--log "$(EBBR_LOG)") --timeout "$(EBBR_TIMEOUT)"
 
 ebbr-test: ## Run the EBBR unit tests, including RV64 handoff tests when QEMU is installed
 	cd "$(LINUX_HOME)/.." && $(LINUX_PYTHON) -m unittest linux/test_uboot_efi.py

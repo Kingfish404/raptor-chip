@@ -46,9 +46,9 @@ def build(directory, clock_hz, baud, cross="riscv64-unknown-elf-"):
         if saved["inputs"] == inputs and saved["sha256"] == hashlib.sha256(binary.read_bytes()).hexdigest():
             return binary
         raise RuntimeError("RAM loader artifact changed")
-    (out / "native_map.h").write_text(
-        '#define NATIVE_BOARD_STRING "RAM loader"\n'
-        '#define NATIVE_XLEN_STRING "64"\n#define UART_BASE 0x10000000u\n'
+    (out / "fpga_map.h").write_text(
+        '#define FPGA_BOARD_STRING "RAM loader"\n'
+        '#define FPGA_XLEN_STRING "64"\n#define UART_BASE 0x10000000u\n'
         '#define RAM_BASE 0x80000000u\n#define RAM_BYTES 0x80000000u\n'
         f"#define UART_DIVISOR {clock_hz // (16 * baud)}u\n")
     (out / "loader.ld").write_text('''OUTPUT_ARCH(riscv)

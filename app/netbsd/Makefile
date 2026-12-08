@@ -68,15 +68,22 @@ NETBSD_FPGA_WORK    ?= $(NETBSD_BUILD_DIR)/fpga-work
 OS_BOOT_TOOL        := $(RAPTOR_HOME)/tools/qemu_io_bridge/os_image_boot.py
 QEMU_RV64_CPU       ?= rv64,zba=true,zbb=true,zbc=true,zbs=true,zicbom=true,zicboz=true,svpbmt=true,sstc=false,v=true
 FPGA_BOARD          ?= $(RAPTOR_HOME)/fpga/mlk-cu08-ku15p
-FPGA_Board_DTS      := $(FPGA_BOARD)/build/rv64-default-w4-ddr-50MHz-*/native.dts
-FPGA_IO_DTS         := $(firstword $(shell grep -l "virtio_mmio@10001000" $(FPGA_Board_DTS) 2>/dev/null))
-FPGA_DTB            ?= $(patsubst %/native.dts,%/native.dtb,$(FPGA_IO_DTS))
+FPGA_BOARD_DTS      := $(FPGA_BOARD)/build/rv64-default-*-ddr-50MHz-*/board.dts
+FPGA_IO_DTS         := $(firstword $(shell grep -l "virtio_mmio@10001000" $(FPGA_BOARD_DTS) 2>/dev/null))
+FPGA_DTB            ?= $(patsubst %/board.dts,%/board.dtb,$(FPGA_IO_DTS))
 FPGA_PORT           ?= /dev/ttyUSB0
 FPGA_SERVER         ?= 192.168.50.1
 FPGA_LOADER         ?= 192.168.50.92
 FPGA_BRIDGE         ?= 192.168.50.93
 FPGA_MAC            ?= 02:52:41:50:15:01
-NETBSD_DIRECT_KERNEL ?= 1
+NETBSD_DIRECT_KERNEL ?= 0
+EBBR_SMP            ?= 0
+OPENOCD_CFG         ?=
+OPENSBI_SCOUNTEREN  ?= 0
+_netbsd_ebbr_opts = $(if $(filter 1,$(EBBR_SMP)),--smp) \
+	$(if $(OPENOCD_CFG),--ebbr-openocd $(OPENOCD_CFG)) \
+	$(if $(filter 1,$(OPENSBI_SCOUNTEREN)),--opensbi-scounteren) \
+	$(if $(FPGA_DTB),--dtb $(FPGA_DTB))
 
 .PHONY: help check check-images fetch list-arch tools tools-rv32 tools-rv64 \
 	build-rv32 build-rv64 rv32 rv64 sim-payload-rv32 sim-payload-rv64 \
@@ -397,47 +404,37 @@ $(NETBSD_FPGA_IMG): $(NETBSD_DL_IMG) $(NETBSD_DL_KERN)
 
 prepare-fpga-rv64: $(NETBSD_FPGA_IMG) ## Provision NetBSD RV64 image with SSH & microbenchmarks
 
-qemu-image-pristine-rv64: $(NETBSD_DL_IMG) ## Boot unmodified official riscv64.img via U-Boot UEFI
-	$(PYTHON) $(OS_BOOT_TOOL) firmware --work-dir $(NETBSD_FPGA_WORK) --jobs $(NPROC)
-	exec qemu-system-riscv64 -M virt -cpu $(QEMU_RV64_CPU) -smp 2 -m 4G \
-		-nographic -global virtio-mmio.force-legacy=false -snapshot \
-		-bios $(NETBSD_FPGA_WORK)/opensbi-u-boot/platform/generic/firmware/fw_dynamic.bin \
-		-kernel $(NETBSD_FPGA_WORK)/uboot/usr/lib/u-boot/qemu-riscv64_smode/u-boot.bin \
-		-drive file=$(NETBSD_DL_IMG),format=raw,if=none,id=hd0 \
-		-device virtio-blk-device,drive=hd0 -device virtio-rng-device \
-		-netdev user,id=net0,hostfwd=tcp::2226-:22 \
-		-device virtio-net-device,netdev=net0,mac=$(FPGA_MAC)
+qemu-image-pristine-rv64: $(NETBSD_DL_IMG) ## Boot unmodified riscv64.img via unified EBBR in QEMU
+	$(PYTHON) $(OS_BOOT_TOOL) qemu-boot \
+		--disk $(NETBSD_DL_IMG) --work-dir $(NETBSD_FPGA_WORK) \
+		--cpu $(QEMU_RV64_CPU) --smp 2 --memory 4G \
+		--mac $(FPGA_MAC) --ssh-port 2226 --snapshot \
+		$(if $(filter 1,$(OPENSBI_SCOUNTEREN)),--opensbi-scounteren)
 
-qemu-image-rv64: $(NETBSD_FPGA_IMG) ## Boot SSH-provisioned NetBSD RV64 image in QEMU
-	$(PYTHON) $(OS_BOOT_TOOL) firmware --work-dir $(NETBSD_FPGA_WORK) --jobs $(NPROC)
-	exec qemu-system-riscv64 -M virt -cpu $(QEMU_RV64_CPU) -smp 2 -m 4G \
-		-nographic -global virtio-mmio.force-legacy=false \
-		-bios $(NETBSD_FPGA_WORK)/opensbi-u-boot/platform/generic/firmware/fw_dynamic.bin \
-		-kernel $(NETBSD_DL_KERN) -append "root=dk1" \
-		-drive file=$(NETBSD_FPGA_IMG),format=raw,if=none,id=hd0 \
-		-device virtio-blk-device,drive=hd0 -device virtio-rng-device \
-		-netdev user,id=net0,hostfwd=tcp::2226-:22 \
-		-device virtio-net-device,netdev=net0,mac=$(FPGA_MAC)
+qemu-image-rv64: $(NETBSD_FPGA_IMG) ## Boot SSH-provisioned NetBSD RV64 image via unified EBBR
+	$(PYTHON) $(OS_BOOT_TOOL) qemu-boot \
+		--disk $(NETBSD_FPGA_IMG) --work-dir $(NETBSD_FPGA_WORK) \
+		--cpu $(QEMU_RV64_CPU) --smp 2 --memory 4G \
+		--mac $(FPGA_MAC) --ssh-port 2226 \
+		$(if $(filter 1,$(OPENSBI_SCOUNTEREN)),--opensbi-scounteren)
 
 fpga-boot-pristine-rv64: $(NETBSD_DL_IMG) ## Boot unmodified official riscv64.img on FPGA (COW)
-	@test -n "$(FPGA_DTB)" || { echo "error: set FPGA_DTB=/path/to/native.dtb"; exit 1; }
 	$(PYTHON) $(OS_BOOT_TOOL) fpga-boot \
-		--board $(FPGA_BOARD) --dtb $(FPGA_DTB) --disk $(NETBSD_DL_IMG) \
+		--board $(FPGA_BOARD) --disk $(NETBSD_DL_IMG) \
 		--work-dir $(NETBSD_FPGA_WORK) --port $(FPGA_PORT) \
 		--server $(FPGA_SERVER) --loader-ip $(FPGA_LOADER) \
 		--bridge-ip $(FPGA_BRIDGE) --mac $(FPGA_MAC) \
-		--snapshot --keep-alive
+		$(_netbsd_ebbr_opts) --snapshot --keep-alive
 
 NETBSD_FPGA_KERN_ARGS = $(if $(filter 1,$(NETBSD_DIRECT_KERNEL)),--kernel $(NETBSD_DL_KERN_BIN) --bootargs "root=dk1",)
 
 fpga-boot-rv64: $(NETBSD_FPGA_IMG) $(NETBSD_DL_KERN_BIN) ## Boot SSH-provisioned NetBSD on FPGA
-	@test -n "$(FPGA_DTB)" || { echo "error: set FPGA_DTB=/path/to/native.dtb"; exit 1; }
 	$(PYTHON) $(OS_BOOT_TOOL) fpga-boot \
-		--board $(FPGA_BOARD) --dtb $(FPGA_DTB) --disk $(NETBSD_FPGA_IMG) \
+		--board $(FPGA_BOARD) --disk $(NETBSD_FPGA_IMG) \
 		--work-dir $(NETBSD_FPGA_WORK) --port $(FPGA_PORT) \
 		--server $(FPGA_SERVER) --loader-ip $(FPGA_LOADER) \
 		--bridge-ip $(FPGA_BRIDGE) --mac $(FPGA_MAC) \
-		$(NETBSD_FPGA_KERN_ARGS) --keep-alive
+		$(_netbsd_ebbr_opts) $(NETBSD_FPGA_KERN_ARGS) --keep-alive
 
 clean: ## Remove NetBSD source and build artifacts
 	rm -rf $(NETBSD_SRC_DIR) $(NETBSD_BUILD_DIR)

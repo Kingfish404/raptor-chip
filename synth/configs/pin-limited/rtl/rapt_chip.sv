@@ -162,6 +162,8 @@ module rapt_chip #(
       .reset(reset),
       .core_reset_o(core_reset),
       .writeback_error_o(writeback_error_unused),
+      .cold_reset_i(reset),
+      .wdt_reset_req_o(),
       .external_write_valid_i(1'b0),
       .external_write_pending_i(1'b0),
       .external_write_first_i('0),

@@ -15,7 +15,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import fast_upload
 import distro as ubuntu
-import native_build
+import fpga_build
 from unittest.mock import patch
 
 FPGA = Path(__file__).resolve().parents[2]
@@ -73,11 +73,6 @@ class DistroTests(unittest.TestCase):
             ubuntu.configure(FPGA / "rk-xcku5p-f")
             self.assertEqual(ubuntu.kernel(args), root)
             ubuntu.configure(FPGA / "mlk-cu08-ku15p")
-            with self.assertRaisesRegex(RuntimeError, "32-bit packet PIO"):
-                ubuntu.kernel(args)
-            name = "liteeth-native-pio.patch"
-            record["inputs"]["driver"][name] = ubuntu.sha(ubuntu.COMMON / "linux" / name)
-            ubuntu.save(root / "manifest.json", record)
             self.assertEqual(ubuntu.kernel(args), root)
 
     def test_standard_kernel_without_private_sources(self):
@@ -110,7 +105,7 @@ class DistroTests(unittest.TestCase):
     def test_dual_disk_bundle_dtb_and_make_defaults(self):
         for board in ("rk-xcku5p-f", "mlk-cu08-ku15p"):
             ubuntu.configure(FPGA / board)
-            native_build.configure(FPGA / board)
+            fpga_build.configure(FPGA / board)
             for coherent, alias in ((0, "--blk1"), (1, "--cidata")):
                 with self.subTest(board=board, coherent=coherent), tempfile.TemporaryDirectory() as temp:
                     out = Path(temp)
@@ -124,14 +119,14 @@ class DistroTests(unittest.TestCase):
                                      (1, 1, coherent))
                     board_build = Path(board_info["output"])
                     board_build.mkdir(parents=True)
-                    native_build.device_tree(SimpleNamespace(**cfg), board_build, 0x80000000)
-                    native_dtb = board_build / "native.dtb"
+                    fpga_build.device_tree(SimpleNamespace(**cfg), board_build, 0x80000000)
+                    native_dtb = board_build / "board.dtb"
                     if not coherent:
                         # The same hardware in earlier manifests already forwarded this slot.
                         ubuntu.run(["fdtput", "-r", native_dtb, "/soc/virtio_mmio@10004000"])
                     ubuntu.save(board_build / "manifest.json", {
                         "configuration": cfg, "sha256": "board",
-                        "artifacts": {"native.dtb": ubuntu.sha(native_dtb)},
+                        "artifacts": {"board.dtb": ubuntu.sha(native_dtb)},
                     })
                     files = ("Image", "fw_payload.bin", "kernel.config")
                     for name in files:
@@ -166,7 +161,7 @@ class DistroTests(unittest.TestCase):
                             actual = ubuntu.subprocess.check_output(
                                 ["fdtget", "-t", kind, dtb, node, prop], text=True)
                             self.assertEqual(actual.strip(), value)
-                    self.assertNotIn("ethernet@", (board_build / "native.dts").read_text())
+                    self.assertNotIn("ethernet@", (board_build / "board.dts").read_text())
                     if coherent:
                         self.assertEqual((bundle / "initrd.img").read_bytes(), initrd.read_bytes())
                         self.assertIn("root=/dev/vda", record["bootargs"])
@@ -188,7 +183,7 @@ class DistroTests(unittest.TestCase):
 
     def test_standalone_nfs_prunes_rqio_slots_on_qemu_bridge_bitstream(self):
         ubuntu.configure(FPGA / "mlk-cu08-ku15p")
-        native_build.configure(FPGA / "mlk-cu08-ku15p")
+        fpga_build.configure(FPGA / "mlk-cu08-ku15p")
         with tempfile.TemporaryDirectory() as temp:
             out = Path(temp)
             info = ubuntu.subprocess.check_output(
@@ -200,10 +195,10 @@ class DistroTests(unittest.TestCase):
                              (1, 1, 1))
             board_build = Path(board_info["output"])
             board_build.mkdir(parents=True)
-            native_build.device_tree(SimpleNamespace(**cfg), board_build, 0x80000000)
+            fpga_build.device_tree(SimpleNamespace(**cfg), board_build, 0x80000000)
             ubuntu.save(board_build / "manifest.json", {
                 "configuration": cfg, "sha256": "board",
-                "artifacts": {"native.dtb": ubuntu.sha(board_build / "native.dtb")},
+                "artifacts": {"board.dtb": ubuntu.sha(board_build / "board.dtb")},
             })
             for name in ("Image", "fw_payload.bin", "kernel.config"):
                 (out / name).write_text(name)
@@ -234,29 +229,26 @@ class DistroTests(unittest.TestCase):
                     stdout=ubuntu.subprocess.DEVNULL, stderr=ubuntu.subprocess.DEVNULL)
                 self.assertNotEqual(probe.returncode, 0)
 
-    def test_cu08_dma_requires_matching_board_and_kernel(self):
+    def test_cu08_virtio_net_requires_matching_kernel(self):
         ubuntu.configure(FPGA / "mlk-cu08-ku15p")
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             args = SimpleNamespace(kernel_dir=root, board_build=root, preset="default-w4-l2",
-                                   clock_mhz=100, eth_dma=1)
+                                   clock_mhz=100, virtio_net=1, qemu_bridge=0)
             config = root / "kernel.config"
-            for driver in ("LITEX_LITEETH", "RAPTOR_ETH"):
-                config.write_text(f"CONFIG_{driver}=y\n")
-                ubuntu.save(root / "manifest.json", {
-                    "schema": "raptor-ubuntu-kernel-v1",
-                    "files": {"kernel.config": ubuntu.sha(config)},
-                })
-                if driver == "RAPTOR_ETH":
-                    self.assertEqual(ubuntu.kernel(args), root)
-                else:
-                    with self.assertRaisesRegex(RuntimeError, "ring DMA driver"):
-                        ubuntu.kernel(args)
-            board = {"xlen": 64, "memory": "ddr", "vector": 1, "clock_mhz": 100,
-                     "cm005_bridge": 1, "cm005_ethernet": 1, "preset": args.preset}
-            ubuntu.save(root / "manifest.json", {"configuration": board})
-            with self.assertRaisesRegex(RuntimeError, "ring DMA is absent"):
-                ubuntu.board_directory(args)
+            config.write_text("CONFIG_VIRTIO_MMIO=y\nCONFIG_VIRTIO_NET=y\n")
+            ubuntu.save(root / "manifest.json", {
+                "schema": "raptor-ubuntu-kernel-v1",
+                "files": {"kernel.config": ubuntu.sha(config)},
+            })
+            self.assertEqual(ubuntu.kernel(args), root)
+            config.write_text("CONFIG_VIRTIO_MMIO=y\n")
+            ubuntu.save(root / "manifest.json", {
+                "schema": "raptor-ubuntu-kernel-v1",
+                "files": {"kernel.config": ubuntu.sha(config)},
+            })
+            with self.assertRaisesRegex(RuntimeError, "VIRTIO_NET"):
+                ubuntu.kernel(args)
 
     def test_overlay_rejects_parent_symlink_before_writing(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -438,8 +430,8 @@ class DistroTests(unittest.TestCase):
                                   ("rk-xcku5p-f", "small-smp2")):
             for target, expected in (("debian-rootfs", "--distro 'debian'"),
                                      ("alpine-rootfs", "--distro 'alpine'"),
-                                     ("debian-info", "native_build.py"),
-                                     ("alpine-info", "native_build.py"),
+                                     ("debian-info", "fpga_build.py"),
+                                     ("alpine-info", "fpga_build.py"),
                                      ("alpine-smp-info", f"--preset {smp_preset}"),
                                      ("alpine-smp-bundle", f"--preset '{smp_preset}'")):
                 dry = ubuntu.subprocess.check_output(

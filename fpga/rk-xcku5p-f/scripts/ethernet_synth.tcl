@@ -5,8 +5,8 @@ set out [file normalize [lindex $argv 1]]
 file mkdir $out
 set_param general.maxThreads 4
 create_project -in_memory -part xcku5p-ffvb676-2-i
-read_verilog -sv [file join $src rapt_native_eth.sv]
-synth_design -mode out_of_context -top rapt_native_eth -part xcku5p-ffvb676-2-i
+read_verilog -sv [file join $src rapt_eth_mac.sv]
+synth_design -mode out_of_context -top rapt_eth_mac -part xcku5p-ffvb676-2-i
 create_clock -name sys -period 20.000 [get_ports clk]
 create_clock -name rx -period 8.000 [get_ports rx_clk]
 create_clock -name tx -period 8.000 [get_ports tx_clk]

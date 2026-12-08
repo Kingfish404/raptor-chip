@@ -95,6 +95,23 @@ check_rx:
     addi t0, t0, 1
     addi t1, t1, 1
     bne t1, t2, check_rx
+    /* Kick a second TX frame, collide dirty lines with MMIO writes during DMA,
+       then stop the active TX queue and reset VirtIO-Net mid-DMA. */
+    addi a1, s0, 1536
+    li t0, 2
+    sh t0, 66(a1)
+    li t0, 1
+    sw t0, 0x50(s3)
+    li t1, 0x55aa1234
+    sw t1, 512(s0)
+    sw t0, 0x50(s3)
+    lw t2, 1024(s0)
+    sw t0, 0x64(s3)
+    sw t0, 0x30(s3)
+    sw zero, 0x44(s3)
+    sw zero, 0x70(s3)
+    lw t0, 0x70(s3)
+    bnez t0, fail
 wait_peer_done:
     lw t0, 12(s1)
     beqz t0, wait_peer_done

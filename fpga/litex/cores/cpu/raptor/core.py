@@ -94,6 +94,8 @@ class Raptor(CPU):
             # Clock / Reset.
             i_clock=ClockSignal("sys"),
             i_sram_ctrl_i=self.sram_ctrl,
+            i_cold_reset_i=ResetSignal("sys") | self.reset,
+            o_wdt_reset_req_o=Signal(),
             i_reset=ResetSignal("sys") | self.reset,
             # Interrupt.
             # LiteX IRQ n maps to PLIC source n+1 (source 0 is reserved).
@@ -168,6 +170,7 @@ class Raptor(CPU):
             ]
             self.cpu_params.update(
                 i_clock=ClockSignal(cpu_domain),
+                i_cold_reset_i=ResetSignal(cpu_domain) | reset,
                 i_reset=ResetSignal(cpu_domain) | reset,
                 i_ext_irq_i=irq[:31],
             )

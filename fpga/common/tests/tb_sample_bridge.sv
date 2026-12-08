@@ -9,6 +9,27 @@ module tb_sample_bridge;
   axi4_if cpu ();
   axi4_if mem ();
   axi4_if ddr ();
+  axi4_if dma ();
+  assign dma.arvalid = 1'b0;
+  assign dma.araddr = '0;
+  assign dma.arid = '0;
+  assign dma.arlen = '0;
+  assign dma.arsize = '0;
+  assign dma.arburst = '0;
+  assign dma.arcache = '0;
+  assign dma.rready = 1'b0;
+  assign dma.awvalid = 1'b0;
+  assign dma.awaddr = '0;
+  assign dma.awid = '0;
+  assign dma.awlen = '0;
+  assign dma.awsize = '0;
+  assign dma.awburst = '0;
+  assign dma.awcache = '0;
+  assign dma.wvalid = 1'b0;
+  assign dma.wdata = '0;
+  assign dma.wstrb = '0;
+  assign dma.wlast = 1'b0;
+  assign dma.bready = 1'b0;
   rapt_sample_if sample ();
   logic cpu_reset, bus_idle;
   assign sample.quiescent = sample.halt_req;
@@ -28,15 +49,22 @@ module tb_sample_bridge;
       .mem,
       .sample
   );
-  rapt_native_bus #(
+  rapt_soc_bus #(
       .RamBytes(262144),
+      .WithRtc(0),
       .RomFile("")
   ) bus (
       .clk,
       .reset,
+      .cold_reset_i(reset),
+      .quiesce_req_i(1'b0),
+      .reset_cause_i(32'd0),
       .uart_rx(1'b1),
       .uart_tx(),
       .uart_irq(),
+      .rtc_irq(),
+      .sw_reset_req_o(),
+      .sw_poweroff_o(),
       .peripheral_rd(),
       .peripheral_wr(),
       .peripheral_raddr(),
@@ -44,8 +72,33 @@ module tb_sample_bridge;
       .peripheral_wdata(),
       .peripheral_wstrb(),
       .peripheral_rdata(32'b0),
+      .vnet_req_valid_o(),
+      .vnet_req_write_o(),
+      .vnet_req_addr_o(),
+      .vnet_req_size_o(),
+      .vnet_req_wdata_o(),
+      .vnet_req_wstrb_o(),
+      .vnet_resp_valid_i(1'b1),
+      .vnet_resp_rdata_i(64'd0),
+      .vnet_resp_err_i(1'b1),
+      .bridge_req_valid_o(),
+      .bridge_req_write_o(),
+      .bridge_req_addr_o(),
+      .bridge_req_size_o(),
+      .bridge_req_wdata_o(),
+      .bridge_req_wstrb_o(),
+      .bridge_resp_valid_i(1'b1),
+      .bridge_resp_rdata_i(64'd0),
+      .bridge_resp_err_i(1'b1),
+      .external_write_valid_o(),
+      .external_write_pending_o(),
+      .external_write_first_o(),
+      .external_write_last_o(),
       .idle_o(bus_idle),
+      .io_mmio_i('0),
+      .io_mmio_o(),
       .cpu(mem),
+      .dma,
       .ddr
   );
   assign ddr.awready = '0;

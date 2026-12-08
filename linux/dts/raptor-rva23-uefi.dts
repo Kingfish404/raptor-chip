@@ -53,9 +53,29 @@
 		};
 	};
 
+	pmu {
+		compatible = "riscv,pmu";
+		riscv,event-to-mhpmcounters =
+			<0x00001 0x00001 0x00000001>,
+			<0x00002 0x00002 0x00000004>;
+		riscv,raw-event-to-mhpmcounters =
+			<0x0 0x1 0xffffffff 0xffffffff 0x00000008>;
+	};
+
 	ddr: memory@80000000 {
 		device_type = "memory";
 		reg = <0 0x80000000 0 0x80000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		warm_reboot@bfc00000 {
+			reg = <0 0xbfc00000 0 0x400000>;
+			no-map;
+		};
 	};
 
 	sdhci_clk: sdhci-clock {

@@ -82,15 +82,12 @@ config RV_RVA22S64
     the default RV64 RTL configuration.
 
 config RV_MCOUNTINHIBIT
-  bool "Optional mcountinhibit CSR (read-only zero)"
-  default y if RV_RVA22S64
-  default n
+  bool "Priv v1.11 mcountinhibit CSR"
+  default y
   help
-    Expose the optional mcountinhibit CSR as read-only zero so firmware
-    such as OpenSBI can discover privileged architecture 1.12 through
-    mcounteren, mcountinhibit and menvcfg. Counters always run.
-    Disable when using NEMU as a reference for a core without this CSR,
-    including the current Raptor RTL. This is independent of RVA22S64.
+    Implement the RISC-V Privileged v1.11 mcountinhibit CSR (0x320) with
+    writable CY(0), IR(2), and HPM3(3) when Sscofpmf is enabled, matching
+    Raptor RTL so firmware such as OpenSBI natively discovers Priv v1.11/v1.12.
 
 config RV_EBREAK_HOST_EXIT
   bool "Legacy EBREAK host-exit convention"

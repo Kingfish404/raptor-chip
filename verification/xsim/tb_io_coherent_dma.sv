@@ -17,7 +17,7 @@ module tb_io_coherent_dma #(
   logic [15:0] raddr, waddr;
   logic [31:0] wdata;
   logic [3:0] flags;
-  rapt_native_io_soc #(
+  rapt_fpga_soc #(
       .CoherentDma(1),
       .WithDdr(WithDdr),
       .WithLocalVirtioNet(1),
@@ -29,9 +29,13 @@ module tb_io_coherent_dma #(
   ) dut (
       .clk,
       .reset,
+      .cold_reset_i(reset),
       .uart_rx(1'b1),
       .uart_tx(),
       .writeback_error(wb_error),
+      .wdt_reset_req_o(),
+      .warm_reset_req_o(),
+      .sw_poweroff_o(),
       .peripheral_rd(),
       .peripheral_wr,
       .peripheral_raddr(raddr),
@@ -59,7 +63,7 @@ module tb_io_coherent_dma #(
       .ddr
   );
   if (WithDdr) begin : g_ddr
-    native_ddr_model #(
+    ddr_model #(
         .XLEN(XLEN),
         .MemBytes(8192)
     ) memory (

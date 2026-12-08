@@ -144,6 +144,8 @@ module rng_chip #(
       .sram_ctrl_i      (rapt_pkg::SramCtrlReset),
       .core_reset_o(core_reset_unused),
       .writeback_error_o(writeback_error_o),
+      .cold_reset_i     (reset),
+      .wdt_reset_req_o  (),
       .clock            (clock),
       .io_interrupt     (1'h0),
       .ext_irq_i        (ext_irq_pulse_q[`RAPT_PLIC_NDEV:1]),

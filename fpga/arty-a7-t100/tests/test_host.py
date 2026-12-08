@@ -54,7 +54,7 @@ class HostChecks(unittest.TestCase):
             root = Path(path)
             board = root / "fpga/arty-a7-t100"
             inputs = (root / "rtl/rapt_pkg.sv",
-                      root / "fpga/common/rtl/rapt_native_uart.sv",
+                      root / "fpga/common/rtl/rapt_uart.sv",
                       root / "fpga/common/rtl/rapt_xspi_target.sv", board / "octal.mk")
             for source in inputs:
                 source.parent.mkdir(parents=True, exist_ok=True)

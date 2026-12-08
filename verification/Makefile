@@ -520,6 +520,7 @@ fuzz-clean: ## Clean fuzz artifacts
 ACT4_DIR       := $(VERIFY_HOME)/riscof
 ACT4_REPO      := $(ACT4_DIR)/riscv-arch-test
 ACT4_BRANCH    ?= act4
+ACT4_UPDATE    ?= 1
 ACT4_WORKDIR   := $(BUILD_DIR)/riscof
 ACT4_DEFAULT_SUITE := raptor-rv32gc
 ACT4_VFLAGS    :=
@@ -583,14 +584,21 @@ riscof: riscof-setup ## Run ACT4 compliance tests
 	+$(MAKE) --no-print-directory riscof-gen
 	+$(MAKE) --no-print-directory riscof-run
 
-riscof-setup: ## Clone ACT4 repo and check prerequisites
+riscof-setup: ## Clone or update ACT4 mainline repo and check prerequisites
 	@if [ ! -d "$(ACT4_REPO)" ]; then \
 		echo "[act4] Cloning riscv-arch-test ($(ACT4_BRANCH) branch)..."; \
 		mkdir -p "$(ACT4_DIR)"; \
 		git clone --depth 1 -b "$(ACT4_BRANCH)" \
 			https://github.com/riscv-non-isa/riscv-arch-test.git "$(ACT4_REPO)"; \
-	else echo "[act4] Repo already present at $(ACT4_REPO)"; fi
-	@python3 $(VERIFY_HOME)/scripts/patch_act4_sail.py --repo "$(ACT4_REPO)"
+	elif [ "$(ACT4_UPDATE)" = "1" ]; then \
+		echo "[act4] Updating riscv-arch-test to latest origin/$(ACT4_BRANCH)..."; \
+		git -C "$(ACT4_REPO)" fetch --depth 1 origin "$(ACT4_BRANCH)" && \
+		git -C "$(ACT4_REPO)" checkout -- . && \
+		git -C "$(ACT4_REPO)" reset --hard FETCH_HEAD; \
+	else echo "[act4] Repo already present at $(ACT4_REPO) (ACT4_UPDATE=$(ACT4_UPDATE))"; fi
+	@echo "[act4] Upstream revision: $$(git -C "$(ACT4_REPO)" log -n 1 --oneline)"
+	@python3 $(VERIFY_HOME)/scripts/patch_act4_sail.py --repo "$(ACT4_REPO)" \
+		--sail-version "$(SAIL_VERSION)"
 	@echo "[act4] Checking prerequisites..."
 	@command -v uv >/dev/null 2>&1 \
 		&& echo "[act4] uv: $$(uv --version)" \
@@ -623,7 +631,8 @@ riscof-setup: ## Clone ACT4 repo and check prerequisites
 riscof-gen: ## Generate self-checking ELFs via ACT4 framework
 	@test -d "$(ACT4_REPO)" || { echo "[act4] ERROR: repo not found. Run 'make riscof-setup' first."; exit 1; }
 	@test -f "$(ACT4_CONFIG)" || { echo "[act4] ERROR: config not found: $(ACT4_CONFIG)"; exit 1; }
-	@python3 $(VERIFY_HOME)/scripts/patch_act4_sail.py --repo "$(ACT4_REPO)"
+	@python3 $(VERIFY_HOME)/scripts/patch_act4_sail.py --repo "$(ACT4_REPO)" \
+		--sail-version "$(SAIL_VERSION)"
 	@mkdir -p "$(ACT4_SHIM_BIN)" && \
 		if PATH="$(ACT4_PATH)" command -v ruby >/dev/null 2>&1; then \
 			ln -sf "$$(PATH="$(ACT4_PATH)" command -v ruby)" "$(ACT4_SHIM_BIN)/ruby3.2"; \

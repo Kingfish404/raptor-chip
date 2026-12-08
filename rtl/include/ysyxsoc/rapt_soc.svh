@@ -18,6 +18,11 @@
 `define RAPT_PLIC_NDEV 31
 `define RAPT_PLIC_NCTX 2
 
+// --- Watchdog Timer (Synopsys DesignWare APB WDT + Sticky Flight Recorder) ---
+`define RAPT_WDT_BASE 'h1000a000
+`define RAPT_WDT_SIZE 'h00001000
+`define RAPT_WDT_PLIC_IRQ 8
+
 // --- Timer / clock model (see rtl/include/npc/rapt_soc.svh for details) ---
 `ifndef RAPT_CORE_CLOCK_MHZ
 `define RAPT_CORE_CLOCK_MHZ 1000

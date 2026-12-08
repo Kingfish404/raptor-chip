@@ -66,12 +66,8 @@ public:
   {
     p = get_core(0);
     state = p->get_state();
-    // NEMU's optional CSR advertises continuously running counters (WARL 0),
-    // not Spike's writable inhibit bits. Preserve that platform contract.
-#ifdef CONFIG_RV_MCOUNTINHIBIT
-    state->csrmap[CSR_MCOUNTINHIBIT] =
-        std::make_shared<const_csr_t>(p, CSR_MCOUNTINHIBIT, 0);
-#else
+    // Keep Spike's native writable mcountinhibit (CY/IR) when enabled; erase when absent.
+#ifndef CONFIG_RV_MCOUNTINHIBIT
     state->csrmap.erase(CSR_MCOUNTINHIBIT);
 #endif
     // Set CLINT mtimecmp to UINT64_MAX so MTIP starts deasserted (mtime < mtimecmp)
@@ -119,6 +115,9 @@ public:
     ctx->sr[CSR_MIDELEG] = state->mideleg->read();
     ctx->sr[CSR_MIE] = state->mie->read();
     ctx->sr[CSR_MTVEC] = state->mtvec->read();
+#ifdef CONFIG_RV_MCOUNTINHIBIT
+    ctx->sr[CSR_MCOUNTINHIBIT] = state->mcountinhibit->read();
+#endif
 
     ctx->sr[CSR_MSCRATCH] = state->csrmap[CSR_MSCRATCH]->read();
     ctx->sr[CSR_MEPC] = state->mepc->read();
@@ -165,6 +164,9 @@ public:
     state->mideleg->write(ctx->sr[CSR_MIDELEG]);
     state->mie->write(ctx->sr[CSR_MIE]);
     state->mtvec->write(ctx->sr[CSR_MTVEC]);
+#ifdef CONFIG_RV_MCOUNTINHIBIT
+    state->mcountinhibit->write(ctx->sr[CSR_MCOUNTINHIBIT]);
+#endif
 
     state->csrmap[CSR_MSCRATCH]->write(ctx->sr[CSR_MSCRATCH]);
     state->mepc->write(ctx->sr[CSR_MEPC]);

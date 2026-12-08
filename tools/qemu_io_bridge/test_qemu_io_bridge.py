@@ -730,6 +730,27 @@ class TestQemuIoBridge(unittest.TestCase):
                 rw_be.close()
             self.assertEqual(disk_file.read_bytes()[0:4], b"PERS")
 
+    @unittest.skipUnless(
+        shutil.which("dtc") and shutil.which("riscv64-unknown-elf-gcc"),
+        "dtc or riscv64-unknown-elf-gcc not installed",
+    )
+    def test_os_image_boot_uses_unified_ebbr_firmware(self):
+        from os_image_boot import build_ebbr_bundle, build_firmware, ensure_ebbr_upstream
+
+        fw_dyn, ub_bin = ensure_ebbr_upstream()
+        self.assertTrue(fw_dyn.is_file())
+        self.assertTrue(ub_bin.is_file())
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            dyn2, ub2 = build_firmware(work)
+            self.assertEqual(dyn2, fw_dyn)
+            self.assertEqual(ub2, ub_bin)
+            bundle = build_ebbr_bundle(work, smp=True)
+            for key in ("bootrom", "fw_dynamic", "uboot", "dtb", "header"):
+                self.assertTrue(bundle[key].is_file(), f"missing {key}")
+            self.assertLess(bundle["bootrom"].stat().st_size, 512)
+            self.assertEqual(bundle["header"].read_bytes()[:4], b"EBBR")
+
 
 if __name__ == "__main__":
     unittest.main()

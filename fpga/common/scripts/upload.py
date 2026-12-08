@@ -10,11 +10,53 @@ import time
 import zlib
 
 HEADER = struct.Struct("<4sBIII")
+WARM_PREFIX = struct.Struct("<6I")
+WARM_SEG = struct.Struct("<4I")
+WARM_MAGIC = 0x4D525752
+WARM_VERSION = 1
+WARM_MAX_SEGMENTS = 6
+WARM_HEADER_BYTES = 32 + WARM_MAX_SEGMENTS * 16
+WARM_REBOOT_ADDR = 0xBFC00000
+WARM_REBOOT_MAX = 0x00400000
 CHUNK = 4096
 
 
 def packet(op, address, count, crc=0):
     return HEADER.pack(b"RAPT", op, address, count, crc)
+
+
+def pack_warm_bundle(images, entry, dtb=0, *, base=WARM_REBOOT_ADDR, max_bytes=WARM_REBOOT_MAX):
+    """Pack RAM images + entry/DTB into a CRC32-checked RWRM warm-reboot bundle."""
+    if not 1 <= len(images) <= WARM_MAX_SEGMENTS:
+        raise ValueError(f"warm-reboot bundle requires 1..{WARM_MAX_SEGMENTS} images")
+    if base & 3 or base < 0x80000000 or base + WARM_HEADER_BYTES > 0x100000000:
+        raise ValueError("warm-reboot base address must be 4-byte aligned inside 32-bit RAM")
+    seg_descs = bytearray()
+    payload = bytearray()
+    offset = WARM_HEADER_BYTES
+    for dst_addr, data in images:
+        if not data:
+            raise ValueError("warm-reboot segment cannot be empty")
+        seg_crc = zlib.crc32(data) & 0xFFFFFFFF
+        seg_descs.extend(WARM_SEG.pack(dst_addr, offset, len(data), seg_crc))
+        payload.extend(data)
+        pad = (-len(data)) & 3
+        if pad:
+            payload.extend(b"\0" * pad)
+        offset += len(data) + pad
+    total_size = offset
+    if total_size > max_bytes or base + total_size > 0x100000000:
+        raise ValueError(
+            f"warm-reboot bundle ({total_size} bytes) exceeds {max_bytes:#x} at {base:#x}")
+    for dst_addr, data in images:
+        if max(dst_addr, base) < min(dst_addr + len(data), base + total_size):
+            raise ValueError(
+                f"image at {dst_addr:#x} overlaps warm-reboot region {base:#x}..{base + total_size:#x}")
+    prefix = WARM_PREFIX.pack(WARM_MAGIC, WARM_VERSION, entry, dtb, len(images), total_size)
+    header_crc = zlib.crc32(prefix + bytes(seg_descs)) & 0xFFFFFFFF
+    header = bytearray(prefix + struct.pack("<II", header_crc, 0) + seg_descs)
+    header.extend(b"\0" * (WARM_HEADER_BYTES - len(header)))
+    return bytes(header) + bytes(payload)
 
 
 class Serial:
@@ -82,6 +124,10 @@ def main():
     parser.add_argument("--dtb", type=number, default=0)
     parser.add_argument("--memtest", metavar="ADDRESS:LENGTH", help="destructively test the specified RAM range")
     parser.add_argument("--wait-ready", action="store_true", help="wait for boot banner after a board reset")
+    parser.add_argument("--warm-reboot", action="store_true",
+                        help="pack images into reserved DDR4 for autonomous warm reboot and boot via op 4")
+    parser.add_argument("--warm-reboot-addr", type=number, default=WARM_REBOOT_ADDR,
+                        help="reserved physical RAM base for the warm-reboot bundle")
     parser.add_argument("--console", action="store_true", help="stream UART output after commands")
     args = parser.parse_args()
     # Validate and read every input before contacting the board.
@@ -104,6 +150,15 @@ def main():
     if memtest and (len(memtest) != 2 or memtest[0] & 3 or memtest[1] & 3 or
                     memtest[0] < 0x80000000 or memtest[1] <= 0 or sum(memtest) > 0x100000000):
         parser.error("memtest requires an aligned, nonempty RAM range")
+    warm_bundle = None
+    if args.warm_reboot:
+        if args.entry is None or not images:
+            parser.error("--warm-reboot requires --entry and at least one --image")
+        try:
+            warm_bundle = pack_warm_bundle([(a, d) for a, d, _ in images], args.entry, args.dtb,
+                                           base=args.warm_reboot_addr)
+        except ValueError as exc:
+            parser.error(str(exc))
     serial = Serial(args.port, args.baud)
     try:
         if args.wait_ready:
@@ -119,12 +174,19 @@ def main():
             serial.write(packet(3, *memtest))
             ack(serial, timeout=300)
             print("Memory test passed")
-        for address, data, path in images:
-            load(serial, address, data)
-            print(f"Loaded {len(data)} bytes at {address:#x}: {path}", flush=True)
-        if args.entry is not None:
-            serial.write(packet(2, args.entry, args.dtb))
-            ack(serial)
+        if warm_bundle is not None:
+            load(serial, args.warm_reboot_addr, warm_bundle)
+            print(f"Loaded warm-reboot bundle ({len(warm_bundle)} bytes) at "
+                  f"{args.warm_reboot_addr:#x}", flush=True)
+            serial.write(packet(4, args.warm_reboot_addr, 0))
+            ack(serial, timeout=30)
+        else:
+            for address, data, path in images:
+                load(serial, address, data)
+                print(f"Loaded {len(data)} bytes at {address:#x}: {path}", flush=True)
+            if args.entry is not None:
+                serial.write(packet(2, args.entry, args.dtb))
+                ack(serial)
         if args.console:
             while True:
                 if select.select([serial.fd], [], [], 1)[0]:

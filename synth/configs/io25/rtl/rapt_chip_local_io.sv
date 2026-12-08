@@ -157,7 +157,7 @@ module rapt_chip_local_io #(
   end
 
   for (genvar i = 0; i < 2; i++) begin : g_uart
-    rapt_native_uart #(
+    rapt_uart #(
         .ClockHz(CoreClockHz)
     ) u_uart (
         .clk(clock),

@@ -1,0 +1,60 @@
+/include/ "raptor-ku15p-ebbr.dts"
+
+/ {
+	model = "Raptor MLK-CU08-KU15P RVA23S64 EBBR (SMP2)";
+	compatible = "raptor,cu08", "raptor,rva23";
+
+	cpus {
+		cpu@1 {
+			device_type = "cpu";
+			compatible = "riscv";
+			reg = <1>;
+			mmu-type = "riscv,sv39";
+			clock-frequency = <50000000>;
+			riscv,isa = /incbin/("raptor-rva23.isa", 0, 80),
+			            /incbin/("raptor-rva23.isa", 81, 82),
+			            /incbin/("raptor-rva23.isa", 164, 82),
+			            /incbin/("raptor-rva23.isa", 247, 74),
+			            /incbin/("raptor-rva23.isa", 322, 82),
+			            /incbin/("raptor-rva23.isa", 405, 79),
+			            /incbin/("raptor-rva23.isa", 485, 7), [00];
+			riscv,isa-base = "rv64i";
+			riscv,isa-extensions =
+				"i", "m", "a", "f", "d", "c", "b", "v", "h", "zic64b", "zicbom",
+				"zicbop", "zicboz", "ziccamoa", "ziccif", "zicclsm", "ziccrse",
+				"zicntr", "zicond", "zicsr", "zifencei", "zihintntl",
+				"zihintpause", "zihpm", "zimop", "za64rs", "zaamo", "zalrsc",
+				"zawrs", "zfa", "zfbfmin", "zfhmin", "zca", "zcb", "zcd", "zcmop",
+				"zba", "zbb", "zbc", "zbkb", "zbkc", "zbkx", "zbs", "zkn", "zknd",
+				"zkne", "zknh", "zkt", "zvbb", "zvfbfmin", "zvfbfwma", "zvfhmin",
+				"zvkt", "shcounterenw", "shgatpa", "shtvala", "shvsatpa",
+				"shvstvala", "shvstvecd", "smnpm", "smstateen", "ss1p13",
+				"ssccptr", "sscofpmf", "sscounterenw", "ssnpm", "ssstateen",
+				"sstc", "sstvala", "sstvecd", "ssu64xl", "supm", "svade",
+				"svinval", "svnapot", "svpbmt", "svvptc";
+			riscv,cbom-block-size = <64>;
+			riscv,cbop-block-size = <64>;
+			riscv,cboz-block-size = <64>;
+			cpu1_intc: interrupt-controller {
+				compatible = "riscv,cpu-intc";
+				interrupt-controller;
+				#address-cells = <0>;
+				#interrupt-cells = <1>;
+			};
+		};
+	};
+
+	soc {
+		clint@2000000 {
+			interrupts-extended =
+				<&cpu_intc 3 &cpu_intc 7>,
+				<&cpu1_intc 3 &cpu1_intc 7>;
+		};
+
+		interrupt-controller@c000000 {
+			interrupts-extended =
+				<&cpu_intc 11 &cpu_intc 9>,
+				<&cpu1_intc 11 &cpu1_intc 9>;
+		};
+	};
+};

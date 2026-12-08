@@ -69,6 +69,20 @@
                                   <&cpu0_intc 9>;
         };
 
+        wdt_clk: wdt-clock {
+            compatible = "fixed-clock";
+            #clock-cells = <0>;
+            clock-frequency = <@TIMEBASE@>;
+        };
+
+        watchdog@1000a000 {
+            compatible = "snps,dw-wdt";
+            reg = <0x1000a000 0x1000>;
+            clocks = <&wdt_clk>;
+            interrupt-parent = <&plic>;
+            interrupts = <8>;
+        };
+
         liteuart0: serial@@UART_UNIT_ADDR@ {
             compatible = "litex,liteuart";
             reg = <@UART_BASE@ 0x100>;

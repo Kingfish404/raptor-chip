@@ -14,12 +14,14 @@ module rapt_router #(
     axi4_if.slave core_axi,
     axi4_if.master offchip_axi,
     clint_bus_if.master clint_bus,
-    plic_bus_if.master plic_bus
+    plic_bus_if.master plic_bus,
+    wdt_bus_if.master wdt_bus
 );
   typedef enum logic [1:0] {
     INT_NONE  = 2'd0,
     INT_CLINT,
-    INT_PLIC
+    INT_PLIC,
+    INT_WDT
   } int_slave_t;
 
   localparam int IntByteOffW = $clog2(XLEN / 8);
@@ -55,6 +57,8 @@ module rapt_router #(
       addr_decode = INT_CLINT;
     end else if ((a >= `RAPT_PLIC_BASE) && (a < `RAPT_PLIC_BASE + `RAPT_PLIC_SIZE)) begin
       addr_decode = INT_PLIC;
+    end else if ((a >= `RAPT_WDT_BASE) && (a < `RAPT_WDT_BASE + `RAPT_WDT_SIZE)) begin
+      addr_decode = INT_WDT;
     end else begin
       addr_decode = INT_NONE;
     end
@@ -63,6 +67,7 @@ module rapt_router #(
   // Live read addresses fan out to all internal slaves (combinational reads).
   assign clint_bus.araddr = core_axi.araddr;
   assign plic_bus.araddr  = core_axi.araddr;
+  assign wdt_bus.araddr   = core_axi.araddr;
 
   // ----- Read channel router -----
   // Multi-outstanding capable. Two response sources are merged onto the
@@ -140,11 +145,12 @@ module rapt_router #(
   assign core_axi.arready = ar_is_int ? !int_resp_full && !offchip_write_pending
                                       : offchip_axi.arready;
 
-  // PLIC ar_commit is a 1-cycle pulse on the internal AR handshake
-  // (used by PLIC to clear claim-side state). Matches the original
-  // semantics -- fired exactly once per accepted internal AR.
+  // PLIC / WDT ar_commit is a 1-cycle pulse on the internal AR handshake
+  // (used by PLIC to clear claim-side state and by WDT for EOI clear).
   assign plic_bus.ar_commit = core_axi.arvalid && core_axi.arready
                               && (ar_int == INT_PLIC);
+  assign wdt_bus.ar_commit  = core_axi.arvalid && core_axi.arready
+                              && (ar_int == INT_WDT);
 
   // ----- R-channel arbiter -----
   // Drain the internal FIFO whenever (a) it has data AND (b) we are
@@ -195,6 +201,9 @@ module rapt_router #(
           INT_PLIC:
           int_resp_q[int_resp_tail].data <=
               internal_rdata_to_axi(plic_bus.rdata, core_axi.araddr[IntByteOffW-1:0]);
+          INT_WDT:
+          int_resp_q[int_resp_tail].data <=
+              internal_rdata_to_axi(wdt_bus.rdata, core_axi.araddr[IntByteOffW-1:0]);
           default: int_resp_q[int_resp_tail].data <= '0;
         endcase
         int_resp_tail <= (int_resp_tail == IntRespIdxW'(IntRespDepth - 1))
@@ -252,6 +261,7 @@ module rapt_router #(
 
   assign clint_bus.awaddr = (w_int_target == INT_CLINT) ? w_int_awaddr : '0;
   assign plic_bus.awaddr  = (w_int_target == INT_PLIC) ? w_int_awaddr : '0;
+  assign wdt_bus.awaddr   = (w_int_target == INT_WDT) ? w_int_awaddr : '0;
 
   int_slave_t aw_int;
   logic       aw_is_int;
@@ -312,10 +322,14 @@ module rapt_router #(
   assign clint_bus.wstrb = core_axi.wstrb >> w_int_awaddr[IntByteOffW-1:0];
   assign plic_bus.wdata = w_int_data;
   assign plic_bus.wstrb = core_axi.wstrb >> w_int_awaddr[IntByteOffW-1:0];
+  assign wdt_bus.wdata = w_int_data;
+  assign wdt_bus.wstrb = core_axi.wstrb >> w_int_awaddr[IntByteOffW-1:0];
   assign clint_bus.wvalid = (w_state == W_INT_W) && core_axi.wvalid && core_axi.wready
                             && (w_int_target == INT_CLINT);
   assign plic_bus.wvalid  = (w_state == W_INT_W) && core_axi.wvalid && core_axi.wready
                             && (w_int_target == INT_PLIC);
+  assign wdt_bus.wvalid   = (w_state == W_INT_W) && core_axi.wvalid && core_axi.wready
+                            && (w_int_target == INT_WDT);
 
   assign core_axi.bvalid = (w_state == W_INT_B)
       || ((offchip_write_count != '0) && offchip_axi.bvalid);

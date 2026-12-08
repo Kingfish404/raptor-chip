@@ -37,7 +37,7 @@ flow. This RTL does not qualify a package or a manufactured chip.
 | `0x10000100..0x10000107` | UART1 | 3 |
 | `0x10000200..0x1000020f` | Three-bit GPIO | None |
 
-The integration reuses `fpga/common/rtl/rapt_native_uart.sv`: byte-spaced 16550
+The integration reuses `fpga/common/rtl/rapt_uart.sv`: byte-spaced 16550
 register layout, fixed 8N1 framing, programmable divisor, 16-byte receive FIFO,
 and a transmit holding slot. FIFO identification remains disabled so software
 does not assume a 16-byte transmit FIFO. Use byte accesses for UART registers.
@@ -79,7 +79,7 @@ Firmware constants are in [sw/rapt_io25.h](sw/rapt_io25.h).
 ## Sources and validation
 
 Compile the processor, `synth/configs/pin-limited/rtl/`, this directory's `rtl/`,
-and `fpga/common/rtl/rapt_native_uart.sv`, with `rtl/rapt_pkg.sv` first. The public
+and `fpga/common/rtl/rapt_uart.sv`, with `rtl/rapt_pkg.sv` first. The public
 source helper exposes the complete set as `rtl_sources(repo, io25=True)`.
 For an unpacked source list, pass `--single-unit` to Yosys `read_slang` so the
 project's shared macros use the same compilation unit as in the packed flows.

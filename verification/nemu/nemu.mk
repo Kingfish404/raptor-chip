@@ -77,7 +77,7 @@ nemu-rva23-profile-check:
 	$(PYTHON) "$(NEMU_VERIFY)/check.py" rva23-profile --reference "$(NEMU_SO_64)" --xlen 64 --output "$(BUILD_DIR)/nemu-rva23-profile-rv64.json"
 
 nemu-rva23-scalar-check:
-	$(PYTHON) "$(NEMU_VERIFY)/check.py" rva22s64 --xlen 64 --profile rva23 --mcountinhibit absent \
+	$(PYTHON) "$(NEMU_VERIFY)/check.py" rva22s64 --xlen 64 --profile rva23 --mcountinhibit writable \
 		--reference "$(NEMU_SO_64)" --output "$(BUILD_DIR)/nemu-rva23-scalar.json"
 
 nemu-rva23-diel-check:
@@ -279,5 +279,5 @@ nemu-physical-address-check nemu-counter-trap-check: nemu-%-check:
 
 nemu-rva22s64-check:
 	@mkdir -p "$(BUILD_DIR)/nemu-rva22s64"
-	$(PYTHON) "$(NEMU_VERIFY)/check.py" rva22s64 --xlen 32 --mcountinhibit absent --reference "$(NEMU_SO_32)" --output "$(BUILD_DIR)/nemu-rva22s64/rv32"
-	$(PYTHON) "$(NEMU_VERIFY)/check.py" rva22s64 --xlen 64 --mcountinhibit absent --reference "$(NEMU_SO_64)" --output "$(BUILD_DIR)/nemu-rva22s64/rv64"
+	$(PYTHON) "$(NEMU_VERIFY)/check.py" rva22s64 --xlen 32 --mcountinhibit writable --reference "$(NEMU_SO_32)" --output "$(BUILD_DIR)/nemu-rva22s64/rv32"
+	$(PYTHON) "$(NEMU_VERIFY)/check.py" rva22s64 --xlen 64 --mcountinhibit writable --reference "$(NEMU_SO_64)" --output "$(BUILD_DIR)/nemu-rva22s64/rv64"

@@ -22,7 +22,7 @@ import time
 import urllib.parse
 import zlib
 
-from native_build import upgrade_rqio_dts
+from fpga_build import upgrade_rqio_dts
 
 COMMON = Path(__file__).resolve().parents[1]
 REPO = COMMON.parents[1]
@@ -64,19 +64,10 @@ def board_parser():
 
 def network_profile(board_cfg=None):
     driver = PROFILE["ubuntu"]["network_driver"]
-    if driver == "native":
-        driver = "raptor"
     if board_cfg is None or board_cfg.get("virtio_net") or board_cfg.get("qemu_bridge"):
         mac = (PROFILE["cm005_cpu_ethernet"]["mac"]
                if driver == "liteeth" else "02:52:41:50:05:01")
         return {"driver": "virtio_net", "mac": mac, "virtio_base": "0x10002000"}
-    if board_cfg and board_cfg.get("eth_dma"):
-        if driver == "liteeth":
-            cm = PROFILE["cm005_cpu_ethernet"]
-            return {"driver": "raptor_dma", "mac": cm["mac"],
-                    "dma_base": cm["csr_base"], "fixed_link": True}
-        return {"driver": "raptor_dma", "mac": "02:52:41:50:05:01",
-                "dma_base": "0x18000000", "fixed_link": False}
     if driver == "liteeth":
         return dict(PROFILE["cm005_cpu_ethernet"], driver=driver)
     return {"driver": driver, "mac": "02:52:41:50:05:01"}
@@ -127,8 +118,6 @@ def verify(directory):
 
 
 def kernel_nic(args):
-    if getattr(args, "eth_dma", 0):
-        return "raptor"
     if getattr(args, "virtio_net", 1) or getattr(args, "qemu_bridge", 0):
         return "virtio_net"
     return network_profile({})["driver"]
@@ -137,10 +126,6 @@ def kernel_nic(args):
 def kernel_inputs(args):
     driver = kernel_nic(args)
     files = ["distro.config"]
-    if driver == "raptor":
-        files += ["raptor_eth.c", "Kconfig", "Makefile"]
-    elif driver == "liteeth":
-        files.append("liteeth-native-pio.patch")
     return {
         "kernel": json.loads((COMMON / "linux/kernel-source.json").read_text()),
         "nic": driver, "driver": {name: sha(COMMON / "linux" / name) for name in files},
@@ -204,26 +189,9 @@ def configure_kernel(tree, obj, args):
 
 
 def install_kernel_driver(tree, driver):
-    if driver == "raptor":
-        target = tree / "drivers/net/ethernet/raptor"
-        target.mkdir(exist_ok=True)
-        for name in ("raptor_eth.c", "Kconfig", "Makefile"):
-            shutil.copyfile(COMMON / "linux" / name, target / name)
-        for name, line in (("Makefile", "obj-$(CONFIG_RAPTOR_ETH) += raptor/"),
-                           ("Kconfig", 'source "drivers/net/ethernet/raptor/Kconfig"')):
-            path = tree / "drivers/net/ethernet" / name
-            text = path.read_text()
-            if line not in text:
-                path.write_text(text + "\n" + line + "\n")
-    elif driver == "liteeth":
-        patch = COMMON / "linux/liteeth-native-pio.patch"
-        # An interrupted build can leave an already patched, input-keyed tree.
-        probe = subprocess.run(["patch", "--dry-run", "--forward", "-p1", "-i", patch],
-                               cwd=tree, capture_output=True)
-        if probe.returncode == 0:
-            run(["patch", "--forward", "-p1", "-i", patch], cwd=tree)
-        else:
-            run(["patch", "--dry-run", "--reverse", "-p1", "-i", patch], cwd=tree)
+    # Mainline VirtIO-Net (CONFIG_VIRTIO_NET) and LiteEth (CONFIG_LITEX_LITEETH)
+    # require no out-of-tree kernel drivers or patches.
+    _ = (tree, driver)
 
 
 def kernel(args):
@@ -243,26 +211,13 @@ def kernel(args):
             for option in required:
                 require(any(f"CONFIG_{option}={mode}\n" in config for mode in modes),
                         f"prebuilt kernel needs {option} built in or a matching --initrd for modules")
-        elif getattr(args, "eth_dma", 0):
-            require("CONFIG_RAPTOR_ETH=y\n" in config, "prebuilt kernel lacks the ring DMA driver")
         elif driver == "liteeth":
             require("CONFIG_LITEX_LITEETH=y\n" in config, "prebuilt kernel lacks LITEX_LITEETH")
-        else:
-            require("CONFIG_RAPTOR_ETH=y\n" in config or "CONFIG_RAPTOR_NATIVE_ETH=y\n" in config,
-                    "prebuilt kernel lacks RAPTOR_ETH")
         if getattr(args, "root_device", "nfs") == "squashfs":
             for sqsh_req in ("OVERLAY_FS", "SQUASHFS", "SQUASHFS_LZ4",
                              "MTD", "MTD_BLOCK", "MTD_PHRAM"):
                 require(f"CONFIG_{sqsh_req}=y\n" in config,
                         "prebuilt kernel lacks " + sqsh_req)
-        if driver == "liteeth":
-            patch = "liteeth-native-pio.patch"
-            contents = (COMMON / "linux" / patch).read_bytes()
-            # Old manifests hash the identical diff without its deprecation preamble.
-            checksums = {hashlib.sha256(data).hexdigest()
-                         for data in (contents, contents[contents.index(b"--- a/"):])}
-            require(record["inputs"]["driver"].get(patch) in checksums,
-                    "prebuilt LiteEth kernel lacks the 32-bit packet PIO patch")
         return directory
     inputs = kernel_inputs(args)
     key = digest(inputs)[:20]
@@ -321,12 +276,10 @@ def board_directory(args):
     if args.board_build:
         directory = args.board_build
     else:
-        command = [sys.executable, Path(__file__).with_name("native_build.py"), "--board", BOARD,
+        command = [sys.executable, Path(__file__).with_name("fpga_build.py"), "--board", BOARD,
                    "--xlen", "64", "--memory", "ddr", "--nharts", str(req_nharts),
                    "--preset", args.preset, "--clock-mhz", str(args.clock_mhz),
                    "--vector", str(req_vector), "--build-root", args.board_build_root]
-        if getattr(args, "eth_dma", 0):
-            command += ["--eth-dma", "1"]
         if PROFILE["ubuntu"]["network_driver"] == "liteeth":
             command += ["--cm005-bridge", "1", "--cm005-ethernet", "1"]
         else:
@@ -355,9 +308,6 @@ def board_directory(args):
                 f"board build nharts={config.get('nharts', 1)} differs from requested {req_nharts}")
     require((config["preset"], config["clock_mhz"]) == (args.preset, args.clock_mhz),
             f"board build preset/clock differs from the {distro} request")
-    if getattr(args, "eth_dma", 0):
-        require(config.get("eth_dma") == 1,
-                "requested Ethernet ring DMA is absent from board build")
     for name in ("virtio_net", "qemu_bridge", "coherent_dma"):
         requested = getattr(args, name, None)
         if requested is not None:
@@ -368,9 +318,10 @@ def board_directory(args):
                 "Ubuntu requires the CM005 CPU NIC and A/B forwarding")
     else:
         require(config.get("ethernet") == 1, "Ubuntu requires onboard Ethernet enabled")
-    require(sha(directory / "native.dtb") == manifest["artifacts"]["native.dtb"],
+    dtb_name = "board.dtb" if "board.dtb" in manifest["artifacts"] else "native.dtb"
+    require(sha(directory / dtb_name) == manifest["artifacts"][dtb_name],
             "board device tree changed")
-    compatible = subprocess.check_output(["fdtget", "-t", "s", str(directory / "native.dtb"),
+    compatible = subprocess.check_output(["fdtget", "-t", "s", str(directory / dtb_name),
                                           "/", "compatible"], text=True).strip()
     allowed_compat = {PROFILE["compatible"], PROFILE["compatible"] + "-native"}
     require(compatible in allowed_compat, "board build belongs to another board")
@@ -432,6 +383,18 @@ def build_ramcache_daemon(output_bin, cross="riscv64-linux-gnu-"):
     return output_bin
 
 
+def build_reset_reason_tool(output_bin, cross="riscv64-linux-gnu-"):
+    cc = shutil.which(cross + "gcc") or shutil.which("riscv64-linux-gnu-gcc")
+    src = REPO / "linux/distro-boot/raptor_reset_reason.c"
+    if cc is None or not src.is_file():
+        return None
+    output_bin.parent.mkdir(parents=True, exist_ok=True)
+    run([cc, "-O2", "-static", "-s", "-march=rv64gc", "-mabi=lp64d",
+         "-Wall", "-Wextra", "-Werror", str(src), "-o", str(output_bin)])
+    output_bin.chmod(0o755)
+    return output_bin
+
+
 def build_ramroot(rootfs_dir, output_initrd, server, host_export, *, use_sudo=False):
     """Package a prepared Ubuntu/Debian/Alpine rootfs into a gzip-compressed cpio initrd.img.
 
@@ -467,6 +430,7 @@ def build_ramroot(rootfs_dir, output_initrd, server, host_export, *, use_sudo=Fa
             (stage / "var/lib/man-db/auto-update").unlink(missing_ok=True)
             overlay_file(stage, "etc/fstab", fstab_text)
             overlay_file(stage, "usr/local/sbin/raptor-boot-env", RAPTOR_BOOT_ENV_SH, 0o755)
+            build_reset_reason_tool(stage / "usr/local/sbin/raptor-reset-reason")
             overlay_file(stage, "etc/sysctl.d/90-raptor-perf.conf", PERF_SYSCTL_CONF)
             overlay_file(stage, "etc/profile.d/raptor-apps.sh", RAPTOR_APPS_PROFILE_SH)
             build_smp_check(stage / "usr/local/bin/raptor-smp-check")
@@ -779,13 +743,22 @@ if grep -q ' / nfs' /proc/mounts 2>/dev/null; then
     fi
 fi
 
+if [ -x /usr/local/sbin/raptor-reset-reason ]; then
+    /usr/local/sbin/raptor-reset-reason --boot || true
+fi
+
 if [ -f /etc/os-release ]; then
     mkdir -p /run
     pretty=$(sed -n 's/^PRETTY_NAME="\\(.*\\)"$/\\1/p' /etc/os-release | head -n 1)
     [ -n "$pretty" ] || pretty="Linux"
-    printf 'Welcome to %s (%s %s %s)\\n\\n' \\
-        "$pretty" "$(uname -o 2>/dev/null || uname -s)" "$(uname -r)" "$(uname -m)" \\
-        > /run/motd.dynamic 2>/dev/null || true
+    {
+        printf 'Welcome to %s (%s %s %s)\\n' \\
+            "$pretty" "$(uname -o 2>/dev/null || uname -s)" "$(uname -r)" "$(uname -m)"
+        if [ -f /run/raptor-reset-reason ]; then
+            printf '  %s\\n' "$(cat /run/raptor-reset-reason)"
+        fi
+        printf '\\n'
+    } > /run/motd.dynamic 2>/dev/null || true
 fi
 """
 
@@ -921,6 +894,11 @@ def build_squashfs(rootfs_dir, output_sqsh, server, host_export, *, use_sudo=Fal
     with tempfile.TemporaryDirectory(prefix=".sqsh-stage-", dir=output_sqsh.parent) as temp:
         tmp_dir = Path(temp)
         boot_env_py = tmp_dir / "raptor-boot-env"
+        reset_reason_bin = build_reset_reason_tool(tmp_dir / "raptor-reset-reason")
+        reset_reason_exclude = "usr/local/sbin/raptor-reset-reason\n" if reset_reason_bin else ""
+        reset_reason_pseudo = (
+            f"/usr/local/sbin/raptor-reset-reason f 755 0 0 cat {reset_reason_bin}\n"
+        ) if reset_reason_bin else ""
         fstab_file = tmp_dir / "fstab"
         ssh_file = tmp_dir / "02-raptor-fast-ssh.conf"
         perf_sysctl = tmp_dir / "90-raptor-perf.conf"
@@ -949,7 +927,7 @@ def build_squashfs(rootfs_dir, output_sqsh, server, host_export, *, use_sudo=Fal
                 "etc/ssh/sshd_config.d/02-raptor-fast-ssh.conf\n"
                 "etc/init.d/raptor-boot-env\n"
                 "etc/runlevels/boot/raptor-boot-env\n"
-                "usr/local/sbin/raptor-boot-env\n" + smp_exclude
+                "usr/local/sbin/raptor-boot-env\n" + reset_reason_exclude + smp_exclude
             )
             pseudo_file.write_text(
                 "/etc/sysctl.d d 755 0 0\n"
@@ -963,7 +941,7 @@ def build_squashfs(rootfs_dir, output_sqsh, server, host_export, *, use_sudo=Fal
                 "/usr/local/sbin d 755 0 0\n" + smp_pseudo +
                 f"/etc/init.d/raptor-boot-env f 755 0 0 cat {openrc_initd}\n"
                 "/etc/runlevels/boot/raptor-boot-env s 777 0 0 /etc/init.d/raptor-boot-env\n"
-                f"/usr/local/sbin/raptor-boot-env f 755 0 0 cat {boot_env_py}\n"
+                f"/usr/local/sbin/raptor-boot-env f 755 0 0 cat {boot_env_py}\n" + reset_reason_pseudo +
                 f"/etc/fstab f 644 0 0 cat {fstab_file}\n"
                 f"/etc/sysctl.d/90-raptor-perf.conf f 644 0 0 cat {perf_sysctl}\n"
                 f"/etc/profile.d/raptor-apps.sh f 644 0 0 cat {apps_profile}\n"
@@ -1004,7 +982,7 @@ def build_squashfs(rootfs_dir, output_sqsh, server, host_export, *, use_sudo=Fal
                 "etc/systemd/system/raptor-minimal.target\n"
                 "etc/systemd/system/raptor-console.service\n"
                 "etc/systemd/system/raptor-boot-env.service\n"
-                "usr/local/sbin/raptor-boot-env\n"
+                "usr/local/sbin/raptor-boot-env\n" + reset_reason_exclude +
                 "var/lib/man-db/auto-update\n"
             )
             pseudo_file.write_text(
@@ -1027,7 +1005,7 @@ def build_squashfs(rootfs_dir, output_sqsh, server, host_export, *, use_sudo=Fal
                 f"/etc/systemd/system/raptor-boot-env.service f 644 0 0 cat {boot_env_svc}\n"
                 "/etc/systemd/system/sysinit.target.wants/raptor-boot-env.service "
                 "s 777 0 0 /etc/systemd/system/raptor-boot-env.service\n"
-                f"/usr/local/sbin/raptor-boot-env f 755 0 0 cat {boot_env_py}\n"
+                f"/usr/local/sbin/raptor-boot-env f 755 0 0 cat {boot_env_py}\n" + reset_reason_pseudo +
                 "/etc/systemd/system/ssh.service.d/02-raptor-fast.conf "
                 f"f 644 0 0 cat {ssh_dropin}\n"
                 "/etc/systemd/system/sshd-keygen.service.d/02-raptor-fast.conf "
@@ -1186,7 +1164,8 @@ def bundle(args):
     with locked(output):
         for name in ("Image", "fw_payload.bin", "kernel.config"):
             shutil.copyfile(built / name, output / name)
-        shutil.copyfile(board_dir / "native.dtb", output / "ubuntu.dtb")
+        board_dtb = board_dir / ("board.dtb" if (board_dir / "board.dtb").is_file() else "native.dtb")
+        shutil.copyfile(board_dtb, output / "ubuntu.dtb")
         bridge = bool(manifest["configuration"].get("qemu_bridge"))
         has_rqio_disk = bool(getattr(args, "blk1", None) or getattr(args, "cidata", None))
         rqio_active = bridge and (
@@ -1358,6 +1337,7 @@ def board_services(tree):
     overlay_link(tree, "etc/systemd/system/multi-user.target.wants/raptor-ramcache.service",
                  "/etc/systemd/system/raptor-ramcache.service")
     overlay_file(tree, "usr/local/sbin/raptor-boot-env", RAPTOR_BOOT_ENV_SH, 0o755)
+    build_reset_reason_tool(tree / "usr/local/sbin/raptor-reset-reason")
     build_ramcache_daemon(tree / "usr/local/sbin/raptor-ramcache")
     overlay_file(tree, "etc/sysctl.d/90-raptor-perf.conf", PERF_SYSCTL_CONF)
     overlay_file(tree, "etc/profile.d/raptor-apps.sh", RAPTOR_APPS_PROFILE_SH)
@@ -1493,6 +1473,7 @@ def alpine_board_services(stage, args):
                  "::ctrlaltdel:/sbin/reboot\n"
                  "::shutdown:/sbin/openrc shutdown\n")
     overlay_file(stage, "usr/local/sbin/raptor-boot-env", RAPTOR_BOOT_ENV_SH, 0o755)
+    build_reset_reason_tool(stage / "usr/local/sbin/raptor-reset-reason", args.cross)
     overlay_file(stage, "etc/init.d/raptor-boot-env", ALPINE_BOOT_ENV_INITD, 0o755)
     overlay_file(stage, "etc/init.d/raptor-ramcache", ALPINE_RAMCACHE_INITD, 0o755)
     overlay_file(stage, "etc/sysctl.d/90-raptor-perf.conf", PERF_SYSCTL_CONF)
@@ -1986,10 +1967,8 @@ def main():
                         help="optional HTTP/HTTPS proxy URL (localhost proxies bridge to --server)")
     parser.add_argument("--apt-mirror",
                         help="optional Ubuntu ports archive mirror URL injected at boot")
-    parser.add_argument("--eth-dma", type=int, choices=(0, 1), default=0,
-                        help="enable 64-bit AXI4-Master Ethernet Ring DMA (ABI v2)")
     parser.add_argument("--virtio-net", type=int, choices=(0, 1),
-                        help="select the standard RTL NIC (default 1, use 0 for legacy boards)")
+                        help="select the standard RTL NIC (default 1)")
     parser.add_argument("--coherent-dma", type=int, choices=(0, 1),
                         help="declare hardware I/O DMA coherency in DT (default follows the preset)")
     disks = parser.add_mutually_exclusive_group()
@@ -2013,9 +1992,7 @@ def main():
     parser.add_argument("--console", action="store_true")
     args = parser.parse_args()
     if args.virtio_net is None:
-        args.virtio_net = int(not args.eth_dma)
-    if args.eth_dma and (args.virtio_net or args.qemu_bridge):
-        parser.error("--eth-dma requires the legacy NIC")
+        args.virtio_net = 1
     if (args.cidata or args.blk1) and not args.qemu_bridge:
         parser.error("the second disk requires --qemu-bridge 1")
     if not (args.virtio_net or args.qemu_bridge):

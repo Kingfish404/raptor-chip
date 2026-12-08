@@ -130,16 +130,20 @@ module rapt_sample_sim_top (
   assign ddr.rresp = ddr_rresp;
   assign ddr.rlast = ddr_rlast;
   assign ddr.rvalid = ddr_rvalid;
-  rapt_native_soc #(
+  rapt_fpga_soc #(
       .WithDdr(1),
       .ClockHz(50000000),
-      .RomFile(`NATIVE_ROM_FILE)
+      .RomFile(`FPGA_ROM_FILE)
   ) soc (
       .clk,
       .reset,
+      .cold_reset_i(reset),
       .uart_rx(1'b1),
       .uart_tx(),
       .writeback_error,
+      .wdt_reset_req_o(),
+      .warm_reset_req_o(),
+      .sw_poweroff_o(),
       .peripheral_rd(),
       .peripheral_wr(),
       .peripheral_raddr(),
@@ -148,6 +152,22 @@ module rapt_sample_sim_top (
       .peripheral_wstrb(),
       .peripheral_rdata(32'b0),
       .peripheral_irq(1'b0),
+      .eth_link_up_i(1'b0),
+      .eth_rx_data_i(8'h00),
+      .eth_rx_valid_i(1'b0),
+      .eth_rx_last_i(1'b0),
+      .eth_rx_ready_o(),
+      .eth_tx_data_o(),
+      .eth_tx_valid_o(),
+      .eth_tx_last_o(),
+      .eth_tx_ready_i(1'b1),
+      .bridge_use_slip_i(1'b0),
+      .slip_rx_data_i(8'h00),
+      .slip_rx_valid_i(1'b0),
+      .slip_rx_ready_o(),
+      .slip_tx_data_o(),
+      .slip_tx_valid_o(),
+      .slip_tx_ready_i(1'b1),
       .replay(host),
       .ddr
   );

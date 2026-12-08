@@ -32,9 +32,14 @@ import time
 
 REPO = Path(__file__).resolve().parents[2]
 BRIDGE_SCRIPT = Path(__file__).resolve().parent / "raptor_qemu_bridge.py"
+EBBR_UPSTREAM_DIR = REPO / "linux/build/ebbr-upstream"
+EBBR_DEFAULT_DTS = REPO / "linux/dts/raptor-ku15p-ebbr.dts"
+EBBR_SMP2_DTS = REPO / "linux/dts/raptor-ku15p-ebbr-smp2.dts"
 sys.path.insert(0, str(REPO / "fpga/common/scripts"))
+sys.path.insert(0, str(REPO / "linux"))
 import netboot  # noqa: E402
-from native_build import upgrade_rqio_dts  # noqa: E402
+from fpga_build import upgrade_rqio_dts  # noqa: E402
+import uboot_efi  # noqa: E402
 
 
 QEMU_CPU_FLAGS = (
@@ -48,24 +53,54 @@ def run_cmd(cmd: list[str], *, cwd: Path | None = None) -> None:
     subprocess.run([str(x) for x in cmd], cwd=cwd, check=True)
 
 
+def ensure_ebbr_upstream(upstream_dir: Path = EBBR_UPSTREAM_DIR) -> tuple[Path, Path]:
+    """Return SHA-256-verified stock OpenSBI fw_dynamic.bin and U-Boot u-boot.bin."""
+    fw_dyn = upstream_dir / "fw_dynamic.bin"
+    uboot_bin = upstream_dir / "u-boot.bin"
+    try:
+        uboot_efi.checked_digest(fw_dyn, uboot_efi.UPSTREAM["fw_dynamic.bin"][3])
+        uboot_efi.checked_digest(uboot_bin, uboot_efi.UPSTREAM["u-boot.bin"][3])
+        return fw_dyn, uboot_bin
+    except (OSError, ValueError):
+        uboot_efi.fetch_upstream(upstream_dir)
+        uboot_efi.checked_digest(fw_dyn, uboot_efi.UPSTREAM["fw_dynamic.bin"][3])
+        uboot_efi.checked_digest(uboot_bin, uboot_efi.UPSTREAM["u-boot.bin"][3])
+        return fw_dyn, uboot_bin
+
+
 def ensure_uboot_bin(work_dir: Path) -> Path:
-    """Locate or extract Ubuntu's qemu-riscv64_smode u-boot.bin without root."""
-    sys_uboot = Path("/usr/lib/u-boot/qemu-riscv64_smode/u-boot.bin")
-    if sys_uboot.is_file():
-        return sys_uboot
-    cached = work_dir / "uboot/usr/lib/u-boot/qemu-riscv64_smode/u-boot.bin"
-    if cached.is_file():
-        return cached
-    dl_dir = work_dir / "uboot"
-    dl_dir.mkdir(parents=True, exist_ok=True)
-    run_cmd(["apt-get", "download", "u-boot-qemu"], cwd=dl_dir)
-    debs = sorted(dl_dir.glob("u-boot-qemu_*.deb"))
-    if not debs:
-        raise RuntimeError("apt-get download u-boot-qemu produced no .deb")
-    run_cmd(["dpkg-deb", "-x", str(debs[-1]), str(dl_dir)])
-    if not cached.is_file():
-        raise RuntimeError(f"missing extracted U-Boot binary at {cached}")
-    return cached
+    """Locate or fetch pinned stock u-boot-qemu binary (shared with linux/uboot_efi.py)."""
+    _ = work_dir
+    return ensure_ebbr_upstream()[1]
+
+
+def build_ebbr_bundle(work_dir: Path, *, dts: Path | None = None,
+                      smp: bool = False, scounteren: bool = False,
+                      jobs: int = 8) -> dict[str, Path]:
+    """Stage unified EBBR firmware slots (ebbr_bootrom + OpenSBI 1.9 + U-Boot 2025.10)."""
+    ebbr_dir = work_dir / ("ebbr-smp" if smp else "ebbr")
+    ebbr_dir.mkdir(parents=True, exist_ok=True)
+    fw_stock, uboot_bin = ensure_ebbr_upstream()
+    if scounteren:
+        fw_dyn, _ = build_firmware(work_dir, jobs=jobs, scounteren=True)
+    else:
+        fw_dyn = fw_stock
+    shutil.copyfile(fw_dyn, ebbr_dir / "fw_dynamic.bin")
+    shutil.copyfile(uboot_bin, ebbr_dir / "u-boot.bin")
+    dts_path = Path(dts) if dts is not None else (EBBR_SMP2_DTS if smp else EBBR_DEFAULT_DTS)
+    dtb_path = ebbr_dir / "ebbr.dtb"
+    uboot_efi.compile_dtb(dts_path, dtb_path)
+    uboot_efi.build_bootrom(ebbr_dir, smp=smp)
+    sizes = [(ebbr_dir / name).stat().st_size for name in uboot_efi.SLOTS]
+    (ebbr_dir / "ebbr.header").write_bytes(uboot_efi.boot_header(sizes))
+    return {
+        "dir": ebbr_dir,
+        "bootrom": ebbr_dir / "ebbr_bootrom.bin",
+        "fw_dynamic": ebbr_dir / "fw_dynamic.bin",
+        "uboot": ebbr_dir / "u-boot.bin",
+        "dtb": dtb_path,
+        "header": ebbr_dir / "ebbr.header",
+    }
 
 
 def stage_opensbi_scounteren(src_dir: Path, dst_dir: Path) -> Path:
@@ -113,11 +148,22 @@ def stage_opensbi_scounteren(src_dir: Path, dst_dir: Path) -> Path:
 
 
 def build_firmware(out_dir: Path, payload_bin: Path | None = None,
-                   jobs: int = 8) -> tuple[Path, Path]:
-    """Build OpenSBI fw_dynamic.bin and fw_payload.bin (default payload: U-Boot)."""
+                   jobs: int = 8, scounteren: bool = False) -> tuple[Path, Path]:
+    """Return OpenSBI fw_dynamic.bin and fw_payload.bin (or u-boot.bin when stock).
+
+    When scounteren is False and payload_bin is None, returns the pinned stock
+    upstream OpenSBI 1.9 + U-Boot 2025.10 binaries without compiling OpenSBI.
+    When payload_bin is provided (direct-kernel or legacy netboot TFTP) or
+    scounteren is True, compiles OpenSBI fw_payload.bin around payload_bin.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
+    if payload_bin is None and not scounteren:
+        return ensure_ebbr_upstream()
     opensbi_orig = REPO / "third_party/riscv-software-src/opensbi"
-    opensbi_src = stage_opensbi_scounteren(opensbi_orig, out_dir / "opensbi-src")
+    opensbi_src = (
+        stage_opensbi_scounteren(opensbi_orig, out_dir / "opensbi-src")
+        if scounteren else opensbi_orig
+    )
     if payload_bin is None:
         payload_bin = ensure_uboot_bin(out_dir)
 
@@ -647,6 +693,133 @@ def discover_guest_ip(mac: str, server_ip: str) -> str | None:
     return None
 
 
+def qemu_boot(args: argparse.Namespace) -> int:
+    """Boot any RV64 UEFI .raw/.img via ebbr_bootrom -> stock OpenSBI 1.9 -> stock U-Boot."""
+    disk = args.disk.resolve()
+    if not disk.is_file():
+        raise FileNotFoundError(f"disk image not found: {disk}")
+    work_dir = args.work_dir.resolve()
+    bundle = build_ebbr_bundle(
+        work_dir, smp=args.smp > 1, scounteren=args.opensbi_scounteren, jobs=args.jobs,
+    )
+    netdev = f"user,id=net0"
+    if args.ssh_port:
+        netdev += f",hostfwd=tcp:127.0.0.1:{args.ssh_port}-:22"
+    base = [
+        "qemu-system-riscv64", "-M", "virt", "-cpu", args.cpu,
+        "-smp", str(args.smp), "-m", args.memory,
+        "-global", "virtio-mmio.force-legacy=false",
+        "-bios", "none", "-no-reboot",
+        "-device", "virtio-rng-device",
+        "-netdev", netdev,
+        "-device", f"virtio-net-device,netdev=net0,mac={args.mac}",
+    ]
+    if args.boot_check:
+        base += ["-display", "none", "-serial", "stdio", "-monitor", "none"]
+    else:
+        base += ["-nographic"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        disk_fmt = uboot_efi.detect_image_format(disk)
+        if args.snapshot:
+            overlay = tmp_dir / "disk-overlay.qcow2"
+            subprocess.run([
+                "qemu-img", "create", "-q", "-f", "qcow2",
+                "-b", str(disk), "-F", disk_fmt, str(overlay),
+            ], check=True)
+            base += [
+                "-drive", f"file={overlay},format=qcow2,if=none,id=hd0",
+                "-device", "virtio-blk-device,drive=hd0",
+            ]
+        else:
+            base += [
+                "-drive", f"file={disk},format={disk_fmt},if=none,id=hd0",
+                "-device", "virtio-blk-device,drive=hd0",
+            ]
+        if args.cidata:
+            base += [
+                "-drive", f"file={args.cidata.resolve()},format=raw,readonly=on,if=none,id=hd1",
+                "-device", "virtio-blk-device,drive=hd1",
+            ]
+        dtb = tmp_dir / "virt.dtb"
+        dump = base.copy()
+        dump[dump.index("virt")] += f",dumpdtb={dtb}"
+        subprocess.run(dump, stdin=subprocess.DEVNULL, check=True, timeout=30)
+
+        paths = {
+            "fw_dynamic.bin": bundle["fw_dynamic"],
+            "u-boot.bin": bundle["uboot"],
+            "ebbr.dtb": dtb,
+        }
+        hdr = tmp_dir / "ebbr.header"
+        hdr.write_bytes(uboot_efi.boot_header([p.stat().st_size for p in paths.values()]))
+        cmd = base.copy()
+        cmd += uboot_efi.qemu_loader(bundle["bootrom"], uboot_efi.ROM_BASE, reset_pc=True)
+        for hart in range(1, args.smp):
+            cmd += ["-device", f"loader,addr={uboot_efi.ROM_BASE:#x},cpu-num={hart}"]
+        for name, addr in uboot_efi.SLOTS.items():
+            cmd += uboot_efi.qemu_loader(paths[name], addr)
+        cmd += uboot_efi.qemu_loader(hdr, uboot_efi.HEADER_ADDR)
+
+        if not args.boot_check:
+            print("+", " ".join(cmd), flush=True)
+            return subprocess.call(cmd)
+
+        milestones: dict[str, float] = {}
+        captured = bytearray()
+        t0 = time.monotonic()
+        deadline = t0 + args.boot_timeout
+        print("+", " ".join(cmd), flush=True)
+        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as proc:
+            try:
+                while time.monotonic() < deadline:
+                    if proc.stdout is None:
+                        break
+                    rlist, _, _ = select.select([proc.stdout], [], [], 0.5)
+                    if not rlist:
+                        if proc.poll() is not None:
+                            break
+                        continue
+                    chunk = os.read(proc.stdout.fileno(), 4096)
+                    if not chunk:
+                        break
+                    captured.extend(chunk)
+                    os.write(1, chunk)
+                    rel = round(time.monotonic() - t0, 2)
+                    if "opensbi_s" not in milestones and b"OpenSBI v" in captured:
+                        milestones["opensbi_s"] = rel
+                    if "uboot_s" not in milestones and b"U-Boot " in captured:
+                        milestones["uboot_s"] = rel
+                    if "efi_s" not in milestones and (
+                        b"EFI" in captured or b"FreeBSD/riscv64 EFI" in captured
+                        or b"NetBSD/riscv64 efiboot" in captured
+                    ):
+                        milestones["efi_s"] = rel
+                    if "kernel_s" not in milestones and (
+                        b"FreeBSD " in captured or b"NetBSD " in captured
+                        or b"Linux version " in captured
+                    ):
+                        milestones["kernel_s"] = rel
+                    if re.search(rb"(?:^|[\r\n])[^\r\n]{0,80}login:[ \t]*", captured[-1024:]):
+                        milestones["login_prompt_s"] = rel
+                        break
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        if args.log:
+            args.log.parent.mkdir(parents=True, exist_ok=True)
+            args.log.write_bytes(captured)
+        print(f"\n[qemu-boot] milestones={milestones} bytes={len(captured)}", flush=True)
+        if "login_prompt_s" not in milestones:
+            raise TimeoutError(f"OS did not reach login: within {args.boot_timeout}s")
+        return 0
+
+
 def fpga_boot(args: argparse.Namespace) -> int:
     board = args.board.resolve()
     disk = args.disk.resolve()
@@ -656,11 +829,15 @@ def fpga_boot(args: argparse.Namespace) -> int:
     work_dir = args.work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    payload_bin = args.kernel.resolve() if args.kernel else None
-    _, fw_payload = build_firmware(work_dir, payload_bin=payload_bin)
+    dtb_src = args.dtb.resolve() if args.dtb else None
+    if dtb_src is None:
+        ebbr = build_ebbr_bundle(
+            work_dir, smp=args.smp, scounteren=args.opensbi_scounteren,
+        )
+        dtb_src = ebbr["dtb"]
 
     runtime_dtb = prepare_runtime_dtb(
-        args.dtb.resolve(),
+        dtb_src,
         work_dir / "runtime.dtb",
         bootargs=args.bootargs or "",
         strip_unused_buses=not args.keep_pcie,
@@ -691,19 +868,39 @@ def fpga_boot(args: argparse.Namespace) -> int:
 
     try:
         t0 = time.monotonic()
-        netboot.upload(
-            args.port,
-            fw_payload,
-            runtime_dtb,
-            work_dir / "netboot",
-            args.server,
-            args.loader_ip,
-            args.tftp_port,
-            console=False,
-            wait_ready=args.wait_ready,
-            network={"driver": "virtio_net", "mac": args.mac},
-            xlen=64,
-        )
+        if args.ebbr_openocd:
+            ebbr = build_ebbr_bundle(
+                work_dir, smp=args.smp, scounteren=args.opensbi_scounteren,
+            )
+            shutil.copyfile(runtime_dtb, ebbr["dtb"])
+            sizes = [(ebbr["dir"] / name).stat().st_size for name in uboot_efi.SLOTS]
+            ebbr["header"].write_bytes(uboot_efi.boot_header(sizes))
+            load_tcl = ebbr["dir"] / "load.tcl"
+            lines = ["reset halt"]
+            for name, addr in uboot_efi.SLOTS.items():
+                lines.append(f"load_image {ebbr['dir'] / name} {addr:#x} bin")
+            lines.append(f"load_image {ebbr['header']} {uboot_efi.HEADER_ADDR:#x} bin")
+            lines += ["reg pc 0x20000000", "resume", "shutdown"]
+            load_tcl.write_text("\n".join(lines) + "\n")
+            run_cmd(["openocd", "-f", str(args.ebbr_openocd.resolve()), "-f", str(load_tcl)])
+        else:
+            payload_bin = args.kernel.resolve() if args.kernel else ensure_uboot_bin(work_dir)
+            _, fw_payload = build_firmware(
+                work_dir, payload_bin=payload_bin, scounteren=args.opensbi_scounteren,
+            )
+            netboot.upload(
+                args.port,
+                fw_payload,
+                runtime_dtb,
+                work_dir / "netboot",
+                args.server,
+                args.loader_ip,
+                args.tftp_port,
+                console=False,
+                wait_ready=args.wait_ready,
+                network={"driver": "virtio_net", "mac": args.mac},
+                xlen=64,
+            )
         t_tftp = time.monotonic()
         print(f"[fpga-boot] TFTP payload handoff complete in {t_tftp - t0:.2f}s", flush=True)
 
@@ -787,10 +984,30 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pfw = sub.add_parser("firmware", help="Build OpenSBI + U-Boot firmware")
+    pfw = sub.add_parser("firmware", help="Stage stock OpenSBI 1.9 + U-Boot 2025.10 (or build custom)")
     pfw.add_argument("--work-dir", type=Path, required=True)
     pfw.add_argument("--kernel", type=Path, help="Optional flat kernel instead of U-Boot")
+    pfw.add_argument("--opensbi-scounteren", action="store_true",
+                     help="Build custom OpenSBI with U-mode rdcycle/rdinstret enabled")
     pfw.add_argument("--jobs", type=int, default=8)
+
+    pqb = sub.add_parser("qemu-boot",
+                         help="Boot .img/.raw in QEMU via unified EBBR (OpenSBI 1.9 + U-Boot)")
+    pqb.add_argument("--disk", type=Path, required=True)
+    pqb.add_argument("--cidata", type=Path, help="Optional read-only NoCloud seed disk")
+    pqb.add_argument("--work-dir", type=Path, required=True)
+    pqb.add_argument("--cpu", default=QEMU_CPU_FLAGS)
+    pqb.add_argument("--smp", type=int, default=2)
+    pqb.add_argument("--memory", default="4G")
+    pqb.add_argument("--mac", default="02:52:41:50:15:01")
+    pqb.add_argument("--ssh-port", type=int, default=0)
+    pqb.add_argument("--snapshot", action="store_true")
+    pqb.add_argument("--opensbi-scounteren", action="store_true")
+    pqb.add_argument("--boot-check", action="store_true",
+                     help="Non-interactive boot until login: prompt and exit 0")
+    pqb.add_argument("--log", type=Path, help="Save verbatim serial log (with --boot-check)")
+    pqb.add_argument("--boot-timeout", type=int, default=300)
+    pqb.add_argument("--jobs", type=int, default=8)
 
     ppr = sub.add_parser("provision", help="Provision NetBSD/FreeBSD image in QEMU")
     ppr.add_argument("--os", choices=("netbsd", "freebsd"), required=True)
@@ -802,7 +1019,7 @@ def main() -> int:
 
     pfb = sub.add_parser("fpga-boot", help="Boot .img/.raw on FPGA over VirtIO-Net + UDP RQIO")
     pfb.add_argument("--board", type=Path, default=REPO / "fpga/mlk-cu08-ku15p")
-    pfb.add_argument("--dtb", type=Path, required=True)
+    pfb.add_argument("--dtb", type=Path, help="Optional DTB (defaults to raptor-ku15p-ebbr.dtb)")
     pfb.add_argument("--disk", type=Path, required=True)
     disks = pfb.add_mutually_exclusive_group()
     disks.add_argument("--cidata", type=Path, help="read-only NoCloud seed disk")
@@ -810,6 +1027,11 @@ def main() -> int:
     pfb.add_argument("--work-dir", type=Path, required=True)
     pfb.add_argument("--port", required=True, help="FPGA UART serial device")
     pfb.add_argument("--kernel", type=Path, help="Optional direct flat kernel binary")
+    pfb.add_argument("--ebbr-openocd", type=Path,
+                     help="Load unified EBBR OpenSBI+U-Boot+DTB via OpenOCD JTAG SBA (zero netboot.c)")
+    pfb.add_argument("--smp", action="store_true", help="Enable EBBR_SMP=1 BootROM & SMP2 DTB")
+    pfb.add_argument("--opensbi-scounteren", action="store_true",
+                     help="Use OpenSBI with U-mode rdcycle/rdinstret enabled")
     pfb.add_argument("--bootargs", default="")
     pfb.add_argument("--server", default="192.168.50.1")
     pfb.add_argument("--loader-ip", default="192.168.50.92")
@@ -827,9 +1049,14 @@ def main() -> int:
 
     args = p.parse_args()
     if args.cmd == "firmware":
-        dyn, pay = build_firmware(args.work_dir.resolve(), args.kernel, jobs=args.jobs)
+        dyn, pay = build_firmware(
+            args.work_dir.resolve(), args.kernel, jobs=args.jobs,
+            scounteren=args.opensbi_scounteren,
+        )
         print(f"FW_DYNAMIC={dyn}\nFW_PAYLOAD={pay}")
         return 0
+    if args.cmd == "qemu-boot":
+        return qemu_boot(args)
     if args.cmd == "provision":
         provision_image(args.os, args.src.resolve(), args.dst.resolve(),
                         args.work_dir.resolve(), args.kernel, timeout_s=args.timeout)

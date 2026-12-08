@@ -6,7 +6,7 @@ file mkdir $out
 set_param general.maxThreads 4
 create_project -in_memory -part xcku5p-ffvb676-2-i
 foreach source [glob [file join $board vendor ethernet *.sv]] {read_verilog -sv $source}
-foreach name {rapt_native_eth rapt_rk_rgmii_rx rapt_rk_ethernet} {
+foreach name {rapt_eth_mac rapt_rk_rgmii_rx rapt_rk_ethernet} {
     read_verilog -sv [file join $board rtl $name.sv]
 }
 read_verilog -sv [file join $board tests rapt_rk_eth_test_top.sv]

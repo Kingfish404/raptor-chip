@@ -132,10 +132,13 @@ static void synthesize_gateway_reply(const uint8_t *frame, size_t len)
         if (ihl >= 20 && len >= 14 + ihl + 8 && frame[14 + 9] == 1 && frame[14 + ihl] == 8)
         {
             std::vector<uint8_t> reply(frame, frame + len);
-            memcpy(&reply[0], &frame[6], 6);
-            memcpy(&reply[6], gw_mac, 6);
-            memcpy(&reply[14 + 12], &frame[14 + 16], 4);
-            memcpy(&reply[14 + 16], &frame[14 + 12], 4);
+            if (reply.size() < 14 + ihl + 8)
+                return;
+            uint8_t *dst = reply.data();
+            memcpy(dst, &frame[6], 6);
+            memcpy(dst + 6, gw_mac, 6);
+            memcpy(dst + 14 + 12, &frame[14 + 16], 4);
+            memcpy(dst + 14 + 16, &frame[14 + 12], 4);
             reply[14 + 10] = 0;
             reply[14 + 11] = 0;
             uint32_t csum = 0;

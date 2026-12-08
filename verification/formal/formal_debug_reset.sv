@@ -13,6 +13,7 @@ module formal_debug_reset #(
     input logic reset,
     input logic request,
     input logic cache_transfer,
+    input logic dma_idle,
     axi4_if.slave core_axi,
     axi4_if.slave sb_axi,
     axi4_if.master merged_axi
@@ -24,6 +25,7 @@ module formal_debug_reset #(
       .reset,
       .dm_ndmreset(request),
       .core_bus_idle,
+      .dma_idle,
       .core_block,
       .core_reset
   );
@@ -52,12 +54,12 @@ module formal_debug_reset #(
       RESET_BLOCK_ACTIVE : assert (!core_reset || core_block);
       if (past_valid && !$past(reset)) begin
         if (!$past(core_reset) && core_reset) begin
-          RESET_ONLY_AFTER_DRAIN : assert ($past(core_bus_idle));
+          RESET_ONLY_AFTER_DRAIN : assert ($past(core_bus_idle && dma_idle));
         end
         if ($past(core_reset && request)) begin
           RESET_HELD_REQUEST : assert (core_reset);
         end
-        if ($past(!core_reset && (waiting || request) && core_bus_idle)) begin
+        if ($past(!core_reset && (waiting || request) && core_bus_idle && dma_idle)) begin
           RESET_PENDING_COMPLETES : assert (core_reset);
         end
       end

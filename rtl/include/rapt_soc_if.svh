@@ -353,6 +353,40 @@ interface plic_bus_if #(
   );
 endinterface
 
+interface wdt_bus_if #(
+    parameter int XLEN = `RAPT_XLEN
+);
+  logic [  XLEN-1:0] araddr;
+  logic [  XLEN-1:0] rdata;
+  logic              ar_commit;
+
+  logic [  XLEN-1:0] awaddr;
+  logic [  XLEN-1:0] wdata;
+  logic [XLEN/8-1:0] wstrb;
+  logic              wvalid;
+
+  logic              irq;
+  logic              reset_req;
+
+  modport master(
+      output araddr, ar_commit,
+      input rdata,
+
+      output awaddr, wdata, wstrb, wvalid,
+
+      input irq, reset_req
+  );
+
+  modport slave(
+      input araddr, ar_commit,
+      output rdata,
+
+      input awaddr, wdata, wstrb, wvalid,
+
+      output irq, reset_req
+  );
+endinterface
+
 /* verilator lint_on UNUSEDSIGNAL */
 /* verilator lint_on UNUSEDPARAM */
 /* verilator lint_on UNDRIVEN */

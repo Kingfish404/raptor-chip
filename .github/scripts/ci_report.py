@@ -116,10 +116,13 @@ def cmd_archtest(args):
 
 def cmd_sta(args):
     m = metrics("sta", read(args.log))
-    print(f"\n## STA Results ({args.xlen} / {args.platform})\n")
-    print(table(["Metric", "Value"], [["ISA", args.xlen], ["PDK", args.platform],
-                                      ["Fmax", f"{m['freq_mhz']} MHz"], ["Area", m["area"]],
-                                      ["Power", f"{m['power']} W"]]))
+    prefix = f"{args.config} / " if args.config else ""
+    rows = ([["Config", args.config]] if args.config else []) + [
+        ["ISA", args.xlen], ["PDK", args.platform],
+        ["Fmax", f"{m['freq_mhz']} MHz"], ["Area", m["area"]],
+        ["Power", f"{m['power']} W"]]
+    print(f"\n## STA Results ({prefix}{args.xlen} / {args.platform})\n")
+    print(table(["Metric", "Value"], rows))
     return 0
 
 
@@ -338,6 +341,7 @@ def main(argv=None):
     p.add_argument("xlen")
     p.add_argument("platform")
     p.add_argument("log")
+    p.add_argument("--config", default="")
     p = sub.add_parser("pmu")
     p.add_argument("pairs", nargs="+", metavar="LABEL LOG")
     p = sub.add_parser("boot")

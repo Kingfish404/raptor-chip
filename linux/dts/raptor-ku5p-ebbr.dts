@@ -3,4 +3,20 @@
 / {
 	model = "Raptor RK-XCKU5P-F RVA23S64 EBBR";
 	compatible = "raptor,rk-xcku5p-f", "raptor,rva23";
+
+	wdt_clk: wdt-clock {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <1000000>;
+	};
+
+	soc {
+		watchdog@1000a000 {
+			compatible = "snps,dw-wdt";
+			reg = <0 0x1000a000 0 0x1000>;
+			clocks = <&wdt_clk>;
+			interrupts = <8>;
+			timeout-sec = <120>;
+		};
+	};
 };

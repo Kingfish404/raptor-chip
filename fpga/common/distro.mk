@@ -52,7 +52,6 @@ $(PYTHON) $(COMMON_DIR)/scripts/distro.py --board '$(BOARD_DIR)' --distro '$(1)'
 	--root-device '$(UBUNTU_ROOT_DEVICE)' --systemd-target '$(UBUNTU_SYSTEMD_TARGET)' \
 	--board-build-root '$(BUILD_ROOT)' $(IO_OPTIONS) \
 	$(if $(CIDATA),--cidata '$(CIDATA)') $(if $(BLK1),--blk1 '$(BLK1)') \
-	$(if $(filter 1,$(ETH_DMA)),--eth-dma 1) \
 	$(if $(UBUNTU_KERNEL_DIR),--kernel-dir '$(UBUNTU_KERNEL_DIR)') \
 	$(if $(UBUNTU_INITRD),--initrd '$(UBUNTU_INITRD)') \
 	$(if $(UBUNTU_BOARD_BUILD),--board-build '$(UBUNTU_BOARD_BUILD)') \
@@ -101,13 +100,13 @@ $(UBUNTU_BITSTREAM_TARGETS): override MEMORY := ddr
 # ============================================================================
 
 ubuntu-info: ## Print the Ubuntu bitstream configuration and output directory
-	$(NATIVE_BUILD) info
+	$(FPGA_BUILD) info
 
 ubuntu-bitstream: ## Build and timing-check the Ubuntu bitstream
-	$(NATIVE_BUILD) build
+	$(FPGA_BUILD) build
 
 ubuntu-load: ## Program the Ubuntu bitstream
-	$(NATIVE_BUILD) load
+	$(FPGA_BUILD) load
 
 ubuntu-kernel: ## Build the Linux kernel and OpenSBI payload
 	$(UBUNTU) kernel
@@ -138,13 +137,13 @@ ubuntu-unserve: ## Remove the Ubuntu NFS export
 # ============================================================================
 
 debian-info: ## Print the Debian bitstream configuration and output directory
-	$(NATIVE_BUILD) info
+	$(FPGA_BUILD) info
 
 debian-bitstream: ## Build and timing-check the Debian bitstream
-	$(NATIVE_BUILD) build
+	$(FPGA_BUILD) build
 
 debian-load: ## Program the Debian bitstream
-	$(NATIVE_BUILD) load
+	$(FPGA_BUILD) load
 
 debian-kernel: ## Build or reuse the verified Linux kernel and OpenSBI payload
 	$(DEBIAN) kernel
@@ -175,13 +174,13 @@ debian-unserve: ## Remove the Debian NFS export
 # ============================================================================
 
 alpine-info: ## Print the Alpine bitstream configuration and output directory
-	$(NATIVE_BUILD) info
+	$(FPGA_BUILD) info
 
 alpine-bitstream: ## Build and timing-check the Alpine bitstream
-	$(NATIVE_BUILD) build
+	$(FPGA_BUILD) build
 
 alpine-load: ## Program the Alpine bitstream
-	$(NATIVE_BUILD) load
+	$(FPGA_BUILD) load
 
 alpine-kernel: ## Build or reuse the verified Linux kernel and OpenSBI payload
 	$(ALPINE) kernel
@@ -212,13 +211,13 @@ alpine-unserve: ## Remove the Alpine NFS export
 # ============================================================================
 
 alpine-smp-info: ## Print the multi-hart Alpine SMP bitstream configuration
-	$(NATIVE_BUILD) info
+	$(FPGA_BUILD) info
 
 alpine-smp-bitstream: ## Build and timing-check the multi-hart Alpine SMP bitstream
-	$(NATIVE_BUILD) build
+	$(FPGA_BUILD) build
 
 alpine-smp-load: ## Program the multi-hart Alpine SMP bitstream
-	$(NATIVE_BUILD) load
+	$(FPGA_BUILD) load
 
 alpine-smp-kernel: ## Build or reuse the verified SMP Linux kernel and OpenSBI payload
 	$(ALPINE_SMP) kernel

@@ -1,7 +1,11 @@
-    .globl _start                /* RV64 reset, hart 0 loads all three payloads. */
+    .globl _start                /* RV64 reset: hart 0 loads payloads; optional SMP release. */
 _start: csrr a0, mhartid
-    bnez a0, park               /* The static FPGA trees describe hart 0. */
-    li s0, 0x82200000           /* EBBR, three u32 sizes, u64 source, u64 reserved */
+#if EBBR_SMP
+    bnez a0, smp_wait           /* Secondary harts wait for hart 0 to publish SMP0. */
+#else
+    bnez a0, park               /* Single-hart static trees park secondary harts. */
+#endif
+    li s0, 0x82200000           /* EBBR, three u32 sizes, u64 source, u64 smp_release */
     li s1, 0x10000000           /* Native 16550 resets to 115200 8N1. */
     li s2, 0x52424245
     lla s6, flash               /* Each unsuccessful candidate falls back to the next. */
@@ -56,6 +60,13 @@ boot: fence iorw, iorw
     li t0, 0x80000000
     lhu t1, 0(t0)
     beqz t1, failed
+#if EBBR_SMP
+    li t2, 0x82200018           /* Publish SMP release marker for secondary harts. */
+    li t1, 0x534d5030           /* "SMP0" */
+    fence rw, w
+    sw t1, 0(t2)
+    fence w, rw
+#endif
     lla a2, fw_dynamic_info
     fence.i
     jr t0
@@ -72,8 +83,21 @@ copy: beqz s3, 5f
     bne t0, t1, copy
     ret
 failed: jr s6
+#if EBBR_SMP
+smp_wait: li t2, 0x82200018
+    li t1, 0x534d5030
+7:  fence r, r
+    lwu t0, 0(t2)
+    bne t0, t1, 7b
+    li a1, 0x82000000
+    lla a2, fw_dynamic_info
+    li t0, 0x80000000
+    fence.i
+    jr t0
+#else
 park: wfi
     j park
+#endif
     .balign 4
 addresses: .word 0x80000000, 0x80200000, 0x82000000, 0x82200000
     .section .dynamic_info,"a"

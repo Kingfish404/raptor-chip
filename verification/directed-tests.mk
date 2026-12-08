@@ -31,7 +31,7 @@ $(1): override XSIM_COMMON_INCLUDES := $(subst /configs/$(XSIM_RAPT_CONFIG),/con
 endef
 
 IO25_SOURCES := $(wildcard $(RAPTOR_HOME)/synth/configs/io25/rtl/*.sv) \
-  $(RAPTOR_HOME)/fpga/common/rtl/rapt_native_uart.sv
+  $(RAPTOR_HOME)/fpga/common/rtl/rapt_uart.sv
 $(eval $(call XLEN_TEST,chip-boot-offer,tb_chip_boot_offer))
 $(eval $(call XLEN_TEST,chip-io25-bus,tb_chip_io25_bus,$$(IO25_SOURCES)))
 $(eval $(call XLEN_TEST,spi-flash-max-time,tb_spi_flash,\
@@ -216,14 +216,6 @@ $(eval $(call DIRECTED_TEST,l2,l2,tb_l2_ordered_mmio,,-d RAPT_L2_EN))
 $(eval $(call DIRECTED_TEST,l2-pmem2g,l2_pmem2g,tb_l2_ordered_mmio,,-d RAPT_L2_EN -d RAPT_PMEM_BYTES=2147483648))
 $(eval $(call DIRECTED_PRESET,verilator-l2-hit-stream-rv32 \
     verilator-l2-hit-stream-rv64,default-w4-l2))
-NETBOOT_DMA_SOURCES := $(XSIM_DIR)/rapt_native_map_pkg.sv \
-  $(RAPTOR_HOME)/fpga/common/rtl/rapt_native_uart.sv \
-  $(RAPTOR_HOME)/fpga/common/rtl/rapt_native_bus.sv \
-  $(RAPTOR_HOME)/fpga/common/rtl/rapt_eth_axi_dma.sv \
-  $(RAPTOR_HOME)/fpga/common/tests/native_ddr_model.svh
-$(eval $(call DIRECTED_PRESET,verilator-netboot-dma-rv32 verilator-netboot-dma-rv64,default-w4-l2))
-$(eval $(call XLEN_TEST,netboot-dma,tb_netboot_dma,$$(NETBOOT_DMA_SOURCES),-d RAPT_ASSERT_EN,\
-  $$(NETBOOT_DMA_PLUSARGS)))
 $(eval $(call XLEN_TEST,l2-hit-stream,tb_l2_hit_stream,,-d RAPT_ASSERT_EN))
 $(eval $(call DIRECTED_TEST,l2-line-local-put-rv32 l2-line-local-put-rv64,$$(subst \
   -,_,$$@),tb_l2_line_local_put,,$$(if $$(findstring rv64,$$@),-d RAPT_RV64) -d RAPT_L2_EN))
@@ -754,20 +746,22 @@ $(eval $(call XLEN_TEST,l1i-window-8way,tb_l1i_width_window,,-d RAPT_ASSERT_EN -
 $(eval $(call DIRECTED_PRESET,verilator-l1i-window-8way-rv32 \
     verilator-l1i-window-8way-rv64,default-w4))
 
-# FPGA-realistic KU15P SoC scene (SYNTHESIS + LUTRAM + 34-bit High-PA + Eth DMA + Sv39/RVV/Zkn).
+# FPGA-realistic KU15P SoC scene (SYNTHESIS + LUTRAM + 34-bit High-PA + Sv39/RVV/Zkn).
 FPGA_SOC_SCENE_SOURCES := \
-  "$(VERIFY_HOME)/xsim/rapt_native_map_pkg.sv" \
-  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_native_uart.sv" \
-  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_native_bus.sv" \
+  "$(VERIFY_HOME)/xsim/rapt_fpga_map_pkg.sv" \
+  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_uart.sv" \
+  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_goldfish_rtc.sv" \
   "$(RAPTOR_HOME)/fpga/common/rtl/rapt_axi4_dma_arb.sv" \
-  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_eth_axi_dma.sv" \
-  "$(RAPTOR_HOME)/fpga/mlk-cu08-ku15p/rtl/rapt_cu08_eth_dma.sv" \
+  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_eth_rqio_mux.sv" \
+  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_virtio_mmio_net.sv" \
+  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_qemu_io_bridge.sv" \
+  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_soc_bus.sv" \
   "$(RAPTOR_HOME)/fpga/common/rtl/rapt_fpga_jtag_mux.sv" \
-  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_native_soc.sv"
+  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_fpga_soc.sv"
 FPGA_SOC_SCENE_DEFINES := \
   -d RAPT_RV64 -d SYNTHESIS -d RAPT_FPGA_LUTRAM=1 -d RAPT_FPGA_DSP=1 \
   -d RAPT_PMEM_MB=4096 -d RAPT_PADDR_BITS=34 -d RAPT_V_EXTENSION \
-  -d NATIVE_WITH_DDR -d NATIVE_WITH_ETH_DMA
+  -d FPGA_WITH_DDR
 verilator-fpga-soc-scene verilator-fpga-soc-scene-w4-l2: \
   VERILATOR_DIRECTED_FLAGS += -j 16 --build-jobs 16 --output-split 20000 \
     --output-split-cfuncs 2000 -Wno-UNOPTFLAT -CFLAGS -O0
@@ -789,11 +783,11 @@ $(DMA_TEST_ROM): $(XSIM_DIR)/io_coherent_dma.S
 		$(OBJCOPY) -j .text -O binary "$$tmpdir/boot.elf" "$$tmpdir/boot.bin"; \
 		mv "$$tmpdir/boot.bin" "$@"
 
-DMA_SOC_RTL := rapt_native_uart rapt_goldfish_rtc rapt_axi4_dma_arb rapt_eth_rqio_mux \
-	rapt_fpga_jtag_mux rapt_native_io_bus rapt_native_io_soc rapt_qemu_io_bridge \
+DMA_SOC_RTL := rapt_uart rapt_goldfish_rtc rapt_axi4_dma_arb rapt_eth_rqio_mux \
+	rapt_fpga_jtag_mux rapt_soc_bus rapt_fpga_soc rapt_qemu_io_bridge \
 	rapt_virtio_mmio_net
-DMA_SOC_SOURCES := $(XSIM_DIR)/rapt_native_map_pkg.sv \
-	$(RAPTOR_HOME)/fpga/common/tests/native_ddr_model.svh \
+DMA_SOC_SOURCES := $(XSIM_DIR)/rapt_fpga_map_pkg.sv \
+	$(RAPTOR_HOME)/fpga/common/tests/ddr_model.svh \
 	$(addprefix $(RAPTOR_HOME)/fpga/common/rtl/,$(addsuffix .sv,$(DMA_SOC_RTL)))
 define IO_DMA_TEST
 $(eval $(call XLEN_TEST,io-coherent-dma$(1),tb_io_coherent_dma,$$(DMA_SOC_SOURCES),$(3),\

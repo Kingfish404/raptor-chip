@@ -1,12 +1,12 @@
-// Shared FPGA JTAG transport adapter for native SoC wrappers.
-// Selects physical 4-wire JTAG pins (`NATIVE_WITH_JTAG_PINS`), Xilinx BSCAN
+// Shared FPGA JTAG transport adapter for board SoC wrappers.
+// Selects physical 4-wire JTAG pins (`FPGA_WITH_JTAG_PINS`), Xilinx BSCAN
 // tunneling (`WithJtagDebug`), or a disabled tie-off for the cluster DTM.
 module rapt_fpga_jtag_mux #(
     parameter bit WithJtagDebug = 0
 ) (
     input  logic clk,
     input  logic reset,
-`ifdef NATIVE_WITH_JTAG_PINS
+`ifdef FPGA_WITH_JTAG_PINS
     input  logic jtag_tck,
     input  logic jtag_tms,
     input  logic jtag_tdi,
@@ -18,7 +18,7 @@ module rapt_fpga_jtag_mux #(
     output logic tdi,
     input  logic tdo
 );
-`ifdef NATIVE_WITH_JTAG_PINS
+`ifdef FPGA_WITH_JTAG_PINS
   rapt_jtag_pin_sync jtag_sync (
       .clk,
       .reset,

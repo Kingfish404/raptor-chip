@@ -1,7 +1,7 @@
 // L2 Ethernet packet demux/mux separating RQIO host-QEMU tunnel frames
 // (EtherType 0x88B5 raw L2 or unprivileged IPv4/UDP + ARP when UdpMode=1)
 // from standard guest virtio-net Ethernet frames, plus a synchronous stream
-// adapter for rapt_native_eth / rapt_rk_ethernet.
+// adapter for rapt_eth_mac / rapt_rk_ethernet.
 module rapt_eth_rqio_mux #(
     parameter logic [15:0] RqioEtherType = 16'h88b5,
     parameter bit UdpMode = 1'b0,
@@ -121,6 +121,9 @@ module rapt_eth_rqio_mux #(
     endcase
   end
 
+  wire arp_snoop_step = ((rx_state_q == RxForwardVnet) || (rx_state_q == RxDropFrame))
+                     && mac_rx_valid_i && mac_rx_ready_o && arp_snoop_q;
+
   always_ff @(posedge clk) begin
     if (reset) begin
       rx_state_q <= RxHdr;
@@ -150,15 +153,59 @@ module rapt_eth_rqio_mux #(
     end else begin
       if (arp_reply_done) arp_reply_pending_q <= 1'b0;
 
+      // Snoop ARP requests for BridgeIp even when guest VirtIO-Net RX is full
+      // and the frame is being dropped in RxDropFrame, decoupling hardware ARP
+      // and RQIO management from vnet_rx_ready_i backpressure.
+      if (arp_snoop_step) begin
+        case (arp_idx_q)
+          6'd14: if (mac_rx_data_i != 8'h00) arp_oper_ok_q <= 1'b0;
+          6'd15: if (mac_rx_data_i != 8'h01) arp_oper_ok_q <= 1'b0;
+          6'd16: if (mac_rx_data_i != 8'h08) arp_oper_ok_q <= 1'b0;
+          6'd17: if (mac_rx_data_i != 8'h00) arp_oper_ok_q <= 1'b0;
+          6'd18: if (mac_rx_data_i != 8'h06) arp_oper_ok_q <= 1'b0;
+          6'd19: if (mac_rx_data_i != 8'h04) arp_oper_ok_q <= 1'b0;
+          6'd20: if (mac_rx_data_i != 8'h00) arp_oper_ok_q <= 1'b0;
+          6'd21: if (mac_rx_data_i != 8'h01) arp_oper_ok_q <= 1'b0;
+          6'd22: arp_sha_q[7:0]   <= mac_rx_data_i;
+          6'd23: arp_sha_q[15:8]  <= mac_rx_data_i;
+          6'd24: arp_sha_q[23:16] <= mac_rx_data_i;
+          6'd25: arp_sha_q[31:24] <= mac_rx_data_i;
+          6'd26: arp_sha_q[39:32] <= mac_rx_data_i;
+          6'd27: arp_sha_q[47:40] <= mac_rx_data_i;
+          6'd28: arp_spa_q[31:24] <= mac_rx_data_i;
+          6'd29: arp_spa_q[23:16] <= mac_rx_data_i;
+          6'd30: arp_spa_q[15:8]  <= mac_rx_data_i;
+          6'd31: arp_spa_q[7:0]   <= mac_rx_data_i;
+          6'd38: arp_tpa_q[31:24] <= mac_rx_data_i;
+          6'd39: arp_tpa_q[23:16] <= mac_rx_data_i;
+          6'd40: arp_tpa_q[15:8]  <= mac_rx_data_i;
+          6'd41: begin
+            if (arp_oper_ok_q && {arp_tpa_q[31:8], mac_rx_data_i} == BridgeIp) begin
+              peer_mac_q <= arp_sha_q;
+              arp_req_mac_q <= arp_sha_q;
+              arp_req_ip_q <= arp_spa_q;
+              arp_reply_pending_q <= 1'b1;
+            end
+            arp_snoop_q <= 1'b0;
+          end
+          default: ;
+        endcase
+        if (arp_idx_q < 6'd41) arp_idx_q <= arp_idx_q + 6'd1;
+      end
+
       case (rx_state_q)
         RxHdr: begin
           if (mac_rx_valid_i && mac_rx_ready_o) begin
             hdr_buf_q[hdr_idx_q] <= mac_rx_data_i;
             if (mac_rx_last_i) begin
-              hdr_last_q <= 1'b1;
-              replay_idx_q <= '0;
               arp_snoop_q <= 1'b0;
-              rx_state_q <= RxReplayHdr;
+              if (vnet_rx_ready_i) begin
+                hdr_last_q <= 1'b1;
+                replay_idx_q <= '0;
+                rx_state_q <= RxReplayHdr;
+              end else begin
+                hdr_idx_q <= '0;
+              end
             end else if (hdr_idx_q == 4'd13) begin
               hdr_last_q <= 1'b0;
               replay_idx_q <= '0;
@@ -175,8 +222,10 @@ module rapt_eth_rqio_mux #(
               end else if (UdpMode && hdr_dst_mac == BridgeMac
                            && incoming_ethertype != 16'h0806) begin
                 rx_state_q <= RxDropFrame;
-              end else begin
+              end else if (vnet_rx_ready_i) begin
                 rx_state_q <= RxReplayHdr;
+              end else begin
+                rx_state_q <= RxDropFrame;
               end
             end else begin
               hdr_idx_q <= hdr_idx_q + 1'b1;
@@ -242,6 +291,7 @@ module rapt_eth_rqio_mux #(
         RxDropFrame: begin
           if (mac_rx_valid_i && mac_rx_ready_o && mac_rx_last_i) begin
             hdr_idx_q <= '0;
+            arp_snoop_q <= 1'b0;
             rx_state_q <= RxHdr;
           end
         end
@@ -262,48 +312,10 @@ module rapt_eth_rqio_mux #(
         end
 
         RxForwardVnet: begin
-          if (mac_rx_valid_i && mac_rx_ready_o) begin
-            if (arp_snoop_q) begin
-              case (arp_idx_q)
-                6'd14: if (mac_rx_data_i != 8'h00) arp_oper_ok_q <= 1'b0;
-                6'd15: if (mac_rx_data_i != 8'h01) arp_oper_ok_q <= 1'b0;
-                6'd16: if (mac_rx_data_i != 8'h08) arp_oper_ok_q <= 1'b0;
-                6'd17: if (mac_rx_data_i != 8'h00) arp_oper_ok_q <= 1'b0;
-                6'd18: if (mac_rx_data_i != 8'h06) arp_oper_ok_q <= 1'b0;
-                6'd19: if (mac_rx_data_i != 8'h04) arp_oper_ok_q <= 1'b0;
-                6'd20: if (mac_rx_data_i != 8'h00) arp_oper_ok_q <= 1'b0;
-                6'd21: if (mac_rx_data_i != 8'h01) arp_oper_ok_q <= 1'b0;
-                6'd22: arp_sha_q[7:0]   <= mac_rx_data_i;
-                6'd23: arp_sha_q[15:8]  <= mac_rx_data_i;
-                6'd24: arp_sha_q[23:16] <= mac_rx_data_i;
-                6'd25: arp_sha_q[31:24] <= mac_rx_data_i;
-                6'd26: arp_sha_q[39:32] <= mac_rx_data_i;
-                6'd27: arp_sha_q[47:40] <= mac_rx_data_i;
-                6'd28: arp_spa_q[31:24] <= mac_rx_data_i;
-                6'd29: arp_spa_q[23:16] <= mac_rx_data_i;
-                6'd30: arp_spa_q[15:8]  <= mac_rx_data_i;
-                6'd31: arp_spa_q[7:0]   <= mac_rx_data_i;
-                6'd38: arp_tpa_q[31:24] <= mac_rx_data_i;
-                6'd39: arp_tpa_q[23:16] <= mac_rx_data_i;
-                6'd40: arp_tpa_q[15:8]  <= mac_rx_data_i;
-                6'd41: begin
-                  if (arp_oper_ok_q && {arp_tpa_q[31:8], mac_rx_data_i} == BridgeIp) begin
-                    peer_mac_q <= arp_sha_q;
-                    arp_req_mac_q <= arp_sha_q;
-                    arp_req_ip_q <= arp_spa_q;
-                    arp_reply_pending_q <= 1'b1;
-                  end
-                  arp_snoop_q <= 1'b0;
-                end
-                default: ;
-              endcase
-              if (arp_idx_q < 6'd41) arp_idx_q <= arp_idx_q + 6'd1;
-            end
-            if (mac_rx_last_i) begin
-              hdr_idx_q <= '0;
-              arp_snoop_q <= 1'b0;
-              rx_state_q <= RxHdr;
-            end
+          if (mac_rx_valid_i && mac_rx_ready_o && mac_rx_last_i) begin
+            hdr_idx_q <= '0;
+            arp_snoop_q <= 1'b0;
+            rx_state_q <= RxHdr;
           end
         end
 
@@ -452,9 +464,9 @@ module rapt_eth_rqio_mux #(
   end
 endmodule
 
-// Adapts rapt_native_eth / rapt_rk_ethernet's synchronous register/BRAM port
+// Adapts rapt_eth_mac / rapt_rk_ethernet's synchronous register/BRAM port
 // into clk-domain byte streams so board tops keep their proven RGMII/CDC block.
-module rapt_native_eth_stream_bridge (
+module rapt_eth_stream_bridge (
     input logic clk,
     input logic reset,
     // Optional CPU MDIO / status pass-through window (0x1800_0000)
@@ -465,7 +477,7 @@ module rapt_native_eth_stream_bridge (
     input logic [31:0] host_wdata_i,
     input logic [3:0] host_wstrb_i,
     output logic [31:0] host_rdata_o,
-    // Downstream rapt_native_eth / rapt_rk_ethernet port
+    // Downstream rapt_eth_mac / rapt_rk_ethernet port
     output logic eth_rd_o,
     output logic eth_wr_o,
     output logic [15:0] eth_raddr_o,
@@ -682,6 +694,92 @@ module rapt_native_eth_stream_bridge (
         end
         default: rx_st_q <= StInit;
       endcase
+    end
+  end
+endmodule
+
+// 32-bit LiteEth stream (one-hot last_be) <-> 8-bit MAC byte-stream adapter.
+module rapt_eth_stream32_adapter (
+    input  logic        clk,
+    input  logic        reset,
+    // 32-bit RX from CM005 switch -> 8-bit RX to mux
+    input  logic [31:0] rx32_data,
+    input  logic [3:0]  rx32_last_be,
+    input  logic        rx32_valid,
+    input  logic        rx32_last,
+    output logic        rx32_ready,
+    output logic [7:0]  rx8_data,
+    output logic        rx8_valid,
+    output logic        rx8_last,
+    input  logic        rx8_ready,
+    // 8-bit TX from mux -> 32-bit TX to CM005 switch
+    input  logic [7:0]  tx8_data,
+    input  logic        tx8_valid,
+    input  logic        tx8_last,
+    output logic        tx8_ready,
+    output logic [31:0] tx32_data,
+    output logic [3:0]  tx32_last_be,
+    output logic        tx32_valid,
+    output logic        tx32_last,
+    input  logic        tx32_ready
+);
+  logic [1:0] rx_idx;
+  wire [1:0] rx_last_idx = !rx32_last ? 2'd3 :
+      rx32_last_be[3] ? 2'd3 :
+      rx32_last_be[2] ? 2'd2 :
+      rx32_last_be[1] ? 2'd1 : 2'd0;
+
+  assign rx8_valid  = rx32_valid;
+  assign rx8_data   = rx32_data[rx_idx*8+:8];
+  assign rx8_last   = rx32_last && (rx_idx == rx_last_idx);
+  assign rx32_ready = rx8_ready && (rx_idx == rx_last_idx);
+
+  always_ff @(posedge clk) begin
+    if (reset) begin
+      rx_idx <= 2'd0;
+    end else if (rx32_valid && rx8_ready) begin
+      rx_idx <= (rx_idx == rx_last_idx) ? 2'd0 : (rx_idx + 2'd1);
+    end
+  end
+
+  logic [1:0]  tx_idx;
+  logic [31:0] tx_accum;
+  logic tx_hold_valid, tx_hold_last;
+  logic [31:0] tx_hold_data;
+  logic [3:0]  tx_hold_last_be;
+
+  assign tx32_valid   = tx_hold_valid;
+  assign tx32_data    = tx_hold_data;
+  assign tx32_last    = tx_hold_last;
+  assign tx32_last_be = tx_hold_last_be;
+  assign tx8_ready    = !tx_hold_valid || tx32_ready;
+
+  always_ff @(posedge clk) begin
+    if (reset) begin
+      tx_idx          <= 2'd0;
+      tx_accum        <= 32'd0;
+      tx_hold_valid   <= 1'b0;
+      tx_hold_data    <= 32'd0;
+      tx_hold_last    <= 1'b0;
+      tx_hold_last_be <= 4'd0;
+    end else begin
+      if (tx_hold_valid && tx32_ready) tx_hold_valid <= 1'b0;
+      if (tx8_valid && tx8_ready) begin
+        automatic logic [31:0] next_w;
+        next_w = (tx_idx == 2'd0) ? 32'd0 : tx_accum;
+        next_w[tx_idx*8+:8] = tx8_data;
+        if (tx8_last || tx_idx == 2'd3) begin
+          tx_hold_valid   <= 1'b1;
+          tx_hold_data    <= next_w;
+          tx_hold_last    <= tx8_last;
+          tx_hold_last_be <= tx8_last ? (4'b0001 << tx_idx) : 4'b0000;
+          tx_idx          <= 2'd0;
+          tx_accum        <= 32'd0;
+        end else begin
+          tx_accum <= next_w;
+          tx_idx   <= tx_idx + 2'd1;
+        end
+      end
     end
   end
 endmodule

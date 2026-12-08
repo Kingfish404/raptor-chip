@@ -48,6 +48,7 @@ module rapt_io_coherent_dma #(
     FlushB,
     Access,
     ReadR,
+    ReadNext,
     WriteB,
     Reject
   } state_t;
@@ -120,12 +121,24 @@ module rapt_io_coherent_dma #(
   wire done = (state_q == ReadR && mem.rd_rsp_valid) || (state_q == WriteB && mem.wr_rsp_valid)
       || state_q == Reject;
   wire failed = state_q == Reject || (write_q ? mem.wr_rsp_error : mem.rd_rsp_error);
+  wire [11:0] wr_next_off = next_offset(wr_q);
+  wire [11:0] rd_next_off = next_offset(rd_q);
+  wire wr_same_line = wr_next_off[11:LineBits] == addr_q[11:LineBits];
+  wire rd_same_line = rd_next_off[11:LineBits] == addr_q[11:LineBits];
+  wire wr_fast_ok = (state_q == WriteB) && write_q && mem.wr_rsp_valid && !mem.wr_rsp_error
+      && !bad_q && !wr_q.bad && !writeback_error_o
+      && (wr_q.left != 8'd0) && wr_same_line && !reset;
+  wire wr_fast_fire = wr_fast_ok && dma_i.wvalid
+      && (dma_i.wlast == (wr_q.left == 8'd1));
+  wire rd_fast_ok = (state_q == ReadR) && !write_q && mem.rd_rsp_valid && !mem.rd_rsp_error
+      && !bad_q && !rd_q.bad && !writeback_error_o
+      && (rd_q.left != 8'd0) && rd_same_line && !reset;
 
   assign waiting_o = rd_offer || wr_offer;
   assign idle_o = state_q == Idle && !rd_pending_q && !wr_pending_q && !rvalid_q && !bvalid_q;
   assign dma_o.arready = !reset && !block_i && !rd_pending_q && !rvalid_q;
   assign dma_o.awready = !reset && !block_i && !wr_pending_q && !bvalid_q;
-  assign dma_o.wready = pick && wr_pending_q && (!rd_offer || prefer_write_q);
+  assign dma_o.wready = (pick && wr_pending_q && (!rd_offer || prefer_write_q)) || wr_fast_fire;
   assign dma_o.rvalid = rvalid_q;
   assign dma_o.rlast = rlast_q;
   assign dma_o.rdata = rdata_q;
@@ -267,6 +280,25 @@ module rapt_io_coherent_dma #(
         end
         Access: if (write_q ? mem.wr_req_ready : mem.rd_req_ready)
           state_q <= write_q ? WriteB : ReadR;
+        ReadR: if (done) state_q <= rd_fast_ok ? ReadNext : Idle;
+        ReadNext: begin
+          if (dma_i.rready) begin
+            addr_q <= rd_q.addr;
+            state_q <= Access;
+          end else begin
+            state_q <= Idle;
+          end
+        end
+        WriteB: if (done) begin
+          if (wr_fast_fire) begin
+            addr_q <= {addr_q[XLEN-1:12], wr_next_off};
+            wdata_q <= dma_i.wdata;
+            wstrb_q <= dma_i.wstrb;
+            state_q <= Access;
+          end else begin
+            state_q <= Idle;
+          end
+        end
         default: if (done) state_q <= Idle;
       endcase
     end

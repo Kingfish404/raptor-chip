@@ -99,51 +99,31 @@ make -C fpga/mlk-cu08-ku15p alpine-boot UART_PORT='/dev/serial/by-id/<BOARD-UART
    directly over the VirtIO/UEFI bridge (`make -C app/netbsd fpga-boot-rv64`,
    `make -C app/freebsd fpga-boot`).
 
-## Unmodified Upstream Ubuntu `.img` (U-Boot UEFI + `cidata`)
+## Unmodified Upstream Ubuntu `.img` & Mainline U-Boot Netboot (EBBR)
 
-To boot an unmodified upstream Ubuntu RISC-V GPT cloud image (ESP + GRUB
-`BOOTRISCV64.EFI` + upstream `linux-image-generic` + `initrd.img` + ext4 root)
-through `OpenSBI (fw_dynamic) -> U-Boot (EFI_LOADER) -> GRUB`, use
-`linux/uboot_efi.py` with `linux/dts/raptor-rva23-uefi.dts` and a Cloud-Init
-NoCloud `cidata` seed disk:
+For the **recommended zero-to-SSH setup** using latest stock Ubuntu archive
+OpenSBI (`1.9-1`) and S-mode U-Boot (`2025.10-0ubuntu6`)—covering both
+**U-Boot DHCP/TFTP `boot.scr.uimg` netboot** (replacing custom `netboot.c`) and
+**unmodified upstream Ubuntu `.img` UEFI/GRUB + `cidata` boot**—see the full
+step-by-step guide in [RV64 Mainline EBBR & U-Boot Netboot Guide](./ebbr.md).
 
-```shell
-# 1. Verify GPT, EFI System Partition (ESP), and ext4 root without editing .img
-python3 linux/uboot_efi.py inspect-img /path/to/ubuntu-26.04-server-cloudimg-riscv64.img
-
-# 2. Create a NoCloud cidata seed image (SSH key, password, serial autologin)
-python3 linux/uboot_efi.py cidata \
-  --output /tmp/raptor-uefi/cidata.img \
-  --ssh-key ~/.ssh/id_ed25519.pub \
-  --password ubuntu \
-  --serial-autologin
-
-# 3. Package OpenSBI, U-Boot, fresh 256-bit rng-seed DTB, and manifest.json
-python3 linux/uboot_efi.py bundle \
-  --output-dir /tmp/raptor-uefi/bundle \
-  --opensbi /path/to/fw_dynamic.bin \
-  --uboot /path/to/u-boot.bin \
-  --cidata /tmp/raptor-uefi/cidata.img
-
-# 4. Run interactive UEFI boot under QEMU virt (Ctrl+A then X to exit)
-python3 linux/uboot_efi.py qemu-smoke \
-  --opensbi /path/to/fw_dynamic.bin \
-  --uboot /path/to/u-boot.bin \
-  --image /path/to/ubuntu-26.04-server-cloudimg-riscv64.img \
-  --cidata /tmp/raptor-uefi/cidata.img \
-  --run
-```
-
-Generate a matching U-Boot defconfig fragment (enabling `EFI_LOADER`,
-VirtIO/NVMe/SDHCI, `EFI_RNG_PROTOCOL`, and `Zicbom` cache maintenance) with:
+Quick local verification commands (no FPGA required):
 
 ```shell
-python3 linux/uboot_efi.py uboot-config --output /tmp/raptor_rva23_efi.config
-```
+# 1. Fetch pinned LTS OpenSBI + U-Boot and build SMP-capable EBBR BootROM
+make -C linux ebbr-fetch ebbr-verify-upstream ebbr-bootrom ebbr-dtb
 
-`raptor-rva23-uefi.dts` sets `systemd.default_timeout_start_sec=600` and
-`systemd.default_device_timeout_sec=1800` in `/chosen/bootargs` so 50 MHz FPGA
-cores do not hit systemd's 90-second default timeout without modifying the image.
+# 2. Mainline U-Boot TFTP/PXE netboot (zero netboot.c, boots to systemd + sshd)
+make -C linux ebbr-netboot-prepare EBBR_KERNEL=/path/to/Image EBBR_NETBOOT_MODE=nfs
+# Or verify end-to-end in QEMU with SMP=2:
+make -C linux boot-qemu-netboot EBBR_SMP=1 EBBR_DISK=/path/to/rootfs.ext4
+
+# 3. Unmodified upstream Ubuntu .img (UEFI/GRUB + NoCloud cidata seed)
+make -C linux verify-image EBBR_IMAGE=/path/to/ubuntu-26.04-server-cloudimg-riscv64.img
+python3 linux/uboot_efi.py cidata --format fat16 --ssh-key ~/.ssh/id_ed25519.pub -o /tmp/cidata.img
+make -C linux boot-qemu-ebbr EBBR_IMAGE=/path/to/ubuntu-26.04-server-cloudimg-riscv64.img \
+  EBBR_CIDATA=/tmp/cidata.img
+```
 
 OpenSBI provides the M-mode execution environment. On the default RV64
 configuration Linux can use [RVA23S64](./README.md#rva23s64-support),

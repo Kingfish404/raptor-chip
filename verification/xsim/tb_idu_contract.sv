@@ -256,7 +256,8 @@ module tb_idu_csr_addresses;
     case (a)
       'h001,'h002,'h003,
       'h100,'h104,'h105,'h106,'h10a,'h140,'h141,'h142,'h143,'h144,'h14d,'h180,
-      'h300,'h301,'h302,'h303,'h304,'h305,'h306,'h30a,'h340,'h341,'h342,'h343,'h344,
+      'h300,'h301,'h302,'h303,'h304,'h305,'h306,'h30a,'h320,'h340,'h341,'h342,'h343,'h344,
+      'h7a0,'h7a1,'h7a2,'h7a3,'h7a4,'h7a5,
       'hb00,'hb02,'hc00,'hc01,'hc02,'hf11,'hf12,'hf13,'hf14,'hf15,'h7c0,'hfc0: return 1;
       'h310,'h31a,'h15d,'hb80,'hb82,'hc80,'hc81,'hc82: return X==32;
       default: begin
@@ -279,6 +280,7 @@ module tb_idu_csr_addresses;
     fetched.pnpc=fetched.pc+4;
     csr_bcast.virt=0;
     csr_bcast.fs=3;
+    csr_bcast.vs=3;
     csr_bcast.tvm=0;
     csr_bcast.tw=0;
     csr_bcast.tsr=0;
@@ -1861,16 +1863,17 @@ module tb_fd_decode_slot;
   rapt_pkg::decoded_slot_t decoded;
   csr_bcast_if #(.XLEN(X)) csr_bcast ();
   rapt_decode_slot #(.XLEN(X)) dut (.*);
+  localparam bit Zfa = rapt_pkg::ZfaEnable && (X == 64);
   logic [31:0] inst;
   integer checks = 0, failures = 0, legal_count = 0;
   task automatic check_one(input int expected_op, input bit to_gpr, input bit load_op = 0,
-                           input bit store_op = 0);
+                           input bit store_op = 0, input bit legal_zero = 0);
     bit denied;
     bit trap_mismatch;
     bit fp_mismatch;
     fetched.inst = inst;
     #1;
-    denied = expected_op == 0 || csr_bcast.fs == 0;
+    denied = (!legal_zero && expected_op == 0) || csr_bcast.fs == 0;
     checks++;
     if (!denied) legal_count++;
     trap_mismatch = decoded.uop.trap != denied;
@@ -1906,7 +1909,7 @@ module tb_fd_decode_slot;
   endtask
   initial begin
     int op;
-    bit gpr;
+    bit gpr, legal_zero;
     fetched='0;
     fetched.pc=X'(32'h80000000);
     fetched.pnpc=fetched.pc+4;
@@ -1925,6 +1928,7 @@ module tb_fd_decode_slot;
           for (int pat = 0; pat < 2; pat++) begin
             op=0;
             gpr=0;
+            legal_zero=0;
             case (f7)
               'h00:op=15;
               'h01:op=17;
@@ -1936,26 +1940,26 @@ module tb_fd_decode_slot;
               'h0d:op=60;
               'h10:if(rm<=2)op=3+rm;
               'h11:if(rm<=2)op=10+rm;
-              'h14:if(rm<=1)op=21+rm;
-              'h15:if(rm<=1)op=23+rm;
-              'h20:if(rs2==1)op=49;else if(rs2==2)op=63;
-              'h21:if(rs2==0)op=50;else if(rs2==2)op=63;
+              'h14:if(rm<=1)op=21+rm;else if(Zfa&&(rm==2||rm==3))op=21+(rm-2);
+              'h15:if(rm<=1)op=23+rm;else if(Zfa&&(rm==2||rm==3))op=23+(rm-2);
+              'h20:if(rs2==1)op=49;else if(rs2==2)op=63;else if(Zfa&&(rs2==4||rs2==5))legal_zero=1;
+              'h21:if(rs2==0)op=50;else if(rs2==2)op=63;else if(Zfa&&(rs2==4||rs2==5))legal_zero=1;
               'h2c:if(rs2==0)op=61;
               'h2d:if(rs2==0)op=62;
-              'h50:begin if(rm<=2)op=25+rm;gpr=1;end
-              'h51:begin if(rm<=2)op=29+rm;gpr=1;end
+              'h50:begin if(rm<=2)op=25+rm;else if(Zfa&&(rm==4||rm==5))op=25+(rm-4);gpr=1;end
+              'h51:begin if(rm<=2)op=29+rm;else if(Zfa&&(rm==4||rm==5))op=29+(rm-4);gpr=1;end
               'h60:begin if(rs2<2||(rs2<4&&X==64))op=33+rs2;gpr=1;end
-              'h61:begin if(rs2<2||(rs2<4&&X==64))op=41+rs2;gpr=1;end
+              'h61:begin if(rs2<2||(rs2<4&&X==64))op=41+rs2;else if(Zfa&&rs2==8&&rm==1)op=41;gpr=1;end
               'h68:if(rs2<2||(rs2<4&&X==64))op=37+rs2;
               'h69:if(rs2<2||(rs2<4&&X==64))op=45+rs2;
               'h70:begin if(rs2==0)begin if(rm==0)op=2;else if(rm==1)op=28;end gpr=1;end
               'h71:begin if(rs2==0)begin if(rm==0&&X==64)op=9;else if(rm==1)op=32;end gpr=1;end
-              'h78:if(rs2==0&&rm==0)op=1;
-              'h79:if(rs2==0&&rm==0&&X==64)op=8;
+              'h78:if(rs2==0&&rm==0)op=1;else if(Zfa&&rs2==1&&rm==0)legal_zero=1;
+              'h79:if(rs2==0&&rm==0&&X==64)op=8;else if(Zfa&&rs2==1&&rm==0)legal_zero=1;
               default:op=0;
             endcase
             inst=(32'(f7)<<25)|(32'(rs2)<<20)|(32'(pat?31:0)<<15)|(32'(rm)<<12)|(32'(pat?31:0)<<7)|32'h53;
-            check_one(op, gpr);
+            check_one(op, gpr, 0, 0, legal_zero);
           end
         for (int fma = 0; fma < 4; fma++)
         for (int fmt = 0; fmt < 4; fmt++)

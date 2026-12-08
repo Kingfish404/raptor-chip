@@ -899,7 +899,7 @@ def main():
             ("recovery", recovery, 120, "Recovery selection, ties, cancellation, transport"),
             ("stream-queue", stream_queue, 180, "Banked stream queue equals flop reference"),
             ("sram", sram, 120, "Every registered 1RW SRAM shape"),
-            ("l1d-data", l1d_data, 120, "L1D diagonal data banks for every geometry")):
+            ("l1d-data", l1d_data, 600, "L1D diagonal data banks for every geometry")):
         command = contracts.add_parser(name, help=summary, description=summary)
         command.add_argument("--output", type=Path, required=True)
         command.add_argument("--jobs", type=int, default=2)

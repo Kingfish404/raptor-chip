@@ -34,7 +34,8 @@ def main():
             elif name in immediates: asm = f'{name} x{rd}, x{rs1}, {1 if variant == 0 else -2048}'
             elif name in ['rev8', 'zext.h']: asm = f'{name} x{rd}, x{rs1}'
             else: asm = f'{name} x{rd}, x{rs1}, x{rs2}'
-            rows.append({'mnemonic':name, 'asm':asm, 'mul':name in scope['instruction_groups']['M'], 'word':name in words, 'compressed':name.startswith('c.')})
+            mdq = name in scope['instruction_groups']['M'] or name in ('clmul', 'clmulh', 'clmulr')
+            rows.append({'mnemonic':name, 'asm':asm, 'mul':mdq, 'word':name in words, 'compressed':name.startswith('c.')})
     out = args.output.resolve(); out.mkdir(parents=True, exist_ok=True)
     source = '.section .text\n.option norelax\n' + ''.join(f'.option {"rvc" if row["compressed"] else "norvc"}\nzkt_{i}: {row["asm"]}\n' for i,row in enumerate(rows))
     (out/'vectors.S').write_text(source)

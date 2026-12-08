@@ -176,6 +176,106 @@ module tb_csr_architectural;
     $display("PASS: RV%0d Sstvecd %0d BASE patterns, %0d Direct cause routes", XLEN, checked,
              checked * 4);
   endtask
+  // Priv v1.11 mcountinhibit (0x320): WARL mask, CY/IR/HPM3 inhibit,
+  // explicit counter writes while inhibited, and RV32 high-word carry.
+  task automatic check_mcountinhibit;
+    logic [XLEN-1:0] wmask, c0, c1, i0, i1, h0, h1;
+    wmask = rapt_pkg::SscofpmfEnable ? XLEN'('h0d) : XLEN'('h05);
+    @(negedge clock);
+    reset = 1;
+    clear_commit();
+    iss = '0;
+    external_s = 0;
+    repeat (2) @(negedge clock);
+    reset = 0;
+    expect_csr(`RAPT_CSR_MCOUNTINHIBIT, 0);
+    // WARL mask: bit 1 (time) and unimplemented HPM bits are read-only zero.
+    write_csr(`RAPT_CSR_MCOUNTINHIBIT, '1);
+    expect_csr(`RAPT_CSR_MCOUNTINHIBIT, wmask);
+    // CY=1 freezes mcycle while minstret keeps counting on retired uops.
+    write_csr(`RAPT_CSR_MCOUNTINHIBIT, XLEN'(1));
+    expect_csr(`RAPT_CSR_MCOUNTINHIBIT, XLEN'(1));
+    write_csr(`RAPT_CSR_MCYCLE_, XLEN'(32'h0000_0100));
+    write_csr(`RAPT_CSR_MINSTRET, XLEN'(32'h0000_0200));
+    operation(`RAPT_CSR_MCYCLE_, 3'b010, 0, c0);
+    operation(`RAPT_CSR_MINSTRET, 3'b010, 0, i0);
+    @(negedge clock);
+    rou_csr.valid = 1;
+    rou_csr.retire_count = 'd1;
+    @(posedge clock);
+    @(negedge clock);
+    clear_commit();
+    repeat (3) @(negedge clock);
+    operation(`RAPT_CSR_MCYCLE_, 3'b010, 0, c1);
+    operation(`RAPT_CSR_MINSTRET, 3'b010, 0, i1);
+    if (c0 !== XLEN'(32'h0000_0100) || c1 !== c0)
+      $fatal(1, "mcountinhibit.CY did not freeze mcycle: c0=%h c1=%h", c0, c1);
+    if (i1 !== (i0 + XLEN'(1))) $fatal(1, "mcountinhibit.CY froze minstret: i0=%h i1=%h", i0, i1);
+    // IR=1 freezes minstret while mcycle resumes incrementing.
+    write_csr(`RAPT_CSR_MCOUNTINHIBIT, XLEN'(4));
+    expect_csr(`RAPT_CSR_MCOUNTINHIBIT, XLEN'(4));
+    write_csr(`RAPT_CSR_MINSTRET, XLEN'(32'h0000_0300));
+    operation(`RAPT_CSR_MCYCLE_, 3'b010, 0, c0);
+    operation(`RAPT_CSR_MINSTRET, 3'b010, 0, i0);
+    @(negedge clock);
+    rou_csr.valid = 1;
+    rou_csr.retire_count = 'd1;
+    @(posedge clock);
+    @(negedge clock);
+    clear_commit();
+    repeat (3) @(negedge clock);
+    operation(`RAPT_CSR_MCYCLE_, 3'b010, 0, c1);
+    operation(`RAPT_CSR_MINSTRET, 3'b010, 0, i1);
+    if (i0 !== XLEN'(32'h0000_0300) || i1 !== i0)
+      $fatal(1, "mcountinhibit.IR did not freeze minstret: i0=%h i1=%h", i0, i1);
+    if (c1 <= c0) $fatal(1, "mcountinhibit.IR froze mcycle: c0=%h c1=%h", c0, c1);
+`ifndef RAPT_RV64
+    // RV32: inhibited carry-out must not increment mcycleh / minstreth.
+    write_csr(`RAPT_CSR_MCOUNTINHIBIT, XLEN'(5));
+    write_csr(`RAPT_CSR_MCYCLE_, 32'hffff_ffff);
+    write_csr(`RAPT_CSR_MCYCLEH, 32'h0000_0007);
+    write_csr(`RAPT_CSR_MINSTRET, 32'hffff_ffff);
+    write_csr(`RAPT_CSR_MINSTRETH, 32'h0000_0009);
+    @(negedge clock);
+    rou_csr.valid = 1;
+    rou_csr.retire_count = 'd1;
+    @(posedge clock);
+    @(negedge clock);
+    clear_commit();
+    expect_csr(`RAPT_CSR_MCYCLE_, 32'hffff_ffff);
+    expect_csr(`RAPT_CSR_MCYCLEH, 32'h0000_0007);
+    expect_csr(`RAPT_CSR_MINSTRET, 32'hffff_ffff);
+    expect_csr(`RAPT_CSR_MINSTRETH, 32'h0000_0009);
+`endif
+    if (rapt_pkg::SscofpmfEnable) begin
+      // HPM3=1 freezes mhpmcounter3 and suppresses overflow/LCOFIP.
+      write_csr(`RAPT_CSR_MHPMEVENT3, XLEN'(1));
+      write_csr(`RAPT_CSR_MHPMCOUNTER3, '1);
+      write_csr(`RAPT_CSR_MCOUNTINHIBIT, XLEN'(8));
+      @(negedge clock);
+      rou_csr.valid = 1;
+      rou_csr.fence_retired = 1;
+      @(posedge clock);
+      @(negedge clock);
+      clear_commit();
+      operation(`RAPT_CSR_MHPMCOUNTER3, 3'b010, 0, h0);
+      if (h0 !== '1) $fatal(1, "mcountinhibit.HPM3 did not freeze mhpmcounter3: %h", h0);
+      // Clearing HPM3 lets the next fence increment mhpmcounter3.
+      write_csr(`RAPT_CSR_MCOUNTINHIBIT, 0);
+      write_csr(`RAPT_CSR_MHPMCOUNTER3, XLEN'(10));
+      @(negedge clock);
+      rou_csr.valid = 1;
+      rou_csr.fence_retired = 1;
+      @(posedge clock);
+      @(negedge clock);
+      clear_commit();
+      operation(`RAPT_CSR_MHPMCOUNTER3, 3'b010, 0, h1);
+      if (h1 !== XLEN'(11)) $fatal(1, "mhpmcounter3 did not resume after HPM3 clear: %h", h1);
+    end
+    write_csr(`RAPT_CSR_MCOUNTINHIBIT, 0);
+    expect_csr(`RAPT_CSR_MCOUNTINHIBIT, 0);
+    $display("PASS: RV%0d Priv v1.11 mcountinhibit WARL and counter inhibit", XLEN);
+  endtask
   initial begin
     iss = '0;
     clear_commit();
@@ -309,6 +409,7 @@ module tb_csr_architectural;
     check_bare_modes();
     check_sret_mprv();
     check_stvec_direct();
+    check_mcountinhibit();
     $display("PASS: RV%0d CSR delegation, XS/SD/MPP WARL and SEIP read-modify-write", XLEN);
     $finish;
   end
@@ -335,6 +436,11 @@ module tb_csr_bus_error;
   logic [XLEN-1:0] store_error_addr_i=0;
   logic [7:0] store_error_strb_i=0;
   localparam logic [XLEN-1:0] Irq = XLEN'(1) << 16;
+`ifdef RAPT_H_EXTENSION
+  localparam logic [XLEN-1:0] ExpectedMideleg = (XLEN == 64) ? XLEN'(12'h444) : '0;
+`else
+  localparam logic [XLEN-1:0] ExpectedMideleg = '0;
+`endif
   `define TB_CSR_BUS_ERROR
   `include "tb_csr_execute_dut.svh"
   `include "tb_core_bcast_defaults.svh"
@@ -367,7 +473,7 @@ module tb_csr_bus_error;
     write_csr(`RAPT_CSR_MSTATUS, 8);
     if (!csr_bcast.bus_error_int) $fatal(1, "pending error not enabled immediately");
     write_csr(`RAPT_CSR_MIDELEG, Irq);
-    expect_csr(`RAPT_CSR_MIDELEG, 0);
+    expect_csr(`RAPT_CSR_MIDELEG, ExpectedMideleg);
     expect_csr(`RAPT_CSR_SIP____, 0);
     expect_csr(`RAPT_CSR_SIE____, 0);
     write_csr(`RAPT_CSR_MIP____, 0);

@@ -694,6 +694,7 @@
 `define RAPT_CSR_MENVCFGH 'h31a
 `define RAPT_CSR_MSTATEEN0H 'h31c
 `define RAPT_CSR_MSTATEEN3H 'h31f
+`define RAPT_CSR_MCOUNTINHIBIT 'h320
 
 // Machine Trap Handling
 `define RAPT_CSR_MSCRATCH 'h340
@@ -762,6 +763,10 @@
 // CY/TM/IR are implemented.  HPM counters and their event selectors are
 // architecturally present but hardwired zero, so their enable bits are zero.
 `define RAPT_CSR_COUNTEREN_WMASK 32'h00000007
+// CSR_MCOUNTINHIBIT bit positions (Priv v1.11+: CY=0, TM=1 hardwired 0, IR=2, HPM3=3).
+`define RAPT_CSR_MCOUNTINHIBIT_CY 0
+`define RAPT_CSR_MCOUNTINHIBIT_IR 2
+`define RAPT_CSR_MCOUNTINHIBIT_HPM3 3
 
 // mideleg WARL: only SSI(1)/STI(5)/SEI(9) delegatable.
 `define RAPT_CSR_MIDELEG_WMASK 32'h00000222

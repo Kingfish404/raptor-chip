@@ -3,6 +3,22 @@
 / {
 	model = "Raptor MLK-CU08-KU15P RVA23S64 EBBR";
 	compatible = "raptor,cu08", "raptor,rva23";
+
+	wdt_clk: wdt-clock {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <1000000>;
+	};
+
+	soc {
+		watchdog@1000a000 {
+			compatible = "snps,dw-wdt";
+			reg = <0 0x1000a000 0 0x1000>;
+			clocks = <&wdt_clk>;
+			interrupts = <8>;
+			timeout-sec = <120>;
+		};
+	};
 };
 
 &ddr { reg = <0 0x80000000 1 0>; };

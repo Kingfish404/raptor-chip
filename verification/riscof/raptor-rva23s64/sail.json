@@ -7,8 +7,8 @@
     "hpmcounter_width_bits": 64,
     "hpmevent_width_bits": 8,
     "mcountinhibit": {
-      "supported": false,
-      "writable_bits": { "len": 32, "value": "0x0000_0000" }
+      "supported": true,
+      "writable_bits": { "len": 32, "value": "0x0000_000D" }
     },
     "writable_fiom": true,
     "writable_hpm_counters": {

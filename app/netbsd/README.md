@@ -4,8 +4,10 @@ This directory supports **two workflows** for running NetBSD 11 on Raptor:
 
 1. **Zero-Modification Official Binary Image Workflow (`riscv64.img.gz`)**:
    Downloads upstream NetBSD 11 `riscv64` daily/release images directly and boots
-   them unmodified on QEMU and Raptor FPGA hardware (`rapt_native_io_soc` with
-   hardware cache-coherent DMA, `VirtIO-MMIO v2` NIC/Blk/RNG, and `Goldfish RTC`).
+   them unmodified via the unified EBBR firmware (`ebbr_bootrom` -> stock
+   `OpenSBI 1.9-1` -> stock `U-Boot 2025.10-0ubuntu6`) on QEMU and Raptor FPGA
+   hardware (`rapt_fpga_soc` with hardware cache-coherent DMA, `VirtIO-MMIO v2`
+   NIC/Blk/RNG, and `Goldfish RTC`).
 2. **Full Cross-Build Workflow (`build.sh` for RV32 & RV64)**:
    Builds NetBSD from source (`netbsd-11`) for RV32 (`riscv32`) and RV64 (`riscv64`),
    plus NEMU and Verilator RTL simulator payloads. Note that
@@ -40,20 +42,18 @@ unmodified `riscv64.img` and `GENERIC64` to boot reliably over `VirtIO-Net` +
 `VirtIO-Blk` (`raptor_qemu_bridge.py --transport udp`):
 
 ```sh
-# 1. Boot the 100% unmodified official riscv64.img via OpenSBI + U-Boot UEFI (COW):
+# 1. Boot the 100% unmodified official riscv64.img via unified EBBR (OpenSBI 1.9 + U-Boot):
+make -C app/netbsd fpga-boot-pristine-rv64 FPGA_PORT=/dev/ttyUSB0
+
+# 2. Unified EBBR JTAG SBA boot (zero netboot.c; add EBBR_SMP=1 for dual-hart SMP):
 make -C app/netbsd fpga-boot-pristine-rv64 \
-  FPGA_PORT=/dev/ttyUSB0 \
-  FPGA_DTB=fpga/mlk-cu08-ku15p/build/<io-soc-dir>/native.dtb
+  FPGA_PORT=/dev/ttyUSB0 OPENOCD_CFG=/path/to/board-target.cfg
 
-# 2. Boot the SSH + microbenchmark image via UEFI GPT boot:
-make -C app/netbsd fpga-boot-rv64 \
-  FPGA_PORT=/dev/ttyUSB0 \
-  FPGA_DTB=fpga/mlk-cu08-ku15p/build/<io-soc-dir>/native.dtb
+# 3. Boot the SSH + microbenchmark image via UEFI GPT boot:
+make -C app/netbsd fpga-boot-rv64 FPGA_PORT=/dev/ttyUSB0 OPENSBI_SCOUNTEREN=1
 
-# 3. Optional fast direct-kernel boot (skips U-Boot EFI, ~5s faster boot):
-make -C app/netbsd fpga-boot-rv64 NETBSD_DIRECT_KERNEL=1 \
-  FPGA_PORT=/dev/ttyUSB0 \
-  FPGA_DTB=fpga/mlk-cu08-ku15p/build/<io-soc-dir>/native.dtb
+# 4. Optional fast direct-kernel boot (skips U-Boot EFI, ~5s faster boot):
+make -C app/netbsd fpga-boot-rv64 NETBSD_DIRECT_KERNEL=1 FPGA_PORT=/dev/ttyUSB0
 ```
 
 ## Source Build Workflow (`build.sh`, RV32 & RV64)

@@ -11,13 +11,11 @@
 !Makefile
 !/netboot.mk
 !/NETBOOT.md
-!/RV64-NETWORK.md
 !/CM005-FMC-C.md
 !/CM005-BRIDGE.md
 !mk/
 !mk/*.mk
 !scripts/*.tcl
-!tests/*.tcl
 !patches/*.patch
 
 # LiteX build artifacts
@@ -25,13 +23,6 @@ build/
 .venv/
 .Xil
 __pycache__
-glsim/gl_netlist.v
-glsim/xsim.dir/
-glsim/*.log
-glsim/*.jou
-glsim/*.pb
-glsim/*.wdb
-glsim/*.vcd
 
 # Cloned external sources
 benchmarks/coremark/coremark/

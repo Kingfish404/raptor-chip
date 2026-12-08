@@ -930,10 +930,13 @@ module rapt_l1d #(
       && (!WriteBack || (coherent_target_clean && !wb_busy && wb_state == WB_IDLE && !writeback_error));
   // Once a store is offered to the bus, its response retains ownership even
   // if a pending cache update makes that address a hit before B returns.
+  // Probe writebacks use the dedicated probe-release path, not l1d_bus AW/W.
+  wire wb_bus_valid = wb_valid && !wb_probe_mode;
+  wire wb_bus_idle = (wb_state == WB_IDLE || wb_probe_mode) && !(wb_busy && !wb_probe_mode);
   always_ff @(posedge clock) begin
     if (reset) lsu_bus_write_pending_q <= 1'b0;
     else if (lsu_l1d.wvalid && store_accept) lsu_bus_write_pending_q <= 1'b0;
-    else if (l1d_bus.awvalid && !wb_valid) lsu_bus_write_pending_q <= 1'b1;
+    else if (l1d_bus.awvalid && !wb_bus_valid) lsu_bus_write_pending_q <= 1'b1;
   end
   // PTW coherence also covers nonallocating partial store misses. Keep an
   // already offered store live until B; coherence waits for that owner above.
@@ -947,7 +950,7 @@ module rapt_l1d #(
   // The bus identifies its owner; invalidating a clean copy must not discard
   // the one-cycle SQ acknowledgement or turn it into a writeback response.
   assign lsu_bus_write_response = WriteBack && lsu_bus_write_pending_q
-      && l1d_bus.wready && wb_state == WB_IDLE && !wb_busy;
+      && l1d_bus.wready && wb_bus_idle;
   assign bus_store_hit_update = WriteBack && lsu_l1d.wvalid && lsu_bus_write_response
       && !store_error && cacheable_w && !lsu_l1d.wzero && hit_w;
   // A mergeable store never reaches the bus, whatever its lookup says while
@@ -2275,7 +2278,7 @@ module rapt_l1d #(
           && (rec_addr == lsu_l1d.raddr)));
 
   // write channel
-  assign l1d_bus.wzero = !wb_valid && lsu_l1d.wzero;
+  assign l1d_bus.wzero = !wb_bus_valid && lsu_l1d.wzero;
   // Line-safe MSHR requests can allocate in either kind of downstream cache.
   // In particular, they must see dirty resident L2 words on a store refill.
   logic ptw_pmp_uniform, ptw_alloc_safe;
@@ -2312,16 +2315,20 @@ module rapt_l1d #(
   // SQ request claim response ownership while wb_busy remains asserted.
   wire bus_store_mshr_blocked = MergeStores ? mshr_busy
       : (!lsu_bus_write_pending_q && store_mshr_blocked);
-  assign bus_store_offer = !wb_hold && lsu_l1d.wvalid && !store_rsp_valid_q && !store_inv_defer
-      && lsu_bus_write_allowed && !local_store && !bus_store_mshr_blocked
-      && !wb_busy && !store_line_installing && !store_bus_waits_mshr
-      && !(l1d_state == LD_D && refill_line);
-  assign l1d_bus.awvalid = (wb_valid && !wb_probe_mode) || bus_store_offer;
-  assign l1d_bus.awaddr = wb_valid ? wb_addr : lsu_l1d.waddr;
-  assign l1d_bus.wpbmt = wb_valid ? 2'b00 : lsu_l1d.wpbmt;
-  assign l1d_bus.wstrb = wb_valid ? FullStoreWstrb : lsu_l1d.walu;
-  assign l1d_bus.wvalid = (wb_valid && !wb_probe_mode) || bus_store_offer;
-  assign l1d_bus.wdata = wb_valid ? wb_data : lsu_l1d.wdata;
+  // Keep an already-offered store asserted until accepted/completed so a
+  // newly asserted wb_hold (or concurrent DMA probe writeback) cannot revoke
+  // AWVALID/WVALID while lsu_bus_write_pending_q remains set.
+  wire bus_store_new = !wb_hold && !store_inv_defer && lsu_bus_write_allowed
+      && !local_store && !bus_store_mshr_blocked && !store_line_installing
+      && !store_bus_waits_mshr && !(l1d_state == LD_D && refill_line);
+  assign bus_store_offer = lsu_l1d.wvalid && !store_rsp_valid_q && wb_bus_idle
+      && (lsu_bus_write_pending_q || bus_store_new);
+  assign l1d_bus.awvalid = wb_bus_valid || bus_store_offer;
+  assign l1d_bus.awaddr = wb_bus_valid ? wb_addr : lsu_l1d.waddr;
+  assign l1d_bus.wpbmt = wb_bus_valid ? 2'b00 : lsu_l1d.wpbmt;
+  assign l1d_bus.wstrb = wb_bus_valid ? FullStoreWstrb : lsu_l1d.walu;
+  assign l1d_bus.wvalid = wb_bus_valid || bus_store_offer;
+  assign l1d_bus.wdata = wb_bus_valid ? wb_data : lsu_l1d.wdata;
 
   // A dirty update can become visible after a write-through request has
   // already entered the bus.  A newly requested drain must stop subsequent
@@ -2348,7 +2355,7 @@ module rapt_l1d #(
   `RAPT_SVA_NEXT(clock, reset, L1D_STORE_RESPONSE_REGISTERED,
                  lsu_l1d.wvalid && store_accept && !resident_store_ack, lsu_l1d.wready)
   `RAPT_SVA_IMPLY(clock, reset, L1D_STORE_RESPONSE_NO_REACCEPT, store_rsp_valid_q,
-                  !store_accept && !local_store_ready && (!l1d_bus.awvalid || wb_valid))
+                  !store_accept && !local_store_ready && (!l1d_bus.awvalid || wb_bus_valid))
   `RAPT_SVA_IMPLY(
       clock, reset, L1D_PIPELINED_HIT_WRITES_PREDECESSOR, resident_store_ack && l1d_update,
       resident_update_q && l1d_valid_u && update_dirty && !line_update && !data_write_blocked)

@@ -135,7 +135,7 @@ capacity and timing checks. `CLOCK_MHZ` specifies a constraint, not measured Fma
 `make info` prints JSON containing the selected configuration and output path.
 Each configuration uses its own directory, protected by a build lock. Outputs
 include ROM files `boot.elf/bin/hex`, a sample `payload.elf/bin`, the board's
-`native.dts/dtb`, source snapshots, `manifest.json`, logs and reports. A successful
+`board.dts/dtb`, source snapshots, `manifest.json`, logs and reports. A successful
 full build also produces `rapt_rk.bit` and a validated `result.json`.
 
 For software-only updates, `make -C fpga/rk-xcku5p-f refresh-software`
@@ -238,13 +238,13 @@ before requesting execution.
 
 Use DDR mode and a matching RV32/RV64 OpenSBI generic-platform `fw_payload.bin`,
 linked at `0x80000000` and containing a kernel with an embedded initramfs.
-Use this build's `native.dtb` for the board description. Build and load the DDR
+Use this build's `board.dtb` for the board description. Build and load the DDR
 configuration, then set `out` to its output directory before uploading:
 
 ```sh
 python3 fpga/common/scripts/upload.py --port /dev/ttyUSB1 \
   --image "0x80000000:/path/to/fw_payload.bin" \
-  --image "0x83f00000:$out/native.dtb" \
+  --image "0x83f00000:$out/board.dtb" \
   --entry 0x80000000 --dtb 0x83f00000 --console
 ```
 
@@ -254,7 +254,7 @@ rejects overlapping supplied files. The ROM executes `fence rw,rw` and `fence.i`
 then enters M-mode with `a0=0`, `a1=DTB`, `satp=0` and interrupts disabled.
 
 Default boot arguments are `console=ttyS0,115200 earlycon=sbi`. For different
-arguments, copy `native.dts`, edit the copy and compile it with `dtc -I dts -O dtb`;
+arguments, copy `board.dts`, edit the copy and compile it with `dtc -I dts -O dtb`;
 upload that DTB instead. UART transfer of large images is slow at 115200 baud.
 
 ## Verification and troubleshooting

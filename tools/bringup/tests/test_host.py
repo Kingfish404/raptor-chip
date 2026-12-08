@@ -57,7 +57,7 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(expanded[:len(chip)], chip)
         self.assertEqual(len(expanded), len(set(expanded)))
         self.assertIn(ROOT / "synth/configs/io25/rtl/rapt_chip_pads25.sv", expanded)
-        self.assertIn(ROOT / "fpga/common/rtl/rapt_native_uart.sv", expanded)
+        self.assertIn(ROOT / "fpga/common/rtl/rapt_uart.sv", expanded)
 
     def test_cpu_test_sources_are_present(self):
         tests, sources = BUILD.cpu_tests(ROOT)

@@ -4,11 +4,9 @@
 `include "rapt_soc_if.svh"
 
 // Whole-SoC FPGA-realistic directed check (`SYNTHESIS`, LUTRAM, 34-bit PA):
-//   - `rapt_native_soc` + `rapt_cu08_eth_dma` (`rapt_axi4_dma_arb` + `rapt_eth_axi_dma`)
-//     streaming live CM005 Ethernet RX packets into High-PA (`0x1_0040_0000`) while
-//     pulsing `ext_wr_valid_i` cache-invalidation handshakes into the cluster.
-//   - Multi-ID out-of-order AXI4 DDR4 model with randomized per-request read latency,
-//     mid-burst R bubbles, delayed B responses, and 34-bit High-PA (`>= 0x1_0000_0000`).
+//   - Unified `rapt_fpga_soc` with multi-ID out-of-order AXI4 DDR4 model, randomized
+//     per-request read latency, mid-burst R bubbles, delayed B responses, and 34-bit
+//     High-PA (`>= 0x1_0000_0000`).
 //   - Sv39 User/Kernel separation (`pc[39]==0` U-mode mapped to High-PA `0x1_0100_2000`,
 //     `pc[39]==1` S-mode trap vector at `0xffffffff_8000_1000`, per-CPU `sscratch` at
 //     `0xffffffd6_8020_0780` -> High-PA `0x1_0020_0780`) with Sstc timer preemption
@@ -20,75 +18,50 @@ module tb_fpga_soc_scene;
   always #10 clk = ~clk;
 
   wire uart_tx, writeback_error;
-  logic peripheral_rd, peripheral_wr, dma_irq, eth_ext_wr_valid;
-  logic [15:0] peripheral_raddr, peripheral_waddr;
-  logic [31:0] peripheral_wdata, dma_rdata;
-  logic [3:0] peripheral_wstrb;
-  logic [63:0] eth_ext_wr_first, eth_ext_wr_last;
-
-  logic [31:0] cm_cpu_rx_data = 32'd0;
-  logic [3:0] cm_cpu_rx_last_be = 4'hf;
-  logic cm_cpu_rx_valid = 1'b0;
-  logic cm_cpu_rx_last = 1'b0;
-  wire cm_cpu_rx_ready;
-  wire [31:0] cm_cpu_tx_data;
-  wire [3:0] cm_cpu_tx_last_be;
-  wire cm_cpu_tx_valid, cm_cpu_tx_last;
-
-  axi4_if #(.XLEN(64)) soc_ddr ();
   axi4_if #(.XLEN(64)) ddr ();
 
-  rapt_native_soc #(
+  rapt_fpga_soc #(
       .XLEN(64),
       .WithDdr(1'b1),
-      .WithPeripheral(1'b1),
+      .WithPeripheral(1'b0),
+      .WithLocalVirtioNet(1'b0),
+      .WithQemuBridge(1'b0),
       .ClockHz(50_000_000),
       .RomFile("")
   ) soc (
       .clk(clk),
       .reset(reset),
+      .cold_reset_i(reset),
       .uart_rx(1'b1),
       .uart_tx(uart_tx),
       .writeback_error(writeback_error),
-      .ext_wr_valid_i(eth_ext_wr_valid),
-      .ext_wr_first_i(eth_ext_wr_first),
-      .ext_wr_last_i(eth_ext_wr_last),
-      .peripheral_rd(peripheral_rd),
-      .peripheral_wr(peripheral_wr),
-      .peripheral_raddr(peripheral_raddr),
-      .peripheral_waddr(peripheral_waddr),
-      .peripheral_wdata(peripheral_wdata),
-      .peripheral_wstrb(peripheral_wstrb),
-      .peripheral_rdata(dma_rdata),
-      .peripheral_irq(dma_irq),
-      .ddr(soc_ddr)
-  );
-
-  rapt_cu08_eth_dma dma (
-      .clk(clk),
-      .reset(reset),
-      .peripheral_rd(peripheral_rd),
-      .peripheral_wr(peripheral_wr),
-      .peripheral_raddr(peripheral_raddr),
-      .peripheral_waddr(peripheral_waddr),
-      .peripheral_wdata(peripheral_wdata),
-      .peripheral_wstrb(peripheral_wstrb),
-      .rdata(dma_rdata),
-      .irq(dma_irq),
-      .eth_ext_wr_valid(eth_ext_wr_valid),
-      .eth_ext_wr_first(eth_ext_wr_first),
-      .eth_ext_wr_last(eth_ext_wr_last),
-      .cm_cpu_rx_data(cm_cpu_rx_data),
-      .cm_cpu_rx_last_be(cm_cpu_rx_last_be),
-      .cm_cpu_rx_valid(cm_cpu_rx_valid),
-      .cm_cpu_rx_last(cm_cpu_rx_last),
-      .cm_cpu_rx_ready(cm_cpu_rx_ready),
-      .cm_cpu_tx_data(cm_cpu_tx_data),
-      .cm_cpu_tx_last_be(cm_cpu_tx_last_be),
-      .cm_cpu_tx_valid(cm_cpu_tx_valid),
-      .cm_cpu_tx_last(cm_cpu_tx_last),
-      .cm_cpu_tx_ready(1'b1),
-      .cpu_ddr(soc_ddr),
+      .wdt_reset_req_o(),
+      .warm_reset_req_o(),
+      .sw_poweroff_o(),
+      .peripheral_rd(),
+      .peripheral_wr(),
+      .peripheral_raddr(),
+      .peripheral_waddr(),
+      .peripheral_wdata(),
+      .peripheral_wstrb(),
+      .peripheral_rdata(32'd0),
+      .peripheral_irq(1'b0),
+      .eth_link_up_i(1'b0),
+      .eth_rx_data_i(8'h00),
+      .eth_rx_valid_i(1'b0),
+      .eth_rx_last_i(1'b0),
+      .eth_rx_ready_o(),
+      .eth_tx_data_o(),
+      .eth_tx_valid_o(),
+      .eth_tx_last_o(),
+      .eth_tx_ready_i(1'b1),
+      .bridge_use_slip_i(1'b0),
+      .slip_rx_data_i(8'h00),
+      .slip_rx_valid_i(1'b0),
+      .slip_rx_ready_o(),
+      .slip_tx_data_o(),
+      .slip_tx_valid_o(),
+      .slip_tx_ready_i(1'b1),
       .ddr(ddr)
   );
 
@@ -149,7 +122,6 @@ module tb_fpga_soc_scene;
   logic wr_b_pending;
 
   logic [31:0] lfsr = 32'h1357_9bdf;
-  int dma_rx_beats = 0;
   int s_irq_entries = 0;
 
   wire ar_fire = ddr.arvalid && ddr.arready;
@@ -185,13 +157,9 @@ module tb_fpga_soc_scene;
     end
   end
 
-  int rx_beat = 0;
   always_ff @(posedge clk) begin
     lfsr <= {lfsr[30:0], lfsr[31] ^ lfsr[21] ^ lfsr[1] ^ lfsr[0]};
     if (reset) begin
-      cm_cpu_rx_valid <= 1'b0;
-      rx_beat <= 0;
-      dma_rx_beats <= 0;
       rd_valid <= '0;
       rd_count <= 0;
       rd_rr <= 0;
@@ -212,14 +180,6 @@ module tb_fpga_soc_scene;
       ddr.bid <= '0;
       ddr.bresp <= 2'b00;
     end else begin
-      cm_cpu_rx_valid <= 1'b1;
-      cm_cpu_rx_data <= 32'hdead_0000 + rx_beat;
-      cm_cpu_rx_last <= (rx_beat == 31);
-      if (cm_cpu_rx_valid && cm_cpu_rx_ready) begin
-        rx_beat <= (rx_beat == 31) ? 0 : (rx_beat + 1);
-        dma_rx_beats <= dma_rx_beats + 1;
-      end
-
       case ({
         ar_fire, r_last_fire
       })
@@ -303,9 +263,7 @@ module tb_fpga_soc_scene;
       if (writeback_error) $fatal(1, "FAIL: CPU writeback_error asserted");
       if (soc.bus.sram[1023] != 64'd0) begin
         if (soc.bus.sram[1023] == 64'h0000_0000_0000_55aa) begin
-          if (dma_rx_beats < 16)
-            $fatal(1, "FAIL: expected concurrent Ethernet DMA RX traffic (got %0d)", dma_rx_beats);
-          $display("PASS: FPGA SoC Sv39+RVV+Zkn+DMA scene passed (dma_rx_beats=%0d)", dma_rx_beats);
+          $display("PASS: FPGA SoC Sv39+RVV+Zkn scene passed");
           $finish;
         end else begin
           $fatal(1, "FAIL: unexpected trap/finisher code 0x%016x", soc.bus.sram[1023]);

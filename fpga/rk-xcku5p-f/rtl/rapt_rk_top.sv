@@ -1,5 +1,5 @@
 // axi4_if is supplied by the shared Raptor RTL compilation unit.
-`include "native_config.svh"
+`include "fpga_config.svh"
 
 module rapt_rk_top (
     input wire sys_clk_p,
@@ -7,7 +7,7 @@ module rapt_rk_top (
     input wire cpu_resetn,
     input wire serial_rx,
     output wire serial_tx,
-`ifdef NATIVE_WITH_ETHERNET
+`ifdef FPGA_WITH_ETHERNET
     input wire eth_rxc,
     eth_rx_ctl,
     input wire [3:0] eth_rxd,
@@ -17,7 +17,7 @@ module rapt_rk_top (
     output wire eth_mdc,
     inout wire eth_mdio,
 `endif
-`ifdef NATIVE_WITH_DDR
+`ifdef FPGA_WITH_DDR
     output wire [16:0] ddram_adr,
     output wire [1:0] ddram_ba,
     output wire ddram_bg,
@@ -36,10 +36,10 @@ module rapt_rk_top (
     output wire fan_enable,
     output wire [3:0] user_led
 );
-  localparam int  ClockHz   = `NATIVE_CLOCK_HZ;
+  localparam int  ClockHz   = `FPGA_CLOCK_HZ;
   // Share the main MMCM for TX125/ref300. MIG and RX each use one more;
   // the debug hub reuses the core clock without an additional MMCM divider.
-  localparam real PllVcoMHz = `NATIVE_ETHERNET ? 1500.0 : 1200.0;
+  localparam real PllVcoMHz = `FPGA_ETHERNET ? 1500.0 : 1200.0;
   wire eth_tx_raw, eth_delay_raw;
   wire clk_in, clk_ref, clk_fb, clk_fb_buf, clk_raw, clk, locked;
   IBUFDS input_buf (
@@ -56,7 +56,7 @@ module rapt_rk_top (
     if (por_count != 0) por_count <= por_count - 1'b1;
   end
   // Power-on reset is always available; KEY1 can optionally assert reset.
-  wire pll_reset = (por_count != 0) || (`NATIVE_USE_RESET_BUTTON && !cpu_resetn);
+  wire pll_reset = (por_count != 0) || (`FPGA_USE_RESET_BUTTON && !cpu_resetn);
   MMCME4_ADV #(
       .BANDWIDTH("OPTIMIZED"),
       .CLKIN1_PERIOD(5.0),
@@ -103,13 +103,23 @@ module rapt_rk_top (
     else reset_release <= {reset_release[1:0], 1'b1};
   end
   wire reset = !reset_release[2];
-  logic ddr_ready, writeback_error;
+  logic ddr_ready, writeback_error, wdt_reset_req, warm_reset_req;
+  wire ddr_reset = reset || wdt_reset_req;
+  logic soc_reset_s0_q = 1'b1;
+  logic soc_reset_s1_q = 1'b1;
+  (* max_fanout = 64 *) logic soc_reset_q = 1'b1;
+  always_ff @(posedge clk) begin
+    soc_reset_s0_q <= reset || wdt_reset_req || warm_reset_req || !ddr_ready;
+    soc_reset_s1_q <= soc_reset_s0_q;
+    soc_reset_q <= soc_reset_s1_q;
+  end
+
   axi4_if ddr ();
-`ifdef NATIVE_WITH_DDR
+`ifdef FPGA_WITH_DDR
   // Avoid "memory": it is reserved by the MIG calibration BMM parser.
   rapt_rk_ddr ddr_subsystem (
       .clk,
-      .reset,
+      .reset(ddr_reset),
       .ready(ddr_ready),
       .bus(ddr),
       .sys_clk(clk_in),
@@ -142,25 +152,13 @@ module rapt_rk_top (
   assign ddr.rlast = 0;
   assign ddr.rvalid = 0;
 `endif
+
   wire peripheral_rd, peripheral_wr, peripheral_irq;
   wire [15:0] peripheral_raddr, peripheral_waddr;
   wire [31:0] peripheral_wdata, peripheral_rdata;
   wire [3:0] peripheral_wstrb;
-`ifdef NATIVE_WITH_ETHERNET
+`ifdef FPGA_WITH_ETHERNET
   wire eth_tx_clk, eth_delay_clk;
-`ifdef NATIVE_WITH_ETH_DMA
-  axi4_if soc_ddr ();
-  axi4_if eth_dma ();
-  wire eth_ext_wr_valid;
-  wire [63:0] eth_ext_wr_first, eth_ext_wr_last;
-  rapt_axi4_dma_arb eth_ddr_arb (
-      .clk,
-      .reset(reset || !ddr_ready),
-      .m0(soc_ddr),
-      .m1(eth_dma),
-      .out(ddr)
-  );
-`endif
   BUFG eth_tx_buffer (
       .I(eth_tx_raw),
       .O(eth_tx_clk)
@@ -191,19 +189,12 @@ module rapt_rk_top (
       .eth_txd,
       .eth_mdc,
       .eth_mdio
-`ifdef NATIVE_WITH_ETH_DMA
-      ,
-      .dma(eth_dma),
-      .ext_wr_valid_o(eth_ext_wr_valid),
-      .ext_wr_first_o(eth_ext_wr_first),
-      .ext_wr_last_o(eth_ext_wr_last)
-`endif
   );
 `else
   assign peripheral_irq = 0;
   assign peripheral_rdata = 0;
 `endif
-`ifdef NATIVE_WITH_IO_SOC
+
   wire soc_periph_rd, soc_periph_wr;
   wire [15:0] soc_periph_raddr, soc_periph_waddr;
   wire [31:0] soc_periph_wdata, soc_periph_rdata;
@@ -212,9 +203,10 @@ module rapt_rk_top (
   wire eth_stream_rx_valid, eth_stream_rx_last, eth_stream_rx_ready;
   wire eth_stream_tx_valid, eth_stream_tx_last, eth_stream_tx_ready;
 
-  rapt_native_eth_stream_bridge eth_stream (
+`ifdef FPGA_WITH_IO
+  rapt_eth_stream_bridge eth_stream (
       .clk(clk),
-      .reset(reset || !ddr_ready),
+      .reset(soc_reset_q),
       .host_rd_i(soc_periph_rd),
       .host_wr_i(soc_periph_wr),
       .host_raddr_i(soc_periph_raddr),
@@ -238,24 +230,42 @@ module rapt_rk_top (
       .tx_last_i(eth_stream_tx_last),
       .tx_ready_o(eth_stream_tx_ready)
   );
+`else
+  assign peripheral_rd       = soc_periph_rd;
+  assign peripheral_wr       = soc_periph_wr;
+  assign peripheral_raddr    = soc_periph_raddr;
+  assign peripheral_waddr    = soc_periph_waddr;
+  assign peripheral_wdata    = soc_periph_wdata;
+  assign peripheral_wstrb    = soc_periph_wstrb;
+  assign soc_periph_rdata    = peripheral_rdata;
+  assign eth_stream_rx_data  = 8'h00;
+  assign eth_stream_rx_valid = 1'b0;
+  assign eth_stream_rx_last  = 1'b0;
+  assign eth_stream_tx_ready = 1'b1;
+`endif
 
-  rapt_native_io_soc #(
-`ifdef NATIVE_WITH_JTAG_DEBUG
+  rapt_fpga_soc #(
+`ifdef FPGA_WITH_JTAG_DEBUG
       .WithJtagDebug(1'b1),
 `endif
-      .WithDdr(`NATIVE_DDR),
-      .WithPeripheral(`NATIVE_ETHERNET),
-      .WithLocalVirtioNet(`NATIVE_LOCAL_VIRTIO_NET),
-      .WithQemuBridge(`NATIVE_QEMU_BRIDGE),
-      .RamBytes(`NATIVE_RAM_BYTES),
+      .WithDdr(`FPGA_DDR),
+      .WithPeripheral(`FPGA_ETHERNET),
+      .WithLocalVirtioNet(`FPGA_LOCAL_VIRTIO_NET),
+      .WithQemuBridge(`FPGA_QEMU_BRIDGE),
+      .CoherentDma(`FPGA_LOCAL_VIRTIO_NET || `FPGA_QEMU_BRIDGE),
+      .RamBytes(`FPGA_RAM_BYTES),
       .ClockHz(ClockHz),
-      .RomFile(`NATIVE_ROM_FILE)
+      .RomFile(`FPGA_ROM_FILE)
   ) soc (
       .clk(clk),
-      .reset(reset || !ddr_ready),
+      .reset(soc_reset_q),
+      .cold_reset_i(reset),
       .uart_rx(serial_rx),
       .uart_tx(serial_tx),
       .writeback_error(writeback_error),
+      .wdt_reset_req_o(wdt_reset_req),
+      .warm_reset_req_o(warm_reset_req),
+      .sw_poweroff_o(),
       .peripheral_rd(soc_periph_rd),
       .peripheral_wr(soc_periph_wr),
       .peripheral_raddr(soc_periph_raddr),
@@ -282,40 +292,7 @@ module rapt_rk_top (
       .slip_tx_ready_i(1'b1),
       .ddr(ddr)
   );
-`else
-  rapt_native_soc #(
-`ifdef NATIVE_WITH_JTAG_DEBUG
-      .WithJtagDebug(1'b1),
-`endif
-      .WithDdr(`NATIVE_DDR),
-      .WithPeripheral(`NATIVE_ETHERNET),
-      .RamBytes(`NATIVE_RAM_BYTES),
-      .ClockHz(ClockHz),
-      .RomFile(`NATIVE_ROM_FILE)
-  ) soc (
-      .clk,
-      .reset(reset || !ddr_ready),
-      .uart_rx(serial_rx),
-      .uart_tx(serial_tx),
-      .writeback_error,
-      .peripheral_rd,
-      .peripheral_wr,
-      .peripheral_raddr,
-      .peripheral_waddr,
-      .peripheral_wdata,
-      .peripheral_wstrb,
-      .peripheral_rdata,
-      .peripheral_irq,
-`ifdef NATIVE_WITH_ETH_DMA
-      .ext_wr_valid_i(eth_ext_wr_valid),
-      .ext_wr_first_i(eth_ext_wr_first),
-      .ext_wr_last_i(eth_ext_wr_last),
-      .ddr(soc_ddr)
-`else
-      .ddr
-`endif
-  );
-`endif
+
   logic [25:0] heartbeat = 0;
   always_ff @(posedge clk) begin
     if (reset) heartbeat <= 0;

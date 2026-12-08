@@ -1738,10 +1738,10 @@ module rapt_l1i #(
     rapt_pkg::pma_ranges_t ranges;
     ranges = rapt_pkg::pma_ranges(rapt_pkg::PmaCacheable, '0);
     for (int i = 0; i < ranges.count; i++) begin
-      if (ranges.intervals[i].base_addr >= displacement)
+      if (ranges.intervals[i].base_addr >= rapt_pkg::PmaAddrW'(displacement))
         ranges.intervals[i].base_addr -= rapt_pkg::PmaAddrW'(displacement);
       else ranges.intervals[i].base_addr = '0;
-      if (ranges.intervals[i].end_addr >= displacement)
+      if (ranges.intervals[i].end_addr >= (rapt_pkg::PmaAddrW + 1)'(displacement))
         ranges.intervals[i].end_addr -= (rapt_pkg::PmaAddrW + 1)'(displacement);
       else ranges.intervals[i].end_addr = '0;
     end

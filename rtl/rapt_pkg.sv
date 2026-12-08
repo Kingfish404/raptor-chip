@@ -708,9 +708,10 @@ package rapt_pkg;
   function automatic logic fast_read_csr(input logic [11:0] addr);
     case (addr)
       `RAPT_CSR_SCOUNTE, `RAPT_CSR_SENVCFG, `RAPT_CSR_SATP___, `RAPT_CSR_MCOUNTE,
-      `RAPT_CSR_MENVCFG, `RAPT_CSR_MHARTID__, `RAPT_CSR_MVENDORID, `RAPT_CSR_MARCHID__,
-      `RAPT_CSR_IMPID____, `RAPT_CSR_MCONFIGPTR, `RAPT_CSR_MEDELEG, `RAPT_CSR_MIDELEG,
-      `RAPT_CSR_MIE____, `RAPT_CSR_SIE____, `RAPT_CSR_CYCLE__, `RAPT_CSR_TIME___, `RAPT_CSR_MCYCLE_: return 1'b1;
+      `RAPT_CSR_MCOUNTINHIBIT, `RAPT_CSR_MENVCFG, `RAPT_CSR_MHARTID__, `RAPT_CSR_MVENDORID,
+      `RAPT_CSR_MARCHID__, `RAPT_CSR_IMPID____, `RAPT_CSR_MCONFIGPTR, `RAPT_CSR_MEDELEG,
+      `RAPT_CSR_MIDELEG, `RAPT_CSR_MIE____, `RAPT_CSR_SIE____, `RAPT_CSR_CYCLE__,
+      `RAPT_CSR_TIME___, `RAPT_CSR_MCYCLE_: return 1'b1;
       default: return local_trap_csr(addr);
     endcase
   endfunction
@@ -1475,7 +1476,7 @@ package rapt_pkg;
       `RAPT_CSR_SIP____,  `RAPT_CSR_STIMECMP, `RAPT_CSR_SATP___,
       // Machine Trap Setup
       `RAPT_CSR_MSTATUS,  `RAPT_CSR_MISA___,  `RAPT_CSR_MEDELEG,  `RAPT_CSR_MIDELEG,
-      `RAPT_CSR_MIE____,  `RAPT_CSR_MTVEC__,  `RAPT_CSR_MCOUNTE,
+      `RAPT_CSR_MIE____,  `RAPT_CSR_MTVEC__,  `RAPT_CSR_MCOUNTE,  `RAPT_CSR_MCOUNTINHIBIT,
       `RAPT_CSR_MENVCFG,
       `RAPT_CSR_MBERR_STATUS, `RAPT_CSR_MBERR_ADDR,
       // Machine Trap Handling

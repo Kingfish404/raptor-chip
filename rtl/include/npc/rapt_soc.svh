@@ -21,6 +21,11 @@
 `define RAPT_PLIC_NDEV 31           // sources 1..31; source 0 reserved
 `define RAPT_PLIC_NCTX 2            // ctx0 = M-mode hart 0, ctx1 = S-mode hart 0
 
+// --- Watchdog Timer (Synopsys DesignWare APB WDT + Sticky Flight Recorder) ---
+`define RAPT_WDT_BASE 'h1000a000
+`define RAPT_WDT_SIZE 'h00001000
+`define RAPT_WDT_PLIC_IRQ 8
+
 // --- Timer / clock model -----------------------------------------------------
 // Nominal core clock frequency assumed by the simulator's cycle model. The DTS
 // `timebase-frequency` (RAPT_MTIME_FREQ_MHZ * 1_000_000) MUST match the rate

@@ -1,11 +1,11 @@
 .section .text.start, "ax"
 .global _start
 _start:
-#if defined(NATIVE_NHARTS) && NATIVE_NHARTS > 1
+#if defined(FPGA_NHARTS) && FPGA_NHARTS > 1
     csrr t0, mhartid
     bnez t0, 3f
 #endif
-#ifdef NATIVE_VECTOR_TEST
+#ifdef FPGA_VECTOR_TEST
     # The vector build checks real integer and FP64 arithmetic through main RAM.
     li t0, 0x2200
     csrs mstatus, t0
@@ -63,7 +63,7 @@ _start:
 #endif
     la t1, message
     j print_message
-#ifdef NATIVE_VECTOR_TEST
+#ifdef FPGA_VECTOR_TEST
 vector_fail:
     la t1, failure
 #endif
@@ -80,9 +80,9 @@ print_message:
 3:  wfi
     j 3b
 message:
-    .asciz "NATIVE PAYLOAD PASS\r\n"
+    .asciz "FPGA PAYLOAD PASS\r\n"
 
-#ifdef NATIVE_VECTOR_TEST
+#ifdef FPGA_VECTOR_TEST
 failure:
-    .asciz "NATIVE VECTOR FAIL\r\n"
+    .asciz "FPGA VECTOR FAIL\r\n"
 #endif

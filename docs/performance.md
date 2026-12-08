@@ -520,7 +520,7 @@ in `NHARTS`.
 
 Controlled hardware measurements across five mainline RISC-V operating systems on
 the identical MLK-CU08-KU15P `rv64-default-w4` SoC (50 MHz, 4-wide OoO, no L2,
-`rapt_native_io_soc` + `VirtIO-Net`):
+`rapt_fpga_soc` + `VirtIO-Net`):
 
 | Guest OS (`riscv64`) | Init & Userspace | Idle RAM | `PID 1` / `sshd` RSS | Cold SSH | Warm SSH (`ControlMaster`) | `fork+exec` (`/bin/true`) | CoreMark (`CM/MHz` / IPC) | `memprobe` L1D / 1 MiB |
 |---|---|---:|---:|---:|---:|---:|---:|---:|

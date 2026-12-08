@@ -86,7 +86,14 @@ params:
 
   # Zicntr
   TIME_CSR_IMPLEMENTED: true
-  MCOUNTINHIBIT_IMPLEMENTED: false
+  MCOUNTINHIBIT_IMPLEMENTED: true
+  COUNTINHIBIT_EN:
+    [
+      true, false, true, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+    ]
 
   # Raptor has no HPM counters; retain the Sm counter parameterization
   # without claiming the optional Zihpm extension.

@@ -424,7 +424,7 @@ The opt-in RV64 CU08/DDR backend adds an
 and a hardware retirement observer. Ordinary builds omit this interface.
 
 ```sh
-python3 fpga/common/scripts/native_build.py \
+python3 fpga/common/scripts/fpga_build.py \
   --board fpga/mlk-cu08-ku15p --xlen 64 --preset small --memory ddr \
   --clock-mhz 50 --sampling --cm005-bridge 1 \
   --build-root "$sampling_root/fpga" --vivado "$vivado" --jobs 8 build

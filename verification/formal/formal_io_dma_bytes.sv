@@ -147,36 +147,42 @@ module formal_io_dma_bytes #(
     end
   end
 
-  // A held beat has a finite, decreasing rank. A pending probe or dirty
-  // bitmap only loses bits within its phase. A flush request ranks above
-  // the response for the same dirty bitmap. A peer can stall indefinitely,
-  // but every necessary handshake strictly reduces the rank.
+  // A held cache-line burst has a finite, strictly decreasing lexicographic rank:
+  // (effective remaining beats in the burst, phase, sub-phase remaining mask).
+  // Continuing a same-line beat reduces effective remaining beats by 1 while
+  // staying in Access (WriteB -> Access, or ReadR -> ReadNext -> Access).
+  wire in_read_next = dut.state_q == 4'd7;
   logic [2:0] phase;
   logic [Words+NHARTS:0] remaining;
-  wire [Words+NHARTS+3:0] rank = {phase, remaining};
+  wire [8:0] eff_left = dut.write_q ? {1'b0, dut.wr_q.left}
+      : (in_read_next ? ({1'b0, dut.rd_q.left} + 9'd1) : {1'b0, dut.rd_q.left});
+  wire [Words+NHARTS+12:0] rank = (phase == 0) ? '0 : {eff_left, phase, remaining};
   logic advance;
   always_comb begin
     phase = 0;
     remaining = '0;
     advance = 1;
     if (dut.draining_o) begin
-      phase = 5;
+      phase = 6;
       advance = drained || dut.bad_q;
     end else if (|probe) begin
-      phase = 4;
+      phase = 5;
       remaining[1+:NHARTS] = probe;
       advance = |(probe & probe_done);
     end else if (dut.flush_word || dut.flush_response) begin
-      phase = 3;
+      phase = 4;
       remaining[1+:Words] = owed;
       remaining[0] = dut.flush_word;
       advance = dut.flush_word ? owed == '0 || mem.wr_req_ready : mem.wr_rsp_valid;
     end else if (mem.rd_req_valid || mem.wr_req_valid) begin
-      phase = 2;
+      phase = 3;
       advance = dut.write_q ? mem.wr_req_ready : mem.rd_req_ready;
     end else if (mem.rd_rsp_ready || mem.wr_rsp_ready || dut.done) begin
-      phase = 1;
+      phase = 2;
       advance = dut.done;
+    end else if (in_read_next) begin
+      phase = 1;
+      advance = 1'b1;
     end
   end
   wire idle = !dut.servicing && !dut.done;
@@ -184,10 +190,15 @@ module formal_io_dma_bytes #(
   always_ff @(posedge clk) begin
     past_valid <= !reset;
     if (past_valid) begin
+      assert (dut.state_q <= 4'd9);
       assert ((rank == 0) == idle);
       assert (!(dut.wr_pending_q && rsp.bvalid));
+      if (dut.state_q == 4'd6) assert (!dut.write_q);
+      if (dut.state_q == 4'd8) assert (dut.write_q);
+      if (in_read_next) assert (!dut.write_q && rsp.rvalid && dut.rd_pending_q);
       if (!idle && dut.write_q) assert (dut.wr_pending_q);
-      if (!idle && !dut.write_q) assert (dut.rd_pending_q && !rsp.rvalid);
+      if (!idle && !dut.write_q)
+        assert (dut.rd_pending_q && (in_read_next ? rsp.rvalid : !rsp.rvalid));
       if ($past(rank != 0)) begin
         assert (rank <= $past(rank));
         if ($past(advance)) assert (rank < $past(rank));
