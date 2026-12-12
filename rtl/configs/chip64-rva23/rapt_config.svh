@@ -62,6 +62,12 @@
 // Hit-under-miss (Phase A2).
 `define RAPT_LSU_HUM
 
+// Store-Set Lite memory dependence predictor (0 disables speculative load
+// bypass past unresolved stores; kept disabled by default pending silicon fix).
+`ifndef RAPT_LSU_MDP_ENTRIES
+`define RAPT_LSU_MDP_ENTRIES 0
+`endif
+
 // Ordered stage widths are authoritative and independently overrideable.
 `ifndef RAPT_INTEGER_ISSUE_PORTS
 `define RAPT_INTEGER_ISSUE_PORTS 2

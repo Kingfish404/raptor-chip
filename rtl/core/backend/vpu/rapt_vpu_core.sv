@@ -5,6 +5,8 @@
 // scalar ROB/CSR update implementation is hidden inside this wrapper.
 module rapt_vpu_core #(
     parameter bit ScalarFpAtHead = 0,
+    parameter bit FastHandshake = 0,
+    parameter bit FastResponse = FastHandshake,
     parameter int RobBits = 6,
     parameter int GenerationBits = 4,
     parameter int MetadataBits = 64,
@@ -181,6 +183,8 @@ module rapt_vpu_core #(
       .BankBits(BankBits),
       .Banks(Banks),
       .ScalarFpAtHead(ScalarFpAtHead),
+      .FastHandshake(FastHandshake),
+      .FastResponse(FastResponse),
       .OptimizeOperandReads(OptimizeOperandReads),
       .CachePredicate(CachePredicate),
       .ShareIntFpConverters(ShareIntFpConverters),

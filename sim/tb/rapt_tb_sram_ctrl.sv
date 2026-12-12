@@ -39,6 +39,10 @@ bind rapt_sram_1rw rapt_tb_sram_ctrl_probe u_ctrl_probe (
     .clock(clock),
     .ctrl (sram_ctrl_i)
 );
+bind rapt_sram_1r1w rapt_tb_sram_ctrl_probe u_ctrl_probe (
+    .clock(clock),
+    .ctrl (sram_ctrl_i)
+);
 bind rapt_sram_2rw rapt_tb_sram_ctrl_probe u_ctrl_probe (
     .clock(clock),
     .ctrl (sram_ctrl_i)

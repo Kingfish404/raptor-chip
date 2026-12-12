@@ -19,6 +19,7 @@ module rapt_ieu #(
     parameter unsigned RLEN     = rapt_pkg::index_bits(Cfg.arch_regs),
     parameter unsigned XLEN     = Cfg.xlen,
     parameter bit TagOnly       = 1'b0,
+    parameter bit PreIssueVector = 1'b0,
     // Optional registered RR pipeline stage between IQ select and PRF read/ALU.
     // Off (0) preserves 0-cycle-overhead ALU/branch/load latencies; on (1)
     // splits IQ select from PRF read + ALU for higher Fmax.
@@ -479,6 +480,7 @@ module rapt_ieu #(
       .CompletionT(CompletionT),
       .IQ_SIZE  (ALQ_SIZE),
       .HeadVectorIssue(1'b1),
+      .PreIssueVector(PreIssueVector),
       // In TagOnly+RegisteredIssueRead mode, a registered RR stage decouples IQ
       // select from PRF read + ALU, so same-cycle tag-only load wakeup keeps
       // 1-cycle load-to-use without chaining L1D response into ALU execution.

@@ -143,7 +143,8 @@ static void test_coalesced_memory() {
             const unsigned offset = i * bytes;
             const auto addr = base + offset;
             unsigned expected = beat_bytes;
-            const auto alignment = width == 0 ? addr : (addr | offset);
+            const auto alignment =
+                (bytes < beat_bytes && (base % bytes) == 0) ? addr : (addr | offset);
             while (expected > bytes && (alignment % expected || (vl - i) * bytes < expected))
                 expected /= 2;
             require(req.index == i && req.addr == addr && req.write == store

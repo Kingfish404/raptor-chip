@@ -136,10 +136,11 @@ module rapt_bpu #(
   // the `RAPT_BPU_DIRP_*` define (see rapt_config.svh). All flavors expose
   // the uniform port set in `rapt_bpu_dirp_if.svh`. BTB / RSB / training
   // logic is shared and lives in this wrapper.
-  localparam int IttEntries  = 32;
-  localparam int IttIdxBits  = $clog2(IttEntries);
-  localparam int IttTagBits  = 9;
+  localparam int IttEntries = 32;
+  localparam int IttIdxBits = $clog2(IttEntries);
+  localparam int IttTagBits = 9;
   localparam int IttFoldBits = IttIdxBits + IttTagBits;
+  localparam bit DualBranchCommit = rapt_pkg::CommitWidth >= 4;
   logic [IttFoldBits-1:0] itt_query_fold, itt_commit_fold;
   logic dirp_taken;
   logic dirp_update_mispred;
@@ -147,6 +148,9 @@ module rapt_bpu #(
   logic [PHR_LEN-1:0] dirp_read_phr;
   logic [GHR_LEN-1:0] unused_decode_ghr;
   logic [PHR_LEN-1:0] unused_decode_phr;
+  logic [GHR_LEN-1:0] commit_prior_ghr;
+  logic [PHR_LEN-1:0] commit_prior_phr;
+  wire prior_cond_en = DualBranchCommit && cmu_bcast.prior_ben;
   rapt_predict_history #(
       .GhrBits(GHR_LEN),
       .FoldBits(IttFoldBits),
@@ -164,6 +168,9 @@ module rapt_bpu #(
       .fetch_prior_pc_bit(ifu_bpu.prior_pc_bit),
       .decode_prior_valid(DualCond && idu_bpu.prior_valid),
       .decode_prior_pc_bit(idu_bpu.prior_pc_bit),
+      .commit_prior_valid(prior_cond_en),
+      .commit_prior_taken(cmu_bcast.prior_btaken),
+      .commit_prior_pc_bit(cmu_bcast.prior_rpc[1]),
       .fetch_valid(ifu_bpu.history_valid),
       .fetch_taken(ifu_bpu.history_taken),
       .fetch_pc_bit(ifu_bpu.history_pc_bit),
@@ -181,6 +188,8 @@ module rapt_bpu #(
       .decode_phr(unused_decode_phr),
       .commit_ghr(rgshare),
       .commit_phr(rphr),
+      .commit_prior_ghr(commit_prior_ghr),
+      .commit_prior_phr(commit_prior_phr),
       .query_ghr(dirp_read_ghr),
       .query_phr(dirp_read_phr),
       .snapshot_ghr(snapshot_ghr),
@@ -190,6 +199,66 @@ module rapt_bpu #(
   // into rename's bounded history window for the older branch's checkpoint.
   assign idu_bpu.prior_ghr_msb = unused_decode_ghr[GHR_LEN-2];
   assign idu_bpu.prior_phr_msb = unused_decode_phr[PHR_LEN-2];
+  // 2-entry deferred direction-predictor queue when two correctly-predicted
+  // conditional branches retire in one cycle. Drains on idle commit cycles.
+  localparam int DeferDirpDepth = 2;
+  localparam int DeferDirpBits  = $clog2(DeferDirpDepth);
+  typedef struct packed {
+    logic [PcW-1:0] pc;
+    logic [GHR_LEN-1:0] ghr;
+    logic [PHR_LEN-1:0] phr;
+    logic taken;
+    rapt_pkg::tage_meta_t meta;
+  } defer_dirp_t;
+  logic defer_dirp_valid_q;
+  defer_dirp_t defer_dirp_head;
+  if (DualBranchCommit) begin : g_defer_dirp
+    defer_dirp_t defer_q[DeferDirpDepth];
+    logic [DeferDirpBits-1:0] defer_head_q, defer_tail_q;
+    logic [DeferDirpBits:0] defer_count_q;
+    wire defer_push = cmu_bcast.ben && prior_cond_en;
+    wire defer_pop = !cmu_bcast.ben && !prior_cond_en && (defer_count_q != '0);
+    wire defer_full = defer_count_q == (DeferDirpBits + 1)'(DeferDirpDepth);
+    assign defer_dirp_valid_q = defer_count_q != '0;
+    assign defer_dirp_head = defer_q[defer_head_q];
+    always_ff @(posedge clock) begin
+      if (reset || (`RAPT_SFENCE_KEEP_STATE < 3 && cmu_bcast.fence_time)) begin
+        defer_head_q <= '0;
+        defer_tail_q <= '0;
+        defer_count_q <= '0;
+      end else begin
+        if (defer_push) begin
+          defer_q[defer_tail_q] <= '{
+              pc: cmu_bcast.prior_rpc,
+              ghr: rgshare,
+              phr: rphr,
+              taken: cmu_bcast.prior_btaken,
+              meta: cmu_bcast.prior_tage_meta
+          };
+          defer_tail_q <= defer_tail_q + DeferDirpBits'(1);
+          if (defer_full) defer_head_q <= defer_head_q + DeferDirpBits'(1);
+          else defer_count_q <= defer_count_q + (DeferDirpBits + 1)'(1);
+        end else if (defer_pop) begin
+          defer_head_q <= defer_head_q + DeferDirpBits'(1);
+          defer_count_q <= defer_count_q - (DeferDirpBits + 1)'(1);
+        end
+      end
+    end
+  end else begin : g_no_defer_dirp
+    assign defer_dirp_valid_q = 1'b0;
+    assign defer_dirp_head = '0;
+  end
+  wire dirp_upd_en = cmu_bcast.ben || prior_cond_en || defer_dirp_valid_q;
+  wire [PcW-1:0] dirp_upd_pc = cmu_bcast.ben ? rpc
+      : prior_cond_en ? cmu_bcast.prior_rpc : defer_dirp_head.pc;
+  wire [GHR_LEN-1:0] dirp_upd_ghr = cmu_bcast.ben ? commit_prior_ghr
+      : prior_cond_en ? rgshare : defer_dirp_head.ghr;
+  wire [PHR_LEN-1:0] dirp_upd_phr = cmu_bcast.ben ? commit_prior_phr
+      : prior_cond_en ? rphr : defer_dirp_head.phr;
+  wire dirp_upd_taken = cmu_bcast.ben ? rbtaken
+      : prior_cond_en ? cmu_bcast.prior_btaken : defer_dirp_head.taken;
+  wire rapt_pkg::tage_meta_t dirp_upd_meta = cmu_bcast.ben ? cmu_bcast.tage_meta
+      : prior_cond_en ? cmu_bcast.prior_tage_meta : defer_dirp_head.meta;
   assign dirp_update_mispred = cmu_bcast.ben && (cmu_bcast.flush_pipe || cmu_bcast.bmispredict);
   // All DIRP flavors share an identical parameter list (XLEN, GHR_LEN,
   // PHR_LEN, DEPTH) and port set (`RAPT_BPU_DIRP_PORTS`), so the only
@@ -233,7 +302,7 @@ module rapt_bpu #(
       .pair_meta(ifu_bpu.pair_meta),
       .pair_taken(ifu_bpu.pair_taken),
       .rd_meta(ifu_bpu.tage_meta),
-      .update_meta(cmu_bcast.tage_meta),
+      .update_meta(dirp_upd_meta),
       .aux_ghr(gshare),
       .aux_phr(phr),
       .aux_taken(dirp_aux_taken),
@@ -246,11 +315,11 @@ module rapt_bpu #(
       .r_ghr         (dirp_read_ghr),
       .r_phr         (dirp_read_phr),
       .rd_taken      (dirp_taken),
-      .update_en     (cmu_bcast.ben),
-      .update_pc     (rpc),
-      .update_ghr    (rgshare),
-      .update_phr    (rphr),
-      .update_taken  (rbtaken),
+      .update_en     (dirp_upd_en),
+      .update_pc     (dirp_upd_pc),
+      .update_ghr    (dirp_upd_ghr),
+      .update_phr    (dirp_upd_phr),
+      .update_taken  (dirp_upd_taken),
       .update_mispred(dirp_update_mispred),
       .init                ((`RAPT_SFENCE_KEEP_STATE < 3 && cmu_bcast.fence_time))
   );
@@ -523,7 +592,6 @@ module rapt_bpu #(
   wire [LoopEffTagBits-1:0] lp_wtag = PcIsolation
       ? LoopEffTagBits'({rpc[PcW-1], lp_wtag_low})
       : LoopEffTagBits'(lp_wtag_low);
-  wire lp_c_hit = lp_valid[lp_widx] && (lp_tag[lp_widx] == lp_wtag);
   wire lp_is_backward = (!PcIsolation || (cpc[PcW-1] == rpc[PcW-1])) && (cpc < rpc);
   wire lp_fetch_hit_primary = btb_rd_tag_match && (btb_rd_type == COND) && lp_rd_match_q;
 
@@ -696,22 +764,76 @@ module rapt_bpu #(
   end
 `endif
 
-  // Next committed arch_iter value for lp_widx (used on flush restore)
-  logic [LoopCntBits-1:0] lp_arch_iter_next_c;
-  always_comb begin
-    lp_arch_iter_next_c = lp_arch_iter[lp_widx];
-    if (cmu_bcast.ben) begin
-      if (lp_c_hit) begin
-        if (rbtaken) begin
-          lp_arch_iter_next_c = (lp_arch_iter[lp_widx] == '1)
-              ? lp_arch_iter[lp_widx] : (lp_arch_iter[lp_widx] + LoopCntBits'(1));
+  // Ordered dual-branch commit update helper for the loop predictor.
+  typedef struct packed {
+    logic valid;
+    logic [LoopEffTagBits-1:0] tag;
+    logic [LoopCntBits-1:0] trip;
+    logic [1:0] conf;
+    logic [LoopCntBits-1:0] arch_iter;
+  } lp_commit_state_t;
+
+  function automatic lp_commit_state_t lp_step_commit(input lp_commit_state_t cur,
+                                                      input logic [LoopEffTagBits-1:0] wtag,
+                                                      input logic taken_i, input logic is_backward);
+    lp_commit_state_t nxt;
+    nxt = cur;
+    if (cur.valid && (cur.tag == wtag)) begin
+      if (taken_i) begin
+        nxt.arch_iter = (cur.arch_iter == '1) ? cur.arch_iter : (cur.arch_iter + LoopCntBits'(1));
+      end else begin
+        nxt.arch_iter = '0;
+        if (cur.arch_iter >= LoopCntBits'(2)) begin
+          if (cur.trip == cur.arch_iter) begin
+            nxt.conf = (cur.conf == 2'd3) ? 2'd3 : (cur.conf + 2'd1);
+          end else begin
+            nxt.trip = cur.arch_iter;
+            nxt.conf = 2'd1;
+          end
         end else begin
-          lp_arch_iter_next_c = '0;
+          nxt.conf = 2'd0;
         end
-      end else if (rbtaken && lp_is_backward) begin
-        lp_arch_iter_next_c = LoopCntBits'(1);
       end
+    end else if (taken_i && is_backward) begin
+      nxt.valid = 1'b1;
+      nxt.tag = wtag;
+      nxt.trip = '0;
+      nxt.conf = 2'd0;
+      nxt.arch_iter = LoopCntBits'(1);
     end
+    return nxt;
+  endfunction
+
+  wire [LoopIdxBits-1:0] lp_widx0 = cmu_bcast.prior_rpc[LoopIdxBits:1]
+      ^ cmu_bcast.prior_rpc[2*LoopIdxBits:LoopIdxBits+1];
+  wire [LoopTagBits-1:0] lp_wtag0_low = cmu_bcast.prior_rpc[LoopIdxBits+LoopTagBits:LoopIdxBits+1];
+  wire [LoopEffTagBits-1:0] lp_wtag0 = PcIsolation
+      ? LoopEffTagBits'({cmu_bcast.prior_rpc[PcW-1], lp_wtag0_low})
+      : LoopEffTagBits'(lp_wtag0_low);
+  wire lp_is_backward0 = (!PcIsolation
+      || (cmu_bcast.prior_cpc[PcW-1] == cmu_bcast.prior_rpc[PcW-1]))
+      && (cmu_bcast.prior_cpc < cmu_bcast.prior_rpc);
+
+  lp_commit_state_t lp_cur0, lp_next0, lp_cur1, lp_next1;
+  always_comb begin
+    lp_cur0 = '{
+        valid: lp_valid[lp_widx0],
+        tag: lp_tag[lp_widx0],
+        trip: lp_trip[lp_widx0],
+        conf: lp_conf[lp_widx0],
+        arch_iter: lp_arch_iter[lp_widx0]
+    };
+    lp_next0 = prior_cond_en
+        ? lp_step_commit(lp_cur0, lp_wtag0, cmu_bcast.prior_btaken, lp_is_backward0) : lp_cur0;
+    lp_cur1 = (prior_cond_en && (lp_widx == lp_widx0)) ? lp_next0 : '{
+        valid: lp_valid[lp_widx],
+        tag: lp_tag[lp_widx],
+        trip: lp_trip[lp_widx],
+        conf: lp_conf[lp_widx],
+        arch_iter: lp_arch_iter[lp_widx]
+    };
+    lp_next1 = cmu_bcast.ben
+        ? lp_step_commit(lp_cur1, lp_wtag, rbtaken, lp_is_backward) : lp_cur1;
   end
 
   // Combinational next decode_iter (used for checkpoint write and decode_recover)
@@ -782,28 +904,19 @@ module rapt_bpu #(
       end
 
       // Commit training (authoritative architectural loop state)
+      if (prior_cond_en && (!cmu_bcast.ben || (lp_widx0 != lp_widx))) begin
+        lp_valid[lp_widx0] <= lp_next0.valid;
+        lp_tag[lp_widx0] <= lp_next0.tag;
+        lp_trip[lp_widx0] <= lp_next0.trip;
+        lp_conf[lp_widx0] <= lp_next0.conf;
+        lp_arch_iter[lp_widx0] <= lp_next0.arch_iter;
+      end
       if (cmu_bcast.ben) begin
-        if (lp_c_hit) begin
-          lp_arch_iter[lp_widx] <= lp_arch_iter_next_c;
-          if (!rbtaken) begin
-            if (lp_arch_iter[lp_widx] >= LoopCntBits'(2)) begin
-              if (lp_trip[lp_widx] == lp_arch_iter[lp_widx]) begin
-                lp_conf[lp_widx] <= (lp_conf[lp_widx] == 2'd3) ? 2'd3 : (lp_conf[lp_widx] + 2'd1);
-              end else begin
-                lp_trip[lp_widx] <= lp_arch_iter[lp_widx];
-                lp_conf[lp_widx] <= 2'd1;
-              end
-            end else begin
-              lp_conf[lp_widx] <= 2'd0;
-            end
-          end
-        end else if (rbtaken && lp_is_backward) begin
-          lp_valid[lp_widx] <= 1'b1;
-          lp_tag[lp_widx] <= lp_wtag;
-          lp_trip[lp_widx] <= '0;
-          lp_conf[lp_widx] <= 2'd0;
-          lp_arch_iter[lp_widx] <= LoopCntBits'(1);
-        end
+        lp_valid[lp_widx] <= lp_next1.valid;
+        lp_tag[lp_widx] <= lp_next1.tag;
+        lp_trip[lp_widx] <= lp_next1.trip;
+        lp_conf[lp_widx] <= lp_next1.conf;
+        lp_arch_iter[lp_widx] <= lp_next1.arch_iter;
       end
 
       // Speculative state & checkpoint rollback
@@ -816,8 +929,9 @@ module rapt_bpu #(
           automatic
           logic [LoopCntBits-1:0]
           arch_v =
-              (cmu_bcast.ben && act_idx[a] == lp_widx)
-              ? lp_arch_iter_next_c : lp_arch_iter[act_idx[a]];
+              (cmu_bcast.ben && act_idx[a] == lp_widx) ? lp_next1.arch_iter
+              : (prior_cond_en && act_idx[a] == lp_widx0) ? lp_next0.arch_iter
+              : lp_arch_iter[act_idx[a]];
           fetch_iter[a] <= arch_v;
           decode_iter[a] <= arch_v;
         end
@@ -843,8 +957,9 @@ module rapt_bpu #(
             automatic
             logic [LoopCntBits-1:0]
             arch_v =
-                (cmu_bcast.ben && act_idx[a] == lp_widx)
-                ? lp_arch_iter_next_c : lp_arch_iter[act_idx[a]];
+                (cmu_bcast.ben && act_idx[a] == lp_widx) ? lp_next1.arch_iter
+                : (prior_cond_en && act_idx[a] == lp_widx0) ? lp_next0.arch_iter
+                : lp_arch_iter[act_idx[a]];
             fetch_iter[a] <= arch_v;
             decode_iter[a] <= arch_v;
           end
@@ -955,8 +1070,12 @@ module rapt_bpu #(
 
   // Independent committed data is necessary: pointer-only repair cannot undo
   // a wrong-path push that overwrote a still-live committed return address.
+  // ROB retirement guarantees at most one RAS-mutating op per commit cycle.
+  wire ras_from_prior = DualBranchCommit && (cmu_bcast.prior_call || cmu_bcast.prior_ret);
   logic [PcW-1:0] rsb_push_addr;
-  assign rsb_push_addr = rpc + (cmu_bcast.rvc ? PcW'(2) : PcW'(4));
+  assign rsb_push_addr = ras_from_prior
+      ? (cmu_bcast.prior_rpc + (cmu_bcast.prior_rvc ? PcW'(2) : PcW'(4)))
+      : (rpc + (cmu_bcast.rvc ? PcW'(2) : PcW'(4)));
   rapt_ras_spec #(
       .Depth(RSB_SIZE),
       .Xlen (PcW)
@@ -974,8 +1093,8 @@ module rapt_bpu #(
       .spec_push(idu_bpu.push_en),
       .spec_pop(idu_bpu.pop_en),
       .spec_addr(idu_bpu.push_addr),
-      .commit_push(cmu_bcast.call),
-      .commit_pop(cmu_bcast.ret),
+      .commit_push(ras_from_prior ? cmu_bcast.prior_call : cmu_bcast.call),
+      .commit_pop(ras_from_prior ? cmu_bcast.prior_ret : cmu_bcast.ret),
       .commit_addr(rsb_push_addr),
       .fetch_full(ifu_bpu.ras_full),
       .fetch_top_valid(fetch_ras_valid),

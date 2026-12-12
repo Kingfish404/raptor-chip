@@ -1,7 +1,7 @@
 diff --git a/config/config.json.in b/config/config.json.in
 --- a/config/config.json.in
 +++ b/config/config.json.in
-@@ -291,2 +291,5 @@
+@@ -344,2 +344,5 @@
      "pmp": {
 +      // Check each complete physical access before decomposing it, while
 +      // retaining the ordinary splitting and per-operation PMP checks.
@@ -10,7 +10,7 @@ diff --git a/config/config.json.in b/config/config.json.in
 diff --git a/model/sys/mem.sail b/model/sys/mem.sail
 --- a/model/sys/mem.sail
 +++ b/model/sys/mem.sail
-@@ -229,6 +229,7 @@
+@@ -228,6 +228,7 @@
  //
 -// Note that unlike `phys_access_check()` above, the PMP check is
 -// _not_ done in this function when the PMA check succeeds, but later

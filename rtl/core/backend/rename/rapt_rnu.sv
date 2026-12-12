@@ -34,6 +34,9 @@ module rapt_rnu #(
     input logic [63:0] snapshot_ghr,
     input logic [7:0] snapshot_phr,
     input logic [15:0] snapshot_ras_ckpt,
+    input logic debug_step_i,
+    input logic dbg_gpr_we_i,
+    input logic [4:0] dbg_gpr_addr_i,
     output logic history_restore,
     output logic [63:0] restore_ghr,
     output logic [7:0] restore_phr,
@@ -355,8 +358,12 @@ module rapt_rnu #(
     assign rnu_rou.checkpoint[s] = buffered[s].checkpoint;
   end
 
+  logic zero_elim[RenameWidth];
   for (genvar s = 0; s < RenameWidth; s++) begin : g_resource_demand
-    assign destination_needed[s] = candidate[s].uop.rd != 0;
+    assign zero_elim[s] = !debug_step_i && candidate[s].uop.execute.int_op.zero_idiom
+        && candidate[s].uop.rd != 0 && !candidate[s].uop.trap
+        && !candidate[s].uop.execute.sys.valid;
+    assign destination_needed[s] = candidate[s].uop.rd != 0 && !zero_elim[s];
     assign checkpoint_needed[s] = candidate[s].uop.execute.branch.conditional
         || candidate[s].uop.execute.branch.indirect;
     // An accepted lane has accepted every older lane. Its rank can therefore
@@ -395,16 +402,20 @@ module rapt_rnu #(
     assign prefix[0] = map_q[r];
     for (genvar s = 0; s < RenameWidth; s++) begin : g_slot
       assign prefix[s+1] = renamed_valid[s] && candidate[s].uop.rd == RLEN'(r)
-          ? chosen[s] : prefix[s];
+          ? (zero_elim[s] ? '0 : chosen[s]) : prefix[s];
       assign slot_post_map[s][r] = prefix[s+1];
     end
   end
+
+  wire dbg_alloc_zero = dbg_gpr_we_i && dbg_gpr_addr_i != 5'd0
+      && int'(dbg_gpr_addr_i) < RNUM && rat_q[RLEN'(dbg_gpr_addr_i)] == '0
+      && allocation_found[0];
 
   // Allocation reads free_q, never these same-cycle releases.
   always_comb begin
     commit_free_mask = '0;
     for (int c = 0; c < CommitWidth; c++)
-    if (rou_cmu.slot[c].valid && rou_cmu.slot[c].rd != 0)
+    if (rou_cmu.slot[c].valid && rou_cmu.slot[c].rd != 0 && rou_cmu.slot[c].prs != '0)
       commit_free_mask[rou_cmu.slot[c].prs] = 1'b1;
     free_after_commit = free_q | commit_free_mask;
   end
@@ -413,7 +424,8 @@ module rapt_rnu #(
     for (int c = 0; c < CommitWidth; c++) begin
       if (rou_cmu.slot[c].valid && rou_cmu.slot[c].rd != 0) begin
         // Match the RAT's commit order, including consecutive writes to one rd.
-        arch_allocated_next[rou_cmu.slot[c].prs] = 1'b0;
+        // Hardwired-zero p0 stays permanently allocated for x0 and zero-idioms.
+        if (rou_cmu.slot[c].prs != '0) arch_allocated_next[rou_cmu.slot[c].prs] = 1'b0;
         arch_allocated_next[rou_cmu.slot[c].prd] = 1'b1;
       end
     end
@@ -448,8 +460,12 @@ module rapt_rnu #(
         end
       end
       if (renamed_valid[s] && candidate[s].uop.rd != 0) begin
-        renamed[s].prd = chosen[s];
-        allocated_prds[chosen[s]] = 1'b1;
+        if (zero_elim[s]) begin
+          renamed[s].prd = '0;
+        end else begin
+          renamed[s].prd = chosen[s];
+          allocated_prds[chosen[s]] = 1'b1;
+        end
       end
       slot_post_free[s] = free_after_commit & ~allocated_prds;
       slot_post_free[s][0] = 1'b0;
@@ -478,6 +494,14 @@ module rapt_rnu #(
       else if (recovery.redirect_valid)
         map_next[r] = checkpoint_restore_hit ? checkpoint_restore_map[r] : rat_next[r];
       else if (recovery.pending && !rename_ahead_active_q) map_next[r] = rat_next[r];
+    end
+    // Halted debugger writes to a zero-eliminated register materialize a fresh
+    // physical register so hardwired-zero p0 is never written.
+    if (dbg_alloc_zero) begin
+      arch_allocated_next[allocation_index[0]] = 1'b1;
+      free_next[allocation_index[0]] = 1'b0;
+      rat_next[RLEN'(dbg_gpr_addr_i)] = allocation_index[0];
+      map_next[RLEN'(dbg_gpr_addr_i)] = allocation_index[0];
     end
     free_next[0] = 1'b0;
     map_next[0]  = '0;
@@ -525,10 +549,12 @@ module rapt_rnu #(
   end
   for (genvar r = 0; r < RNUM; r++) begin : g_snapshot
     assign map_snapshot[r] = map_q[r];
-    assign rat_snapshot[r] = rat_q[r];
+    assign rat_snapshot[r] = (dbg_alloc_zero && RLEN'(dbg_gpr_addr_i) == RLEN'(r))
+        ? allocation_index[0] : rat_q[r];
 `ifdef RAPT_SVA_ACTIVE
     for (genvar other = 1; other < r; other++) begin : g_unique
-      `RAPT_SVA(clock, reset, RENAME_MAP_INJECTIVE, map_q[r] != map_q[other])
+      wire map_pair_unique = map_q[r] == '0 || map_q[r] != map_q[other];
+      `RAPT_SVA(clock, reset, RENAME_MAP_INJECTIVE, map_pair_unique)
     end
     wire mapped_register_allocated = !free_q[map_q[r]];
 `endif

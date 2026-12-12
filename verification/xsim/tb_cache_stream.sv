@@ -1159,6 +1159,8 @@ module tb_cache_stream #(
     cmu_bcast.flush_pipe=0;
     repeat (3) @(negedge clock);
   endtask
+  localparam bit LocalZero = L2WriteBack || (WriteBack && LineBytes == 64);
+
   task automatic zero_block(input logic [XLEN-1:0] addr, input bit fail_b);
     int aw0, w0, b0;
     bit maintenance_sent;
@@ -1184,9 +1186,9 @@ module tb_cache_stream #(
       end
       #1;
       if (lsu_l1d.wready) begin
-        if (L2WriteBack) begin
+        if (LocalZero) begin
           if (lsu_l1d.werr || write_requests != aw0 || write_beats != w0 || responses != b0)
-            $fatal(1, "BOOM L2 ZERO did not allocate locally");
+            $fatal(1, "Local WB ZERO did not allocate locally");
         end else if (lsu_l1d.werr != fail_b || write_beats - w0 != 64 / WordBytes)
           $fatal(1, "ZERO completed before complete burst/B");
         @(posedge clock);
@@ -1195,16 +1197,28 @@ module tb_cache_stream #(
         lsu_l1d.wzero=0;
         write_error=0;
         idle();
-        if (L2WriteBack) begin
+        if (LocalZero) begin
           if (write_requests != aw0 || write_beats != w0 || responses != b0)
-            $fatal(1, "BOOM L2 ZERO unexpectedly wrote external memory");
+            $fatal(1, "Local WB ZERO unexpectedly wrote external memory");
           // Publish the dirty line through CBO so later capacity checks also
-          // compare against the backing memory rather than a private L2 copy.
+          // compare against the backing memory rather than a private copy.
           invalidate(addr);
-          for (int cycle = 0; cycle < 10000 && responses == b0; cycle++) @(negedge clock);
-          if (write_requests - aw0 != 1 || write_beats - w0 != LineBytes / WordBytes
-              || responses - b0 != 1)
-            $fatal(1, "BOOM L2 ZERO CBO did not write back one line");
+          for (
+              int cycle = 0;
+              cycle < 10000 && responses - b0 < ((!L2WriteBack || Rnp) ? LineBytes / WordBytes : 1);
+              cycle++
+          )
+          @(negedge clock);
+          if (write_requests - aw0 != ((!L2WriteBack || Rnp) ? LineBytes / WordBytes : 1)
+              || write_beats - w0 != LineBytes / WordBytes
+              || responses - b0 != ((!L2WriteBack || Rnp) ? LineBytes / WordBytes : 1))
+            $fatal(
+                1,
+                "Local WB ZERO CBO did not write back one line (aw=%0d w=%0d b=%0d)",
+                write_requests - aw0,
+                write_beats - w0,
+                responses - b0
+            );
           idle();
         end else if (write_requests - aw0 != (Rnp ? 64 / WordBytes : 1)
                      || responses - b0 != (Rnp ? 64 / WordBytes : 1))
@@ -1561,7 +1575,7 @@ module tb_cache_stream #(
     zero_block(XLEN'('h8000003f), 0);
     for (int i = 0; i < 64 / WordBytes; i++) load(XLEN'('h80000000) + XLEN'(i * WordBytes), 0);
     load(XLEN'('h80000040), ram[64/WordBytes], 1);
-    zero_block(XLEN'('h80001000), !Rnp && !L2WriteBack);
+    zero_block(XLEN'('h80001000), !Rnp && !LocalZero);
     load(XLEN'('h80001000), 0);
     cancelled_fill();
     if (!Rnp) errored_fill();
@@ -1833,6 +1847,8 @@ module tb_cache_stream #(
       $display("PASS: dirty L1D release on L2 eviction and CBO RV%0d", XLEN);
     end
     if (WriteBack && !L2WriteBack) begin
+      idle();
+      load(XLEN'('h80000000), ram[0]);
       idle();
       @(negedge clock);
       lsu_l1d.waddr = XLEN'('h80000000);

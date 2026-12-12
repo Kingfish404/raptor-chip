@@ -221,6 +221,13 @@
 `define RAPT_IOQ_LOAD_RESPONSE_STAGE 0
 `endif
 
+// Store-Set Lite memory dependence predictor entries in the IOQ.
+// 0 disables speculative load bypass past older unresolved stores.
+// Power-of-two > 0 enables a PC-indexed 2-bit saturating violation table.
+`ifndef RAPT_LSU_MDP_ENTRIES
+`define RAPT_LSU_MDP_ENTRIES 0
+`endif
+
 // Wide packets can carry a terminating jump past a not-taken conditional.
 `ifndef RAPT_FETCH_DUAL_BRANCH
 `define RAPT_FETCH_DUAL_BRANCH 1

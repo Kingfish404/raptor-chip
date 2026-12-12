@@ -1,5 +1,5 @@
 {
-  "$schema": "https://github.com/riscv/sail-riscv/releases/download/0.16/sail_riscv_config_schema.json",
+  "$schema": "https://github.com/riscv/sail-riscv/releases/download/0.17.1/sail_riscv_config_schema.json",
   "base": {
     "xlen": 64,
     "E": false,
@@ -68,6 +68,10 @@
       "delegatable_bits": {
         "len": "xlen",
         "value": "0x0000_0000_0000_0222"
+      },
+      "read_only_one_bits": {
+        "len": "xlen",
+        "value": "0x0000_0000_0000_0000"
       }
     },
     "xtval_nonzero": {
@@ -97,13 +101,23 @@
       "pmpcfg_write_only": "PMP_ClearPermissions",
       "xenvcfg_cbie": "Xenvcfg_ClearPermissions",
       "xtvec_mode": "Xtvec_Ignore",
-      "rv32zdinx_odd_register": "Zdinx_Fatal"
+      "rv32zdinx_odd_register": "Zdinx_Fatal",
+      "illegal_privilege": "IllegalPriv_Lowest"
     },
     "mstatus": {
       "fs_legal_states": "ExtContext_FourState",
       "vs_legal_states": "ExtContext_Off"
     },
-    "privileged_isa_version": "Privileged_ISA_1_12"
+    "privileged_isa_version": "Privileged_ISA_1_12",
+    "envcfg": {
+      "menvcfg_legal_cbie": "CBIE_AllowFlushAndInval",
+      "senvcfg_legal_cbie": "CBIE_AllowFlushAndInval",
+      "henvcfg_legal_cbie": "CBIE_AllowFlushAndInval"
+    },
+    "misa": {
+      "implemented": true,
+      "has_non_standard_extensions": false
+    }
   },
   "memory": {
     "physaddr_bits": 56,
@@ -270,7 +284,8 @@
     "reservation": {
       "reservation_set_size_exp": 3,
       "require_exact_reservation_addr": false,
-      "invalidate_on_same_hart_store": false
+      "invalidate_on_same_hart_store": false,
+      "invalidate_on_xret": false
     },
     "interrupts": {
       "machine": {
@@ -398,7 +413,8 @@
         "Sv39": true,
         "Sv48": false,
         "Sv57": false
-      }
+      },
+      "hedeleg_zero_writable": true
     },
     "Sha": {
       "supported": false
@@ -725,7 +741,8 @@
         "P1P13": "CSRBit_ReadOnlyZero",
         "SRMCFG": "CSRBit_ReadOnlyZero",
         "FCSR": "CSRBit_ReadOnlyZero",
-        "C": "CSRBit_ReadOnlyZero"
+        "C": "CSRBit_ReadOnlyZero",
+        "CSRIND": "CSRBit_ReadOnlyZero"
       },
       "mstateen1": {
         "SE1": "CSRBit_Writable"
@@ -740,7 +757,8 @@
         "ENVCFG": "CSRBit_Writable",
         "CONTEXT": "CSRBit_ReadOnlyZero",
         "FCSR": "CSRBit_ReadOnlyZero",
-        "C": "CSRBit_ReadOnlyZero"
+        "C": "CSRBit_ReadOnlyZero",
+        "CSRIND": "CSRBit_ReadOnlyZero"
       },
       "sstateen0": {
         "FCSR": "CSRBit_ReadOnlyZero",
@@ -753,7 +771,13 @@
       "mcid_length": 12
     },
     "Svpbmt": {
-      "supported": true
+      "supported": true,
+      "nc_overrides": {
+        "None": null
+      },
+      "io_overrides": {
+        "None": null
+      }
     },
     "Svvptc": {
       "supported": false
@@ -761,43 +785,15 @@
     "Sdtrig": {
       "supported": false,
       "breakpoint_reentrancy": "No_reentrancy_support",
-      "etrigger": {
-        "supported": false,
-        "supported_exceptions": {
-          "len": "xlen",
-          "value": "0"
-        }
-      },
       "hcontext": {
-        "supported": false
-      },
-      "icount": {
         "supported": false,
-        "count_hardwired_one": false,
-        "self_write_sets_pending": false
-      },
-      "itrigger": {
-        "supported": false,
-        "supported_interrupts": {
-          "len": "xlen",
-          "value": "0"
-        }
+        "width": 14
       },
       "mcontrol6": {
-        "supported": false,
-        "maskmax6": 63,
-        "address_select_matches_all_addresses": true,
         "max_chain_length": 4
       },
       "textra": {
-        "mhselect": {
-          "mcontext_match": false,
-          "vmid_match": true
-        },
-        "sselect": {
-          "scontext_match": false,
-          "asid_match": true
-        },
+        "supported": false,
         "mhvalue_len": 13,
         "svalue_len": 32
       },
@@ -806,8 +802,13 @@
       },
       "num_triggers": 0,
       "scontext": {
+        "supported": false,
+        "width": 32
+      },
+      "tcontrol": {
         "supported": false
-      }
+      },
+      "triggers": []
     },
     "Smdbltrp": {
       "supported": false
@@ -817,6 +818,23 @@
     },
     "Ssstrict": {
       "supported": false
+    },
+    "Shlcofideleg": {
+      "supported": false
+    },
+    "Smcdeleg": {
+      "supported": false
+    },
+    "Smcsrind": {
+      "supported": false,
+      "miselectlen": 12
+    },
+    "Ssccfg": {
+      "supported": false
+    },
+    "Sscsrind": {
+      "supported": false,
+      "siselectlen": 12
     }
   }
 }

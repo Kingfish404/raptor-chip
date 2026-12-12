@@ -124,6 +124,12 @@
 // everything else retries via the trap-owning A channel.
 `define RAPT_LSU_HUM
 
+// Store-Set Lite memory dependence predictor (0 disables speculative load
+// bypass past unresolved stores; kept disabled by default pending silicon fix).
+`ifndef RAPT_LSU_MDP_ENTRIES
+`define RAPT_LSU_MDP_ENTRIES 0
+`endif
+
 // RVFI: RISC-V Formal Interface for formal verification.
 // Adds RVFI output ports to the core; enable only for riscv-formal checks.
 // `define RAPT_RVFI

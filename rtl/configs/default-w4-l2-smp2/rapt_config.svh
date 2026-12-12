@@ -141,6 +141,12 @@
 // everything else retries via the trap-owning A channel.
 `define RAPT_LSU_HUM
 
+// Store-Set Lite memory dependence predictor (0 disables speculative load
+// bypass past unresolved stores; kept disabled by default pending silicon fix).
+`ifndef RAPT_LSU_MDP_ENTRIES
+`define RAPT_LSU_MDP_ENTRIES 0
+`endif
+
 // Retain early load completion and store-following retirement paths.
 `ifndef RAPT_IOQ_LOAD_RESPONSE_STAGE
 `define RAPT_IOQ_LOAD_RESPONSE_STAGE 0

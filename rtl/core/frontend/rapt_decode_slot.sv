@@ -215,13 +215,15 @@ module rapt_decode_slot #(
   wire fast_read = csr_op && !csr_write && !ifu_trap && !decode_trap && rapt_pkg::fast_read_csr(
       csr
   );
-  // The VPU executes at the head. Only memory, CSRs and vector-to-FPR moves
-  // require exclusive access to the scalar memory or FP write port.
-  wire vector_fp_move = inst_idu[14:12] == 1 && inst_idu[31:26] == 6'h10
-      && inst_idu[25] && inst_idu[19:15] == 0;
-  wire vector_arithmetic = inst_idu[6:0] == 7'h57 && (inst_idu[14:12] == 7
-      || (1'(`RAPT_VECTOR_COMPUTE_OVERLAP) && !vector_fp_move));
-  assign decoded.uop.execute.sys.valid = vector_valid ? !vector_arithmetic
+  // The VPU executes in ROB order. Only vector-to-FPR moves share the scalar
+  // FP write port and require ROB serialization; vector memory orders younger
+  // scalar LSU dispatch behind in-flight vector memory entries in ROU.
+  wire vector_fp_move = inst_idu[6:0] == 7'h57 && inst_idu[14:12] == 1
+      && inst_idu[31:26] == 6'h10 && inst_idu[25] && inst_idu[19:15] == 0;
+  wire vector_overlap = 1'(`RAPT_VECTOR_COMPUTE_OVERLAP)
+      ? !vector_fp_move
+      : (inst_idu[6:0] == 7'h57 && inst_idu[14:12] == 7);
+  assign decoded.uop.execute.sys.valid = vector_valid ? !vector_overlap
       : (sys_valid_dec && !fast_read);
   assign csr_priv = csr[9:8];
   assign csr_exists = rapt_pkg::csr_addr_valid(csr, XLEN);
@@ -463,6 +465,33 @@ module rapt_decode_slot #(
   // For atomics, use funct3=010 to mark 32-bit variant on RV64.
   assign decoded.uop.execute.int_op.word = word_flag
       || (decoded.uop.execute.memory.atomic && inst_idu[14:12] == `RAPT_F3_AMO_W_);
+  // Pure non-trapping integer ops whose architectural result is unconditionally
+  // zero (rd != x0). Rename maps these directly to hardwired-zero p0 without
+  // consuming a free physical register or an integer issue slot.
+  wire [6:0] z_opc = inst_idu[6:0];
+  wire [2:0] z_f3 = inst_idu[14:12];
+  wire [6:0] z_f7 = inst_idu[31:25];
+  wire [4:0] z_rs1 = inst_idu[19:15];
+  wire [4:0] z_rs2 = inst_idu[24:20];
+  wire z_imm12_zero = inst_idu[31:20] == 12'd0;
+  wire z_lui = z_opc == `RAPT_OP_LUI___ && inst_idu[31:12] == 20'd0;
+  wire z_op_imm = z_opc == `RAPT_OP_I_TYPE_ && z_imm12_zero && (
+      (z_f3 == 3'b111)
+      || (z_rs1 == 5'd0 && (z_f3 == 3'b000 || z_f3 == 3'b100 || z_f3 == 3'b110)));
+  wire z_op_imm32 = z_opc == `RAPT_OP_IW_TYPE && z_f3 == 3'b000
+      && z_rs1 == 5'd0 && z_imm12_zero;
+  wire z_op_reg = z_opc == `RAPT_OP_R_TYPE_ && (
+      (z_f7 == 7'b0000000 && (
+          (z_f3 == 3'b000 && z_rs1 == 5'd0 && z_rs2 == 5'd0)
+          || (z_f3 == 3'b100 && z_rs1 == z_rs2)
+          || (z_f3 == 3'b110 && z_rs1 == 5'd0 && z_rs2 == 5'd0)
+          || (z_f3 == 3'b111 && (z_rs1 == 5'd0 || z_rs2 == 5'd0))))
+      || (z_f7 == 7'b0100000 && z_f3 == 3'b000 && z_rs1 == z_rs2));
+  wire z_op_reg32 = z_opc == `RAPT_OP_RW_TYPE && z_f3 == 3'b000 && (
+      (z_f7 == 7'b0000000 && z_rs1 == 5'd0 && z_rs2 == 5'd0)
+      || (z_f7 == 7'b0100000 && z_rs1 == z_rs2));
+  assign decoded.uop.execute.int_op.zero_idiom = !ifu_trap && !decode_trap
+      && decoded.uop.rd != '0 && (z_lui || z_op_imm || z_op_imm32 || z_op_reg || z_op_reg32);
   assign decoded.uop.execute.int_op.alu = fp_load_h ? (`RAPT_ALU_LH__)
       : fp_store_h ? (`RAPT_SH_WSTRB)
       : fp_load_d ? (`RAPT_ALU_LD__)

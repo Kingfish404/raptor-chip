@@ -456,13 +456,13 @@ module formal_prf_views #(
       end else begin
         if (int'(rat[r]) < Entries) begin
           if (FullView)
-            assert (rf[r] == dut.prf_arr[rat[r]]);
+            assert (rf[r] == (rat[r] == '0 ? '0 : dut.prf_arr[rat[r]]));
             else assert (rf[r] == 0);
         end
         committed_activated : cover (int'(rat[r]) < Entries);
         if (int'(maps[r]) < Entries) begin
           if (FullView)
-            assert (rf_map[r] == dut.prf_arr[maps[r]]);
+            assert (rf_map[r] == (maps[r] == '0 ? '0 : dut.prf_arr[maps[r]]));
             else assert (rf_map[r] == 0);
         end
         speculative_activated : cover (int'(maps[r]) < Entries);
@@ -472,7 +472,7 @@ module formal_prf_views #(
 `ifdef RAPT_RVFI
   for (genvar c = 0; c < RetirePorts; c++) begin : g_rvfi
     always_comb begin
-      if (commit_rd[c] == 0)
+      if (commit_rd[c] == 0 || commit_prd[c] == '0)
         assert (rvfi_value[c] == 0);
         else if (int'(commit_prd[c]) < Entries)
           assert (rvfi_value[c] == dut.prf_arr[commit_prd[c]]);
