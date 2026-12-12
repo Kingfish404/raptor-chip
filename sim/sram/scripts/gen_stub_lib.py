@@ -268,7 +268,7 @@ def emit_lib(name: str, depth: int, width: int, write_size: int) -> str:
 
     }}
     """)
-    if "_2rw_" in name:
+    if "_1r1w_" in name or "_2rw_" in name:
         # Reuse identical generic timing arcs for the second independent port.
         def remove_block(text, marker):
             start = text.index(marker)
@@ -279,8 +279,9 @@ def emit_lib(name: str, depth: int, width: int, write_size: int) -> str:
                 end += 1
             return text[:start] + text[end:]
 
-        header = remove_block(header, "type (wmask0_bus_t)")
-        header = remove_block(header, "bus (wmask0)")
+        if "_2rw_" in name:
+            header = remove_block(header, "type (wmask0_bus_t)")
+            header = remove_block(header, "bus (wmask0)")
         types_start = header.index("type (addr0_bus_t)")
         types_end = header.index("cell (")
         extra_types = header[types_start:types_end].replace("addr0", "addr1")
@@ -289,6 +290,12 @@ def emit_lib(name: str, depth: int, width: int, write_size: int) -> str:
         port_start = header.index("pin (clk0)")
         cell_end = header.rfind("}", 0, header.rfind("}"))
         second_port = header[port_start:cell_end]
+        if "_1r1w_" in name:
+            second_port = remove_block(second_port, "pin (web0)")
+            second_port = remove_block(second_port, "bus (wmask0)")
+            second_port = remove_block(second_port, "bus (din0)")
+            header = remove_block(header, "bus (dout0)")
+            cell_end = header.rfind("}", 0, header.rfind("}"))
         for pin in ("clk", "csb", "web", "addr", "din", "dout", "data"):
             second_port = second_port.replace(pin + "0", pin + "1")
         header = header[:cell_end] + second_port + header[cell_end:]
@@ -298,6 +305,8 @@ def emit_lib(name: str, depth: int, width: int, write_size: int) -> str:
 def emit_v(name: str, depth: int, width: int, write_size: int) -> str:
     if "_2rw_" in name:
         return emit_2rw_v(name, depth, width)
+    if "_1r1w_" in name:
+        return emit_1r1w_v(name, depth, width, write_size)
     aw = addr_width(depth)
     bytes_ = width // write_size
     # Single shared read/write port: web0 low = write, high = read.
@@ -334,6 +343,42 @@ def emit_v(name: str, depth: int, width: int, write_size: int) -> str:
     endmodule
     """)
 
+
+
+def emit_1r1w_v(name: str, depth: int, width: int, write_size: int) -> str:
+    aw = addr_width(depth)
+    bytes_ = width // write_size
+    return textwrap.dedent(f"""\
+    module {name} (
+        input  wire [15:0]           ctrl,
+        input  wire                  clk0,
+        input  wire                  csb0,
+        input  wire                  web0,
+        input  wire [{bytes_ - 1}:0] wmask0,
+        input  wire [{aw - 1}:0]     addr0,
+        input  wire [{width - 1}:0]  din0,
+        input  wire                  clk1,
+        input  wire                  csb1,
+        input  wire [{aw - 1}:0]     addr1,
+        output reg  [{width - 1}:0]  dout1
+    );
+        wire unused_ctrl = ^ctrl;
+        reg [{width - 1}:0] mem [0:{depth - 1}];
+        integer b;
+        always @(posedge clk0) begin
+            if (!csb0 && !web0) begin
+                for (b = 0; b < {bytes_}; b = b + 1) begin
+                    if (wmask0[b])
+                        mem[addr0][b*{write_size} +: {write_size}] <=
+                            din0[b*{write_size} +: {write_size}];
+                end
+            end
+        end
+        always @(posedge clk1) begin
+            if (!csb1) dout1 <= mem[addr1];
+        end
+    endmodule
+    """)
 
 
 def emit_2rw_v(name: str, depth: int, width: int) -> str:

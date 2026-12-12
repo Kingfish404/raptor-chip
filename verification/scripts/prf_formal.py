@@ -689,11 +689,11 @@ def byte_partition_main():
 
 
 MUTATIONS = {
-    'debug-zero': [("dbg_addr_i != 0 && int'(dbg_addr_i) < RNUM",
+    'debug-zero': [("dbg_addr_i != 0 && int'(dbg_addr_i) < RNUM && dbg_read_index != '0",
                     "int'(dbg_addr_i) < RNUM", 2)],
-    'architectural-zero': [("r == 0 ? '0 : prf_arr[rat_snapshot[r]]",
+    'architectural-zero': [("(r == 0 || rat_snapshot[r] == '0) ? '0 : prf_arr[rat_snapshot[r]]",
                             'prf_arr[rat_snapshot[r]]', 1),
-                           ("r == 0 ? '0 : prf_arr[map_snapshot[r]]",
+                           ("(r == 0 || map_snapshot[r] == '0) ? '0 : prf_arr[map_snapshot[r]]",
                             'prf_arr[map_snapshot[r]]', 1)],
     'late-bypass': [('extra_value[r] = completion[w].result;',
                      'extra_value[r] = extra_stored[r];', 1)],
@@ -709,12 +709,13 @@ MUTATIONS = {
                    'if (bank_we[p] && r == 0) words[phys_bank_addr] <= bank_data[p];', 1)],
     'debug-target': [('assign dbg_write_index = dbg_read_index;',
                       "assign dbg_write_index = map_snapshot[ArchIndexBits'(dbg_addr_i)];", 1)],
-    'view-rf-target': [("r == 0 ? '0 : prf_arr[rat_snapshot[r]]",
-                        "r == 0 ? '0 : prf_arr[map_snapshot[r]]", 1)],
-    'view-map-target': [("r == 0 ? '0 : prf_arr[map_snapshot[r]]",
-                         "r == 0 ? '0 : prf_arr[rat_snapshot[r]]", 1)],
+    'view-rf-target': [("(r == 0 || rat_snapshot[r] == '0) ? '0 : prf_arr[rat_snapshot[r]]",
+                        "(r == 0 || map_snapshot[r] == '0) ? '0 : prf_arr[map_snapshot[r]]", 1)],
+    'view-map-target': [("(r == 0 || map_snapshot[r] == '0) ? '0 : prf_arr[map_snapshot[r]]",
+                         "(r == 0 || rat_snapshot[r] == '0) ? '0 : prf_arr[rat_snapshot[r]]", 1)],
     'view-rvfi-target': [('prf_arr[rou_cmu.slot[c].prd]', 'prf_arr[map_snapshot[0]]', 1)],
-    'view-rvfi-zero': [("rou_cmu.slot[c].rd != 0 ?", "1'b1 ?", 1)],
+    'view-rvfi-zero': [("(rou_cmu.slot[c].rd != 0 && rou_cmu.slot[c].prd != '0)\n        ?",
+                        "1'b1 ?", 1)],
     'view-shadow-row': [('assign bank_word[p] = g_bank[p].g_copy[0].words[i];',
                          'assign bank_word[p] = g_bank[p].g_copy[0].words[(i+1)%PNUM];', 1)],
 }

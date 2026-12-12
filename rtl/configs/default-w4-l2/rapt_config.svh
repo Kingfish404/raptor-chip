@@ -126,6 +126,8 @@
 `endif
 
 // A store keeps its SQ entry from execute through committed drain.
+// Keep 8 entries (ablation: doubling IOQ/SQ/Ckpt to 16 added +26K LUTs and
+// 128x128 routing congestion for only ~2% CoreMark gain).
 `ifndef RAPT_SQ_SIZE
 `define RAPT_SQ_SIZE 8
 `endif
@@ -135,6 +137,12 @@
 // Bare-mode only; B completes only on a clean cacheable hit or SQ forward,
 // everything else retries via the trap-owning A channel.
 `define RAPT_LSU_HUM
+
+// Store-Set Lite memory dependence predictor (0 disables speculative load
+// bypass past unresolved stores; kept disabled by default pending silicon fix).
+`ifndef RAPT_LSU_MDP_ENTRIES
+`define RAPT_LSU_MDP_ENTRIES 0
+`endif
 
 // Retain early load completion and store-following retirement paths.
 `ifndef RAPT_IOQ_LOAD_RESPONSE_STAGE

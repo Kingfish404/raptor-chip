@@ -400,3 +400,35 @@ module rapt_openram_2rw_32x64 (
     output wire [63:0] dout1
 );
 endmodule
+
+(* blackbox *)
+module rapt_openram_1r1w_32x64 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [7:0] wmask0,
+    input wire [4:0] addr0,
+    input wire [63:0] din0,
+    input wire clk1,
+    csb1,
+    input wire [4:0] addr1,
+    output wire [63:0] dout1
+);
+endmodule
+
+(* blackbox *)
+module rapt_openram_1r1w_64x64 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [7:0] wmask0,
+    input wire [5:0] addr0,
+    input wire [63:0] din0,
+    input wire clk1,
+    csb1,
+    input wire [5:0] addr1,
+    output wire [63:0] dout1
+);
+endmodule

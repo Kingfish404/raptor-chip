@@ -228,7 +228,7 @@ prepare_decoders "$3"
             reference.chmod(0o755)
             manifest = source / "sail-riscv/share/sail-riscv/raptor-reference.json"
             manifest.parent.mkdir(parents=True)
-            manifest.write_text('{"model_version": "0.16"}\n')
+            manifest.write_text('{"model_version": "0.17.1"}\n')
             env = dict(os.environ, RUNNER_TEMP=tmp, RAPT_CONFIG="default",
                        GITHUB_WORKSPACE=str(source), GITHUB_PATH=str(root / "github-path"))
             result = self.shell("set -eu\nmake() { :; }\n" +

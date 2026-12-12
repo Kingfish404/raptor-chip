@@ -10,7 +10,7 @@ from pathlib import Path
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", required=True, type=Path)
-    parser.add_argument("--sail-version", default="0.16")
+    parser.add_argument("--sail-version", default="0.17.1")
     args = parser.parse_args()
 
     config_py = args.repo / "framework/src/act/config.py"

@@ -658,6 +658,7 @@ package rapt_pkg;
 
   typedef struct packed {
     logic word;
+    logic zero_idiom;
     logic [5:0] alu;
   } int_op_uop_t;
 

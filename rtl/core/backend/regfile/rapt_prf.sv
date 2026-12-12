@@ -104,7 +104,8 @@ module rapt_prf #(
 
 `ifdef RAPT_RVFI
   for (genvar c = 0; c < CommitWidth; c++)
-    assign rvfi_rd_data[c] = rou_cmu.slot[c].rd != 0 ? prf_arr[rou_cmu.slot[c].prd] : '0;
+    assign rvfi_rd_data[c] = (rou_cmu.slot[c].rd != 0 && rou_cmu.slot[c].prd != '0)
+        ? prf_arr[rou_cmu.slot[c].prd] : '0;
 `endif
 
   for (genvar s = 0; s < ReadWidth; s++) begin : g_read_valid
@@ -134,7 +135,7 @@ module rapt_prf #(
   logic [XLEN-1:0] wr_data[NWB];
 
   for (genvar p = 0; p < NWB; p++) begin : g_write_ports
-    assign wr_en[p] = completion[p].valid && completion[p].rd != 0;
+    assign wr_en[p] = completion[p].valid && completion[p].rd != 0 && completion[p].prd != '0;
     assign wr_addr[p] = completion[p].prd;
     assign wr_data[p] = completion[p].result;
   end
@@ -148,8 +149,8 @@ module rapt_prf #(
     settle_prd_oh = '0;
     for (int c = 0; c < CommitWidth; c++) begin
       if (rou_cmu.slot[c].valid && rou_cmu.slot[c].rd != 0) begin
-        dealloc_prs_oh[rou_cmu.slot[c].prs] = 1'b1;
-        settle_prd_oh[rou_cmu.slot[c].prd] = 1'b1;
+        if (rou_cmu.slot[c].prs != '0) dealloc_prs_oh[rou_cmu.slot[c].prs] = 1'b1;
+        if (rou_cmu.slot[c].prd != '0) settle_prd_oh[rou_cmu.slot[c].prd] = 1'b1;
       end
     end
     for (int p = 0; p < NWB; p++) begin
@@ -203,6 +204,9 @@ module rapt_prf #(
         end else if (!cmu_bcast.flush_pipe && wr_any_oh[i]) begin
           prf_valid[i]     <= 1'b1;
           prf_transient[i] <= 1'b1;
+        end else if (dbg_write && dbg_write_index == PLEN'(i) && dbg_write_index != '0) begin
+          prf_valid[i]     <= 1'b1;
+          prf_transient[i] <= 1'b0;
         end
       end
     end
@@ -231,7 +235,8 @@ module rapt_prf #(
     localparam int PhysPlen = $clog2(PhysPnum);
     for (genvar p = 0; p < NWB; p++) begin : g_bank
       if (p == 0) begin : g_debug_share
-        assign bank_we[p] = (wr_en[p] && !cmu_bcast.flush_pipe) || dbg_write;
+        assign bank_we[p] = (wr_en[p] && !cmu_bcast.flush_pipe)
+            || (dbg_write && dbg_write_index != '0);
         assign bank_addr[p] = wr_en[p] ? wr_addr[p] : dbg_write_index;
         assign bank_data[p] = wr_en[p] ? wr_data[p] : dbg_wdata_i;
       end else begin : g_writer
@@ -272,9 +277,10 @@ module rapt_prf #(
       assign extra_stored[r] = extra_address[r] == '0 ? '0 : read_data[DispatchReads+1+r];
     end
     for (genvar r = 0; r < Reads; r++) begin : g_read
-      assign read_data[r] = bank_read[r][lvt[read_addr[r]]];
+      assign read_data[r] = read_addr[r] == '0 ? '0 : bank_read[r][lvt[read_addr[r]]];
     end
-    assign dbg_rdata_o = dbg_addr_i != 0 && int'(dbg_addr_i) < RNUM ? read_data[DispatchReads] : '0;
+    assign dbg_rdata_o = dbg_addr_i != 0 && int'(dbg_addr_i) < RNUM && dbg_read_index != '0
+        ? read_data[DispatchReads] : '0;
 `ifndef SYNTHESIS
     // Full-file view for difftest, RVFI and module checks.
     for (genvar i = 0; i < PNUM; i++) begin : g_view
@@ -282,7 +288,7 @@ module rapt_prf #(
       for (genvar p = 0; p < NWB; p++) begin : g_bank_word
         assign bank_word[p] = g_bank[p].g_copy[0].words[i];
       end
-      assign prf_arr[i] = bank_word[lvt[i]];
+      assign prf_arr[i] = i == 0 ? '0 : bank_word[lvt[i]];
     end
 `else
     for (genvar i = 0; i < PNUM; i++) begin : g_no_view
@@ -308,7 +314,7 @@ module rapt_prf #(
             prf_arr[i] <= wr_mux_data[i];
           end else if (!dealloc_prs_oh[i] && !settle_prd_oh[i]
                        && !(cmu_bcast.flush_pipe && prf_transient[i])
-                       && dbg_write && dbg_write_index == PLEN'(i)) begin
+                       && dbg_write && dbg_write_index == PLEN'(i) && dbg_write_index != '0) begin
             // Halt-time abstract write: target the committed phys reg of
             // architectural reg `dbg_addr_i`. Caller must hold halted=1.
             prf_arr[i] <= dbg_wdata_i;
@@ -317,17 +323,20 @@ module rapt_prf #(
       end
     end
     for (genvar s = 0; s < ReadWidth; s++) begin : g_read
-      assign prf_rd.pv1[s] = TagOnlyDispatch ? '0 : prf_arr[prf_rd.pr1[s]];
-      assign prf_rd.pv2[s] = TagOnlyDispatch ? '0 : prf_arr[prf_rd.pr2[s]];
+      assign prf_rd.pv1[s] = (TagOnlyDispatch || prf_rd.pr1[s] == '0) ? '0
+          : prf_arr[prf_rd.pr1[s]];
+      assign prf_rd.pv2[s] = (TagOnlyDispatch || prf_rd.pr2[s] == '0) ? '0
+          : prf_arr[prf_rd.pr2[s]];
     end
-    assign dbg_rdata_o = dbg_addr_i != 0 && int'(dbg_addr_i) < RNUM ? prf_arr[dbg_read_index] : '0;
+    assign dbg_rdata_o = dbg_addr_i != 0 && int'(dbg_addr_i) < RNUM && dbg_read_index != '0
+        ? prf_arr[dbg_read_index] : '0;
   end
 
   // ---- Debug: architectural register view ----
   for (genvar r = 0; r < RNUM; r++) begin : gen_rf_debug
-    // Physical payload has no reset value; architectural x0 is always zero.
-    assign rf[r]     = r == 0 ? '0 : prf_arr[rat_snapshot[r]];
-    assign rf_map[r] = r == 0 ? '0 : prf_arr[map_snapshot[r]];
+    // Physical payload has no reset value; architectural x0 and p0 are always zero.
+    assign rf[r]     = (r == 0 || rat_snapshot[r] == '0) ? '0 : prf_arr[rat_snapshot[r]];
+    assign rf_map[r] = (r == 0 || map_snapshot[r] == '0) ? '0 : prf_arr[map_snapshot[r]];
   end
 endmodule
 

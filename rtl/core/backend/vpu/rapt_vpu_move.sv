@@ -23,6 +23,8 @@ module rapt_vpu_move #(
     output logic done_trap,
     output logic row_access,
     output logic row_write,
+    output logic row_rd_valid,
+    output logic [AddrBits-1:0] row_rd_addr,
     output logic vr_valid,
     input logic vr_ready,
     output logic vr_write,
@@ -59,10 +61,14 @@ module rapt_vpu_move #(
       && (insn_q[24:20] & count_mask) == 0 && (insn_q[11:7] & count_mask) == 0;
   assign cmd_ready = !reset && state == IDLE;
   assign done_valid = !reset && state == DONE;
-  // Both 64-bit banks read one row together. Their synchronous outputs feed
-  // the write ports in the following cycle. Ownership guarantees exclusivity.
+  // Both 64-bit banks read one row together while the independent write port
+  // commits the previous row, streaming aligned copies at one row per cycle.
   assign row_write = state == WRITE_ROW;
   assign row_access = RowCopy && !reset && (row_write || (state == READ_REQ && offset_q[3:0] == 0));
+  assign row_rd_valid = RowCopy && !reset
+      && ((state == READ_REQ && offset_q[3:0] == 0) || (row_write && next_offset < limit));
+  assign row_rd_addr = AddrBits'(int'(insn_q[24:20]) * (VLEN / 8)
+      + (row_write ? int'(next_offset) : int'(offset_q)));
   assign vr_valid = !reset && !row_access && (state == READ_REQ || state == WRITE_REQ);
   assign vr_write = state == WRITE_REQ;
   // vstart is in SEW elements. Peel the restart prefix until a full chunk fits.
@@ -103,7 +109,7 @@ module rapt_vpu_move #(
         else if (vr_valid && vr_ready) state <= READ_RSP;
         WRITE_ROW: begin
           offset_q <= next_offset;
-          state <= next_offset >= limit ? DONE : READ_REQ;
+          state <= next_offset >= limit ? DONE : WRITE_ROW;
         end
         READ_RSP: if (vr_rsp_valid && vr_rsp_ready) begin
           data_q <= vr_rdata;

@@ -380,10 +380,10 @@ module rapt_tb_top;
     end else begin
       if (u_dut.cpu.core.recovery.redirect_valid && u_dut.cpu.core.recovery.target == 32'h8000002c)
         vector_branch_recoveries <= vector_branch_recoveries + 1;
-      if (u_dut.cpu.core.backend.vector_issue.valid
-          && u_dut.cpu.core.backend.vector_issue.uop.imm == 32'h0280b457)
+      if (u_dut.cpu.core.backend.vector_authorize_ready
+          && u_dut.cpu.core.backend.vpu.u_vpu.engine_command.insn == 32'h0280b457)
         vector_poison_issues <= vector_poison_issues + 1;
-      if (u_dut.cpu.core.backend.vector_issue.valid && u_dut.cpu.core.backend.vector_command_ready)
+      if (u_dut.cpu.core.backend.vector_authorize_ready)
         vector_issued_count <= vector_issued_count + 1;
       vector_configs <= vector_configs + $countones(vector_config_commit);
       if (u_dut.cpu.core.backend.vector_wb) vector_completed_count <= vector_completed_count + 1;
@@ -793,8 +793,7 @@ module tb_vector_axi;
       if (axi.awvalid && axi.awready && axi.awaddr[31:4] == 28'h1000000)
         device_writes <= device_writes + 1;
 `ifdef RAPT_V_EXTENSION
-      if (dut.core.backend.vector_issue.valid && dut.core.backend.vector_command_ready)
-        issued <= issued + 1;
+      if (dut.core.backend.vector_authorize_ready) issued <= issued + 1;
       configs <= configs + $countones(config_commit);
       if (dut.core.backend.vector_wb) completed <= completed + 1;
 `endif

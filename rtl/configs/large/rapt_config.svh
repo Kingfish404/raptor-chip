@@ -80,6 +80,12 @@
 
 `define RAPT_SQ_SIZE 16
 
+// Store-Set Lite memory dependence predictor (0 disables speculative load
+// bypass past unresolved stores; kept disabled by default pending silicon fix).
+`ifndef RAPT_LSU_MDP_ENTRIES
+`define RAPT_LSU_MDP_ENTRIES 0
+`endif
+
 // Authoritative ordered-stage widths and independent cache lookahead.
 `ifndef RAPT_INTEGER_ISSUE_PORTS
 `define RAPT_INTEGER_ISSUE_PORTS 2

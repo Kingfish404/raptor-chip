@@ -8,7 +8,7 @@ name: App (Verified, Linux boot, LiteX)
 #     (sail-riscv reference).
 #   - riscof-act4-rva23s64: validates all ratified RVA23S64 extensions
 #     (including V, Zvbb, Zvfhmin, Zfa, H, Svnapot, Smstateen, Sscofpmf)
-#     against upstream Sail 0.16 ACT4 self-checking ELFs across 12 shards.
+#     against upstream Sail 0.17.1 ACT4 self-checking ELFs across 12 shards.
 #   - fuzztest-sigtest-and-coverage: builds with coverage instrumentation
 #     and runs the verify suite to produce a unified Verilator coverage report.
 #   - linux-test: checks RV32/RV64 Linux kernel entry on the Verilator model.
@@ -160,7 +160,7 @@ jobs:
           python3 -V
           echo "=== sail_riscv_sim ==="
           command -v sail_riscv_sim
-          test "$(sail_riscv_sim --version)" = "0.16"
+          test "$(sail_riscv_sim --version)" = "0.17.1"
           sail_riscv_sim --rv32 --validate-config \
             --config-override verification/riscof/classic/plugins/sail_cSim/raptor.json
           sail_riscv_sim --validate-config
@@ -239,17 +239,17 @@ jobs:
         with:
           profile: sim
           build-cache: default-act4-rv64
-      - name: Install uv and Ruby 3.2 for ACT4 UDB
+      - name: Install uv for ACT4
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: brew install uv ruby@3.2
+        run: brew install uv
       - name: Download shared Sail reference
         uses: actions/download-artifact@v8
         with:
           name: riscof-npc-${{ github.sha }}
           path: ${{ runner.temp }}
-      - name: Restore Sail 0.16 for ACT4
+      - name: Restore Sail 0.17.1 for ACT4
         run: |
           tar -xzf "$RUNNER_TEMP/sail-riscv.tar.gz"
           test -x sail-riscv/bin/sail_riscv_sim
@@ -261,10 +261,10 @@ jobs:
             verification/build/uv-cache
             verification/build/xdg-data
           key: >-
-            act4-rva23s64-v2-${{ hashFiles('verification/riscof/raptor-rva23s64/**',
+            act4-rva23s64-v3-${{ hashFiles('verification/riscof/raptor-rva23s64/**',
             'verification/scripts/patch_act4_sail.py', '.github/workflows/app.yaml') }}
           restore-keys: |
-            act4-rva23s64-v2-
+            act4-rva23s64-v3-
       - name: Build shared RVA23S64 ACT4 simulator
         run: |
           make -C verification riscof-build-npc ISA=rv64 JOBS=4
