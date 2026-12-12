@@ -128,7 +128,7 @@ interface rou_cmu_if #(
   } slot_t;
   slot_t slot[Width];
   logic [`RAPT_PC_BITS_OF(XLEN)-1:0] next_pc, branch_target_pc, redirect_pc;
-  rapt_pkg::tage_meta_t tage_meta;
+  rapt_pkg::tage_meta_t tage_meta, prior_tage_meta;
   logic btaken, ben, jen, jren, atomic_sc;
   logic fence_time, fence_i, flush_pipe, flush_redirect, time_trap;
   logic sfence_valid, sfence_all_vpn, sfence_all_asid;
@@ -139,14 +139,16 @@ interface rou_cmu_if #(
   logic [XLEN-1:6] cbo_block;
   logic [$clog2(`RAPT_ROB_SIZE)-1:0] rob_head;
   modport out(
-      output slot, next_pc, branch_target_pc, tage_meta, redirect_pc, btaken, ben, jen, jren,
+      output slot, next_pc, branch_target_pc, tage_meta, prior_tage_meta,
+      output redirect_pc, btaken, ben, jen, jren,
       output atomic_sc, fence_time, fence_i,
       output sfence_valid, sfence_all_vpn, sfence_all_asid, sfence_vpn, sfence_asid,
       output cbo_inval, cbo_block, flush_pipe, flush_redirect,
       data_context_change, fetch_context_stable, time_trap, rob_head
   );
   modport in(
-      input slot, next_pc, branch_target_pc, tage_meta, redirect_pc, btaken, ben, jen, jren,
+      input slot, next_pc, branch_target_pc, tage_meta, prior_tage_meta,
+      input redirect_pc, btaken, ben, jen, jren,
       input atomic_sc, fence_time, fence_i,
       input sfence_valid, sfence_all_vpn, sfence_all_asid, sfence_vpn, sfence_asid,
       input cbo_inval, cbo_block, flush_pipe, flush_redirect,

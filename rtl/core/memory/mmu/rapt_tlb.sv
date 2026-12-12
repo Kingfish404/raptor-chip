@@ -470,8 +470,8 @@ module rapt_data_tlb #(
         && (sfence_all_asid || (!global_mask[i] && same_asid));
     assign fill_match_vec[i] = valid[i] && fill_mode_match
           && overlap
-          && ((ptes[i].global_mapping && fill_pte.global_mapping)
-              || (!ptes[i].global_mapping && !fill_pte.global_mapping && same_asid));
+          && ((global_mask[i] && fill_pte.global_mapping)
+              || (!global_mask[i] && !fill_pte.global_mapping && same_asid));
   end
 
   if (WAYS == 0) begin : g_cam
@@ -495,7 +495,7 @@ module rapt_data_tlb #(
             && cam_mode_match
             && rapt_pkg::tlb_vpn_match(
             27'(vtags[i]), 27'(lookup_tags[p][VAddrBits-1:12]), match_level[i], XLEN == 64
-        ) && (ptes[i].global_mapping || asids[i] == lookup_asids[p]);
+        ) && (global_mask[i] || asids[i] == lookup_asids[p]);
       end
       always_comb begin
         port_hit[p] = |match_vec[p];
@@ -601,7 +601,7 @@ module rapt_data_tlb #(
 `endif
         assign exact_vpn[i] = vtags[i][12+:SubpageBits] == lookup_tags[p][12+:SubpageBits];
         assign entry_match[i] = valid[i] && mode_ok
-            && (ptes[i].global_mapping || asids[i] == lookup_asids[p])
+            && (global_mask[i] || asids[i] == lookup_asids[p])
             && rapt_pkg::tlb_vpn_match(27'(vtags[i]), vpn, match_level[i], XLEN == 64);
       end
       for (genvar l = 0; l < LeafKinds; l++) begin : g_leaf

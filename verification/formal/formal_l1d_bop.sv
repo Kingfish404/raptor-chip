@@ -13,7 +13,8 @@ module formal_l1d_bop (
     input logic consume
 );
   localparam int XLEN = `RAPT_XLEN;
-  logic valid, cross_page;
+  logic valid, cross_page, offer_4k, up_4k;
+  logic [5:0] line_4k;
   logic [XLEN-1:0] target;
   logic [7:0] target_version;
   rapt_l1d_bop dut (
@@ -22,13 +23,17 @@ module formal_l1d_bop (
       .flush,
       .train_valid,
       .train_line(addr[XLEN-1:6]),
+      .train_va_line(addr[17:6]),
       .train_version(version),
       .train_superpage(superpage),
       .pf_valid(valid),
       .pf_addr(target),
       .pf_version(target_version),
       .pf_cross_page(cross_page),
-      .pf_consume(consume)
+      .pf_consume(consume),
+      .pf_4k_offer(offer_4k),
+      .pf_4k_up(up_4k),
+      .pf_4k_line(line_4k)
   );
 
 `ifdef BOP_COVER_STREAM
@@ -65,6 +70,10 @@ module formal_l1d_bop (
     end else if (consume) owned <= 0;
     if (initialized) begin
       assert (valid == owned);
+      assert (!offer_4k || (dut.high_confidence && !superpage && !dut.offer));
+      if (offer_4k) begin
+        assert (up_4k ? (line_4k < 6'd8) : (line_4k >= 6'd56));
+      end
       if (valid) begin
         assert (target_version == source_version && target[5:0] == 0);
         assert (target[XLEN-1:21] == source_page[XLEN-1:21]);

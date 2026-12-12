@@ -23,7 +23,7 @@ def write_fma_waiver(path):
 def export(destination):
     # Refuse existing directories so repeated exports cannot overwrite edits.
     destination.mkdir(parents=True,exist_ok=False)
-    rtl=[ROOT/'rtl/rapt_pkg.sv', ROOT/'rtl/sram/rapt_sram_1rw.sv']+[
+    rtl=[ROOT/'rtl/rapt_pkg.sv', ROOT/'rtl/sram/rapt_sram_1r1w.sv']+[
         ROOT/f'rtl/core/backend/fpu/rapt_fpu_{name}.sv'
         for name in ('fma', 'divsqrt', 'convert_narrow', 'half_to_fp', 'fp_to_half',
                      'int_to_fp', 'integer_to_fp', 'single_to_int_w', 'fp_to_int')]

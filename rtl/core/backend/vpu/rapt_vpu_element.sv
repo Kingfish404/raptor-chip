@@ -54,7 +54,7 @@ module rapt_vpu_element #(
   assign selected_bank = BankIndexBits'((int'(req_addr) / (BankBits/8)) % Banks);
   assign byte_offset = ByteBits'(req_addr);
   assign idle = state == IDLE;
-  wire slot_available = idle || (state == WRITE_ACK && rsp_ready);
+  wire slot_available = idle || (rsp_valid && rsp_ready);
   assign req_ready = !reset && slot_available && bank_ready[selected_bank];
   assign rsp_valid = !reset && (state == WRITE_ACK || (state == READ && bank_rsp_valid[bank_q]));
   always_comb begin

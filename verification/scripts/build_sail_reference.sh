@@ -13,9 +13,9 @@ mkdir -p "$1" "$2"
 work_dir="$(cd "$1" && pwd)"
 install_prefix="$(cd "$2" && pwd)"
 
-model_version=0.16
-source_revision=e5acebb04ff573e93203596486b831a5974117c3
-source_sha256=ed2a584601eb2961fde4dd17eb73695af46efa17a8042c50fa3179ddfaeb6ab2
+model_version=0.17.1
+source_revision=23337e32c831e3cb569f5c3ffd7e3bfea1c62524
+source_sha256=488bbbee740ff8826750feffe64f79cf8f29e838cf8c853336a7d3df12d15069
 compiler_version=0.20.3
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)
@@ -70,14 +70,15 @@ source_dir="$(cd "$source_dir" && pwd -P)"
 mkdir -p "$build_dir"
 build_dir="$(cd "$build_dir" && pwd -P)"
 
-# Do not let upstream's git describe identify a containing Raptor checkout.
+# Do not let upstream's git describe identify a containing Raptor checkout, while
+# keeping Git available for FetchContent dependencies such as ELFIO.
 # Retry CMake configure on transient FetchContent CDN errors (e.g. GitHub HTTP 618).
 cmake_ok=0
 for attempt in 1 2 3; do
-  if cmake -S "$source_dir" -B "$build_dir" \
-      -DCMAKE_BUILD_TYPE=Release -DCMAKE_DISABLE_FIND_PACKAGE_Git=TRUE \
+  if (cd "$work_dir" && GIT_CEILING_DIRECTORIES="$work_dir" cmake -S "$source_dir" -B "$build_dir" \
+      -DCMAKE_BUILD_TYPE=Release -DBUILD_RELEASE=ON \
       -DCMAKE_INSTALL_PREFIX="$install_prefix" -DSAIL_BIN="$compiler_dir/bin/sail" \
-      -DDOWNLOAD_GMP=OFF -DFIRST_PARTY_TESTS=OFF -DENABLE_RISCV_TESTS=OFF; then
+      -DDOWNLOAD_GMP=OFF -DFIRST_PARTY_TESTS=OFF -DENABLE_RISCV_TESTS=OFF); then
     cmake_ok=1
     break
   fi

@@ -11,7 +11,9 @@
 module rapt_vpu_owner #(
     parameter int TagBits = 10,
     parameter int CommandBits = 160,
-    parameter int ResultBits = 128
+    parameter int ResultBits = 128,
+    parameter bit DirectIssue = 1'b0,
+    parameter bit BypassDone = 1'b0
 ) (
     input logic clock,
     reset,
@@ -65,18 +67,21 @@ module rapt_vpu_owner #(
       || (cmd_fire && kill_valid && kill_tag == cmd_tag));
   assign kill_blocked = !reset && kill_match && (state == ISSUE || state == RUN || state == DONE);
   assign authorize_ready = !reset && state == PENDING && authorize_tag == tag_q && !kill_match;
-  assign engine_valid = !reset && state == ISSUE;
+  wire pending_grant = state == PENDING && authorize_valid && authorize_ready;
+  assign engine_valid = !reset && (state == ISSUE || (DirectIssue && pending_grant));
   assign engine_tag = tag_q;
   assign engine_payload = command_q;
   // Drain stale/duplicate responses even when no command is active. Only a
   // live result (including zero-cycle issue+result) can fill the response slot.
   assign result_ready = !reset;
   assign result_match = result_tag == tag_q
-      && (state == RUN || (state == ISSUE && engine_ready));
+      && (state == RUN || (state == ISSUE && engine_ready)
+          || (DirectIssue && pending_grant && engine_ready));
   assign result_dropped = result_valid && result_ready && !result_match;
-  assign rsp_valid = !reset && state == DONE;
+  wire bypass_rsp = BypassDone && state == RUN && result_valid && result_match;
+  assign rsp_valid = !reset && (state == DONE || bypass_rsp);
   assign rsp_tag = tag_q;
-  assign rsp_payload = result_q;
+  assign rsp_payload = state == DONE ? result_q : result_payload;
 
   always_ff @(posedge clock) begin
     if (reset) begin
@@ -94,7 +99,8 @@ module rapt_vpu_owner #(
         end
         PENDING: begin
           if (kill_match) state <= EMPTY;
-          else if (authorize_valid && authorize_ready) state <= ISSUE;
+          else if (authorize_valid && authorize_ready)
+            state <= (DirectIssue && engine_ready) ? RUN : ISSUE;
         end
         ISSUE: if (engine_ready) state <= RUN;
         RUN: ;
@@ -102,8 +108,12 @@ module rapt_vpu_owner #(
         default: state <= EMPTY;
       endcase
       if (result_valid && result_ready && result_match) begin
-        result_q <= result_payload;
-        state <= DONE;
+        if (bypass_rsp && rsp_ready) begin
+          state <= EMPTY;
+        end else begin
+          result_q <= result_payload;
+          state <= DONE;
+        end
       end
     end
   end
@@ -114,6 +124,9 @@ module rapt_vpu_owner #(
                  engine_valid && $stable({engine_tag, engine_payload}))
   `RAPT_SVA_NEXT(clock, reset, VPU_OWNER_RESPONSE_HOLD, rsp_valid && !rsp_ready,
                  rsp_valid && $stable({rsp_tag, rsp_payload}))
-  `RAPT_SVA_IMPLY(clock, reset, VPU_OWNER_NO_EARLY_ISSUE, state == EMPTY || state == PENDING,
-                  !engine_valid)
+`ifdef RAPT_SVA_ACTIVE
+  wire owner_unissued = state == EMPTY
+      || (state == PENDING && !(DirectIssue && authorize_valid && authorize_ready));
+`endif
+  `RAPT_SVA_IMPLY(clock, reset, VPU_OWNER_NO_EARLY_ISSUE, owner_unissued, !engine_valid)
 endmodule

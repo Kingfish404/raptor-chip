@@ -40,6 +40,7 @@ module rapt_iq #(
     // consumers read the physical register file after issue selection.
     parameter bit                     TagOnly          = 1'b0,
     parameter bit                     HeadVectorIssue  = 1'b0,
+    parameter bit                     PreIssueVector   = 1'b0,
     parameter logic [31:0]            ComboWakePorts  = 32'hFFFF_FFFF,
     parameter unsigned                ROB_SIZE        = Cfg.rob_entries,
     parameter unsigned                PLEN            = rapt_pkg::index_bits(Cfg.phys_regs),
@@ -422,6 +423,12 @@ module rapt_iq #(
     assign iq_ready_vec[i] = iq_valid[i] && pr_ready[i];
   end
 
+  // === Age matrix (strict partial order; same pattern as MULDIV/former RS) ===
+  logic [IQ_SIZE-1:0] age_mat[IQ_SIZE];
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [IQ_SIZE-1:0] needs_head_vec;
+  /* verilator lint_on UNUSEDSIGNAL */
+
   // Optional third source and unit availability use the same age/selection
   // machinery as the integer queues. Readiness changes only select identities;
   // accepted completions independently capture waiting operand values.
@@ -461,22 +468,31 @@ module rapt_iq #(
       always_ff @(posedge clock)
         if (alloc_hit[e])
           mask_q <= NumResources'(dispatch[alloc_lane[e]].resources);
+      assign needs_head_vec[e] = 1'b0;
       assign resources_ready[e] = |(mask_q & resource_ready);
     end else begin : g_unfiltered
-      logic needs_head;
 `ifdef RAPT_V_EXTENSION
       if (HeadVectorIssue) begin : g_vector_head
         // Selection needs the vector flag before it addresses the banked uop.
         always_ff @(posedge clock)
           if (alloc_hit[e])
-            needs_head <= dispatch[alloc_lane[e]].uop.execute.vector;
+            needs_head_vec[e] <= dispatch[alloc_lane[e]].uop.execute.vector;
       end else begin : g_scalar
-        assign needs_head = 1'b0;
+        assign needs_head_vec[e] = 1'b0;
       end
 `else
-      assign needs_head = 1'b0;
+      assign needs_head_vec[e] = 1'b0;
 `endif
-      assign resources_ready[e] = !needs_head || (iq_dest[e] == cancel_head && resource_ready[0]);
+      if (PreIssueVector && HeadVectorIssue) begin : g_pre_issue_vector
+        logic [IQ_SIZE-1:0] older_vec;
+        for (genvar o = 0; o < IQ_SIZE; o++) begin : g_older
+          assign older_vec[o] = iq_valid[o] && needs_head_vec[o] && age_mat[o][e];
+        end
+        assign resources_ready[e] = !needs_head_vec[e] || (!(|older_vec) && resource_ready[0]);
+      end else begin : g_head_only_vector
+        assign resources_ready[e] = !needs_head_vec[e]
+            || (iq_dest[e] == cancel_head && resource_ready[0]);
+      end
     end
   end
 
@@ -529,8 +545,7 @@ module rapt_iq #(
       end
     end
   end
-  // === Age matrix (strict partial order; same pattern as MULDIV/former RS) ===
-  logic [IQ_SIZE-1:0] age_mat[IQ_SIZE];
+  // age_mat is declared above g_optional_operands.
 
   function automatic logic [IQLen-1:0] oh2bin(input logic [IQ_SIZE-1:0] oh);
     logic [IQLen-1:0] bin;

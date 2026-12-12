@@ -23,14 +23,18 @@ module rapt_cmu #(
       jren_slots[CommitWidth],
       mispredict_slots[CommitWidth];
   logic ben_r, jen_r, jren_r, flush_pipe_r;
+  localparam int SlotIdxW = rapt_pkg::index_bits(CommitWidth);
   int youngest, branch_index;
-  logic branch_valid, atomic_valid;
-  rapt_pkg::ras_action_t commit_ras_action;
+  logic [SlotIdxW-1:0] prior_branch_index;
+  logic branch_valid, prior_branch_valid, atomic_valid;
+  rapt_pkg::ras_action_t commit_ras_action, prior_ras_action;
   always_comb begin
     count = 0;
     youngest = 0;
     branch_index = 0;
+    prior_branch_index = '0;
     branch_valid = 1'b0;
+    prior_branch_valid = 1'b0;
     atomic_valid = 1'b0;
     for (int c = 0; c < CommitWidth; c++)
     if (rou_cmu.slot[c].valid) begin
@@ -38,6 +42,10 @@ module rapt_cmu #(
       atomic_valid |= rou_cmu.slot[c].atomic && !rou_cmu.slot[c].trap;
       youngest = c;
       if (rou_cmu.slot[c].ben || rou_cmu.slot[c].jen || rou_cmu.slot[c].jren) begin
+        if (branch_valid) begin
+          prior_branch_index = SlotIdxW'(branch_index);
+          prior_branch_valid = 1'b1;
+        end
         branch_index = c;
         branch_valid = 1'b1;
       end
@@ -45,6 +53,8 @@ module rapt_cmu #(
   end
   assign cmu_bcast.rpc = rou_cmu.slot[branch_valid?branch_index : youngest].pc;
   wire train_branch = branch_valid && !rou_cmu.slot[branch_index].trap && !rou_cmu.time_trap;
+  wire prior_train_valid = prior_branch_valid
+      && !rou_cmu.slot[prior_branch_index].trap && !rou_cmu.time_trap;
   assign cmu_bcast.tage_meta = rou_cmu.tage_meta;
   assign cmu_bcast.cpc = train_branch ? rou_cmu.branch_target_pc : rou_cmu.next_pc;
   `RAPT_SVA_IMPLY(clock, reset, CMU_TRAIN_BRANCH_TARGET, train_branch,
@@ -70,6 +80,15 @@ module rapt_cmu #(
   assign cmu_bcast.ret = branch_valid && !rou_cmu.slot[branch_index].trap && commit_ras_action.pop;
   // inst is expanded by decode; its low bits cannot recover original length.
   assign cmu_bcast.rvc = rou_cmu.slot[branch_index].c;
+  assign prior_ras_action = rou_cmu.slot[prior_branch_index].ras;
+  assign cmu_bcast.prior_rpc = rou_cmu.slot[prior_branch_index].pc;
+  assign cmu_bcast.prior_cpc = rou_cmu.slot[prior_branch_index].npc;
+  assign cmu_bcast.prior_ben = prior_train_valid && rou_cmu.slot[prior_branch_index].ben;
+  assign cmu_bcast.prior_btaken = prior_train_valid && rou_cmu.slot[prior_branch_index].btaken;
+  assign cmu_bcast.prior_call = prior_train_valid && prior_ras_action.push;
+  assign cmu_bcast.prior_ret = prior_train_valid && prior_ras_action.pop;
+  assign cmu_bcast.prior_rvc = rou_cmu.slot[prior_branch_index].c;
+  assign cmu_bcast.prior_tage_meta = prior_train_valid ? rou_cmu.prior_tage_meta : '0;
   assign cmu_bcast.time_trap = rou_cmu.time_trap;
   assign cmu_bcast.fence_time = rou_cmu.fence_time;
   assign cmu_bcast.sfence_valid = rou_cmu.sfence_valid;

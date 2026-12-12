@@ -13,15 +13,20 @@ module rapt_l1d_bop #(
     input logic flush,
     input logic train_valid,
     input logic [XLEN-1:LineOffset] train_line,
+    input logic [11:0] train_va_line,
     input logic [7:0] train_version,
     input logic train_superpage,
     output logic pf_valid,
     output logic [XLEN-1:0] pf_addr,
     output logic [7:0] pf_version,
     output logic pf_cross_page,
-    input logic pf_consume
+    input logic pf_consume,
+    output logic pf_4k_offer,
+    output logic pf_4k_up,
+    output logic [11-LineOffset:0] pf_4k_line
 );
   localparam int LineBits = 21 - LineOffset;
+  localparam int PageLineBits = 12 - LineOffset;
   function automatic logic signed [4:0] offset(input logic [2:0] index);
     case (index)
       0: return 5'sd4;
@@ -42,7 +47,9 @@ module rapt_l1d_bop #(
   logic [2:0] trial, round_count, best, best_score, winner;
   logic [2:0] scores[8];
   logic enabled, high_confidence;
-  wire [11:0] line = train_line[LineOffset+:12];
+  // Score offsets in virtual line space so sequential streams across
+  // non-contiguous 4 KiB physical pages retain high-confidence lead offsets.
+  wire [11:0] line = train_va_line;
   wire [11:0] previous = line - 12'(offset(trial));
   wire match_recent = rr_valid[previous[3:0]] && rr_tag[previous[3:0]] == previous[11:4];
   wire [2:0] score = scores[trial] + 3'(match_recent);
@@ -51,10 +58,21 @@ module rapt_l1d_bop #(
 
   // Never carry into the upper portion of the leaf. A carry out of bit 20
   // (in either direction) also rules out crossing a 2 MiB translation.
+  wire signed [4:0] win_offset = offset(winner);
   wire [LineBits:0] target = {1'b0, train_line[20:LineOffset]}
-      + (LineBits+1)'(offset(winner));
+      + (LineBits+1)'(win_offset);
   wire [XLEN-1:0] candidate = {train_line[XLEN-1:21], target[LineBits-1:0], {LineOffset{1'b0}}};
   wire crosses = candidate[20:12] != train_line[20:12];
+
+  // For normal 4 KiB pages, expose high-confidence page-crossing candidates
+  // so L1D can translate the adjacent virtual page through its read-only DTLB
+  // port without assuming physical contiguity.
+  wire [PageLineBits:0] page_sum = {1'b0, train_line[11:LineOffset]}
+      + (PageLineBits + 1)'(win_offset);
+  assign pf_4k_offer = new_line && enabled && high_confidence
+      && !train_superpage && page_sum[PageLineBits];
+  assign pf_4k_up = !win_offset[4];
+  assign pf_4k_line = page_sum[PageLineBits-1:0];
 
   wire [XLEN-1:0] guard_first = {candidate[XLEN-1:GuardOffset], {GuardOffset{1'b0}}};
   wire [XLEN-1:0] guard_last = candidate | XLEN'((1 << GuardOffset) - 1);

@@ -408,15 +408,18 @@ module formal_ioq_owner (
       b_held <= exu_lsu.rvalid_b && !(exu_lsu.rready_b || exu_lsu.rretry_b);
       count <= C'(int'(count) + accepted - int'(dut.ioq_valid_found) - int'(pop_second));
       tail <= I'((int'(tail) + accepted) % E);
-      if (a_response) begin
+      if (a_response && !dut.spec_kill_live[a_owner]) begin
         response_known[a_owner] <= 1;
         response_data[a_owner] <= exu_lsu.rdata;
         response_fp[a_owner] <= exu_lsu.fp_rdata64;
       end
-      if (b_response) begin
+      if (b_response && !dut.spec_kill_live[b_owner]) begin
         response_known[b_owner] <= 1;
         response_data[b_owner] <= exu_lsu.rdata_b;
         response_fp[b_owner] <= 64'(exu_lsu.rdata_b);
+      end
+      for (int e = 0; e < E; e++) begin
+        if (dut.spec_replay_done[e]) response_known[e] <= 0;
       end
       if (result.valid && wb_accept) completed[dut.bcast_idx] <= 1;
       if (dut.ioq_valid_found) begin
@@ -529,6 +532,7 @@ module formal_ioq_owner (
         for (int s = 0; s < N; s++) if (disp.accept[s]) assert (!live[allocate_index[s]]);
         if (result.valid) begin
           completion_live_once : assert (live[dut.bcast_idx] && !completed[dut.bcast_idx]);
+          spec_kill_no_bcast : assert (!dut.spec_kill_live[output_owner]);
           completion_identity :
           assert ({result.dest, result.generation, result.prd, result.rd}
               == {owner[dut.bcast_idx], generation[dut.bcast_idx],
@@ -622,6 +626,12 @@ module formal_ioq_owner (
     wire [I-1:0] age = I'(e) - head;
     always_ff @(posedge clock) begin
       if (past_valid) ring_membership : assert (live[e] == (int'(age) < int'(count)));
+      if (past_valid) begin
+        spec_poison_requires_issued : assert (!dut.ioq_spec_poison[e] || dut.ioq_spec_issued[e]);
+        if (dut.ioq_spec_issued[e])
+          spec_issued_plain_load :
+          assert (live[e] && is_load[e] && !dut.ioq_wen[e] && !dut.ioq_atom[e] && !completed[e]);
+      end
       if (past_valid && dut.store_prechecked[e])
         prechecked_owner : assert (live[e] && dut.ioq_wen[e] && !dut.ioq_atom[e]);
       if (past_valid && live[e]) begin
@@ -633,6 +643,8 @@ module formal_ioq_owner (
           early_response_owner :
           assert (response_known[e] && is_load[e] && !dut.ioq_wen[e] && !dut.ioq_atom[e]);
         resident_response : assert (dut.ioq_complete[e] == response_known[e]);
+        spec_poison_not_complete : assert (!(dut.ioq_complete[e] && dut.ioq_spec_poison[e]));
+        spec_replay_not_completed : assert (!dut.spec_replay_done[e] || !completed[e]);
         resident_load_type :
         assert (dut.ioq_ren[e] == is_load[e]
             && (dut.ioq_atom[e] && dut.ioq_alu[e] == `RAPT_ATO_SC__) == is_sc[e]

@@ -109,6 +109,14 @@ module formal_bus #(
   assign cmu_bcast.call = 1'b0;
   assign cmu_bcast.ret = 1'b0;
   assign cmu_bcast.rvc = 1'b0;
+  assign cmu_bcast.prior_rpc = '0;
+  assign cmu_bcast.prior_cpc = '0;
+  assign cmu_bcast.prior_ben = 1'b0;
+  assign cmu_bcast.prior_btaken = 1'b0;
+  assign cmu_bcast.prior_call = 1'b0;
+  assign cmu_bcast.prior_ret = 1'b0;
+  assign cmu_bcast.prior_rvc = 1'b0;
+  assign cmu_bcast.prior_tage_meta = '0;
   assign cmu_bcast.fence_time = 1'b0;
   assign cmu_bcast.cbo_inval = 1'b0;
   assign cmu_bcast.cbo_block = '0;

@@ -108,6 +108,14 @@
 // everything else retries via the trap-owning A channel.
 `define RAPT_LSU_HUM
 
+// Store-Set Lite memory dependence predictor: 64-entry x 2-bit PC table for
+// flush-free speculative load bypass past older unresolved stores.
+// Keep Store-Set Lite disabled on the compact 2-wide (IOQ=8) default preset;
+// deeper IOQ presets (default-w3/w4/w8, large, chip64) enable 64-entry MDP.
+`ifndef RAPT_LSU_MDP_ENTRIES
+`define RAPT_LSU_MDP_ENTRIES 0
+`endif
+
 // RVFI: RISC-V Formal Interface for formal verification.
 // Adds RVFI output ports to the core; enable only for riscv-formal checks.
 // `define RAPT_RVFI

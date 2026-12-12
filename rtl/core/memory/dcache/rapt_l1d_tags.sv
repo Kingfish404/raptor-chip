@@ -220,7 +220,7 @@ module rapt_l1d_tags #(
         if (l1d_valid_u) begin
           if (l1d_way == L1dWayW'(way))
             dirty_conflict[way] = !update_tag_match[way]
-                || line_update
+                || (line_update && !(update_dirty && (&line_mask) && (&line_dirty_mask)))
                 || (!line_update && !update_dirty && dirty_update[way][l1d_off]);
           else dirty_conflict[way] = update_tag_match[way];
         end else

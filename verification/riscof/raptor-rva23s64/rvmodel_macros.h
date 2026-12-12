@@ -14,7 +14,11 @@
 
 /* ===== STARTUP ===== */
 
-#define RVMODEL_BOOT
+/* Sstc leaves vstimecmp reset value unspecified; Raptor resets it to ~0 while
+   Sail 0.17.1 resets it to 0. Zero vstimecmp (0x24d) at boot so pre-write CSR
+   reads in H_hcsr_imm match Sail's initial state. */
+#define RVMODEL_BOOT \
+  csrw 0x24d, zero;
 
 #define RVMODEL_ACCESS_FAULT_ADDRESS 0x00000000
 

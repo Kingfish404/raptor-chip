@@ -1448,6 +1448,120 @@ rapt_lsu_sq #(
         "JALR target differs from retired successor");
   endtask
 
+  task automatic expect_dual_branch_commit;
+    rapt_pkg::uop_t br0, br1, br2, call_uop, ret_uop;
+    rapt_pkg::tage_meta_t meta0, meta1;
+    int expected_pair;
+    expected_pair = (CommitWidth >= 4) ? 2 : 1;
+
+    // 1) Two non-mispredicted conditional branches: co-retire on 4-wide, serialize on 2-wide.
+    reset_dut();
+    meta0 = rapt_pkg::tage_meta_t'('h5a);
+    meta1 = rapt_pkg::tage_meta_t'('h3c);
+    br0 = make_branch_uop(32'h8000_2200, 32'h0002_0863);
+    br1 = make_branch_uop(32'h8000_2204, 32'h0002_1863);
+    br2 = make_branch_uop(32'h8000_2208, 32'h0002_2863);
+    rnu_rou.slot[0].tage_meta = meta0;
+    dispatch_one(br0, '0, '0, RobW'(0));
+    rnu_rou.slot[0].tage_meta = meta1;
+    dispatch_one(br1, '0, '0, RobW'(1));
+    rnu_rou.slot[0].tage_meta = '0;
+    dispatch_one(br2, '0, '0, RobW'(2));
+
+    // Resolve younger two branches first so all 3 are WB when slot 0 resolves.
+    exu_rou.dest = RobW'(1);
+    exu_rou.npc = XLEN'('h8000_2208);
+    exu_rou.btaken = 1'b0;
+    exu_rou.valid = 1'b1;
+    exu_rou_b.dest = RobW'(2);
+    exu_rou_b.npc = XLEN'('h8000_220c);
+    exu_rou_b.btaken = 1'b0;
+    exu_rou_b.valid = 1'b1;
+    tick(1);
+    clear_writebacks();
+    exu_rou.dest = RobW'(0);
+    exu_rou.npc = XLEN'('h8000_2204);
+    exu_rou.btaken = 1'b0;
+    exu_rou.valid = 1'b1;
+    tick(1);
+    clear_writebacks();
+    #1;
+
+    check(dut_cmu.count == expected_pair, "dual-branch retire count mismatch");
+    if (CommitWidth >= 4) begin
+      check(cmu_bcast.prior_ben && !cmu_bcast.prior_btaken, "missing prior branch broadcast");
+      check(cmu_bcast.prior_rpc == XLEN'('h8000_2200) && cmu_bcast.prior_cpc == XLEN'('h8000_2204),
+            "prior branch PC/target mismatch");
+      check(cmu_bcast.prior_tage_meta == meta0, "prior TAGE metadata mismatch");
+      check(cmu_bcast.ben && !cmu_bcast.btaken, "missing youngest branch broadcast");
+      check(cmu_bcast.rpc == XLEN'('h8000_2204) && cmu_bcast.cpc == XLEN'('h8000_2208),
+            "youngest branch PC/target mismatch");
+      check(cmu_bcast.tage_meta == meta1, "youngest TAGE metadata mismatch");
+      tick(1);
+      #1;
+      check(
+          dut_cmu.count == 1 && cmu_bcast.ben && !cmu_bcast.prior_ben
+            && cmu_bcast.rpc == XLEN'('h8000_2208),
+          "third branch did not retire cleanly");
+    end else begin
+      check(!cmu_bcast.prior_ben && cmu_bcast.ben && cmu_bcast.rpc == XLEN'('h8000_2200),
+            "2-wide commit unexpectedly retired two branches");
+    end
+
+    // 2) Two RAS ops (call + ret) must not co-retire because RAS has one commit port.
+    reset_dut();
+    call_uop = make_alu_uop(32'h8000_2300, 32'h0040_00ef, 5'd1);  // jal x1, +4
+    call_uop.execute.branch.jump = 1'b1;
+    ret_uop = make_alu_uop(32'h8000_2304, 32'h0000_8067, 5'd0);  // jalr x0, x1, 0
+    ret_uop.execute.branch.jump = 1'b1;
+    ret_uop.execute.branch.indirect = 1'b1;
+    ret_uop.execute.branch.predicted_taken = 1'b1;
+    dispatch_one(call_uop, 6'd33, 6'd1, RobW'(0));
+    dispatch_one(ret_uop, '0, '0, RobW'(1));
+    exu_rou.dest = RobW'(1);
+    exu_rou.npc = XLEN'('h8000_2308);
+    exu_rou.btaken = 1'b1;
+    exu_rou.valid = 1'b1;
+    tick(1);
+    clear_writebacks();
+    exu_rou.dest = RobW'(0);
+    exu_rou.npc = XLEN'('h8000_2304);
+    exu_rou.btaken = 1'b1;
+    exu_rou.valid = 1'b1;
+    tick(1);
+    clear_writebacks();
+    #1;
+    check(dut_cmu.count == 1 && cmu_bcast.call && !cmu_bcast.prior_call && !cmu_bcast.ret,
+          "two RAS ops must not co-retire in the same cycle");
+    tick(1);
+    #1;
+    check(dut_cmu.count == 1 && cmu_bcast.ret && !cmu_bcast.call,
+          "second RAS op did not retire on the next cycle");
+
+    // 3) One RAS call + one conditional branch co-retire on 4-wide.
+    if (CommitWidth >= 4) begin
+      reset_dut();
+      br1 = make_branch_uop(32'h8000_2304, 32'h0002_1863);
+      dispatch_one(call_uop, 6'd33, 6'd1, RobW'(0));
+      dispatch_one(br1, '0, '0, RobW'(1));
+      exu_rou.dest = RobW'(1);
+      exu_rou.npc = XLEN'('h8000_2308);
+      exu_rou.btaken = 1'b0;
+      exu_rou.valid = 1'b1;
+      tick(1);
+      clear_writebacks();
+      exu_rou.dest = RobW'(0);
+      exu_rou.npc = XLEN'('h8000_2304);
+      exu_rou.btaken = 1'b1;
+      exu_rou.valid = 1'b1;
+      tick(1);
+      clear_writebacks();
+      #1;
+      check(dut_cmu.count == 2 && cmu_bcast.prior_call && cmu_bcast.ben && !cmu_bcast.call,
+            "call + conditional branch failed to co-retire on 4-wide");
+    end
+  endtask
+
   task automatic expect_slot1_branch_flush;
     begin
       reset_dut();
@@ -3331,6 +3445,7 @@ rapt_lsu_sq #(
     expect_youngest_jal();
     expect_store_marks();
     expect_jalr_with_follower();
+    expect_dual_branch_commit();
     expect_slot1_branch_flush();
     expect_checkpoint_direction_mismatch();
     expect_dual_checkpoint_capture();

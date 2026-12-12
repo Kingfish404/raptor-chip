@@ -70,9 +70,9 @@ module rapt_dpu #(
       running_ok = 1'b1;
       prefix_ok = '0;
       for (int s = 0; s < NumSlots; s++) begin
-        running_ok &= admissible[s];
-        prefix_ok[s] = running_ok;
-        selected_valid[s] = running_ok;
+        running_ok &= !candidate_valid[s] || admissible[s];
+        prefix_ok[s] = running_ok && candidate_valid[s];
+        selected_valid[s] = prefix_ok[s];
         selected_candidate[s] = CandidateBits'(s);
       end
       for (int c = 0; c < NumCandidates; c++) begin

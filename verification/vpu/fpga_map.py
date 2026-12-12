@@ -34,7 +34,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     summary = out/'summary.json'
     summary.unlink(missing_ok=True)
-    sources = [ROOT/'rtl/rapt_pkg.sv', ROOT/'rtl/sram/rapt_sram_1rw.sv']
+    sources = [ROOT/'rtl/rapt_pkg.sv', ROOT/'rtl/sram/rapt_sram_1r1w.sv']
     sources += [ROOT/f'rtl/core/backend/fpu/rapt_fpu_{name}.sv' for name in (
         'fma', 'divsqrt', 'convert_narrow', 'half_to_fp', 'fp_to_half',
         'int_to_fp', 'integer_to_fp', 'single_to_int_w', 'fp_to_int')]

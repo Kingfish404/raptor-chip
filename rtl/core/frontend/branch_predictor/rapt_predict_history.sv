@@ -18,6 +18,9 @@ module rapt_predict_history #(
     fetch_prior_pc_bit,
     decode_prior_valid,
     decode_prior_pc_bit,
+    commit_prior_valid,
+    commit_prior_taken,
+    commit_prior_pc_bit,
     input logic fetch_valid,
     fetch_taken,
     fetch_pc_bit,
@@ -30,6 +33,7 @@ module rapt_predict_history #(
     output logic [GhrBits-1:0] fetch_ghr,
     decode_ghr,
     commit_ghr,
+    commit_prior_ghr,
     query_ghr,
     snapshot_ghr,
     output logic [FoldBits-1:0] query_fold,
@@ -37,6 +41,7 @@ module rapt_predict_history #(
     output logic [PhrBits-1:0] fetch_phr,
     decode_phr,
     commit_phr,
+    commit_prior_phr,
     query_phr,
     snapshot_phr
 );
@@ -46,7 +51,7 @@ module rapt_predict_history #(
     logic [FoldBits-1:0] fold;
   } history_t;
   history_t fetched, decoded, committed, next_fetch, next_decode, next_commit;
-  history_t decode_snapshot, fetch_prior, decode_prior;
+  history_t decode_snapshot, fetch_prior, decode_prior, commit_prior;
   // XOR the two most recent FoldBits-wide windows. At execute recovery the
   // corrected raw checkpoint is authoritative, including its youngest bit.
   function automatic logic [FoldBits-1:0] fold_of(input logic [GhrBits-1:0] ghr);
@@ -68,7 +73,7 @@ module rapt_predict_history #(
     return result;
   endfunction
   always_comb begin
-    next_commit = append(committed, commit_valid, commit_taken, commit_pc_bit);
+    next_commit = append(commit_prior, commit_valid, commit_taken, commit_pc_bit);
     next_decode = decode_snapshot;
     next_fetch = append(fetch_prior, fetch_valid, fetch_taken, fetch_pc_bit);
     if (flush) begin
@@ -90,13 +95,15 @@ module rapt_predict_history #(
   // conditional, before younger decode or recovery overwrites it.
   assign fetch_prior = append(fetched, fetch_prior_valid, 1'b0, fetch_prior_pc_bit);
   assign decode_prior = append(decoded, decode_prior_valid, 1'b0, decode_prior_pc_bit);
+  assign commit_prior = append(committed, commit_prior_valid, commit_prior_taken,
+      commit_prior_pc_bit);
   assign decode_snapshot = append(decode_prior, decode_valid, decode_taken, decode_pc_bit);
   assign snapshot_ghr = decode_snapshot.ghr;
   assign snapshot_phr = decode_snapshot.phr;
   // The next PC request is issued on the same edge as acceptance/recovery.
   // Feed its predictor read the post-event history, including the current CFU.
   assign query_fold = next_fetch.fold;
-  assign commit_fold = committed.fold;
+  assign commit_fold = commit_prior.fold;
   assign query_ghr = next_fetch.ghr;
   assign query_phr = next_fetch.phr;
   assign fetch_ghr = fetched.ghr;
@@ -105,6 +112,8 @@ module rapt_predict_history #(
   assign decode_phr = decoded.phr;
   assign commit_ghr = committed.ghr;
   assign commit_phr = committed.phr;
+  assign commit_prior_ghr = commit_prior.ghr;
+  assign commit_prior_phr = commit_prior.phr;
   always_ff @(posedge clock) begin
     fetched <= next_fetch;
     decoded <= next_decode;

@@ -194,6 +194,7 @@ module rapt_core #(
           rapt_pkg::CoreConfig
       )))
   ) backend (
+      .data_idle_i(memory_data_idle),
       .writeback_done(cache_writeback_done),
       .writeback_drain(cache_writeback_drain),
       .writeback_clean(cache_writeback_clean),

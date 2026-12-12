@@ -132,9 +132,9 @@
 +`ifdef RAPT_SAMPLING
 +      .sample(sample),
 +`endif
+       .data_idle_i(memory_data_idle),
        .writeback_done(cache_writeback_done),
        .writeback_drain(cache_writeback_drain),
-       .writeback_clean(cache_writeback_clean),
 @@ -314,10 +335,10 @@ module rapt_core #(
        .writeback_idle_o(unused_writeback_idle),
        .writeback_done_o(cache_writeback_done),
@@ -160,8 +160,8 @@
 +    rapt_sample_if sample,
 +`endif
      input rapt_pkg::sram_ctrl_t sram_ctrl_i,
+     input logic data_idle_i,
      input logic writeback_done,
-     output logic writeback_drain,
 @@ -127,6 +130,21 @@ module rapt_backend #(
    rou_cmu_if rou_cmu ();  // Commit
  

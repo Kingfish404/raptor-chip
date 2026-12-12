@@ -32,6 +32,7 @@ module rapt_backend #(
 ) (
     input logic clock,
     input rapt_pkg::sram_ctrl_t sram_ctrl_i,
+    input logic data_idle_i,
     input logic writeback_done,
     output logic writeback_drain,
     output logic writeback_clean,
@@ -166,10 +167,12 @@ module rapt_backend #(
     VM_TRANSLATE,
     VM_LOAD_CHECK,
     VM_LOAD,
+    VM_LOAD_PF,
     VM_STORE,
     VM_RESPONSE
   } vector_mem_state_t;
   vector_mem_state_t vm_state;
+  logic vm_bridge_idle;
   logic vm_write, vm_probe, vm_fault, vm_skip, vm_nonidempotent, vm_hmem_q;
   logic [XLEN-1:0] vm_addr, vm_paddr, vm_cause, vm_tval;
   logic [1:0] vm_size, vm_pbmt;
@@ -193,6 +196,9 @@ module rapt_backend #(
   rapt_pkg::completion_t vector_completion;
   vector_metadata_t vector_command_metadata, vector_response_metadata;
   logic vector_command_ready, vector_response_valid, vector_authorized;
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic vector_authorize_ready;
+  /* verilator lint_on UNUSEDSIGNAL */
   logic vector_cancelled, vector_kill_blocked, vector_busy, vector_response_dropped;
   logic vector_trap, vector_dirty, vector_fp_dirty, vector_fp_write, vector_mem_valid;
   logic [4:0] vector_rd, vector_fflags, vector_frs1;
@@ -297,7 +303,8 @@ module rapt_backend #(
   end
   assign retire_cfg = cfg_result[cfg_read_owner];
   wire accept_vector_result = !wb_integer_ieu[IntegerSystemPort].valid;
-  wire vector_wb = vector_response_valid && accept_vector_result
+  wire vector_result_ready = accept_vector_result && vm_bridge_idle;
+  wire vector_wb = vector_response_valid && vector_result_ready
       && completion_guard_accepted[IntegerSystemPort];
   logic retire_vector_dirty, retire_vector_fp_dirty;
   // Only the head can receive an irrevocable grant. Hold partial-fault VS
@@ -311,22 +318,43 @@ module rapt_backend #(
       retire_vector_fp_dirty <= vector_fp_dirty && !vector_trap;
     end
   end
-  `RAPT_SVA_IMPLY(clock, reset, VECTOR_ISSUE_AT_HEAD, vector_issue.valid,
-                  vector_command_ready && vector_issue.dest == rou_cmu.rob_head)
-  // Vector memory reaches the irrevocable owner only after the complete
-  // memory drain, including older posted responses and outstanding fills.
+  wire vector_issue_rewound = recovery.fast_rewind
+      && `RAPT_ROB_YOUNGER(vector_issue.dest, recovery.owner, recovery.head);
+  wire vector_cmd_valid = vector_issue.valid && !vector_issue_rewound;
+  wire vector_younger_cancel = vector_busy && !vector_authorized
+      && (recovery.redirect_valid || recovery.fast_rewind)
+      && `RAPT_ROB_YOUNGER(vector_owner_tag[VectorRobBits-1:0], recovery.owner, recovery.head);
+  wire vector_kill_valid = cmu_bcast.flush_pipe || vector_younger_cancel;
+  wire [VectorTagBits-1:0] vector_kill_tag = vector_busy ? vector_owner_tag
+      : {vector_issue.generation, vector_issue.dest};
+  `RAPT_SVA_IMPLY(clock, reset, VECTOR_ISSUE_READY, vector_cmd_valid, vector_command_ready)
+`ifdef RAPT_SVA_ACTIVE
+  wire vector_head_matches_owner = vector_owner_tag
+      == {completion_owner.generation[rou_cmu.rob_head], rou_cmu.rob_head};
+`endif
+  `RAPT_SVA_IMPLY(clock, reset, VECTOR_AUTHORIZE_AT_HEAD, vector_authorize_ready,
+                  vector_head_matches_owner)
+  // Vector memory reaches the irrevocable owner only after older scalar stores
+  // and cache/bus activity have drained. With targeted coherence and a
+  // registered memory-idle view, check quiescence directly without an extra
+  // global writeback-drain handshake.
+  localparam bit FastVectorMemIdle =
+      RegisteredDrainCompletion && (1'(`RAPT_L1D_TARGETED_COHERENCE) != 0);
   assign vector_head_valid = bridge_head_valid;
   assign vector_drain_request = vector_busy && vector_memory_q && vector_head_valid
       && vector_owner_tag == {completion_owner.generation[rou_cmu.rob_head], rou_cmu.rob_head}
       && !vector_authorized && !cmu_bcast.flush_pipe;
+  wire vector_mem_quiescent = FastVectorMemIdle
+      ? (rou_lsu.sq_empty && data_idle_i)
+      : (rou_lsu.sq_empty && writeback_done);
   assign vector_head_safe = !cmu_bcast.flush_pipe
-      && (!vector_memory_q || (rou_lsu.sq_empty && vector_drain_request && writeback_done));
+      && (!vector_memory_q || (vector_drain_request && vector_mem_quiescent));
   assign vector_command_metadata = {vector_issue.uop.pc, vector_issue.prd, vector_issue.uop.rd};
   always_ff @(posedge clock) begin
     if (reset) begin
       vector_owner_tag <= '0;
       vector_memory_q <= 1'b0;
-    end else if (vector_issue.valid && vector_command_ready) begin
+    end else if (vector_cmd_valid && vector_command_ready) begin
       vector_frs1 <= vector_issue.uop.imm[19:15];
       vector_owner_tag <= {vector_issue.generation, vector_issue.dest};
       vector_memory_q <= vector_issue.uop.imm[6:0] == 7'h07
@@ -362,6 +390,8 @@ module rapt_backend #(
       .GenerationBits(VectorGenerationBits),
       .MetadataBits($bits(vector_metadata_t)),
       .ScalarFpAtHead(1'b1),
+      .FastHandshake(1'b0),
+      .FastResponse(1'b1),
       .XLEN(XLEN),
       .VLEN(rapt_pkg::VectorLength),
       .ELEN(rapt_pkg::VectorElen),
@@ -384,7 +414,7 @@ module rapt_backend #(
       .retire_cfg_valid(retire_vset),
       .retire_cfg,
       .arch_cfg,
-      .cmd_valid(vector_issue.valid),
+      .cmd_valid(vector_cmd_valid),
       .cmd_ready(vector_command_ready),
       .cmd_tag({vector_issue.generation, vector_issue.dest}),
       .cmd_insn(vector_issue.uop.imm),
@@ -394,15 +424,15 @@ module rapt_backend #(
       .cmd_frm(csr_bcast.frm),
       .cmd_fp_enabled(rapt_pkg::FpuEnable && csr_bcast.fs != 2'b00),
       .authorize_valid(vector_head_valid),
-      .authorize_ready(),
+      .authorize_ready(vector_authorize_ready),
       .authorize_tag({completion_owner.generation[rou_cmu.rob_head], rou_cmu.rob_head}),
-      .kill_valid(cmu_bcast.flush_pipe),
-      .kill_tag(vector_owner_tag),
+      .kill_valid(vector_kill_valid),
+      .kill_tag(vector_kill_tag),
       .cancelled(vector_cancelled),
       .kill_blocked(vector_kill_blocked),
       .busy(vector_busy),
       .rsp_valid(vector_response_valid),
-      .rsp_ready(accept_vector_result && completion_guard_accepted[IntegerSystemPort]),
+      .rsp_ready(vector_result_ready && completion_guard_accepted[IntegerSystemPort]),
       .rsp_tag(vector_response_tag),
       .rsp_trap(vector_trap),
       .rsp_cause(vector_cause),
@@ -475,11 +505,16 @@ module rapt_backend #(
 `endif
 `endif
 `else
+  localparam bit FastVectorMemIdle = 1'b0;
+  /* verilator lint_off UNUSEDSIGNAL */
+  wire unused_data_idle = data_idle_i;
+  /* verilator lint_on UNUSEDSIGNAL */
   wire vector_drain_request = 1'b0;
   wire vector_response_valid = 1'b0;
   wire direct_writeback = 1'b0;
   wire rapt_pkg::completion_t direct_completion = '0;
   wire accept_vector_result = 1'b0;
+  wire vector_result_ready = 1'b0;
   wire rapt_pkg::completion_t vector_completion = '0;
   wire vector_mem_valid = 1'b0;
   wire vector_mem_write = 1'b0;
@@ -621,10 +656,11 @@ module rapt_backend #(
   assign direct_writeback = direct_completion.valid && accept_vector_result
       && !vector_response_valid && !hmem_response_valid;
 `endif
-  assign writeback_drain = rou_writeback_drain || vector_drain_request || hmem_drain_request;
+  assign writeback_drain = rou_writeback_drain
+      || (!FastVectorMemIdle && vector_drain_request) || hmem_drain_request;
   for (genvar p = 0; p < IntegerIssuePorts; p++) begin : g_vector_completion_mux
     if (p == IntegerSystemPort) begin : g_system
-      assign wb_integer_raw[p] = (vector_response_valid && accept_vector_result) ? vector_completion
+      assign wb_integer_raw[p] = (vector_response_valid && vector_result_ready) ? vector_completion
           : hmem_response_valid ? hmem_completion : direct_writeback ? direct_completion : wb_integer_ieu[p];
     end else begin : g_other
       assign wb_integer_raw[p] = wb_integer_ieu[p];
@@ -733,14 +769,25 @@ module rapt_backend #(
   end else begin : g_no_vm_pmm
     assign vm_idle_addr = vm_idle_raw_addr;
   end
-  assign vm_wdata = vm_hmem_q ? 64'(hmem_op2_q) : vector_mem_wdata;
+  logic vm_page_hit, vm_read_physical_q;
+  logic vm_posted_q, vm_store_q_valid;
+  logic [63:0] vm_posted_wdata_q, vm_store_q_wdata;
+  logic [XLEN-1:0] vm_store_q_paddr;
+  logic vm_b_pending_q, vm_b_arm_q, vm_pf_buf_valid_q;
+  logic [XLEN-1:0] vm_b_paddr_q, vm_b_arm_paddr_q, vm_pf_buf_paddr_q;
+  logic [63:0] vm_pf_buf_data_q;
+  logic vm_posted_store_ready, vm_pf_buf_hit, vm_b_hit, vm_pf_a_hit, vm_load_pf_hit;
+  logic vm_b_valid;
+  logic [XLEN-1:0] vm_b_addr;
+  assign vm_wdata = vm_hmem_q ? 64'(hmem_op2_q) : vm_posted_q ? vm_posted_wdata_q : vector_mem_wdata;
   // Complete successful aligned vector beats on L1D acknowledgement. The
   // ordinary response registers still absorb backpressure and every fault.
-  logic vm_page_hit, vm_read_physical_q;
-  wire vm_cached_probe = vm_state == VM_IDLE && vector_mem_valid && vector_mem_probe && vm_page_hit;
-  assign vm_active = vm_state != VM_IDLE && vm_state != VM_RESPONSE;
+  assign vm_bridge_idle = vm_state == VM_IDLE && !vm_b_pending_q;
+  wire vm_cached_probe = vm_state == VM_IDLE && !vm_b_pending_q && !hmem_req_valid
+      && vector_mem_valid && vector_mem_probe && vm_page_hit;
+  assign vm_active = (vm_state != VM_IDLE && vm_state != VM_RESPONSE) || vm_b_pending_q;
   wire vm_load_return = vm_state == VM_LOAD && lsu_l1d.rready && !lsu_l1d.trap;
-  wire vm_store_return = vm_state == VM_STORE && lsu_l1d.wready && !lsu_l1d.werr;
+  wire vm_store_return = vm_state == VM_STORE && !vm_posted_q && lsu_l1d.wready && !lsu_l1d.werr;
   wire vm_direct_return = !vm_hmem_q && !vm_unaligned && !vm_wide_split
       && (vm_load_return || vm_store_return);
 `ifdef RAPT_V_EXTENSION
@@ -750,16 +797,21 @@ module rapt_backend #(
   assign vm_tag = vector_mem_tag;
   assign vm_index = vector_mem_index;
   assign vm_field = vector_mem_field;
-  assign vector_mem_ready = vm_state == VM_IDLE && !hmem_req_valid;
+  assign vector_mem_ready = !hmem_req_valid
+      && ((vm_state == VM_IDLE && !vm_b_pending_q) || vm_posted_store_ready || vm_load_pf_hit);
   assign vector_mem_rsp_valid = (vm_state == VM_RESPONSE && !vm_hmem_q)
-      || vm_direct_return || vm_cached_probe;
+      || vm_direct_return || vm_cached_probe || vm_posted_store_ready || vm_load_pf_hit;
   assign vector_mem_rsp_tag = vm_tag;
   assign vector_mem_rsp_index = vm_index;
   assign vector_mem_rsp_field = vm_field;
-  assign vector_mem_rsp_probe = vm_cached_probe || vm_probe;
-  assign vector_mem_rdata = vm_direct_return && vm_load_return ? vm_load_data : vm_rdata;
-  assign vector_mem_fault = !vm_cached_probe && vm_fault;
-  assign vector_mem_nonidempotent = !vm_cached_probe
+  assign vector_mem_rsp_probe = vm_cached_probe
+      || (!vm_posted_store_ready && !vm_load_pf_hit && vm_probe);
+  assign vector_mem_rdata = vm_pf_buf_hit ? vm_pf_buf_data_q
+      : vm_b_hit ? 64'(lsu_l1d.rdata_b)
+      : ((vm_direct_return && vm_load_return) || vm_pf_a_hit) ? vm_load_data : vm_rdata;
+  assign vector_mem_fault = !vm_cached_probe && !vm_posted_store_ready && !vm_load_pf_hit
+      && vm_fault;
+  assign vector_mem_nonidempotent = !vm_cached_probe && !vm_posted_store_ready && !vm_load_pf_hit
       && (vm_direct_return && vm_load_return ? lsu_l1d.rnonidempotent : vm_nonidempotent);
   assign vector_mem_cause = vm_cause;
   assign vector_mem_tval = vm_tval;
@@ -843,17 +895,17 @@ module rapt_backend #(
     vm_next_context, csr_bcast.satp_ppn, csr_bcast.priv, csr_bcast.data_pmm, csr_bcast.data_pmm_sext
   };
   localparam bit VmPageCache = XLEN == 64 && `RAPT_PMP_GRANULARITY_LOG2 >= 12;
-  logic vm_page_valid_q, vm_page_write_q, vm_fill_allowed_q;
-  logic [XLEN-1:12] vm_vpn_q, vm_ppn_q;
+  logic vm_rpage_valid_q, vm_wpage_valid_q, vm_fill_allowed_q;
+  logic [XLEN-1:12] vm_rvpn_q, vm_rppn_q, vm_wvpn_q, vm_wppn_q;
   wire vm_page_clear = cmu_bcast.flush_pipe || cmu_bcast.mem_context_invalidate
       || cmu_bcast.sfence_valid || pmp_update.addr_we || (|pmp_update.cfg_we)
       || csr_bcast.eff_data_guest || hmem_req_valid;
-  // A translated load probe can obtain a candidate PPN on the translation
-  // port using its non-writing CMO lookup. Valid host PTEs with W also have R.
-  // L1D must still check *read* PMP/PMA on that PA before it can enter the cache.
-  // On denial or a special mapping the original virtual load owns the verdict.
+  // A translated 64-bit aligned vector load can obtain a candidate PPN on the
+  // translation port using its non-writing CMO lookup. Valid host PTEs with W
+  // also have R. L1D must still check *read* PMP/PMA on that PA before it can
+  // enter the cache. On denial or a special mapping the virtual load owns the verdict.
   wire vm_translate_read = VmPageCache && !vm_page_clear && vm_next_context.mmu_en
-      && vector_mem_probe && vm_idle_size == 3 && vm_idle_addr[2:0] == 0;
+      && !hmem_req_valid && !vector_mem_write && vm_idle_size == 3 && vm_idle_addr[2:0] == 0;
   wire vm_page_load = vm_load_return && (!vm_context.mmu_en || vm_read_physical_q)
       && !lsu_l1d.rnonidempotent;
   wire vm_page_store = vm_store_checked && !vm_store_failed && !vm_store_device
@@ -865,22 +917,67 @@ module rapt_backend #(
       && vm_page_context_q == vm_page_context && (vm_page_load || vm_page_store)
       && rapt_pkg::addr_in_pmem({vm_fill_pa[XLEN-1:12], 12'h000})
       && rapt_pkg::addr_in_pmem({vm_fill_pa[XLEN-1:12], 12'hfff});
-  assign vm_page_hit = vm_page_valid_q && !vm_page_clear && vm_page_context_q == vm_page_context
-      && vm_page_write_q == vector_mem_write && vm_vpn_q == vm_idle_addr[XLEN-1:12]
+  wire vm_rpage_hit = vm_rpage_valid_q && vm_rvpn_q == vm_idle_addr[XLEN-1:12];
+  wire vm_wpage_hit = vm_wpage_valid_q && vm_wvpn_q == vm_idle_addr[XLEN-1:12];
+  assign vm_page_hit = !vm_page_clear && vm_page_context_q == vm_page_context
+      && (vector_mem_write ? vm_wpage_hit : vm_rpage_hit)
       && vm_idle_size == 3 && vm_idle_addr[2:0] == 0;
+  wire [XLEN-1:12] vm_hit_ppn = vector_mem_write ? vm_wppn_q : vm_rppn_q;
   always_ff @(posedge clock) begin
-    if (vm_state == VM_IDLE && vm_req_valid) vm_page_context_q <= vm_page_context;
+    if (vm_state == VM_IDLE && vm_req_valid && !vm_page_hit) vm_page_context_q <= vm_page_context;
     if (reset || vm_page_clear || (vm_state != VM_IDLE && vm_page_context_q != vm_page_context))
       vm_fill_allowed_q <= 0;
     else if (vm_state == VM_IDLE && vm_req_valid) vm_fill_allowed_q <= 1;
-    if (reset || vm_page_clear) vm_page_valid_q <= 0;
-    else if (vm_page_fill) begin
-      vm_page_valid_q <= 1;
-      vm_page_write_q <= vm_write;
-      vm_vpn_q <= vm_addr[XLEN-1:12];
-      vm_ppn_q <= vm_fill_pa[XLEN-1:12];
-    end else if (vm_page_context_q != vm_page_context) vm_page_valid_q <= 0;
+    if (reset || vm_page_clear) begin
+      vm_rpage_valid_q <= 1'b0;
+      vm_wpage_valid_q <= 1'b0;
+    end else if (vm_page_fill) begin
+      if (vm_write) begin
+        vm_wpage_valid_q <= 1'b1;
+        vm_wvpn_q <= vm_addr[XLEN-1:12];
+        vm_wppn_q <= vm_fill_pa[XLEN-1:12];
+      end else begin
+        vm_rpage_valid_q <= 1'b1;
+        vm_rvpn_q <= vm_addr[XLEN-1:12];
+        vm_rppn_q <= vm_fill_pa[XLEN-1:12];
+      end
+    end else if (vm_page_context_q != vm_page_context) begin
+      vm_rpage_valid_q <= 1'b0;
+      vm_wpage_valid_q <= 1'b0;
+    end
   end
+
+  localparam bit VmPostedStoreEnable = VmPageCache && rapt_pkg::L2LinkConfig.cache
+      && (`RAPT_L1D_WRITEBACK != 0);
+`ifdef RAPT_LSU_HUM
+  localparam bit VmLoadPrefetchB = VmPageCache;
+`else
+  localparam bit VmLoadPrefetchB = 1'b0;
+`endif
+  wire [XLEN-1:0] vm_idle_paddr = {vm_hit_ppn, vm_idle_addr[11:0]};
+  wire vm_posted_store_eligible = VmPostedStoreEnable && !hmem_req_valid
+      && vector_mem_valid && vector_mem_write && !vector_mem_probe && vm_page_hit;
+  assign vm_posted_store_ready = vm_posted_store_eligible && !vm_b_pending_q
+      && (vm_state == VM_IDLE || (vm_state == VM_STORE && vm_posted_q && !vm_store_q_valid));
+  wire vm_load_fast_req = VmPageCache && !hmem_req_valid
+      && (vm_state == VM_IDLE || vm_state == VM_LOAD_PF)
+      && vector_mem_valid && !vector_mem_write && !vector_mem_probe && vm_page_hit;
+  assign vm_pf_buf_hit = vm_load_fast_req && vm_pf_buf_valid_q
+      && vm_pf_buf_paddr_q == vm_idle_paddr;
+  assign vm_b_hit = VmLoadPrefetchB && vm_load_fast_req && !vm_pf_buf_hit
+      && vm_b_pending_q && lsu_l1d.rready_b && vm_b_paddr_q == vm_idle_paddr;
+  assign vm_pf_a_hit = vm_load_fast_req && !vm_pf_buf_hit && !vm_b_hit
+      && vm_state == VM_LOAD_PF && lsu_l1d.rready && !lsu_l1d.trap
+      && !lsu_l1d.rnonidempotent && vm_paddr == vm_idle_paddr;
+  assign vm_load_pf_hit = vm_pf_buf_hit || vm_b_hit || vm_pf_a_hit;
+  wire vm_load_page_valid = VmPageCache && vm_rpage_valid_q
+      && !vm_page_clear && vm_page_context_q == vm_page_context;
+  wire vm_load_stream_ok = vm_load_page_valid && !vm_hmem_q && !vm_write && !vm_probe
+      && !vm_unaligned && !vm_wide_split && vm_size == 2'd3 && vm_read_physical_q;
+  assign vm_b_valid = vm_b_pending_q || vm_b_arm_q;
+  assign vm_b_addr = vm_b_pending_q ? vm_b_paddr_q : vm_b_arm_paddr_q;
+  wire vm_pf_buf_invalidate = vm_page_clear || !vm_load_page_valid
+      || (vector_mem_valid && vector_mem_write) || hmem_req_valid;
 
   always_ff @(posedge clock) begin
     if (reset) vm_context_version <= '0;
@@ -908,19 +1005,99 @@ module rapt_backend #(
       vm_byte <= '0;
       vm_preflight <= 1'b0;
       vm_read_physical_q <= 0;
+      vm_posted_q <= 1'b0;
+      vm_posted_wdata_q <= '0;
+      vm_store_q_valid <= 1'b0;
+      vm_store_q_paddr <= '0;
+      vm_store_q_wdata <= '0;
+      vm_b_pending_q <= 1'b0;
+      vm_b_arm_q <= 1'b0;
+      vm_b_paddr_q <= '0;
+      vm_b_arm_paddr_q <= '0;
+      vm_pf_buf_valid_q <= 1'b0;
+      vm_pf_buf_paddr_q <= '0;
+      vm_pf_buf_data_q <= '0;
 `ifdef RAPT_H_EXTENSION
       vm_guest_q <= 1'b0;
       vm_exec_q <= 1'b0;
       vm_gpaddr_q <= '0;
       vm_gptw_q <= 1'b0;
 `endif
-    end else if (cmu_bcast.flush_pipe && vm_hmem_q) begin
+    end else if (cmu_bcast.flush_pipe && (vm_hmem_q || vm_state == VM_LOAD_PF)) begin
       vm_state <= VM_IDLE;
       vm_hmem_q <= 1'b0;
+      vm_b_pending_q <= 1'b0;
+      vm_b_arm_q <= 1'b0;
+      vm_pf_buf_valid_q <= 1'b0;
     end else begin
+      if (vm_pf_buf_invalidate) vm_pf_buf_valid_q <= 1'b0;
+      if (vm_page_clear || !vm_load_page_valid || vector_response_valid) vm_b_arm_q <= 1'b0;
+      if (vm_b_pending_q) begin
+        vm_b_pending_q <= 1'b0;
+        if (lsu_l1d.rready_b && !vm_b_hit && !vm_pf_buf_invalidate && !vector_response_valid) begin
+          vm_pf_buf_valid_q <= 1'b1;
+          vm_pf_buf_paddr_q <= vm_b_paddr_q;
+          vm_pf_buf_data_q <= 64'(lsu_l1d.rdata_b);
+        end
+      end
       case (vm_state)
         VM_IDLE:
-        if (vm_req_valid && !(vm_cached_probe && vector_mem_rsp_ready)) begin
+        if (vm_posted_store_ready && vector_mem_rsp_ready) begin
+          vm_posted_q <= 1'b1;
+          vm_posted_wdata_q <= vector_mem_wdata;
+          vm_read_physical_q <= 1'b0;
+          vm_context <= vm_next_context;
+          vm_hmem_q <= 1'b0;
+          vm_write <= 1'b1;
+          vm_probe <= 1'b0;
+          vm_size <= 2'd3;
+          vm_addr <= vm_idle_addr;
+          vm_unaligned <= 1'b0;
+          vm_fault <= 1'b0;
+          vm_skip <= 1'b0;
+          vm_high_word <= 1'b0;
+          vm_byte <= '0;
+          vm_preflight <= 1'b0;
+          vm_nonidempotent <= 1'b0;
+          vm_paddr <= vm_idle_paddr;
+          vm_pbmt <= '0;
+          vm_b_arm_q <= 1'b0;
+          vm_pf_buf_valid_q <= 1'b0;
+          vm_state <= VM_STORE;
+        end else if (vm_load_pf_hit && vector_mem_rsp_ready) begin
+          if (vm_pf_buf_hit) begin
+            if (!(vm_b_pending_q && lsu_l1d.rready_b && !vm_pf_buf_invalidate
+                  && !vector_response_valid))
+              vm_pf_buf_valid_q <= 1'b0;
+            if (!vm_b_pending_q && vm_idle_paddr[5:3] != 3'b111 && !vector_response_valid) begin
+              vm_paddr <= {vm_idle_paddr[XLEN-1:6], vm_idle_paddr[5:3] + 3'd1, 3'b000};
+              vm_b_arm_q <= VmLoadPrefetchB && (vm_idle_paddr[5:3] < 3'd6);
+              vm_b_arm_paddr_q <= {vm_idle_paddr[XLEN-1:6], vm_idle_paddr[5:3] + 3'd2, 3'b000};
+              vm_read_physical_q <= 1'b1;
+              vm_write <= 1'b0;
+              vm_probe <= 1'b0;
+              vm_size <= 2'd3;
+              vm_unaligned <= 1'b0;
+              vm_hmem_q <= 1'b0;
+              vm_state <= VM_LOAD_PF;
+            end
+          end else if (vm_b_hit && vm_b_paddr_q[5:3] != 3'b111 && !vector_response_valid) begin
+            vm_paddr <= {vm_b_paddr_q[XLEN-1:6], vm_b_paddr_q[5:3] + 3'd1, 3'b000};
+            vm_b_arm_q <= VmLoadPrefetchB && (vm_b_paddr_q[5:3] < 3'd6);
+            vm_b_arm_paddr_q <= {vm_b_paddr_q[XLEN-1:6], vm_b_paddr_q[5:3] + 3'd2, 3'b000};
+            vm_read_physical_q <= 1'b1;
+            vm_write <= 1'b0;
+            vm_probe <= 1'b0;
+            vm_size <= 2'd3;
+            vm_unaligned <= 1'b0;
+            vm_hmem_q <= 1'b0;
+            vm_state <= VM_LOAD_PF;
+          end
+        end else if (vm_req_valid && !vm_b_pending_q
+                     && !(vm_cached_probe && vector_mem_rsp_ready)) begin
+          vm_posted_q <= 1'b0;
+          vm_b_arm_q <= 1'b0;
+          vm_pf_buf_valid_q <= 1'b0;
           vm_read_physical_q <= vm_page_hit && !vector_mem_write;
           vm_context <= vm_next_context;
           vm_hmem_q <= hmem_req_valid;
@@ -946,8 +1123,12 @@ module rapt_backend #(
           vm_nonidempotent <= 1'b0;
           vm_rdata <= '0;
           if (vm_page_hit) begin
-            vm_paddr <= {vm_ppn_q, vm_idle_addr[11:0]};
+            vm_paddr <= vm_idle_paddr;
             vm_pbmt <= '0;
+            vm_b_arm_q <= VmLoadPrefetchB && !hmem_req_valid && !vector_mem_write
+                && !vector_mem_probe && !vm_idle_unaligned && vm_idle_size == 2'd3
+                && vm_idle_paddr[5:3] != 3'b111 && !vector_response_valid;
+            vm_b_arm_paddr_q <= {vm_idle_paddr[XLEN-1:6], vm_idle_paddr[5:3] + 3'd1, 3'b000};
             vm_state <= vector_mem_probe ? VM_RESPONSE : vector_mem_write ? VM_STORE : VM_LOAD;
           end else if (!hmem_req_valid && !vm_idle_unaligned) begin
             if (!vector_mem_write && vm_translate_read) vm_state <= VM_TRANSLATE;
@@ -999,12 +1180,15 @@ module rapt_backend #(
             vm_gpaddr_q <= lsu_l1d.gpaddr;
             vm_gptw_q <= lsu_l1d.gptw;
 `endif
+            vm_b_arm_q <= 1'b0;
             vm_state <= VM_RESPONSE;
           end else if (vm_unaligned) begin
             vm_skip <= vm_skip || lsu_l1d.difftest_skip;
             vm_rdata[8*vm_byte+:8] <= vm_load_data[7:0];
-            if (vm_last_byte) vm_state <= VM_RESPONSE;
-            else vm_byte <= vm_byte + 1'b1;
+            if (vm_last_byte) begin
+              vm_b_arm_q <= 1'b0;
+              vm_state <= VM_RESPONSE;
+            end else vm_byte <= vm_byte + 1'b1;
           end else if (vm_wide_split && !vm_high_word) begin
             vm_skip <= vm_skip || lsu_l1d.difftest_skip;
             vm_rdata[31:0] <= 32'(lsu_l1d.rdata);
@@ -1013,11 +1197,77 @@ module rapt_backend #(
             vm_skip <= vm_skip || lsu_l1d.difftest_skip;
             if (vm_wide_split) vm_rdata[63:32] <= 32'(lsu_l1d.rdata);
             else vm_rdata <= vm_load_data;
-            vm_state <= VM_RESPONSE;
+            vm_b_arm_q <= 1'b0;
+            if (vm_direct_return && vector_mem_rsp_ready) begin
+              if (vm_load_stream_ok && !lsu_l1d.rnonidempotent && !vector_response_valid) begin
+                if (vm_b_arm_q && !vm_b_pending_q) begin
+                  vm_b_pending_q <= 1'b1;
+                  vm_b_paddr_q <= vm_b_arm_paddr_q;
+                  vm_state <= VM_IDLE;
+                end else if (!VmLoadPrefetchB && vm_paddr[5:3] != 3'b111) begin
+                  vm_paddr <= {vm_paddr[XLEN-1:6], vm_paddr[5:3] + 3'd1, 3'b000};
+                  vm_state <= VM_LOAD_PF;
+                end else vm_state <= VM_IDLE;
+              end else vm_state <= VM_IDLE;
+            end else vm_state <= VM_RESPONSE;
+          end
+        end
+        VM_LOAD_PF:
+        if (lsu_l1d.rready) begin
+          if (lsu_l1d.trap || lsu_l1d.rnonidempotent || vm_pf_buf_invalidate) begin
+            vm_b_arm_q <= 1'b0;
+            vm_state <= VM_IDLE;
+          end else if (vm_pf_a_hit && vector_mem_rsp_ready) begin
+            if (vm_b_arm_q && !vm_b_pending_q && !vector_response_valid) begin
+              vm_b_pending_q <= 1'b1;
+              vm_b_paddr_q <= vm_b_arm_paddr_q;
+            end
+            if (VmLoadPrefetchB) begin
+              if (vm_paddr[5:3] < 3'd6 && !vector_response_valid) begin
+                vm_paddr <= {vm_paddr[XLEN-1:6], vm_paddr[5:3] + 3'd2, 3'b000};
+                vm_b_arm_q <= vm_paddr[5:3] < 3'd5;
+                vm_b_arm_paddr_q <= {vm_paddr[XLEN-1:6], vm_paddr[5:3] + 3'd3, 3'b000};
+              end else begin
+                vm_b_arm_q <= 1'b0;
+                vm_state <= VM_IDLE;
+              end
+            end else if (vm_paddr[5:3] != 3'b111 && !vector_response_valid) begin
+              vm_paddr <= {vm_paddr[XLEN-1:6], vm_paddr[5:3] + 3'd1, 3'b000};
+              vm_b_arm_q <= 1'b0;
+            end else begin
+              vm_b_arm_q <= 1'b0;
+              vm_state <= VM_IDLE;
+            end
+          end else begin
+            if (!vector_response_valid) begin
+              vm_pf_buf_valid_q <= 1'b1;
+              vm_pf_buf_paddr_q <= vm_paddr;
+              vm_pf_buf_data_q <= vm_load_data;
+            end
+            vm_b_arm_q <= 1'b0;
+            vm_state <= VM_IDLE;
           end
         end
         VM_STORE:
-        if (lsu_l1d.wready) begin
+        if (vm_posted_q) begin
+          if (lsu_l1d.wready) begin
+            if (vm_store_q_valid) begin
+              vm_paddr <= vm_store_q_paddr;
+              vm_posted_wdata_q <= vm_store_q_wdata;
+              vm_store_q_valid <= 1'b0;
+            end else if (vm_posted_store_ready && vector_mem_rsp_ready) begin
+              vm_paddr <= vm_idle_paddr;
+              vm_posted_wdata_q <= vector_mem_wdata;
+            end else begin
+              vm_posted_q <= 1'b0;
+              vm_state <= VM_IDLE;
+            end
+          end else if (vm_posted_store_ready && vector_mem_rsp_ready) begin
+            vm_store_q_valid <= 1'b1;
+            vm_store_q_paddr <= vm_idle_paddr;
+            vm_store_q_wdata <= vector_mem_wdata;
+          end
+        end else if (lsu_l1d.wready) begin
           vm_fault <= lsu_l1d.werr;
           vm_cause <= XLEN'(`RAPT_CAUSE_STORE_ACC_FAULT);
           vm_skip <= vm_skip || rapt_pkg::addr_mmio(vm_paddr);
@@ -1025,6 +1275,8 @@ module rapt_backend #(
           else if (!lsu_l1d.werr && vm_unaligned && !vm_last_byte) begin
             vm_byte <= vm_byte + 1'b1;
             vm_state <= VM_CHECK;
+          end else if (vm_direct_return && vector_mem_rsp_ready) begin
+            vm_state <= VM_IDLE;
           end else begin
             if (lsu_l1d.werr) vm_tval <= vm_hmem_q ? vm_piece_tval : vm_beat_addr;
             vm_state <= VM_RESPONSE;
@@ -1033,7 +1285,6 @@ module rapt_backend #(
         VM_RESPONSE: if (vm_hmem_q ? hmem_wait_ack : vector_mem_rsp_ready) vm_state <= VM_IDLE;
         default: vm_state <= VM_IDLE;
       endcase
-      if (vm_direct_return && vector_mem_rsp_ready) vm_state <= VM_IDLE;
       if (vm_store_checked) begin
         vm_paddr <= vm_checked_pa;
         vm_pbmt <= vm_checked_pbmt;
@@ -1061,17 +1312,22 @@ module rapt_backend #(
     end
   end
 
-  assign lsu_l1d.raddr = vm_active ? (vm_read_physical_q ? vm_paddr : vm_beat_addr)
+  assign lsu_l1d.raddr = vm_active
+      ? ((vm_read_physical_q || vm_state == VM_LOAD_PF) ? vm_paddr : vm_beat_addr)
       : scalar_l1d.raddr;
   always_comb begin
     lsu_l1d.rcontext = vm_active ? vm_context : scalar_l1d.rcontext;
-    if (vm_active && vm_read_physical_q) lsu_l1d.rcontext.mmu_en = 0;
+    if (vm_active && (vm_read_physical_q || vm_state == VM_LOAD_PF)) lsu_l1d.rcontext.mmu_en = 0;
   end
-  assign lsu_l1d.ralu = vm_active ? (vm_wide_split ? `RAPT_ALU_LW__ : vm_load_alu)
+  assign lsu_l1d.ralu = vm_active
+      ? (vm_state == VM_LOAD_PF ? `RAPT_ALU_LD__ : vm_wide_split ? `RAPT_ALU_LW__ : vm_load_alu)
       : scalar_l1d.ralu;
-  assign lsu_l1d.rvalid = vm_active ? (vm_state == VM_LOAD_CHECK || vm_state == VM_LOAD)
+  assign lsu_l1d.rvalid = vm_active
+      ? (vm_state == VM_LOAD_CHECK || vm_state == VM_LOAD || vm_state == VM_LOAD_PF)
       : scalar_l1d.rvalid;
-  assign lsu_l1d.rprobe = vm_active ? (vm_probe || vm_state == VM_LOAD_CHECK) : scalar_l1d.rprobe;
+  assign lsu_l1d.rprobe = vm_active
+      ? (vm_state != VM_LOAD_PF && (vm_probe || vm_state == VM_LOAD_CHECK))
+      : scalar_l1d.rprobe;
   assign lsu_l1d.rmisaligned = vm_active ? vm_unaligned : scalar_l1d.rmisaligned;
   assign lsu_l1d.rcheck_valid = vm_active ? vm_wide_split : scalar_l1d.rcheck_valid;
   assign lsu_l1d.rcheck_offset = vm_active ? '0 : scalar_l1d.rcheck_offset;
@@ -1089,10 +1345,10 @@ module rapt_backend #(
   assign scalar_l1d.gpaddr = lsu_l1d.gpaddr;
   assign scalar_l1d.gptw = lsu_l1d.gptw;
 `endif
-  assign lsu_l1d.raddr_b = scalar_l1d.raddr_b;
-  assign lsu_l1d.rcontext_b = scalar_l1d.rcontext_b;
-  assign lsu_l1d.ralu_b = scalar_l1d.ralu_b;
-  assign lsu_l1d.rvalid_b = !vm_active && scalar_l1d.rvalid_b;
+  assign lsu_l1d.raddr_b = vm_active ? vm_b_addr : scalar_l1d.raddr_b;
+  assign lsu_l1d.rcontext_b = vm_active ? '0 : scalar_l1d.rcontext_b;
+  assign lsu_l1d.ralu_b = vm_active ? `RAPT_ALU_LD__ : scalar_l1d.ralu_b;
+  assign lsu_l1d.rvalid_b = vm_active ? vm_b_valid : scalar_l1d.rvalid_b;
   assign lsu_l1d.waddr = vm_active
       ? vm_paddr + XLEN'(vm_wide_split && vm_high_word ? 4 : 0) : scalar_l1d.waddr;
   assign lsu_l1d.wpbmt = vm_active ? vm_pbmt : scalar_l1d.wpbmt;
@@ -1149,7 +1405,8 @@ module rapt_backend #(
       !scalar_l1d.rvalid && !scalar_l1d.rvalid_b && !scalar_l1d.wvalid && !scalar_mmu.valid)
 `ifdef RAPT_SVA_ACTIVE
   logic sva_vm_desc_live, sva_vm_desc_matches;
-  assign sva_vm_desc_live = vm_state != VM_IDLE && !(cmu_bcast.flush_pipe && vm_hmem_q);
+  assign sva_vm_desc_live = vm_state != VM_IDLE && vm_state != VM_LOAD_PF
+      && !vm_posted_q && !(cmu_bcast.flush_pipe && vm_hmem_q);
   assign sva_vm_desc_matches = vm_probe == (!vm_hmem_q && vector_mem_probe)
       && vm_write == (vm_hmem_q ? hmem_write : vector_mem_write)
       && vm_size == (vm_hmem_q ? hmem_size : vector_mem_size);
@@ -1164,6 +1421,10 @@ module rapt_backend #(
                   vector_rd == vector_response_metadata.rd)
   `RAPT_SVA_IMPLY(clock, reset, VECTOR_NO_AUTHORIZED_KILL, 1'b1, !vector_kill_blocked)
 `endif
+`else
+  /* verilator lint_off UNUSEDSIGNAL */
+  wire unused_data_idle = data_idle_i;
+  /* verilator lint_on UNUSEDSIGNAL */
 `endif
   rapt_pkg::completion_t wb_fpu;
   rapt_pkg::completion_t wb_branch;
@@ -1495,6 +1756,9 @@ module rapt_backend #(
       .snapshot_ghr(snapshot_ghr),
       .snapshot_phr(snapshot_phr),
       .snapshot_ras_ckpt(snapshot_ras_ckpt),
+      .debug_step_i(debug.step),
+      .dbg_gpr_we_i(dbg_gpr_we_i),
+      .dbg_gpr_addr_i(dbg_gpr_addr_i),
       .history_restore(history_restore),
       .restore_ghr(restore_ghr),
       .restore_phr(restore_phr),
@@ -1776,7 +2040,8 @@ module rapt_backend #(
   end
   rapt_ieu #(
       .LocalIntegerWake(LocalIntegerWake),
-      .TagOnly(TagOnlyBackend)
+      .TagOnly(TagOnlyBackend),
+      .PreIssueVector(DirectDispatch)
   ) ieu (
       .early_completion(completion_accepted),
       .int_source_regs,

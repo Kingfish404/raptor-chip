@@ -4,6 +4,8 @@
 // debug/context interface, not an ISA bypass available during execution.
 module rapt_vpu #(
     parameter bit ScalarFpAtHead = 0,
+    parameter bit FastHandshake = 0,
+    parameter bit FastResponse = FastHandshake,
     parameter int XLEN = 64,
     parameter int VLEN = 128,
     parameter int ELEN = 64,
@@ -163,9 +165,8 @@ module rapt_vpu #(
     ROW_WRITE,
     ROW_MUL_LO,
     ROW_MUL_HI,
-    ROW_MUL_WAIT,
-    ROW_MUL_CAP,
-    ROW_MUL_WRITE,
+    ROW_MUL_OLD,
+    ROW_MUL_DRAIN,
     ROW_CMP_OLD_REQ,
     ROW_SCAN_RSP,
     ROW_LANES,
@@ -231,8 +232,8 @@ module rapt_vpu #(
   logic [4:0] fp_element_flags;
   logic fp_arith_elem, fp_pipe_op;
   logic fp_stream_start, fp_stream_done, fp_stream_valid, fp_stream_ready, fp_stream_load;
-  logic fp_row_valid, fp_row_write;
-  logic [RowBits-1:0] fp_row_addr;
+  logic fp_row_rd_valid, fp_row_wr_valid;
+  logic [RowBits-1:0] fp_row_rd_addr, fp_row_wr_addr;
   logic [127:0] fp_row_vs2, fp_row_vs1, fp_row_vd;
   logic [Banks-1:0][BankBits-1:0] fp_row_wdata;
   logic [Banks-1:0][BankBits/8-1:0] fp_row_be;
@@ -301,6 +302,8 @@ module rapt_vpu #(
   localparam bit RowSimd = PackLogic && RowPort128 && VLEN == 128;
   /* verilator lint_off UNUSEDSIGNAL */
   logic [63:0] row_a_hi_q, row_b_hi_q, row_old_hi_q, mul_res_lo_q;
+  logic [IndexBits-1:0] mul_wb_index_q;
+  logic mul_wb_hi_q;
   logic [127:0] v0_row_cache_q;
   logic v0_cache_valid_q;
   logic [7:0] row_scan_value;
@@ -308,7 +311,8 @@ module rapt_vpu #(
   logic md_simd_valid, md_simd_rsp_valid;
   logic [63:0] md_simd_a, md_simd_b, md_simd_addend, md_simd_result;
   /* verilator lint_on UNUSEDSIGNAL */
-  logic c_row_access, c_row_write;
+  logic c_row_access, c_row_write, c_row_rd_valid;
+  logic [AddrBits-1:0] c_row_rd_addr;
   logic d_move, c_ready, c_done, c_trap, c_vr_valid, c_vr_write, c_vr_rsp_ready;
   logic [AddrBits-1:0] c_vr_addr;
   logic [1:0] c_vr_size;
@@ -341,6 +345,7 @@ module rapt_vpu #(
   logic [1:0] elem_size;
   logic [63:0] elem_wdata, elem_rdata;
   logic [Banks-1:0] bank_valid, bank_ready, bank_write, bank_rsp_valid, bank_rsp_ready;
+  logic [Banks-1:0] bank_rd_ready, bank_wr_ready;
   logic [Banks-1:0][RowBits-1:0] bank_row;
   logic [Banks-1:0][BankBits-1:0] bank_wdata, bank_rdata;
   logic [Banks-1:0][BankBits/8-1:0] bank_be;
@@ -352,8 +357,10 @@ module rapt_vpu #(
   // Its committed register value is stable throughout execution. Standalone
   // command streams carry the FP value in the owner's original payload.
   wire [63:0] scalar_fp = ScalarFpAtHead ? cmd_frs1 : engine_command.frs1;
+  wire [2:0] live_frm = ScalarFpAtHead ? cmd_frm : engine_command.frm;
+  wire live_fp_enabled = ScalarFpAtHead ? cmd_fp_enabled : engine_command.fp_enabled;
   assign command_q = {instruction_q, engine_command.rs1, engine_command.rs2, scalar_fp,
-                      engine_command.frm, engine_command.fp_enabled};
+                      live_frm, live_fp_enabled};
   assign tag_q = engine_tag;
   assign cmd_ready = owner_ready && !host_pending && !host_valid;
   assign busy = owner_busy || host_pending;
@@ -363,7 +370,9 @@ module rapt_vpu #(
   rapt_vpu_owner #(
       .TagBits(TagBits),
       .CommandBits($bits(command_t)),
-      .ResultBits($bits(result_t))
+      .ResultBits($bits(result_t)),
+      .DirectIssue(FastHandshake),
+      .BypassDone(FastResponse)
   ) u_owner (
       .clock(clock),
       .reset(reset),
@@ -947,17 +956,23 @@ module rapt_vpu #(
   wire scan_read_v0 = scan_needs_v0 && !v0_cache_valid_q;
   wire row_single_source = !d_vs2 || !d_src_vector
       || (OptimizeOperandReads && command_q.insn[24:20] == command_q.insn[19:15]);
+  wire three_reads = d_mac && !row_single_source;
   wire [IndexBits-1:0] next_word = index_q + IndexBits'(packed_count);
   wire [IndexBits-1:0] next_row_index = index_q + (IndexBits'(packed_count) << 1);
+  wire [IndexBits-1:0] mul_wb_next_index = mul_wb_index_q + (IndexBits'(packed_count) << 1);
   wire row_more = XLEN'(next_row_index) < vl;
   logic upper_source_half;
-  wire mul_low_issue = state == ROW_MUL_LO || (state == ROW_MUL_WRITE && row_more);
-  // Read responses in the overlap window belong to k+1; the write address
-  // and byte enables continue to use k until its write has been accepted.
-  wire next_operand = state inside {ROW_MUL_WAIT, ROW_MUL_CAP, ROW_MUL_WRITE};
+  wire in_row_mul = RowSimd
+      && (state inside {ROW_MUL_LO, ROW_MUL_HI, ROW_MUL_OLD, ROW_MUL_DRAIN});
+  wire row_mul_write = in_row_mul && md_simd_rsp_valid && mul_wb_hi_q;
+  wire mul_low_issue = state == ROW_MUL_LO;
+  // Read responses in ROW_MUL_HI and ROW_MUL_OLD belong to k+1 while index_q
+  // still points to k; writeback uses mul_wb_index_q independently.
+  wire next_operand = state inside {ROW_MUL_HI, ROW_MUL_OLD};
   assign packed_count = 4'd8 >> sew_q;
+  wire [IndexBits-1:0] be_index = (RowSimd && row_mul_op) ? mul_wb_index_q : index_q;
   for (genvar i = 0; i < 8; i++) begin : g_range
-    wire [IndexBits-1:0] lane = index_q | IndexBits'(i);
+    wire [IndexBits-1:0] lane = be_index | IndexBits'(i);
     assign packed_range[i] = i < packed_count && lane >= IndexBits'(vstart)
         && lane < IndexBits'(vl);
   end
@@ -1009,18 +1024,19 @@ module rapt_vpu #(
   logic [7:0] packed_byte_enable_hi;
   /* verilator lint_on UNUSEDSIGNAL */
   if (RowSimd) begin : g_row_simd
+    wire [IndexBits-1:0] be_next_word = be_index + IndexBits'(packed_count);
     logic [7:0] packed_range_hi;
     for (genvar i = 0; i < 8; i++) begin : g_range_hi
-      wire [IndexBits-1:0] lane_hi = next_word | IndexBits'(i);
+      wire [IndexBits-1:0] lane_hi = be_next_word | IndexBits'(i);
       assign packed_range_hi[i] = i < packed_count && lane_hi >= IndexBits'(vstart)
           && lane_hi < IndexBits'(vl);
     end
     // Select at most 16 mask bits. Only the byte pair selector spans the row.
     wire [7:0][15:0] mask_pairs = v0_row_cache_q;
-    wire [15:0] pair = mask_pairs[index_q[6:4]];
-    wire [7:0] mask_byte = index_q[3] ? pair[15:8] : pair[7:0];
-    wire [3:0] nibble = index_q[2] ? mask_byte[7:4] : mask_byte[3:0];
-    wire [1:0] two_bits = index_q[1] ? nibble[3:2] : nibble[1:0];
+    wire [15:0] pair = mask_pairs[be_index[6:4]];
+    wire [7:0] mask_byte = be_index[3] ? pair[15:8] : pair[7:0];
+    wire [3:0] nibble = be_index[2] ? mask_byte[7:4] : mask_byte[3:0];
+    wire [1:0] two_bits = be_index[1] ? nibble[3:2] : nibble[1:0];
     always_comb begin
       case (sew_q)
         2'd0: {row_pred_hi, row_pred_lo} = pair;
@@ -1255,16 +1271,18 @@ module rapt_vpu #(
   /* verilator lint_on UNUSEDSIGNAL */
   wire row_decode_legal = state == DECODE && enabled_q && !d_illegal && !fp_recognized
       && row_simd_op && !vtype[XLEN-1] && !bad_group;
-  // A complete, unmasked compare can issue its first source read during decode.
-  wire cmp_first_read = row_decode_legal && d_mask_result && !cmp_read_old && vl != 0;
+  // Issue the first source read during decode when vstart=0 and predicate is ready.
+  wire row_first_read = row_decode_legal && XLEN'(vstart) < vl && vstart == 0
+      && (command_q.insn[25] || v0_cache_valid_q)
+      && !row_gather_op && !row_lane_op && !cmp_read_old && (d_vs2 || d_src_vector);
   wire row_decode_zero = row_decode_legal && XLEN'(vstart) >= vl;
-  wire row_fill_done = RowSimd && state == ROW_FILL && (&bank_ready)
+  wire row_fill_done = RowSimd && state == ROW_FILL && (&bank_wr_ready)
       && XLEN'(next_row_index) >= vl;
   wire row_write_done = RowSimd && state == ROW_WRITE && (&bank_rsp_valid)
-      && XLEN'(next_row_index) >= vl;
-  wire row_mul_write_done = RowSimd && state == ROW_MUL_WRITE && md_simd_rsp_valid
-      && (&bank_ready) && XLEN'(next_row_index) >= vl;
-  wire row_lane_done = RowSimd && state == ROW_LANE_WRITE && (&bank_ready) && !row_more;
+      && (&bank_wr_ready) && XLEN'(next_row_index) >= vl;
+  wire row_mul_write_done = row_mul_write && (&bank_wr_ready)
+      && XLEN'(mul_wb_next_index) >= vl;
+  wire row_lane_done = RowSimd && state == ROW_LANE_WRITE && (&bank_wr_ready) && !row_more;
 
   always_comb begin
     // RV32 scalar operands sign-extend when a vector element is wider.
@@ -1299,6 +1317,9 @@ module rapt_vpu #(
       default: ;
     endcase
   end
+  wire decode_csr_exec = state == DECODE && enabled_q && !d_illegal && !fp_recognized && d_csr;
+  wire decode_memory_start = state == DECODE && enabled_q && !d_illegal && !fp_recognized
+      && d_memory;
   rapt_vpu_csr #(
       .XLEN(XLEN),
       .VLEN(VLEN),
@@ -1316,7 +1337,7 @@ module rapt_vpu #(
       .cfg_keep_vl(cfg_keep),
       .cfg_illegal(unused_cfg_illegal),
       .cfg_result(cfg_result),
-      .csr_valid(state == CSR),
+      .csr_valid(state == CSR || decode_csr_exec),
       .csr_addr(command_q.insn[31:20]),
       .csr_write(csr_write),
       .csr_wdata(csr_wdata),
@@ -1388,6 +1409,8 @@ module rapt_vpu #(
       .done_trap(c_trap),
       .row_access(c_row_access),
       .row_write(c_row_write),
+      .row_rd_valid(c_row_rd_valid),
+      .row_rd_addr(c_row_rd_addr),
       .vr_valid(c_vr_valid),
       .vr_ready(elem_ready),
       .vr_write(c_vr_write),
@@ -1433,7 +1456,7 @@ module rapt_vpu #(
   ) u_memory (
       .clock(clock),
       .reset(reset),
-      .cmd_valid(state == MEMORY_START),
+      .cmd_valid(state == MEMORY_START || decode_memory_start),
       .cmd_ready(m_ready),
       .cmd_insn(command_q.insn),
       .cmd_tag(tag_q),
@@ -1489,7 +1512,7 @@ module rapt_vpu #(
   // An accepted host request excludes commands until its response is consumed.
   // In the idle host slot the element adapter cannot drain a pending response.
   // Check the addressed bank directly, off the execution scheduler's ready path.
-  wire host_bank_empty = !bank_rsp_valid[(int'(host_addr)/(BankBits/8))%Banks];
+  wire host_bank_empty = host_write || !bank_rsp_valid[(int'(host_addr)/(BankBits/8))%Banks];
   assign host_ready = owner_ready && !host_pending && elem_idle && host_bank_empty;
   assign host_rsp_valid = host_pending && elem_rsp_valid;
   assign host_rdata = elem_rdata;
@@ -1681,40 +1704,48 @@ module rapt_vpu #(
       .bank_rsp_ready(bank_rsp_ready),
       .bank_rdata(bank_rdata)
   );
-  logic [Banks-1:0][RowBits-1:0] copy_row;
+  logic [Banks-1:0][RowBits-1:0] copy_row, copy_rd_row;
   assign copy_row = {Banks{RowBits'(c_vr_addr >> 4)}};
-  wire row_vrf_write = RowSimd
-      && (state == ROW_FILL || state == ROW_LANE_WRITE
-          || (state == ROW_WRITE && (&bank_rsp_valid))
-          || (state == ROW_MUL_WRITE && md_simd_rsp_valid));
+  assign copy_rd_row = {Banks{RowBits'(c_row_rd_addr >> 4)}};
   // Decode owns the idle row port. Legality qualifies the request, outside the ready path.
   wire row_vrf_access = RowSimd
       && (state == ROW_MASK_REQ || state == ROW_MASK_RSP || state == ROW_FILL
           || state == ROW_A_REQ || state == ROW_B_REQ || state == ROW_OLD_REQ
-          || state == ROW_WRITE || state == ROW_MUL_LO || state == ROW_MUL_WRITE
-          || state == ROW_MUL_HI || state == ROW_MUL_WAIT || state == ROW_MUL_CAP
+          || state == ROW_WRITE || state == ROW_MUL_LO || state == ROW_MUL_HI
+          || state == ROW_MUL_OLD || state == ROW_MUL_DRAIN
           || state == ROW_LANES || state == ROW_LANE_WRITE
           || state == ROW_CMP_OLD_REQ || state == ROW_SCAN_RSP || state == DECODE);
-  logic [Banks-1:0] row_vrf_valid, row_vrf_rsp_ready;
-  logic [Banks-1:0][RowBits-1:0] row_vrf_row;
+  logic [Banks-1:0] row_vrf_rd_valid, row_vrf_wr_valid, row_vrf_rsp_ready;
+  logic [Banks-1:0][RowBits-1:0] row_vrf_rd_row, row_vrf_wr_row;
   logic [Banks-1:0][BankBits-1:0] row_vrf_wdata;
   logic [Banks-1:0][BankBits/8-1:0] row_vrf_be;
   if (RowSimd) begin : g_row_vrf_mux
-    wire scan_read = row_scan_decode && !scan_illegal && vl != 0;
-    wire row_decode_read = scan_read || cmp_first_read;
-    wire [2:0] row_offset = 3'((int'(index_q) << sew_q) >> 4);
-    // Schedule the last read of k+1 in CAP. Its synchronous response launches
-    // the low multiply on the very edge that writes the high result of row k.
-    wire three_reads = d_mac && !row_single_source;
     wire one_read = !d_mac && row_single_source;
-    wire prefetch_a = row_more && (three_reads ? state == ROW_MUL_HI
-        : one_read ? state == ROW_MUL_CAP : state == ROW_MUL_WAIT);
-    wire prefetch_b = row_more && !row_single_source
-        && ((d_mac && state == ROW_MUL_WAIT) || (!d_mac && state == ROW_MUL_CAP));
-    wire prefetch_old = row_more && d_mac && state == ROW_MUL_CAP;
+    wire row_vrf_write = state == ROW_FILL || state == ROW_LANE_WRITE
+        || (state == ROW_WRITE && (&bank_rsp_valid))
+        || row_mul_write;
+    wire scan_read = row_scan_decode && !scan_illegal && vl != 0;
+    wire row_decode_read = scan_read || row_first_read;
+    wire [2:0] row_offset = 3'((int'(index_q) << sew_q) >> 4);
+    wire [2:0] mul_wb_offset = 3'((int'(mul_wb_index_q) << sew_q) >> 4);
+    // Overlap row writebacks on the write port with next-row operand prefetches
+    // on the independent read port.
+    wire row_write_prefetch = state == ROW_WRITE && (&bank_rsp_valid) && row_more
+        && !cmp_read_old;
+    wire row_lane_prefetch = state == ROW_LANE_WRITE && row_more;
+    wire prefetch_a = row_more
+        && ((!one_read && state == ROW_MUL_LO && (&bank_rsp_valid))
+            || (one_read && state == ROW_MUL_HI));
+    wire prefetch_b = row_more && !row_single_source && state == ROW_MUL_HI;
+    wire prefetch_old = row_more && d_mac
+        && ((three_reads && state == ROW_MUL_OLD && (&bank_rsp_valid))
+            || (!three_reads && state == ROW_MUL_HI));
     assign upper_source_half = row_offset[0];
-    wire [2:0] read_offset = row_offset + 3'(state inside {ROW_MUL_HI, ROW_MUL_WAIT, ROW_MUL_CAP});
-    wire [2:0] a_offset = d_narrow ? {row_offset[1:0], narrow_hi_q}
+    wire row_prefetch_next = state == ROW_WRITE || state == ROW_LANE_WRITE
+        || (state inside {ROW_MUL_LO, ROW_MUL_HI, ROW_MUL_OLD});
+    wire [2:0] read_offset = row_offset + 3'(row_prefetch_next);
+    wire [2:0] a_offset = d_narrow
+        ? {read_offset[1:0], state == ROW_LANE_WRITE ? 1'b0 : narrow_hi_q}
         : d_widen && !d_wide_a ? read_offset >> 1 : read_offset;
     wire [2:0] b_offset = d_widen ? read_offset >> 1 : read_offset;
     // Write a fixed pair of byte lanes in the mask register. SEW selects the
@@ -1748,40 +1779,49 @@ module rapt_vpu #(
         .value(row_scan_value),
         .missing(row_scan_missing)
     );
-    logic [RowBits-1:0] simd_row_sel;
+    logic [RowBits-1:0] simd_rd_row;
     // All legal register groups are naturally aligned to their register count.
     wire [RowBits-1:0] a_row = RowBits'(command_q.insn[24:20]) | RowBits'(a_offset);
     wire [RowBits-1:0] b_row = RowBits'(command_q.insn[19:15]) | RowBits'(b_offset);
-    wire [RowBits-1:0] vd_row = RowBits'(command_q.insn[11:7])
-        | (d_mask_result ? '0 : RowBits'(read_offset));
+    wire [RowBits-1:0] rd_vd_row = RowBits'(command_q.insn[11:7]) | RowBits'(read_offset);
+    wire [RowBits-1:0] wr_vd_row = RowBits'(command_q.insn[11:7])
+        | (row_mul_op ? RowBits'(mul_wb_offset) : d_mask_result ? '0 : RowBits'(row_offset));
     always_comb begin
       case (state)
-        DECODE: simd_row_sel = scan_read_v0 ? '0 : RowBits'(command_q.insn[24:20]);
-        ROW_MASK_REQ: simd_row_sel = '0;
-        ROW_MASK_RSP: simd_row_sel = RowBits'(command_q.insn[24:20]);
-        ROW_CMP_OLD_REQ: simd_row_sel = RowBits'(command_q.insn[11:7]);
-        ROW_A_REQ: simd_row_sel = a_row;
-        ROW_B_REQ: simd_row_sel = b_row;
-        default: simd_row_sel = prefetch_a ? a_row : prefetch_b ? b_row : vd_row;
+        DECODE:
+        simd_rd_row = scan_read_v0 ? '0
+            : (d_vs2 || d_mask_scan) ? RowBits'(command_q.insn[24:20])
+            : RowBits'(command_q.insn[19:15]);
+        ROW_MASK_REQ: simd_rd_row = '0;
+        ROW_MASK_RSP: simd_rd_row = RowBits'(command_q.insn[24:20]);
+        ROW_CMP_OLD_REQ: simd_rd_row = RowBits'(command_q.insn[11:7]);
+        ROW_A_REQ: simd_rd_row = a_row;
+        ROW_B_REQ: simd_rd_row = b_row;
+        ROW_WRITE: simd_rd_row = d_vs2 ? a_row : b_row;
+        ROW_LANE_WRITE: simd_rd_row = d_src_vector ? b_row : a_row;
+        default: simd_rd_row = prefetch_a ? a_row : prefetch_b ? b_row : rd_vd_row;
       endcase
     end
     wire row_b_ready = row_lane_op || !d_vs2 || (&bank_rsp_valid);
     wire row_vrf_read = state == ROW_MASK_REQ || state == ROW_A_REQ || state == ROW_CMP_OLD_REQ
         || row_decode_read || (state == ROW_MASK_RSP && d_mask_scan && (&bank_rsp_valid))
         || (state == ROW_B_REQ && row_b_ready)
-        || (state == ROW_OLD_REQ && (&bank_rsp_valid)) || prefetch_a || prefetch_b || prefetch_old;
-    assign row_vrf_valid = row_vrf_read ? 2'b11
-        : row_vrf_write ? {|row_vrf_be[1], |row_vrf_be[0]} : 2'b00;
+        || (state == ROW_OLD_REQ && (&bank_rsp_valid))
+        || row_write_prefetch || row_lane_prefetch
+        || prefetch_a || prefetch_b || prefetch_old;
+    assign row_vrf_rd_valid = row_vrf_read ? 2'b11 : 2'b00;
+    assign row_vrf_wr_valid = row_vrf_write ? {|row_vrf_be[1], |row_vrf_be[0]} : 2'b00;
     assign row_vrf_rsp_ready = (state == ROW_MASK_RSP || (state == ROW_B_REQ && d_vs2)
         || (state == ROW_A_REQ && (cmp_read_old || row_lane_op)) || state == ROW_SCAN_RSP
-        || state == ROW_MUL_WAIT || state == ROW_MUL_CAP || state == ROW_MUL_WRITE
-        || (state == ROW_LANES && lane_last)
-        || state == ROW_OLD_REQ || state == ROW_WRITE || state == ROW_MUL_LO) ? 2'b11 : 2'b00;
-    assign row_vrf_row = {2{simd_row_sel}};
+        || state == ROW_OLD_REQ || state == ROW_WRITE
+        || state == ROW_MUL_LO || state == ROW_MUL_HI || state == ROW_MUL_OLD
+        || (state == ROW_LANES && lane_last)) ? 2'b11 : 2'b00;
+    assign row_vrf_rd_row = {2{simd_rd_row}};
+    assign row_vrf_wr_row = {2{wr_vd_row}};
     wire slide_up = !command_q.insn[26];
     wire [127:0] slide_data = slide_up ? {bank_hi64[55:0], bank_lo64, 8'd0}
         : {8'd0, bank_hi64, bank_lo64[63:8]};
-    assign row_vrf_wdata = state == ROW_MUL_WRITE ? {md_simd_result, mul_res_lo_q}
+    assign row_vrf_wdata = row_mul_write ? {md_simd_result, mul_res_lo_q}
         : state == ROW_LANE_WRITE ? lane_row_data : row_slide_op ? slide_data
         : d_mask_result ? {8{cmp_pair}} : {packed_result_hi, packed_result};
     assign row_vrf_be = d_mask_result ? cmp_be : {packed_byte_enable_hi, packed_byte_enable}
@@ -1790,9 +1830,11 @@ module rapt_vpu #(
     assign upper_source_half = 1'b0;
     assign row_scan_value = '0;
     assign row_scan_missing = 1'b0;
-    assign row_vrf_valid = '0;
+    assign row_vrf_rd_valid = '0;
+    assign row_vrf_wr_valid = '0;
     assign row_vrf_rsp_ready = '0;
-    assign row_vrf_row = '0;
+    assign row_vrf_rd_row = '0;
+    assign row_vrf_wr_row = '0;
     assign row_vrf_wdata = '0;
     assign row_vrf_be = '0;
   end
@@ -1820,14 +1862,16 @@ module rapt_vpu #(
         .vd(command_q.insn[11:7]),
         .vstart(FpIndexBits'(vstart)),
         .vl(FpIndexBits'(vl)),
-        .row_valid(fp_row_valid),
-        .row_write(fp_row_write),
-        .row_ready(&bank_ready),
-        .row_rsp_valid(&bank_rsp_valid),
-        .row_addr(fp_row_addr),
-        .row_rdata({bank_hi64, bank_lo64}),
-        .row_wdata(fp_row_wdata),
-        .row_be(fp_row_be),
+        .rd_valid(fp_row_rd_valid),
+        .rd_ready(&bank_rd_ready),
+        .rd_rsp_valid(&bank_rsp_valid),
+        .rd_addr(fp_row_rd_addr),
+        .rd_rdata({bank_hi64, bank_lo64}),
+        .wr_valid(fp_row_wr_valid),
+        .wr_ready(&bank_wr_ready),
+        .wr_addr(fp_row_wr_addr),
+        .wr_wdata(fp_row_wdata),
+        .wr_be(fp_row_be),
         .load_operands(fp_stream_load),
         .vs2_data(fp_row_vs2),
         .vs1_data(fp_row_vs1),
@@ -1841,9 +1885,10 @@ module rapt_vpu #(
         .done(fp_stream_done)
     );
   end else begin : g_no_fp_stream
-    assign fp_row_valid = 1'b0;
-    assign fp_row_write = 1'b0;
-    assign fp_row_addr = '0;
+    assign fp_row_rd_valid = 1'b0;
+    assign fp_row_wr_valid = 1'b0;
+    assign fp_row_rd_addr = '0;
+    assign fp_row_wr_addr = '0;
     assign fp_row_be = '0;
     assign fp_row_wdata = '0;
     assign fp_row_vs2 = '0;
@@ -1855,42 +1900,48 @@ module rapt_vpu #(
     assign fp_stream_ready = 1'b0;
     assign fp_stream_done = 1'b0;
   end
-  wire [Banks-1:0] vrf_req_valid = fp_stream_active ? {Banks{fp_row_valid}}
-      : c_row_access ? '1
-      : row_vrf_access ? row_vrf_valid : bank_valid;
-  wire [Banks-1:0] vrf_req_write = fp_stream_active ? {Banks{fp_row_write}}
-      : c_row_access ? {Banks{c_row_write}}
-      : row_vrf_access ? {Banks{row_vrf_write}} : bank_write;
-  wire [Banks-1:0][RowBits-1:0] vrf_req_row = fp_stream_active ? {Banks{fp_row_addr}}
-      : c_row_access ? copy_row
-      : row_vrf_access ? row_vrf_row : bank_row;
-  // Read cycles leave wdata free. Reuse the row-copy mux for a v0 cache fill.
-  wire row_readback = c_row_access || (RowSimd && state == ROW_MASK_RSP);
-  wire [Banks-1:0][BankBits-1:0] vrf_req_wdata = fp_stream_active ? fp_row_wdata
-      : row_readback ? bank_rdata
-      : row_vrf_access ? row_vrf_wdata : bank_wdata;
-  wire [Banks-1:0][BankBits/8-1:0] vrf_req_be = fp_stream_active ? fp_row_be
-      : c_row_access ? '1
-      : row_vrf_access ? row_vrf_be : bank_be;
+  wire [Banks-1:0] elem_rd_valid = bank_valid & ~bank_write;
+  wire [Banks-1:0] elem_wr_valid = bank_valid & bank_write;
+  for (genvar b = 0; b < Banks; b++) begin : g_bank_ready
+    assign bank_ready[b] = bank_write[b] ? bank_wr_ready[b] : bank_rd_ready[b];
+  end
+  wire [Banks-1:0] vrf_rd_valid = fp_stream_active ? {Banks{fp_row_rd_valid}}
+      : c_row_access ? {Banks{c_row_rd_valid}}
+      : row_vrf_access ? row_vrf_rd_valid : elem_rd_valid;
+  wire [Banks-1:0][RowBits-1:0] vrf_rd_row = fp_stream_active ? {Banks{fp_row_rd_addr}}
+      : c_row_access ? copy_rd_row
+      : row_vrf_access ? row_vrf_rd_row : bank_row;
   wire [Banks-1:0] vrf_rsp_ready = fp_stream_active ? '1
       : c_row_access ? {Banks{c_row_write}}
       : row_vrf_access ? row_vrf_rsp_ready : bank_rsp_ready;
+  wire [Banks-1:0] vrf_wr_valid = fp_stream_active ? {Banks{fp_row_wr_valid}}
+      : c_row_access ? {Banks{c_row_write}}
+      : row_vrf_access ? row_vrf_wr_valid : elem_wr_valid;
+  wire [Banks-1:0][RowBits-1:0] vrf_wr_row = fp_stream_active ? {Banks{fp_row_wr_addr}}
+      : c_row_access ? copy_row
+      : row_vrf_access ? row_vrf_wr_row : bank_row;
+  wire [Banks-1:0][BankBits-1:0] vrf_wr_wdata = fp_stream_active ? fp_row_wdata
+      : c_row_access ? bank_rdata
+      : row_vrf_access ? row_vrf_wdata : bank_wdata;
+  wire [Banks-1:0][BankBits/8-1:0] vrf_wr_be = fp_stream_active ? fp_row_be
+      : c_row_access ? '1
+      : row_vrf_access ? row_vrf_be : bank_be;
   // Between commands validity tracks the architectural register. During a masked
   // operation the data is its predicate snapshot: a compare can overwrite v0
   // only a byte pair at a time, and such writes leave the snapshot intact.
   if (RowSimd) begin : g_v0_cache
     logic [1:0] write_v0;
     for (genvar b = 0; b < 2; b++) begin : g_bank
-      assign write_v0[b] = vrf_req_valid[b] && bank_ready[b] && vrf_req_write[b]
-          && vrf_req_row[b] == '0;
+      assign write_v0[b] = vrf_wr_valid[b] && bank_wr_ready[b] && vrf_wr_row[b] == '0;
     end
-    wire full_write = CachePredicate && (&write_v0) && (&vrf_req_be);
+    wire full_write = CachePredicate && (&write_v0) && (&vrf_wr_be);
     wire read_mask = state == ROW_MASK_RSP && (&bank_rsp_valid);
     always_ff @(posedge clock) begin
       if (reset || kill_valid || !CachePredicate) v0_cache_valid_q <= 1'b0;
       else if (|write_v0) v0_cache_valid_q <= full_write;
       else if (read_mask) v0_cache_valid_q <= 1'b1;
-      if (full_write || read_mask) v0_row_cache_q <= vrf_req_wdata;
+      if (full_write) v0_row_cache_q <= vrf_wr_wdata;
+      else if (read_mask) v0_row_cache_q <= bank_rdata;
     end
   end else begin : g_no_v0_cache
     assign v0_cache_valid_q = 1'b0;
@@ -1905,15 +1956,17 @@ module rapt_vpu #(
       .sram_ctrl_i(sram_ctrl_i),
       .clock(clock),
       .reset(reset),
-      .req_valid(vrf_req_valid),
-      .req_ready(bank_ready),
-      .req_write(vrf_req_write),
-      .req_row(vrf_req_row),
-      .req_wdata(vrf_req_wdata),
-      .req_be(vrf_req_be),
+      .rd_valid(vrf_rd_valid),
+      .rd_ready(bank_rd_ready),
+      .rd_row(vrf_rd_row),
       .rsp_valid(bank_rsp_valid),
       .rsp_ready(vrf_rsp_ready),
-      .rsp_rdata(bank_rdata)
+      .rsp_rdata(bank_rdata),
+      .wr_valid(vrf_wr_valid),
+      .wr_ready(bank_wr_ready),
+      .wr_row(vrf_wr_row),
+      .wr_wdata(vrf_wr_wdata),
+      .wr_be(vrf_wr_be)
   );
 
   always_ff @(posedge clock) begin
@@ -1931,6 +1984,8 @@ module rapt_vpu #(
       row_b_hi_q <= '0;
       row_old_hi_q <= '0;
       mul_res_lo_q <= '0;
+      mul_wb_index_q <= '0;
+      mul_wb_hi_q <= 1'b0;
       md_result_q <= 0;
       old_q <= 0;
       fp_result_q <= 0;
@@ -1983,8 +2038,17 @@ module rapt_vpu #(
             result_q.value <= cfg_result;
             result_q.dirty <= csr_dirty;
             state <= COMPLETE;
-          end else if (d_csr) state <= CSR;
-          else if (ft_scalar) begin
+          end else if (d_csr) begin
+            result_q.rd <= csr_illegal ? 5'd0 : command_q.insn[11:7];
+            result_q.value <= csr_illegal ? '0 : csr_rdata;
+            result_q.dirty <= csr_dirty;
+            if (csr_illegal) begin
+              result_q.trap <= 1;
+              result_q.cause <= XLEN'(2);
+              result_q.tval <= XLEN'(command_q.insn);
+            end
+            state <= COMPLETE;
+          end else if (ft_scalar) begin
             index_q <= 0;
             sew_q <= vtype[4:3];
             d_size_q <= vtype[4:3];
@@ -2006,6 +2070,8 @@ module rapt_vpu #(
               state <= COMPLETE;
             end else begin
               index_q <= IndexBits'(vstart) & ~(IndexBits'(15) >> g_d_size);
+              mul_wb_index_q <= IndexBits'(vstart) & ~(IndexBits'(15) >> g_d_size);
+              mul_wb_hi_q <= 1'b0;
               sew_q <= g_d_size;
               a_size_q <= g_a_size;
               d_size_q <= g_d_size;
@@ -2017,12 +2083,14 @@ module rapt_vpu #(
               row_old_hi_q <= '0;
               mask_q <= 1;
               if (!command_q.insn[25] && !v0_cache_valid_q) state <= ROW_MASK_REQ;
-              else if (cmp_first_read && (&bank_ready))
-                state <= row_single_source ? ROW_WRITE : ROW_B_REQ;
-              else state <= row_begin;
+              else if (row_first_read && (&bank_rd_ready)) begin
+                if (row_mul_op)
+                  state <= row_single_source ? (d_mac ? ROW_OLD_REQ : ROW_MUL_LO) : ROW_B_REQ;
+                else state <= row_single_source ? ROW_WRITE : ROW_B_REQ;
+              end else state <= row_begin;
             end
           end else if (d_integer || fp_recognized) state <= CHECK;
-          else if (d_memory) state <= MEMORY_START;
+          else if (d_memory) state <= m_ready ? MEMORY_RUN : MEMORY_START;
           else if (RowSimd && d_mask_scan) begin
             if (scan_illegal) begin
               result_q.trap <= 1;
@@ -2034,7 +2102,7 @@ module rapt_vpu #(
               result_q.value <= command_q.insn[15] && command_q.insn[11:7] != 0 ? '1 : '0;
               result_q.dirty <= csr_dirty;
               state <= COMPLETE;
-            end else if (&bank_ready) begin
+            end else if (&bank_rd_ready) begin
               state <= scan_read_v0 ? ROW_MASK_RSP : ROW_SCAN_RSP;
             end
           end else if (d_mask_scan) state <= SCAN_START;
@@ -2313,7 +2381,7 @@ module rapt_vpu #(
           result_q.dirty <= csr_dirty;
           state <= COMPLETE;
         end
-        ROW_MASK_REQ: if (&bank_ready) state <= ROW_MASK_RSP;
+        ROW_MASK_REQ: if (&bank_rd_ready) state <= ROW_MASK_RSP;
         ROW_MASK_RSP:
         if (&bank_rsp_valid) state <= d_mask_scan ? ROW_SCAN_RSP : row_begin;
         ROW_SCAN_RSP:
@@ -2324,9 +2392,9 @@ module rapt_vpu #(
           result_q.dirty <= csr_dirty;
           state <= COMPLETE;
         end
-        ROW_CMP_OLD_REQ: if (&bank_ready) state <= ROW_A_REQ;
+        ROW_CMP_OLD_REQ: if (&bank_rd_ready) state <= ROW_A_REQ;
         ROW_FILL:
-        if (&bank_ready) begin
+        if (&bank_wr_ready) begin
           if (XLEN'(next_row_index) >= vl) begin
             result_q.dirty <= csr_dirty;
             state <= COMPLETE;
@@ -2335,7 +2403,7 @@ module rapt_vpu #(
           end
         end
         ROW_A_REQ:
-        if (&bank_ready) begin
+        if (&bank_rd_ready) begin
           if (cmp_read_old) old_q[15:0] <= bank_pairs[index_q[6:4]];
           if (row_lane_op) begin
             if (d_src_vector) row_b_hi_q <= (d_narrow ? narrow_hi_q : upper_source_half)
@@ -2348,7 +2416,7 @@ module rapt_vpu #(
           end
         end
         ROW_B_REQ:
-        if ((row_lane_op || !d_vs2 || (&bank_rsp_valid)) && (&bank_ready)) begin
+        if ((row_lane_op || !d_vs2 || (&bank_rsp_valid)) && (&bank_rd_ready)) begin
           if (d_vs2 && !row_mul_op && !row_lane_op) begin
             a_q <= bank_lo64;
             row_a_hi_q <= bank_hi64;
@@ -2358,35 +2426,34 @@ module rapt_vpu #(
           else state <= ROW_WRITE;
         end
         ROW_OLD_REQ:
-        if ((&bank_rsp_valid) && (&bank_ready)) state <= ROW_MUL_LO;
+        if ((&bank_rsp_valid) && (&bank_rd_ready)) state <= ROW_MUL_LO;
         ROW_WRITE:
-        if (&bank_rsp_valid) begin
+        if ((&bank_rsp_valid) && (&bank_wr_ready)) begin
           if (XLEN'(next_row_index) >= vl) begin
             result_q.dirty <= csr_dirty;
             state <= COMPLETE;
           end else begin
             index_q <= next_row_index;
-            state <= row_begin;
+            if (!cmp_read_old && (&bank_rd_ready))
+              state <= row_single_source ? ROW_WRITE : ROW_B_REQ;
+            else state <= row_begin;
           end
         end
         ROW_MUL_LO: if (&bank_rsp_valid) state <= ROW_MUL_HI;
-        ROW_MUL_HI: state <= ROW_MUL_WAIT;
-        ROW_MUL_WAIT: state <= ROW_MUL_CAP;
-        ROW_MUL_CAP:
-        if (md_simd_rsp_valid) begin
-          mul_res_lo_q <= md_simd_result;
-          state <= ROW_MUL_WRITE;
-        end
-        ROW_MUL_WRITE:
-        if (md_simd_rsp_valid && (&bank_ready)) begin
-          if (XLEN'(next_row_index) >= vl) begin
-            result_q.dirty <= csr_dirty;
-            state <= COMPLETE;
-          end else begin
+        ROW_MUL_HI: begin
+          if (!row_more) state <= ROW_MUL_DRAIN;
+          else if (three_reads) state <= ROW_MUL_OLD;
+          else begin
             index_q <= next_row_index;
-            state <= ROW_MUL_HI;
+            state <= ROW_MUL_LO;
           end
         end
+        ROW_MUL_OLD:
+        if (&bank_rsp_valid) begin
+          index_q <= next_row_index;
+          state <= ROW_MUL_LO;
+        end
+        ROW_MUL_DRAIN: ;
         ROW_LANES:
         if (&bank_rsp_valid) begin
           a_q <= a_input;
@@ -2400,11 +2467,12 @@ module rapt_vpu #(
         end
         ROW_LANE_DRAIN: state <= ROW_LANE_WRITE;
         ROW_LANE_WRITE:
-        if (&bank_ready) begin
+        if (&bank_wr_ready) begin
           narrow_hi_q <= 1'b0;
           if (row_more) begin
             index_q <= next_row_index;
-            state <= row_begin;
+            if (&bank_rd_ready) state <= d_src_vector ? ROW_A_REQ : ROW_LANES;
+            else state <= row_begin;
           end else begin
             result_q.dirty <= csr_dirty;
             state <= COMPLETE;
@@ -2414,15 +2482,28 @@ module rapt_vpu #(
         default: state <= IDLE;
       endcase
       if (lane_saturation) saturated_q <= 1'b1;
+      if (in_row_mul && md_simd_rsp_valid) begin
+        if (!mul_wb_hi_q) begin
+          mul_res_lo_q <= md_simd_result;
+          mul_wb_hi_q <= 1'b1;
+        end else if (&bank_wr_ready) begin
+          mul_wb_hi_q <= 1'b0;
+          mul_wb_index_q <= mul_wb_next_index;
+          if (XLEN'(mul_wb_next_index) >= vl) begin
+            result_q.dirty <= csr_dirty;
+            state <= COMPLETE;
+          end
+        end
+      end
       // Reuse the prologue operand registers as soon as HI has sampled them.
-      // WAIT and CAP consume the preceding synchronous read in the same order.
       if ((&bank_rsp_valid) && row_mul_op) begin
         if (state == ROW_B_REQ || (state == ROW_OLD_REQ && row_single_source)
-            || state == ROW_MUL_WAIT || (state == ROW_MUL_CAP && (!d_mac || row_single_source))) begin
+            || state == ROW_MUL_HI) begin
           a_q <= mul_src_lo;
           row_a_hi_q <= mul_src_hi;
         end
-        if (d_src_vector && (state == ROW_OLD_REQ || (state == ROW_MUL_CAP && d_mac))) begin
+        if (d_src_vector && (state == ROW_OLD_REQ || state == ROW_MUL_OLD
+            || (state == ROW_MUL_HI && d_mac && row_single_source))) begin
           b_q <= mul_src_lo;
           row_b_hi_q <= mul_src_hi;
         end
@@ -2474,7 +2555,7 @@ module rapt_vpu #(
   `RAPT_SVA_IMPLY(clock, reset, VPU_WRITES_AUTHORIZED,
                   elem_valid && elem_ready && elem_write && owner_busy, vpu_writes_authorized)
   `RAPT_SVA_IMPLY(clock, reset, VPU_MOVE_ROW_OWNED, c_row_access,
-                  state == MOVE_RUN && owner_busy && (&bank_ready))
+                  state == MOVE_RUN && owner_busy && (&bank_rd_ready) && (&bank_wr_ready))
   `RAPT_SVA_IMPLY(clock, reset, VPU_MOVE_ROW_DATA, c_row_access && c_row_write, &bank_rsp_valid)
   `RAPT_SVA_IMPLY(clock, reset, VPU_SIMD_ROW_OWNED, row_vrf_access || fp_stream_active,
                   owner_busy && !c_row_access && !elem_valid)
@@ -2490,8 +2571,10 @@ module rapt_vpu #(
   `RAPT_SVA_IMPLY(clock, reset, VPU_GATHER_ONE_READ, gather_read, gather_in_range && !gather_read_q)
   `RAPT_SVA_IMPLY(clock, reset, VPU_GATHER_SNAPSHOT, row_gather_op && state == ROW_FILL,
                   gather_read_q == gather_in_range)
-  `RAPT_SVA_IMPLY(clock, reset, VPU_MUL_PREFETCH_READY, state == ROW_MUL_WRITE && row_more,
-                  (&bank_ready) && (&bank_rsp_valid) && md_simd_rsp_valid)
+  logic vpu_mul_prefetch_check;
+  assign vpu_mul_prefetch_check = in_row_mul && (&row_vrf_rd_valid);
+  `RAPT_SVA_IMPLY(clock, reset, VPU_MUL_PREFETCH_READY, vpu_mul_prefetch_check,
+                  (&bank_rd_ready) && (&bank_wr_ready))
 `endif
   `RAPT_SVA_IMPLY(clock, reset, VPU_MEMORY_AUTHORIZED, mem_valid, owner_busy && state == MEMORY_RUN)
   `RAPT_SVA_IMPLY(clock, reset, VPU_FPR_COMPLETION_KIND, rsp_valid && rsp_fp_write,

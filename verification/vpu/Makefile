@@ -52,7 +52,7 @@ python3 $(CURDIR)/export_rtl.py --write-fma-waiver $(1)/fma_legacy.vlt
 endef
 VPU_FORMAT_CONVERTERS := convert_narrow half_to_fp fp_to_half
 VPU_SCALAR_FPU := fma divsqrt $(VPU_FORMAT_CONVERTERS) int_to_fp integer_to_fp single_to_int_w fp_to_int
-VPU_TOP_SOURCES := $(ROOT)/rtl/rapt_pkg.sv $(ROOT)/rtl/sram/rapt_sram_1rw.sv \
+VPU_TOP_SOURCES := $(ROOT)/rtl/rapt_pkg.sv $(ROOT)/rtl/sram/rapt_sram_1r1w.sv \
   $(addprefix $(ROOT)/rtl/core/backend/fpu/rapt_fpu_,$(addsuffix .sv,$(VPU_SCALAR_FPU))) \
   $(wildcard $(VPU)/*.sv) $(CURDIR)/test_vpu.cpp
 TYPE_BUILD := $(BUILD_DIR)/vtype-$(XLEN)-$(VLEN)-$(ELEN)
@@ -93,7 +93,7 @@ vrf:
 	@mkdir -p $(VRF_BUILD)
 	$(VERILATOR) $(FLAGS) --top-module tb_vpu_vrf --Mdir $(VRF_BUILD) \
 	  -GVLEN=$(VLEN) -GBankBits=$(BANK_BITS) -GBanks=$(BANKS) \
-	  $(ROOT)/rtl/rapt_pkg.sv $(ROOT)/rtl/sram/rapt_sram_1rw.sv $(VPU)/rapt_vpu_vrf.sv \
+	  $(ROOT)/rtl/rapt_pkg.sv $(ROOT)/rtl/sram/rapt_sram_1r1w.sv $(VPU)/rapt_vpu_vrf.sv \
 	  $(CURDIR)/tb_vpu_vrf.sv >$(VRF_BUILD)/build.log 2>&1 \
 	  || { cat $(VRF_BUILD)/build.log; exit 1; }
 	$(VRF_BUILD)/Vtb_vpu_vrf | tee $(VRF_BUILD)/run.log

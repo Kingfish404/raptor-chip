@@ -153,7 +153,9 @@ STUB_SHAPES := \
 	rapt_openram_1rw_2048x32,2048,32,8 \
 	rapt_openram_1rw_2048x64,2048,64,8 \
 	rapt_openram_1rw_4096x64,4096,64,8 \
-	rapt_openram_2rw_32x64,32,64,64
+	rapt_openram_2rw_32x64,32,64,64 \
+	rapt_openram_1r1w_32x64,32,64,8 \
+	rapt_openram_1r1w_64x64,64,64,8
 
 stubs: ## Generate behavioural Liberty/Verilog stubs (no OpenRAM/PDK needed)
 	@mkdir -p $(MACRO_DIR)
@@ -255,7 +257,7 @@ test-sta: ## Opt-in: yosys+OpenSTA smoke against the stub macros (needs slang)
 # ---------------------------------------------------------------------------
 # Aggregate liberty / verilog lists for the STA flow to ingest.
 # ---------------------------------------------------------------------------
-STUB_ONLY_MACROS := rapt_openram_2rw_32x64
+STUB_ONLY_MACROS := rapt_openram_2rw_32x64 rapt_openram_1r1w_32x64 rapt_openram_1r1w_64x64
 LIB_FILES := $(foreach m,$(MACRO_NAMES) $(STUB_ONLY_MACROS),$(MACRO_DIR)/$(m)/$(m).lib)
 V_FILES   := $(foreach m,$(MACRO_NAMES) $(STUB_ONLY_MACROS),$(MACRO_DIR)/$(m)/$(m).v)
 

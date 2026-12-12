@@ -99,7 +99,7 @@ def main():
                 scalar_fpu = [FPU / f"rapt_fpu_{name}.sv" for name in
                               ("fma", "divsqrt", "int_to_fp", "integer_to_fp",
                                "single_to_int_w", "fp_to_int")]
-                sources = [ROOT / "rtl/sram/rapt_sram_1rw.sv"] + scalar_fpu
+                sources = [ROOT / "rtl/sram/rapt_sram_1r1w.sv"] + scalar_fpu
                 sources += FORMAT_CONVERTERS + sorted(VPU.glob("*.sv"))
                 params = dict(XLEN=xlen, VLEN=vlen, ELEN=elen, BankBits=max(64, bank_bits), Banks=banks,
                               OptimizeOperandReads=int(leaf != "top_baseline"),
@@ -130,7 +130,7 @@ def main():
             elif leaf == "move":
                 params = dict(VLEN=vlen)
             elif leaf == "vrf":
-                sources.insert(0, ROOT / "rtl/sram/rapt_sram_1rw.sv")
+                sources.insert(0, ROOT / "rtl/sram/rapt_sram_1r1w.sv")
                 params = dict(VLEN=vlen, BankBits=bank_bits, Banks=banks)
             elif leaf.startswith("muldiv"):
                 params = dict(EarlyOut=int(leaf=="muldiv"))

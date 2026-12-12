@@ -454,6 +454,16 @@ interface cmu_bcast_if #(
   logic ret;
   logic rvc;
 
+  // Older co-retiring control-flow instruction when two retire in one cycle.
+  logic [PcBits-1:0] prior_rpc;
+  logic [PcBits-1:0] prior_cpc;
+  logic prior_ben;
+  logic prior_btaken;
+  logic prior_call;
+  logic prior_ret;
+  logic prior_rvc;
+  rapt_pkg::tage_meta_t prior_tage_meta;
+
   logic fence_time;
   logic sfence_valid, sfence_all_vpn, sfence_all_asid;
   logic [26:0] sfence_vpn;
@@ -486,6 +496,8 @@ interface cmu_bcast_if #(
   modport in(
       input rpc, cpc, ben, jen, jren, btaken, bmispredict, tage_meta,
       input atomic_retired, call, ret, rvc,
+      input prior_rpc, prior_cpc, prior_ben, prior_btaken, prior_call, prior_ret,
+      input prior_rvc, prior_tage_meta,
       input fence_time, fence_i, sfence_valid, sfence_all_vpn, sfence_all_asid,
       input sfence_vpn, sfence_asid, cbo_inval, cbo_block, flush_pipe, flush_redirect,
       input fetch_context_stable, time_trap, mem_context_invalidate,
@@ -495,6 +507,8 @@ interface cmu_bcast_if #(
   modport out(
       output rpc, cpc, ben, jen, jren, btaken, bmispredict, tage_meta,
       output atomic_retired, call, ret, rvc,
+      output prior_rpc, prior_cpc, prior_ben, prior_btaken, prior_call, prior_ret,
+      output prior_rvc, prior_tage_meta,
       output fence_time, fence_i, sfence_valid, sfence_all_vpn, sfence_all_asid,
       output sfence_vpn, sfence_asid, cbo_inval, cbo_block, flush_pipe, flush_redirect,
       output fetch_context_stable, time_trap, mem_context_invalidate,

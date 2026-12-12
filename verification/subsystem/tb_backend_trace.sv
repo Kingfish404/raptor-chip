@@ -44,6 +44,7 @@ module tb_backend_trace;
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock,
       .reset,
+      .data_idle_i(memory_data_idle),
       .writeback_done,
       .writeback_drain,
       .idu_rnu,
@@ -311,7 +312,7 @@ module tb_backend_trace;
     while (commit_index < trace_count && cycles < max_cycles) begin
       @(posedge clock);
 `ifdef RAPT_V_EXTENSION
-      if (dut.vector_issue.valid && dut.vector_command_ready) vector_issued++;
+      if (dut.vector_authorize_ready) vector_issued++;
       for (int c = 0; c < rapt_pkg::CommitWidth; c++)
       if (dut.rou_cmu.slot[c].valid && dut.rou_cmu.slot[c].vset) vector_configs++;
       if (dut.vector_wb) begin

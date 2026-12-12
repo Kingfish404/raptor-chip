@@ -35,7 +35,7 @@ files = set((root / "rtl/core/backend/vpu").glob("*.sv"))
 files.update((root / "rtl/core/backend/fpu").glob("*.sv"))
 files.update((root / "rtl/include").rglob("*.svh"))
 files.add(root / "rtl/configs/default/rapt_config.svh")
-files.add(root / "rtl/sram/rapt_sram_1rw.sv")
+files.add(root / "rtl/sram/rapt_sram_1r1w.sv")
 files.add(root / "rtl/rapt_pkg.sv")
 for path in Path(__file__).resolve().parent.iterdir():
     if path.is_file() and path.name != "fma_legacy.vlt" and (

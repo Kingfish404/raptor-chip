@@ -243,6 +243,7 @@ module rapt_backend_syn_top #(
       .RegisteredOperandWakePorts(RegisteredOperandWakePorts)
   ) dut (
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
+      .data_idle_i(writeback_done),
       .debug(debug),
       .cmu_bcast(cmu_internal),
       .csr_bcast(csr_internal),

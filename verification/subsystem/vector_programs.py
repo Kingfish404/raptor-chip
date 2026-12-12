@@ -1465,17 +1465,17 @@ interrupt_fail:
     ebreak
 .align 2
 interrupt_handler:
-    csrr t0, mcause
-    bgez t0, interrupt_fail
-    slli t0, t0, 1
-    srli t0, t0, 1
-    li t1, 11
-    bne t0, t1, interrupt_fail
-    li t0, 0x0c200004
-    lw t1, 0(t0)
-    li t2, 1
-    bne t1, t2, interrupt_fail
-    sw t1, 0(t0)
+    csrr t3, mcause
+    bgez t3, interrupt_fail
+    slli t3, t3, 1
+    srli t3, t3, 1
+    li t4, 11
+    bne t3, t4, interrupt_fail
+    li t3, 0x0c200004
+    lw t4, 0(t3)
+    li t5, 1
+    bne t4, t5, interrupt_fail
+    sw t4, 0(t3)
     addi s4, s4, 1
     mret
 """,

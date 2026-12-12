@@ -414,6 +414,7 @@ module rapt_l1d #(
   logic rec_store;
 `ifdef RAPT_H_EXTENSION
   logic l1d_exec;
+  logic load_guest_q;
   logic ptw_exec_q, ptw_vs_bare_q;
   logic [1:0] ptw_mode_q;
   logic ptw_guest_fault, ptw_fault_ptw, rec_gptw;
@@ -430,6 +431,7 @@ module rapt_l1d #(
   wire ptw_native_read = ptw_mode_q == 0 && !ptw_exec_q;
 `else
   wire load_guest = 1'b0;
+  wire load_guest_q = 1'b0;
   wire l1d_exec = 1'b0;
   wire ptw_native_read = 1'b1;
   wire load_vs_bare = 1'b0;
@@ -472,12 +474,14 @@ module rapt_l1d #(
   localparam int CboLineBits = CboLines > 1 ? $clog2(CboLines) : 1;
   logic [CboLineBits-1:0] cbo_line_q;
   logic cbo_done_q;
+  localparam bit LocalZeroEn = WriteBack && !L2Inclusive && !L2Release && (L1dLineOffset == 6);
   logic target_cbo, target_store, target_load;
+  logic local_zero, local_zero_fire;
   logic zero_complete;
   // Maintenance and refill logic reference these before the address logic.
   logic [L1D_LEN-1:0] waddr_idx;
   logic [L1D_LINE_LEN-1:0] addr_offset;
-  assign zero_complete = lsu_l1d.wvalid && store_accept && lsu_l1d.wzero;
+  assign zero_complete = lsu_l1d.wvalid && store_accept && lsu_l1d.wzero && !local_zero;
 
   // No tag lookup: invalidate every way of the VA-selected set. A CBO block
   // is 64 bytes even for presets with smaller cache lines, so ignore index
@@ -732,8 +736,17 @@ module rapt_l1d #(
   logic store_allocate, wb_store_lookup, wb_store_probe, wb_store_victim, wb_load_lookup;
   logic [L1D_LEN-1:0] wb_probe_set;
   logic [L1dWayW-1:0] wb_probe_way;
-  assign store_allocate = !L2Inclusive && cacheable_w && !lsu_l1d.wzero
-      && lsu_l1d.walu == FullStoreWstrb && lsu_l1d.waddr[L1dOffsetBits-1:0] == '0;
+  // Allocate/zero locally in L1D on hits or clean/invalid victims; bypass to
+  // the 1-burst wzero path when a miss would evict a dirty line, avoiding
+  // L1D thrashing and multi-word writeback stalls on large streaming zeroes.
+  wire local_zero_victim_dirty = (l1d_state == IDLE) && (wb_state == WB_IDLE)
+      && !tag_probe_fill && !hit_w && wb_dirty_any && (wb_tag != waddr_tag);
+  assign local_zero = LocalZeroEn && !write_precise && !lsu_bus_write_pending_q
+      && cacheable_w && lsu_l1d.wzero && !local_zero_victim_dirty;
+  assign store_allocate = !L2Inclusive && cacheable_w
+      && ((!lsu_l1d.wzero && lsu_l1d.walu == FullStoreWstrb
+              && lsu_l1d.waddr[L1dOffsetBits-1:0] == '0)
+          || local_zero);
   // RAM lines refill as a burst, so any cacheable store there can miss into an
   // MSHR. A full word to an untouched line needs no read and allocates in place.
   assign store_mergeable = MergeStores && !write_precise && cacheable_w
@@ -774,11 +787,12 @@ module rapt_l1d #(
   // needs a global clean; walkers and mismatched attributes select one line.
   // Keep the inclusive L2's established probe/release protocol unchanged.
   wire wb_global_compat_store = lsu_l1d.wvalid
-      && ((!cacheable_w && rapt_pkg::addr_cacheable(lsu_l1d.waddr)) || lsu_l1d.wzero);
+      && ((!cacheable_w && rapt_pkg::addr_cacheable(lsu_l1d.waddr))
+          || (lsu_l1d.wzero && !local_zero));
   wire wb_global_compat_load = l1d_state == LD_A && !load_perm_denied_q
       && (!cacheable_r || l1d_atomic_lock);
   wire wb_global_pending = writeback_drain || |fence_clear_set
-      || (!TargetedZero && lsu_l1d.wvalid && lsu_l1d.wzero)
+      || (!TargetedZero && lsu_l1d.wvalid && lsu_l1d.wzero && !local_zero)
       || (!TargetedCoherence && !L2Inclusive && cmu_bcast.cbo_inval)
       || (!TargetedCoherence
           && (writeback_cbo || ((coherent_request || ptw_inspect) && !pte_resident)
@@ -786,7 +800,7 @@ module rapt_l1d #(
   assign wb_global_request = !probe_valid_i && wb_global_pending;
   assign target_cbo = TargetedCoherence && writeback_cbo && !cbo_done_q;
   assign target_store = lsu_l1d.wvalid
-      && (!cacheable_w || (TargetedZero && lsu_l1d.wzero))
+      && (!cacheable_w || (TargetedZero && lsu_l1d.wzero && !local_zero))
       && rapt_pkg::addr_cacheable(lsu_l1d.waddr);
   assign target_load = l1d_state == LD_A && !load_perm_denied_q && !vector_probe
       && ((!cacheable_r && lsu_l1d.ordered && rapt_pkg::addr_cacheable(
@@ -956,22 +970,28 @@ module rapt_l1d #(
   // A mergeable store never reaches the bus, whatever its lookup says while
   // a refill owns the shared probe: stores there complete in this cache.
   assign local_store = WriteBack && !write_precise && !lsu_bus_write_pending_q
-      && cacheable_w && !lsu_l1d.wzero
-      && (store_mergeable || hit_w || (!L2Inclusive && store_allocate && !wb_store_victim));
+      && cacheable_w
+      && (local_zero
+          || (!lsu_l1d.wzero
+              && (store_mergeable || hit_w
+                  || (!L2Inclusive && store_allocate && !wb_store_victim))));
   // Refills and queued writebacks only constrain a store of their own line:
   // it joins the refill, and a read of the line already waits for the queue.
-  wire store_mshr_blocked = (!WriteBack || !cacheable_w || lsu_l1d.wzero || write_precise)
+  wire store_mshr_blocked = (!WriteBack || !cacheable_w
+      || (lsu_l1d.wzero && !local_zero) || write_precise)
       ? mshr_busy : store_mshr_conflict;
   logic store_lookup_ready;
-  assign store_lookup_ready = !MergeStores ? !store_mshr_blocked
+  assign store_lookup_ready = !MergeStores
+      ? (!store_mshr_blocked && !(local_zero && (wb_store_victim || tag_probe_fill)))
       : !tag_probe_fill && !wb_store_victim && !store_resident_dirty
+          && !(local_zero && store_mshr_line_busy)
           && (!(store_to_mshr || store_mshr_match) || !mshr_rsp_valid)
           && (!store_to_mshr || store_mshr_match || store_mshr_free);
   // A resident hit changes bytes and dirty bits in place. Its registered
   // write can consume the SRAM port while the independent tag read selects
   // the next hit. Refills, replacements and split MSHR ownership still wait.
   logic resident_update_q;
-  wire resident_target = hit_w && !tag_probe_fill && !store_mshr_match;
+  wire resident_target = !local_zero && hit_w && !tag_probe_fill && !store_mshr_match;
   wire pipeline_hit = resident_update_q && resident_target && !wb_store_hold
       && !writeback_drain && !external_write_valid_i;
   wire resident_store_ack = local_store_ready && resident_target;
@@ -980,7 +1000,9 @@ module rapt_l1d #(
       && l1d_state == IDLE && wb_state == WB_IDLE && !wb_store_hold
       && !writeback_error && (!l1d_update || pipeline_hit) && !ptw_busy
       && !coherent_request && !target_clear && !fence_clear_busy && store_lookup_ready;
-  assign store_mshr_fire = MergeStores && local_store_ready && (store_to_mshr || store_mshr_match);
+  assign store_mshr_fire = MergeStores && local_store_ready && !local_zero
+      && (store_to_mshr || store_mshr_match);
+  assign local_zero_fire = local_zero && local_store_ready;
   assign probe_release_valid_o = wb_probe_mode && wb_valid;
   assign probe_release_addr_o = wb_addr;
   assign probe_release_data_o = wb_data;
@@ -1406,8 +1428,22 @@ module rapt_l1d #(
   wire dtlb_g_ok = 1'b1;
   wire dstlb_g_ok = 1'b1;
 `endif
+  logic pf_4k_offer, pf_4k_up;
+  logic [11-L1dLineOffset:0] pf_4k_line;
+  logic pf_va_valid_q, pf_va_priv_s_q, pf_va_sum_q, pf_va_mxr_q;
+  logic [XLEN-1:12] pf_va_vpn_q;
+  logic [11-L1dLineOffset:0] pf_va_line_q;
+  logic [8:0] pf_va_asid_q;
+  logic [7:0] pf_va_version_q;
+  logic pf_4k_phys_valid_q;
+  logic [XLEN-1:0] pf_4k_phys_addr_q;
+  logic [7:0] pf_4k_phys_version_q;
+  wire pf_tlb_lookup = L1dPrefetchEnable && BestOffset && CrossPage && pf_va_valid_q
+      && !(exu_l1d.mmu_en && exu_l1d.valid)
+      && !cmu_bcast.flush_pipe && !mshr_invalidate && !pmp_flush
+      && !cmu_bcast.sfence_valid && !cmu_bcast.fence_time && !hgatp_dtlb_flush;
   assign tlb_hit = raw_tlb_hit && (pf_load_tlb || dtlb_g_ok);
-  assign stlb_hit = raw_stlb_hit && (pf_store_tlb || dstlb_g_ok);
+  assign stlb_hit = !pf_tlb_lookup && raw_stlb_hit && (pf_store_tlb || dstlb_g_ok);
 
   if (`RAPT_DTLB_POLICY < 0 || `RAPT_DTLB_POLICY > 2
       || `RAPT_DSTLB_POLICY < 0 || `RAPT_DSTLB_POLICY > 2) begin : g_invalid_dtlb_policy
@@ -1454,11 +1490,11 @@ module rapt_l1d #(
       .pte_flags(dtlb_pte),
       .pbmt(dtlb_pbmt),
       .verdict(dtlb_verdict),
-      .lookup_b_vtag(exu_l1d.vaddr[XLEN-1:12]),
+      .lookup_b_vtag(pf_tlb_lookup ? pf_va_vpn_q : exu_l1d.vaddr[XLEN-1:12]),
       .lookup_b_valid(store_check_capture && !cmu_bcast.flush_pipe),
-      .lookup_b_asid(exu_l1d.mem_context.asid),
+      .lookup_b_asid(pf_tlb_lookup ? pf_va_asid_q : exu_l1d.mem_context.asid),
 `ifdef RAPT_H_EXTENSION
-      .lookup_b_mode(store_tlb_mode),
+      .lookup_b_mode(pf_tlb_lookup ? 2'b00 : store_tlb_mode),
       .g_perm_b(dstlb_g_perm),
 `endif
       .hit_b(raw_stlb_hit),
@@ -1656,15 +1692,71 @@ module rapt_l1d #(
       && (tag_hit || mshr_complete || mshr_release);
 
   // The accepted load supplies translation and privilege. Nested mappings,
-  // execute-only accesses, NAPOT and base pages stay within their 4 KiB page.
+  // execute-only accesses and NAPOT leaves stay within their 4 KiB page;
+  // bare-mode loads use the shared physical checker like superpages.
   always_ff @(posedge clock) begin
     if (reset || mshr_invalidate) load_superpage_q <= 1'b0;
     else if (l1d_state == IDLE) begin
-      load_superpage_q <= lsu_l1d.rcontext.mmu_en && dtlb_superpage && tlb_hit
-          && dtlb_pte.readable && !load_req_exec && !load_guest;
+      load_superpage_q <= (lsu_l1d.rcontext.mmu_en
+          ? (dtlb_superpage && tlb_hit && dtlb_pte.readable)
+          : 1'b1) && !load_req_exec && !load_guest;
     end else if (dtlb_fill) begin
       load_superpage_q <= ptw_result_level inside {2'd1, 2'd2} && ptw_result_pte.readable
           && ptw_native_read;
+    end
+  end
+  // Normal 4 KiB cross-page BOP candidates translate their adjacent virtual
+  // page through u_dtlb's idle read-only second port and drop cleanly on any
+  // TLB miss, permission denial, non-cacheable PBMT, or PMP/PMA mismatch.
+  // dstlb_pte packs {D,A,G,U,X,W,R} into bits [6:0].
+  wire pf_tlb_priv_ok = pf_va_priv_s_q
+      ? (!dstlb_pte[3] || pf_va_sum_q) : dstlb_pte[3];
+  wire pf_tlb_read_ok = dstlb_pte[5]
+      && (dstlb_pte[0] || (pf_va_mxr_q && dstlb_pte[2]));
+  wire [XLEN-1:0] pf_tlb_pa = XLEN'({dstlb_ptag, pf_va_line_q, {L1dLineOffset{1'b0}}});
+  wire [XLEN-1:0] pf_tlb_guard_first =
+      {pf_tlb_pa[XLEN-1:GuardOffset], {GuardOffset{1'b0}}};
+  wire [XLEN-1:0] pf_tlb_guard_last = pf_tlb_pa | XLEN'((1 << GuardOffset) - 1);
+  wire pf_tlb_verdict_ok = dstlb_verdict[VUniform] && dstlb_verdict[VRead]
+      && dstlb_verdict[VCacheable] && !dstlb_verdict[VDevice] && dstlb_verdict[VRefill];
+  wire pf_tlb_allow = pf_tlb_lookup && raw_stlb_hit && pf_tlb_priv_ok && pf_tlb_read_ok
+      && dstlb_pbmt == 2'b00 && rapt_pkg::tlb_ppn_fits(dstlb_ptag) && pf_tlb_verdict_ok
+      && rapt_pkg::addr_cacheable(pf_tlb_pa) && !rapt_pkg::addr_device(pf_tlb_pa)
+      && rapt_pkg::refill_ram_span(pf_tlb_guard_first, pf_tlb_guard_last);
+  wire pf_4k_priv_valid = load_context_q.eff_priv == `RAPT_PRIV_S
+      || load_context_q.eff_priv == `RAPT_PRIV_U;
+  wire pf_4k_no_wrap = !(pf_4k_up ? (&rec_addr[XLEN-1:12]) : (rec_addr[XLEN-1:12] == '0));
+  wire pf_4k_capture = L1dPrefetchEnable && BestOffset && CrossPage && pf_4k_offer
+      && load_context_q.mmu_en && !load_superpage_q && !load_guest_q && !l1d_exec
+      && pf_4k_priv_valid && pf_4k_no_wrap;
+  wire pf_4k_flush = reset || mshr_invalidate || pmp_flush || cmu_bcast.sfence_valid
+      || cmu_bcast.fence_time || cmu_bcast.mem_context_invalidate || hgatp_dtlb_flush;
+  wire use_4k_pf = !load_pf_valid && pf_4k_phys_valid_q && !pf_4k_flush;
+  always_ff @(posedge clock) begin
+    if (pf_4k_flush || cmu_bcast.flush_pipe) begin
+      pf_va_valid_q <= 1'b0;
+    end else if (pf_4k_capture) begin
+      pf_va_valid_q <= 1'b1;
+      pf_va_vpn_q <= pf_4k_up
+          ? (rec_addr[XLEN-1:12] + (XLEN - 12)'(1))
+          : (rec_addr[XLEN-1:12] - (XLEN - 12)'(1));
+      pf_va_line_q <= pf_4k_line;
+      pf_va_asid_q <= load_context_q.asid;
+      pf_va_priv_s_q <= load_context_q.eff_priv == `RAPT_PRIV_S;
+      pf_va_sum_q <= load_context_q.sum;
+      pf_va_mxr_q <= load_context_q.mxr;
+      pf_va_version_q <= load_context_q.version;
+    end else if (pf_tlb_lookup) begin
+      pf_va_valid_q <= 1'b0;
+    end
+    if (pf_4k_flush) begin
+      pf_4k_phys_valid_q <= 1'b0;
+    end else if (pf_tlb_allow) begin
+      pf_4k_phys_valid_q <= 1'b1;
+      pf_4k_phys_addr_q <= pf_tlb_pa;
+      pf_4k_phys_version_q <= pf_va_version_q;
+    end else if (!load_pf_valid && (pf_accept || pf_drop)) begin
+      pf_4k_phys_valid_q <= 1'b0;
     end
   end
   logic [7:0] load_pf_version, store_pf_version_q, pf_epoch;
@@ -1688,11 +1780,14 @@ module rapt_l1d #(
       store_pf_addr_q <= (lsu_l1d.waddr & ~XLEN'((1 << L1dLineOffset) - 1))
           + XLEN'(1 << L1dLineOffset);
       store_pf_version_q <= pf_epoch;
-    end else if (!load_pf_valid && (pf_accept || pf_drop)) store_pf_valid_q <= 1'b0;
+    end else if (!load_pf_valid && !use_4k_pf && (pf_accept || pf_drop)) store_pf_valid_q <= 1'b0;
   end
-  assign pf_valid = load_pf_valid || (store_pf_valid_q && !pmp_flush && !cmu_bcast.mem_context_invalidate);
-  assign pf_addr = load_pf_valid ? load_pf_addr : store_pf_addr_q;
-  assign pf_version = load_pf_valid ? load_pf_version : store_pf_version_q;
+  assign pf_valid = load_pf_valid || use_4k_pf
+      || (store_pf_valid_q && !pmp_flush && !cmu_bcast.mem_context_invalidate);
+  assign pf_addr = load_pf_valid ? load_pf_addr
+      : use_4k_pf ? pf_4k_phys_addr_q : store_pf_addr_q;
+  assign pf_version = load_pf_valid ? load_pf_version
+      : use_4k_pf ? pf_4k_phys_version_q : store_pf_version_q;
 
   if (L1dPrefetchEnable && BestOffset) begin : g_bop
     rapt_l1d_bop #(
@@ -1705,16 +1800,23 @@ module rapt_l1d #(
         .flush(mshr_invalidate),
         .train_valid(pf_train_valid),
         .train_line(l1d_addr[XLEN-1:L1dLineOffset]),
+        .train_va_line(rec_addr[L1dLineOffset+:12]),
         .train_version(load_context_q.version),
         .train_superpage(CrossPage && load_superpage_q),
         .pf_valid(load_pf_valid),
         .pf_addr(load_pf_addr),
         .pf_version(load_pf_version),
         .pf_cross_page(cross_candidate),
-        .pf_consume(load_pf_valid && (pf_accept || pf_drop))
+        .pf_consume(load_pf_valid && (pf_accept || pf_drop)),
+        .pf_4k_offer(pf_4k_offer),
+        .pf_4k_up(pf_4k_up),
+        .pf_4k_line(pf_4k_line)
     );
   end else begin : g_stride
     assign cross_candidate = 1'b0;
+    assign pf_4k_offer = 1'b0;
+    assign pf_4k_up = 1'b0;
+    assign pf_4k_line = '0;
     logic [11:0] load_pc_hash_q;
     always_ff @(posedge clock) begin
       if (l1d_state == IDLE && lsu_l1d.rvalid) load_pc_hash_q <= lsu_l1d.rpc_hash;
@@ -1754,9 +1856,11 @@ module rapt_l1d #(
       && !fence_clear_busy && !external_write_valid_i && !l1d_update && !mshr_fill_valid
       && !wb_busy && !(lsu_l1d.rvalid && lsu_l1d.atomic_lock);
   assign pf_tag_hit = |tag_probe_line_hit;
-  // A superpage establishes contiguity and PTE permissions only. The
-  // destination page must independently pass the shared physical checker.
-  wire cross_allowed = check_cross_page && fill_verdict[VUniform] && fill_verdict[VRead]
+  // A superpage (or bare mode) establishes contiguity only. The destination
+  // page must independently pass the shared physical checker.
+  wire cross_read_ok = fill_verdict[VRead]
+      || (!csr_bcast.dmmu_en && csr_bcast.priv == `RAPT_PRIV_M && (&pmp_state.pmp_mode_off));
+  wire cross_allowed = check_cross_page && fill_verdict[VUniform] && cross_read_ok
       && fill_verdict[VCacheable] && !fill_verdict[VDevice] && fill_verdict[VRefill];
   wire pf_authorized = !(load_pf_valid && cross_candidate) || cross_allowed;
   assign pf_drop = pf_probe_en && (pf_tag_hit || !pf_authorized);
@@ -2445,9 +2549,9 @@ module rapt_l1d #(
   // publishes it. Pending updates retain their payload until consumption.
   always_ff @(posedge clock) begin
     if (!l1d_update) begin
-      line_update_mask <= mshr_fill_mask;
-      line_update_dirty <= mshr_fill_dirty;
-      line_update_data <= mshr_fill_data;
+      line_update_mask <= local_zero_fire ? '1 : mshr_fill_mask;
+      line_update_dirty <= local_zero_fire ? '1 : mshr_fill_dirty;
+      line_update_data <= local_zero_fire ? '0 : mshr_fill_data;
     end
     // LD_MSHR_RSP publishes the preceding LD_A lookup. Capture independently
     // of victim arbitration; a held response retains its payload.
@@ -2485,6 +2589,7 @@ module rapt_l1d #(
 `endif
 `ifdef RAPT_H_EXTENSION
       l1d_exec <= 1'b0;
+      load_guest_q <= 1'b0;
       ptw_exec_q <= 1'b0;
       ptw_vs_bare_q <= 1'b0;
       ptw_mode_q <= 2'b00;
@@ -2558,6 +2663,7 @@ module rapt_l1d #(
 `endif
 `ifdef RAPT_H_EXTENSION
                   l1d_exec <= lsu_l1d.rexec;
+                  load_guest_q <= load_guest;
 `endif
                   if (cached_load_check) begin
                     load_perm_denied_q <= cached_load_denied;
@@ -2585,6 +2691,7 @@ module rapt_l1d #(
 `endif
 `ifdef RAPT_H_EXTENSION
                   l1d_exec <= lsu_l1d.rexec;
+                  load_guest_q <= load_guest;
 `endif
                   stlb_mmu <= 'b0;
                   l1d_state <= PTWAIT;
@@ -2609,6 +2716,7 @@ module rapt_l1d #(
 `endif
 `ifdef RAPT_H_EXTENSION
                 l1d_exec <= lsu_l1d.rexec;
+                load_guest_q <= load_guest;
 `endif
                 if (ptw_arvalid) l1d_state <= LD_CHECK;
                 else begin
@@ -2856,6 +2964,20 @@ module rapt_l1d #(
         l1d_data_idx <= waddr_idx;
         l1d_data_off <= waddr_offset;
         l1d_way <= store_hit_way;
+      end else if (local_zero_fire) begin
+        // Allocate and zero the entire 64-byte line locally in L1D without a
+        // redundant memory read refill or synchronous bus round-trip.
+        l1d_update <= 1'b1;
+        line_update <= 1'b1;
+        update_dirty <= 1'b1;
+        l1d_valid_u <= 1'b1;
+        l1d_tag_u <= waddr_tag;
+        l1d_idx <= waddr_idx;
+        l1d_off <= '0;
+        l1d_data_idx <= waddr_idx;
+        l1d_data_off <= '0;
+        l1d_way <= store_fill_way;
+        if (!hit_w && L1D_N_WAYS == 2) d_replace_bit[waddr_idx] <= ~d_replace_bit[waddr_idx];
       end else if (lsu_l1d.wvalid && store_accept && !store_error
           && cacheable_w && !lsu_l1d.wzero) begin
         // A precise write-through hit must retain a previously dirty word.

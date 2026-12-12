@@ -20,7 +20,13 @@ enum {
   DefaultPinMb = 64,
   MaxPinFileBytes = 16 * 1024 * 1024,
   MaxWarmFileBytes = 64 * 1024 * 1024,
-  ReadChunkBytes = 256 * 1024,
+  ReadChunkBytes = 128 * 1024,
+  PaceBytes = 256 * 1024,
+  PaceStats = 16,
+  DefaultPinPaceMs = 4,
+  DefaultWarmPaceMs = 25,
+  BackoffSleepUs = 200000,
+  MaxBackoffSteps = 10,
   SeenSlots = 32768,
   MaxStatEntries = 12288,
   MaxWalkDepth = 6
@@ -41,17 +47,70 @@ static uint64_t warmed_bytes;
 static uint64_t files_pinned;
 static uint64_t files_warmed;
 static uint64_t dentries_stat;
+static uint64_t backoffs;
 static uint64_t since_yield_bytes;
+static uint64_t since_yield_stats;
 static uint64_t start_time_ms;
 static uint64_t last_status_bytes;
 static uint64_t last_status_dentries;
+static uint64_t pin_pace_us = DefaultPinPaceMs * 1000ULL;
+static uint64_t warm_pace_us = DefaultWarmPaceMs * 1000ULL;
+static unsigned max_load_x100 = 100;
+static bool load_backoff_enabled = true;
+static bool in_warming_phase = false;
+
+static bool system_busy_for_warming(void)
+{
+  if (!in_warming_phase || !load_backoff_enabled)
+    return false;
+  FILE *fp = fopen("/proc/loadavg", "r");
+  if (!fp)
+    return false;
+  char line[128];
+  bool busy = false;
+  if (fgets(line, sizeof(line), fp)) {
+    unsigned ld_int = 0, ld_frac = 0, running = 0, total = 0;
+    double l5 = 0.0, l15 = 0.0;
+    if (sscanf(line, "%u.%u %lf %lf %u/%u", &ld_int, &ld_frac, &l5, &l15,
+               &running, &total) == 6) {
+      unsigned ld_x100 = ld_int * 100U + ld_frac;
+      if (running > 1U || (max_load_x100 > 0U && ld_x100 > max_load_x100))
+        busy = true;
+    }
+  }
+  fclose(fp);
+  return busy;
+}
+
+static void maybe_backoff_cpu(void)
+{
+  for (int step = 0; step < MaxBackoffSteps && system_busy_for_warming(); step++) {
+    backoffs++;
+    usleep(BackoffSleepUs);
+  }
+}
 
 static void pace_io(uint64_t bytes)
 {
   since_yield_bytes += bytes;
-  if (since_yield_bytes >= 2ULL * 1024ULL * 1024ULL) {
+  if (since_yield_bytes >= PaceBytes) {
     since_yield_bytes = 0;
-    usleep(2000);
+    uint64_t delay_us = in_warming_phase ? warm_pace_us : pin_pace_us;
+    if (delay_us > 0)
+      usleep((useconds_t)delay_us);
+    maybe_backoff_cpu();
+  }
+}
+
+static void pace_stat(void)
+{
+  since_yield_stats++;
+  if (since_yield_stats >= PaceStats) {
+    since_yield_stats = 0;
+    uint64_t delay_us = in_warming_phase ? warm_pace_us : pin_pace_us;
+    if (delay_us > 0)
+      usleep((useconds_t)delay_us);
+    maybe_backoff_cpu();
   }
 }
 
@@ -111,7 +170,7 @@ static void write_status(const char *state, uint64_t start_ms)
           "state=%s\npinned_bytes=%llu\nwarmed_bytes=%llu\n"
           "total_cached_bytes=%llu\nbudget_bytes=%llu\npin_budget_bytes=%llu\n"
           "files_pinned=%llu\nfiles_warmed=%llu\ndentries_stat=%llu\n"
-          "elapsed_ms=%llu\n",
+          "backoffs=%llu\nelapsed_ms=%llu\n",
           state, (unsigned long long)pinned_bytes,
           (unsigned long long)warmed_bytes,
           (unsigned long long)(pinned_bytes + warmed_bytes),
@@ -120,6 +179,7 @@ static void write_status(const char *state, uint64_t start_ms)
           (unsigned long long)files_pinned,
           (unsigned long long)files_warmed,
           (unsigned long long)dentries_stat,
+          (unsigned long long)backoffs,
           (unsigned long long)elapsed);
   fclose(fp);
   rename(tmp, dst);
@@ -150,9 +210,12 @@ static void pin_file(const char *path)
   }
   (void)posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
   (void)posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
-  while (read(fd, io_buf, sizeof(io_buf)) > 0)
-    ;
-  pace_io(sz);
+  for (;;) {
+    ssize_t n = read(fd, io_buf, sizeof(io_buf));
+    if (n <= 0)
+      break;
+    pace_io((uint64_t)n);
+  }
   void *map = mmap(NULL, (size_t)sz, PROT_READ, MAP_SHARED, fd, 0);
   close(fd);
   if (map == MAP_FAILED)
@@ -260,6 +323,7 @@ static void walk_warm_dir(const char *dirpath, int depth, bool skip_root_link)
     if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
       continue;
     dentries_stat++;
+    pace_stat();
     maybe_refresh_status("warming");
     if (S_ISDIR(st.st_mode)) {
       char child[1024];
@@ -292,7 +356,11 @@ static const char * const exact_pin_files[] = {
   "/usr/bin/dash", "/usr/bin/login", "/usr/bin/env", "/usr/bin/id",
   "/usr/bin/uname", "/usr/bin/ls", "/usr/bin/cat", "/usr/bin/grep",
   "/usr/bin/which", "/usr/bin/dpkg", "/usr/bin/apt-cache", "/usr/bin/apt-get",
-  "/sbin/apk", NULL
+  "/usr/lib/cargo/bin/coreutils", "/usr/bin/coreutils", "/usr/bin/sed",
+  "/usr/bin/awk", "/usr/bin/gawk", "/usr/bin/mawk", "/usr/bin/cut",
+  "/usr/bin/tr", "/usr/bin/head", "/usr/bin/tail", "/usr/bin/wc",
+  "/usr/bin/sort", "/usr/bin/find", "/usr/bin/xargs", "/usr/bin/ps",
+  "/usr/bin/vmstat", "/sbin/apk", NULL
 };
 
 static const char * const pin_full_dirs[] = {
@@ -334,6 +402,19 @@ int main(int argc, char **argv)
   const char *env_pin = getenv("RAPTOR_RAMCACHE_PIN_MB");
   if (env_pin && *env_pin)
     pin_mb = strtoull(env_pin, NULL, 10);
+  const char *env_pace = getenv("RAPTOR_RAMCACHE_PACE_MS");
+  if (env_pace && *env_pace)
+    warm_pace_us = strtoull(env_pace, NULL, 10) * 1000ULL;
+  const char *env_load = getenv("RAPTOR_RAMCACHE_MAX_LOAD");
+  if (env_load && *env_load) {
+    unsigned ld_i = 0, ld_f = 0;
+    if (sscanf(env_load, "%u.%u", &ld_i, &ld_f) == 2)
+      max_load_x100 = ld_i * 100U + (ld_f < 10U ? ld_f * 10U : ld_f);
+    else if (sscanf(env_load, "%u", &ld_i) == 1)
+      max_load_x100 = ld_i * 100U;
+    if (max_load_x100 == 0U)
+      load_backoff_enabled = false;
+  }
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--oneshot") == 0) {
@@ -342,9 +423,19 @@ int main(int argc, char **argv)
       total_mb = strtoull(argv[++i], NULL, 10);
     } else if (strcmp(argv[i], "--pin-mb") == 0 && i + 1 < argc) {
       pin_mb = strtoull(argv[++i], NULL, 10);
+    } else if (strcmp(argv[i], "--pace-ms") == 0 && i + 1 < argc) {
+      warm_pace_us = strtoull(argv[++i], NULL, 10) * 1000ULL;
+    } else if (strcmp(argv[i], "--no-load-backoff") == 0) {
+      load_backoff_enabled = false;
     } else if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) {
       custom_root = argv[++i];
     }
+  }
+  if (custom_root) {
+    pin_pace_us = 0;
+    if (!env_pace)
+      warm_pace_us = 0;
+    load_backoff_enabled = false;
   }
 
   uint64_t mem_total = read_mem_total_bytes();
@@ -377,9 +468,11 @@ int main(int argc, char **argv)
     pin_dir_flat(lib_search_dirs[i], hot_lib_prefixes);
 
   (void)setpriority(PRIO_PROCESS, 0, 19);
+  in_warming_phase = true;
   write_status("warming", t0);
   for (size_t i = 0; warm_tree_dirs[i]; i++)
     walk_warm_dir(warm_tree_dirs[i], 0, true);
+  in_warming_phase = false;
 
   write_status("ready", t0);
   if (oneshot)

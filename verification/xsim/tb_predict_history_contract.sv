@@ -10,6 +10,9 @@ module tb_predict_history;
   wire decode_prior_valid = decode_valid && rng[19];
   wire fetch_prior_pc_bit = rng[20];
   wire decode_prior_pc_bit = rng[21];
+  wire commit_prior_valid = commit_valid && rng[22];
+  wire commit_prior_taken = rng[23];
+  wire commit_prior_pc_bit = rng[24];
   wire [2:0] correct;
   formal_predict_history #(
       .GhrBits(1),

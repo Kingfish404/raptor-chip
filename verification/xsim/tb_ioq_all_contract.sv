@@ -2429,7 +2429,7 @@ module tb_ioq_forward_nonalias;
     scenario(XLEN'('h80001000), XLEN'('h80001000), 0, 0, 0);
     scenario(XLEN'('h80001007), XLEN'('h80001008), 0, 0, 0);
     scenario(XLEN'('h80001008), XLEN'('h80001007), 0, 0, 0);
-    scenario(XLEN'('h80001000), XLEN'('h80001040), 1, 0, 0);
+    scenario(XLEN'('h80001000), XLEN'('h80001040), 1, 0, dut.SpecLoadBypass);
     scenario(XLEN'('h80001000), XLEN'('h80001040), 0, 1, 0);
     scenario(XLEN'('h80001000), XLEN'('h80001003), 0, 0, 0, `RAPT_SW_WSTRB, `RAPT_ALU_LB__);
     if (XLEN == 64)
@@ -2664,27 +2664,99 @@ module tb_ioq_memory_dependence;
   task automatic check_pair(input bit aliases);
     restart();
     pair(1, 1);
-    tick(8);
-    check(!exu_lsu.rvalid && publications == 0 && stores == 0, "unknown store address");
-    wake(8, aliases ? Addr : Addr + XLEN'(8));
-    if (aliases) begin
+    if (!dut.SpecLoadBypass) begin
       tick(8);
-      check(!exu_lsu.rvalid && publications == 0, "alias passed a store with pending data");
+      check(!exu_lsu.rvalid && publications == 0 && stores == 0, "unknown store address");
+      wake(8, aliases ? Addr : Addr + XLEN'(8));
+      if (aliases) begin
+        tick(8);
+        check(!exu_lsu.rvalid && publications == 0, "alias passed a store with pending data");
+      end else begin
+        respond('h77);
+        check(stores == 0, "disjoint load lost its bypass");
+      end
+      wake(9, 'h55);
+      if (aliases) respond('h55);
+      tick(8);
+      check(stores == 1 && stored_data == 'h55, "wrong store handoff");
+      check(lookups == 1 && publications == 1 && published_data == (aliases ? 'h55 : 'h77),
+            "wrong or repeated load completion");
     end else begin
-      respond('h77);
-      check(stores == 0, "disjoint load lost its bypass");
+      // Speculative load issues past the unresolved store but must not publish yet.
+      respond(aliases ? 'hdead : 'h77);
+      tick(4);
+      check(publications == 0 && stores == 0, "speculative load published before store addr");
+      wake(8, aliases ? Addr : Addr + XLEN'(8));
+      if (aliases) begin
+        tick(8);
+        check(!exu_lsu.rvalid && publications == 0,
+              "replayed alias passed store with pending data");
+        wake(9, 'h55);
+        respond('h55);
+        tick(8);
+        check(stores == 1 && stored_data == 'h55, "wrong store handoff");
+        check(lookups == 2 && publications == 1 && published_data == 'h55,
+              "aliasing speculative load failed clean replay");
+        // Second aliasing iteration at the same PC: MDP now predicts wait (no reset!).
+        publications = 0;
+        lookups = 0;
+        stores = 0;
+        pair(1, 1);
+        tick(8);
+        check(!exu_lsu.rvalid && publications == 0 && stores == 0,
+              "MDP did not throttle trained aliasing PC");
+        wake(8, Addr);
+        tick(4);
+        check(!exu_lsu.rvalid && publications == 0, "trained alias bypassed store");
+        wake(9, 'h55);
+        respond('h55);
+        tick(8);
+        check(stores == 1 && stored_data == 'h55, "wrong trained store handoff");
+        check(lookups == 1 && publications == 1 && published_data == 'h55,
+              "wrong trained load completion");
+      end else begin
+        tick(8);
+        check(stores == 0 && lookups == 1 && publications == 1 && published_data == 'h77,
+              "disjoint speculative load did not publish immediately after store addr");
+        wake(9, 'h55);
+        tick(8);
+        check(stores == 1 && stored_data == 'h55 && publications == 1,
+              "wrong store handoff after disjoint speculative load");
+      end
     end
-    wake(9, 'h55);
-    if (aliases) respond('h55);
+  endtask
+
+  task automatic check_poison_in_flight;
+    if (!dut.SpecLoadBypass) return;
+    restart();
+    pair(1, 0);
+    await_lookup();
+    // Keep the speculative load in-flight on A while the older store resolves
+    // to the SAME address and drains into the SQ.
+    wake(8, Addr);
+    for (int n = 0; n < 12 && stores == 0; n++) tick(1);
+    check(stores == 1 && publications == 0, "store did not drain while speculative load held A");
+    // Now return stale data on A: IOQ must drop it and replay cleanly.
+    exu_lsu.rdata = 'hbeef;
+    exu_lsu.rready = 1;
+    tick(1);
+    exu_lsu.rready = 0;
+    tick(2);
+    check(publications == 0, "poisoned in-flight load published stale data");
+    respond('h55);
     tick(8);
-    check(stores == 1 && stored_data == 'h55, "wrong store handoff");
-    check(lookups == 1 && publications == 1 && published_data == (aliases ? 'h55 : 'h77),
-          "wrong or repeated load completion");
+    check(lookups == 2 && publications == 1 && published_data == 'h55,
+          "poisoned in-flight load failed to replay fresh data");
   endtask
 
   task automatic rewind_load;
     restart();
     pair(1, 0);
+    if (dut.SpecLoadBypass) begin
+      // Complete speculative L1D lookup first; IOQ holds result until store addr,
+      // and branch rewind must cleanly discard it without publishing.
+      respond('h77);
+    end
     tick(4);
     cancel_pending = 1;
     cancel_valid = 1;
@@ -2698,13 +2770,15 @@ module tb_ioq_memory_dependence;
     wake(8, Addr);
     tick(12);
     check(
-        stores == 1 && stored_data == 'h55 && publications == 0 && lookups == 0 && !exu_lsu.rvalid,
+        stores == 1 && stored_data == 'h55 && publications == 0
+            && lookups == (dut.SpecLoadBypass ? 1 : 0) && !exu_lsu.rvalid,
         "memory traffic after rewind");
   endtask
 
   initial begin
     check_pair(1);
     check_pair(0);
+    check_poison_in_flight();
     rewind_load();
     $display("PASS: IOQ memory dependence XLEN=%0d", XLEN);
     $finish;

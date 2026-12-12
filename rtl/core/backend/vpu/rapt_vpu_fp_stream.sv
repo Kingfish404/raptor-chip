@@ -1,7 +1,8 @@
 `include "rapt_sva.svh"
 
-// One 128-bit VRF port feeds the existing element FMA. Prefetch, issue and in-order
-// retirement have independent cursors. A completed row has priority over the next read.
+// Independent 128-bit VRF read and write ports feed the element FMA. Prefetch,
+// issue and in-order retirement have independent cursors, so row writebacks
+// overlap with next-row operand reads on the 1R1W VRF.
 module rapt_vpu_fp_stream #(
     parameter int VLEN = 128,
     parameter int RowBits = $clog2(32 * VLEN / 128),
@@ -20,14 +21,16 @@ module rapt_vpu_fp_stream #(
     vd,
     input logic [IndexBits-1:0] vstart,
     vl,
-    output logic row_valid,
-    row_write,
-    input logic row_ready,
-    row_rsp_valid,
-    output logic [RowBits-1:0] row_addr,
-    input logic [127:0] row_rdata,
-    output logic [127:0] row_wdata,
-    output logic [15:0] row_be,
+    output logic rd_valid,
+    input logic rd_ready,
+    input logic rd_rsp_valid,
+    output logic [RowBits-1:0] rd_addr,
+    input logic [127:0] rd_rdata,
+    output logic wr_valid,
+    input logic wr_ready,
+    output logic [RowBits-1:0] wr_addr,
+    output logic [127:0] wr_wdata,
+    output logic [15:0] wr_be,
     output logic load_operands,
     output logic [127:0] vs2_data,
     vs1_data,
@@ -90,13 +93,13 @@ module rapt_vpu_fp_stream #(
   assign req_valid = active && issuing_q && issue_enabled;
 
   assign last_source = uses_vd ? VD : vector_vs1 ? VS1 : VS2;
-  wire returning_last = row_rsp_valid && returned_q == last_source;
+  wire returning_last = rd_rsp_valid && returned_q == last_source;
   assign load_operands = active && (prepared_q || returning_last)
       && (!issuing_q || (issue_step && issue_end));
   // Forward the last synchronous read directly into the issue bank on a row handoff.
-  assign vs2_data = returning_last && returned_q == VS2 ? row_rdata : prefetch_vs2_q;
-  assign vs1_data = returning_last && returned_q == VS1 ? row_rdata : prefetch_vs1_q;
-  assign vd_data = returning_last && returned_q == VD ? row_rdata : prefetch_vd_q;
+  assign vs2_data = returning_last && returned_q == VS2 ? rd_rdata : prefetch_vs2_q;
+  assign vs1_data = returning_last && returned_q == VS1 ? rd_rdata : prefetch_vs1_q;
+  assign vd_data = returning_last && returned_q == VD ? rd_rdata : prefetch_vd_q;
   wire next_row = load_operands && fetch_offset_q != row_offset(last);
   wire [OffsetBits-1:0] read_offset = fetch_offset_q + OffsetBits'(next_row);
   assign read_source = next_row ? VS2 : fetch_q;
@@ -108,13 +111,13 @@ module rapt_vpu_fp_stream #(
       default: regno = vd;
     endcase
   end
-  assign row_write = write_pending_q && (|written_q);
-  assign row_valid = active && (row_write || read_source != NONE);
-  wire read_fire = row_valid && row_ready && !row_write;
-  wire write_done = active && write_pending_q && (!row_write || row_ready);
   wire [RowBits-1:0] read_base = RowBits'(regno) * RowBits'(VLEN / 128);
-  assign row_addr = row_write ? RowBits'(vd) * RowBits'(VLEN / 128) + RowBits'(wb_offset_q)
-      : read_source == MASK ? mask_addr : read_base + RowBits'(read_offset);
+  assign wr_valid = active && write_pending_q && (|written_q);
+  assign wr_addr = RowBits'(vd) * RowBits'(VLEN / 128) + RowBits'(wb_offset_q);
+  assign rd_valid = active && read_source != NONE;
+  assign rd_addr = read_source == MASK ? mask_addr : read_base + RowBits'(read_offset);
+  wire read_fire = rd_valid && rd_ready;
+  wire write_done = active && write_pending_q && (!wr_valid || wr_ready);
   assign done = write_done && retire_q == vl;
   // Drain the old predicate before replacing it. Masked destinations cannot overlap v0.
   assign next_mask = write_done && last != vl_last && retire_q == last + 1'b1;
@@ -130,20 +133,20 @@ module rapt_vpu_fp_stream #(
   for (genvar w = 0; w < 4; w++) begin : g_word
     assign lane_we[w] = retire_enabled && (retire_word == 2'(w)
         || (w % 2 == 1 && double_precision && retire_word[1] == 1'(w / 2)));
-    assign row_be[w*4+:4] = {4{written_q[w]}};
+    assign wr_be[w*4+:4] = {4{written_q[w]}};
     always_ff @(posedge clock) begin
       if (retire_step && lane_we[w])
-        row_wdata[w*32+:32] <= w % 2 == 1 && double_precision ? result[63:32] : result[31:0];
+        wr_wdata[w*32+:32] <= w % 2 == 1 && double_precision ? result[63:32] : result[31:0];
     end
   end
 
   always_ff @(posedge clock) begin
-    if (active && row_rsp_valid) begin
+    if (active && rd_rsp_valid) begin
       case (returned_q)
-        MASK: mask_q <= row_rdata[MaskBits-1:0];
-        VS2: prefetch_vs2_q <= row_rdata;
-        VS1: prefetch_vs1_q <= row_rdata;
-        VD: prefetch_vd_q <= row_rdata;
+        MASK: mask_q <= rd_rdata[MaskBits-1:0];
+        VS2: prefetch_vs2_q <= rd_rdata;
+        VS1: prefetch_vs1_q <= rd_rdata;
+        VD: prefetch_vd_q <= rd_rdata;
         default: ;
       endcase
     end
@@ -202,7 +205,7 @@ module rapt_vpu_fp_stream #(
     end
   end
 
-  `RAPT_SVA_IMPLY(clock, reset, VPU_FP_ROW_RESPONSE, active && returned_q != NONE, row_rsp_valid)
+  `RAPT_SVA_IMPLY(clock, reset, VPU_FP_ROW_RESPONSE, active && returned_q != NONE, rd_rsp_valid)
   `RAPT_SVA_IMPLY(clock, reset, VPU_FP_ROW_ORDER, active, retire_q <= issue_q && issue_q <= vl)
   `RAPT_SVA_IMPLY(clock, reset, VPU_FP_ROW_DRAIN, done, !issuing_q && returned_q == NONE)
 endmodule

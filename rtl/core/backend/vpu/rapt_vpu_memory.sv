@@ -214,9 +214,12 @@ module rapt_vpu_memory #(
     else if (MisalignedMemory && insn_q[31:29] == 0) element_entry = load ? REQUEST : STORE_REQ;
     else element_entry = PREPARE;
   end
-  // Byte streams may have different memory and VRF phases. The memory descriptor
-  // covers only naturally aligned active bytes. Split its VRF access at a word edge.
-  wire byte_repack = coalesce_allow_q && data_size_q == 0 && (|base_q[MaxBeatSize-1:0]);
+  // Unit-stride streams with element-aligned but sub-beat-misaligned bases have
+  // different memory and VRF phases. The memory descriptor covers naturally
+  // aligned wide beats while VRF accesses repack and split across word edges.
+  wire [MaxBeatSize-1:0] elem_align_mask = (MaxBeatSize'(1) << data_size_q) - MaxBeatSize'(1);
+  wire byte_repack = coalesce_allow_q && (|base_q[MaxBeatSize-1:0])
+      && (base_q[MaxBeatSize-1:0] & elem_align_mask) == '0;
   wire [IndexBits-1:0] remaining = limit_q - index_q;
   for (genvar size = 1; size <= MaxBeatSize; size++) begin : g_beat
     wire [size-1:0] mask = {size{1'b1}} >> data_size_q;
@@ -248,7 +251,10 @@ module rapt_vpu_memory #(
   assign mem_size = beat_size;
   // Forward a returned VRF word to the request port. If the bridge stalls,
   // data_q owns the identical descriptor from the next cycle onward.
-  wire [3:0] last_lane = {1'b0, index_q[2:0]} + (beat_elements - 4'd1);
+  wire [2:0] vrf_byte_off = 3'(index_q[2:0] << data_size_q);
+  wire [2:0] next_vrf_byte_off = 3'(next_index[2:0] << data_size_q);
+  wire [3:0] beat_bytes = 4'b0001 << beat_size;
+  wire [3:0] last_lane = {1'b0, vrf_byte_off} + (beat_bytes - 4'd1);
   wire split_word = byte_repack && last_lane[3];
   logic staged_word_valid_q;
   wire need_store_low = split_word && !staged_word_valid_q;
@@ -269,12 +275,13 @@ module rapt_vpu_memory #(
       && mem_rsp_field == field_q && mem_rsp_probe == mem_probe;
   assign response_dropped = mem_rsp_valid && mem_rsp_ready && !accepted_response;
 
-  wire load_forward = state == RESPONSE && accepted_response && load && !mem_probe && !mem_fault
-      && !spill_pending_q;
+  wire load_forward = (state == RESPONSE || state == REQUEST) && accepted_response && load
+      && !mem_probe && !mem_fault && !spill_pending_q;
   wire load_fast_advance = (load_forward || state == LOAD_REQ) && vr_ready && stream
       && !spill_pending_q && last_field && next_index != limit_q;
   wire [MaxBeatSize-1:0] max_beat_mask = {MaxBeatSize{1'b1}} >> data_size_q;
-  wire prefetch_split = byte_repack && MaxBeatSize == 3 && staged_word_valid_q;
+  wire prefetch_split = byte_repack && MaxBeatSize == 3
+      && (state == STORE_RSP ? next_vrf_byte_off != 3'd0 : staged_word_valid_q);
   wire [4:0] prefetch_last = 5'(beat_elements) + 5'(max_beat_mask);
   wire next_vrf_aligned = (next_index[MaxBeatSize-1:0] & max_beat_mask) == '0;
   wire next_beat_unprobed_max = (data_size_q == MaxBeatSize)
@@ -283,8 +290,10 @@ module rapt_vpu_memory #(
           && next_segment_base[MaxBeatSize-1:0] == '0
           && (prefetch_split || (!byte_repack && next_vrf_aligned))
           && remaining > IndexBits'(prefetch_last));
-  wire store_prefetch_req = state == RESPONSE && !mem_probe && stream && !load && last_field
-      && next_index != limit_q && next_beat_unprobed_max
+  wire store_zero_cycle_advance = (store_forward || state == REQUEST) && accepted_response
+      && !load && !mem_probe && !mem_fault;
+  wire store_prefetch_req = (state == RESPONSE || store_zero_cycle_advance) && !mem_probe
+      && stream && !load && last_field && next_index != limit_q && next_beat_unprobed_max
       && !prefetch_pending_q;
   wire store_prefetch_fire = store_prefetch_req && vr_ready;
 
@@ -295,13 +304,13 @@ module rapt_vpu_memory #(
   // One shared eight-byte rotator. For a split store, lanes below the starting
   // offset come from the newly read word and the other lanes from the staged word.
   logic [63:0] rotate_input;
-  wire [2:0] rotation = !byte_repack ? 3'd0 : load ? -index_q[2:0] : index_q[2:0];
+  wire [2:0] rotation = !byte_repack ? 3'd0 : load ? -vrf_byte_off : vrf_byte_off;
   for (genvar b = 0; b < 8; b++) begin : g_repack_lane
-    wire from_low_word = split_word && b >= int'(index_q[2:0]);
+    wire from_low_word = split_word && b >= int'(vrf_byte_off);
     wire [7:0] store_byte = from_low_word ? staged_word_q[b*8+:8] : vr_rdata[b*8+:8];
     assign rotate_input[b*8+:8] = state == STORE_RSP ? store_byte
-        : state == RESPONSE ? mem_rdata[b*8+:8] : data_q[b*8+:8];
-    wire after_start = b >= int'(index_q[2:0]);
+        : (state == RESPONSE || state == REQUEST) ? mem_rdata[b*8+:8] : data_q[b*8+:8];
+    wire after_start = b >= int'(vrf_byte_off);
     wire before_end = b <= int'(last_lane[2:0]);
     wire low_enable = after_start && (split_word || before_end);
     assign vr_byte_enable[b] = spill_pending_q ? !after_start
@@ -321,7 +330,7 @@ module rapt_vpu_memory #(
         + ((store_prefetch_req ? int'(next_index) : int'(index_q)) << data_size_q));
     // Qualify a bypass after rotation. Response identity never selects store data.
     vr_wdata = spill_pending_q ? staged_word_q
-        : state != RESPONSE || load_forward ? repacked_data : '0;
+        : (state != RESPONSE && state != REQUEST) || load_forward ? repacked_data : '0;
     if (byte_repack || spill_pending_q) begin
       vr_size = 2'd3;
       vr_addr[2:0] = '0;
@@ -470,7 +479,7 @@ module rapt_vpu_memory #(
         if (vr_rsp_valid && vr_rsp_ready) begin
           if (byte_repack) begin
             staged_word_q <= vr_rdata;
-            staged_word_valid_q <= need_store_low || next_index[2:0] != 0;
+            staged_word_valid_q <= need_store_low || next_vrf_byte_off != 3'd0;
           end
           if (need_store_low) state <= STORE_REQ;
           else begin

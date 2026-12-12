@@ -533,7 +533,7 @@ endif
 ACT4_SUITE     ?= $(ACT4_DEFAULT_SUITE)
 ACT4_CONFIG    := $(ACT4_DIR)/$(ACT4_SUITE)/test_config.yaml
 ACT4_ELF_DIR    = $(ACT4_WORKDIR)/$(ACT4_SUITE)/elfs
-# For raptor-rva23s64, leave ACT4_EXTENSIONS empty so UDB + Sail 0.16 generate
+# For raptor-rva23s64, leave ACT4_EXTENSIONS empty so UDB + Sail 0.17.1 generate
 # all 94 ratified RVA23S64 suites (including V, Zvbb, Zvfhmin, Zfa, H, Svnapot,
 # Smstateen, Sscofpmf, Zicbom/Zicboz, Zawrs, Supm/Ssnpm/Smnpm, Zfbfmin, etc.).
 ifeq ($(ACT4_SUITE),raptor-rva23s64)
@@ -557,7 +557,7 @@ ACT4_BUILD_PROFILE ?= $(ACT4_RAPT_CONFIG)-act4-$(ISA)
 # ACT4 FP/Vector/Hypervisor self-checking ELFs exceed the 10s unit-test budget.
 ACT4_TIMEOUT ?= $(if $(filter command line environment override,$(origin TIMEOUT)),$(TIMEOUT),1800)
 ACT4_NPC_BIN   ?= $(NSIM_HOME)/build/$(ACT4_BUILD_PROFILE)/$(ACT4_NPC_ARCH)-npc-sim
-SAIL_VERSION   ?= 0.16
+SAIL_VERSION   ?= 0.17.1
 ACT4_SAIL_DIR  ?= $(HOME)/.local/opt/sail-riscv-$(SAIL_VERSION)/bin
 ACT4_SHIM_BIN  := $(BUILD_DIR)/act4-bin
 ACT4_RUBY_DIR  ?= $(shell if command -v brew >/dev/null 2>&1; then \
@@ -603,21 +603,20 @@ riscof-setup: ## Clone or update ACT4 mainline repo and check prerequisites
 	@command -v uv >/dev/null 2>&1 \
 		&& echo "[act4] uv: $$(uv --version)" \
 		|| { echo "[act4] ERROR: 'uv' not found."; exit 1; }
-	@ACT4_RUBY_VERSION=$$(PATH="$(ACT4_PATH)" ruby -e 'print RUBY_VERSION[/^[0-9]+\.[0-9]+/]') \
+	@if [ -f "$(ACT4_GEMFILE)" ]; then \
+		ACT4_RUBY_VERSION=$$(PATH="$(ACT4_PATH)" ruby -e 'print RUBY_VERSION[/^[0-9]+\.[0-9]+/]') \
 		&& [ "$$ACT4_RUBY_VERSION" = "3.2" ] \
 		&& echo "[act4] ruby: $$(PATH="$(ACT4_PATH)" ruby --version)" \
 		&& echo "[act4] bundle: $$(PATH="$(ACT4_PATH)" command -v bundle)" \
 		|| { echo "[act4] ERROR: Ruby 3.2 is required by the ACT4 UDB Gemfile."; \
-		echo "  Install ruby@3.2 or set ACT4_RUBY_DIR."; exit 1; }
-	@mkdir -p "$(ACT4_SHIM_BIN)" && \
-		ln -sf "$$(PATH="$(ACT4_PATH)" command -v ruby)" "$(ACT4_SHIM_BIN)/ruby3.2"
-	@if [ -f "$(ACT4_GEMFILE)" ]; then \
+		echo "  Install ruby@3.2 or set ACT4_RUBY_DIR."; exit 1; }; \
+		mkdir -p "$(ACT4_SHIM_BIN)" && \
+		ln -sf "$$(PATH="$(ACT4_PATH)" command -v ruby)" "$(ACT4_SHIM_BIN)/ruby3.2"; \
 		BUNDLE_GEMFILE="$(ACT4_GEMFILE)" PATH="$(ACT4_PATH)" bundle check >/dev/null 2>&1 \
 		|| BUNDLE_GEMFILE="$(ACT4_GEMFILE)" PATH="$(ACT4_PATH)" bundle install --jobs 4; \
 		BUNDLE_GEMFILE="$(ACT4_GEMFILE)" PATH="$(ACT4_PATH)" bundle exec udb --help >/dev/null; \
 	else \
-		PATH="$(ACT4_PATH)" command -v udb >/dev/null 2>&1 \
-		|| { echo "[act4] ERROR: UDB command not found."; exit 1; }; \
+		echo "[act4] udb: managed by uv (riscv-udb Python package)"; \
 	fi
 	@ACT4_SAIL_VERSION=$$(PATH="$(ACT4_PATH)" sail_riscv_sim --version 2>/dev/null) \
 		&& [ "$$ACT4_SAIL_VERSION" = "$(SAIL_VERSION)" ] \
@@ -643,12 +642,14 @@ riscof-gen: ## Generate self-checking ELFs via ACT4 framework
 	@mkdir -p "$(ACT4_WORKDIR)" "$(ACT4_UV_CACHE_DIR)" "$(ACT4_XDG_DATA_HOME)"
 	@if [ "$(ACT4_VECTOR_TESTS)" = "1" ]; then \
 		cd "$(ACT4_REPO)" && \
-		PATH="$(ACT4_PATH)" BUNDLE_GEMFILE="$(ACT4_GEMFILE)" \
+		PATH="$(ACT4_PATH)" \
+		$(if $(wildcard $(ACT4_GEMFILE)),BUNDLE_GEMFILE="$(ACT4_GEMFILE)",) \
 		UV_CACHE_DIR="$(ACT4_UV_CACHE_DIR)" XDG_DATA_HOME="$(ACT4_XDG_DATA_HOME)" \
 		$(MAKE) vector-tests WORKDIR="$(ACT4_WORKDIR)" JOBS="$(JOBS)"; \
 	fi
 	cd "$(ACT4_REPO)" && \
-		PATH="$(ACT4_PATH)" BUNDLE_GEMFILE="$(ACT4_GEMFILE)" \
+		PATH="$(ACT4_PATH)" \
+		$(if $(wildcard $(ACT4_GEMFILE)),BUNDLE_GEMFILE="$(ACT4_GEMFILE)",) \
 		UV_CACHE_DIR="$(ACT4_UV_CACHE_DIR)" XDG_DATA_HOME="$(ACT4_XDG_DATA_HOME)" \
 		$(MAKE) elfs \
 		CONFIG_FILES="$(ACT4_CONFIG)" \
@@ -713,9 +714,9 @@ RISCOF_CLASSIC_ENV_PATCH := $(VERIFY_HOME)/scripts/patch_riscof_classic_env.py
 RISCOF_CLASSIC_VENV ?= $(BUILD_DIR)/riscof-classic-venv
 RISCOF_CLASSIC_BIN ?= $(RISCOF_CLASSIC_VENV)/bin/riscof
 RISCOF_CLASSIC_PYTHON ?= $(RISCOF_CLASSIC_VENV)/bin/python
-# Classic needs the full-access PMP precheck in our pinned Sail 0.16 build.
+# Classic needs the full-access PMP precheck in our pinned Sail 0.17.1 build.
 # ACT4 retains its independent SAIL_VERSION requirement above.
-RISCOF_CLASSIC_SAIL_VERSION ?= 0.16
+RISCOF_CLASSIC_SAIL_VERSION ?= 0.17.1
 RISCOF_CLASSIC_SAIL_PREFIX ?= $(BUILD_DIR)/sail-riscv
 RISCOF_CLASSIC_PATH := $(RISCOF_CLASSIC_SAIL_PREFIX)/bin:$(PATH)
 # Large classic F/D vectors can take minutes in an RTL simulator.  Do not

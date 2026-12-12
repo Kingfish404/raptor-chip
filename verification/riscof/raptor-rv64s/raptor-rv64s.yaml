@@ -24,6 +24,7 @@ implemented_extensions:
 - {name: Zba, version: = 1.0.0}
 - {name: Zbb, version: = 1.0.0}
 - {name: Zbc, version: = 1.0.0}
+- {name: Zbkc, version: = 1.0.0}
 - {name: Zbs, version: = 1.0.0}
 - {name: Zkt, version: = 1.0.0}
 - {name: Za64rs, version: = 1.0.0}
@@ -194,3 +195,34 @@ params:
   - 0
   - 1
   STVEC_BASE_ALIGNMENT_VECTORED: 4
+  NON_STANDARD_EXTENSION_IMPLEMENTED: false
+  MEI_INTR_IMPL: true
+  MSI_INTR_IMPL: true
+  MTI_INTR_IMPL: true
+  WFI_FINITE: true
+  WFI_U_MODE: false
+  SEI_INTR_IMPL: true
+  SSI_INTR_IMPL: true
+  STI_INTR_IMPL: true
+  MEDELEG_DELEGATABLE:
+    [
+      false, true, true, true, true, true, true, true,
+      true, true, false, false, true, true, false, true,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+    ]
+  MIDELEG_DELEGATABLE:
+    [
+      false, true, false, false, false, true, false, false,
+      false, true, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+      false, false, false, false, false, false, false, false,
+    ]
