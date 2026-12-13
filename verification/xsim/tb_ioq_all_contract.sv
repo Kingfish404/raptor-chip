@@ -2587,17 +2587,22 @@ module tb_ioq_memory_dependence;
   localparam logic [XLEN-1:0] LoadPC = XLEN'('h80000020);
   `include "tb_ioq_harness.svh"
 
-  int publications, lookups, stores;
+  int publications, second_publications, lookups, stores;
   logic [XLEN-1:0] published_data, stored_data;
   always @(posedge clock) begin
     if (reset) begin
       publications <= 0;
+      second_publications <= 0;
       lookups <= 0;
       stores <= 0;
     end else begin
       if (exu_ioq_bcast.valid && exu_ioq_bcast.dest == 5) begin
         publications <= publications + 1;
         published_data <= exu_ioq_bcast.result;
+      end
+      if (exu_ioq_bcast.valid && exu_ioq_bcast.dest == 6) begin
+        check(stores == 1 && exu_ioq_bcast.result == 'h55, "stale second load escaped");
+        second_publications <= second_publications + 1;
       end
       if (exu_lsu.rvalid && exu_lsu.rready) lookups <= lookups + 1;
       if (sq_handoff_valid) begin
@@ -2659,6 +2664,37 @@ module tb_ioq_memory_dependence;
     exu_lsu.rready = 1;
     tick(1);
     exu_lsu.rready = 0;
+  endtask
+
+  task automatic check_zero(input int offset, input bit alias_expected);
+    restart();
+    // Hold the descriptor in the IOQ until the younger load has had time
+    // to issue. Start with an unknown base and wake it after allocation.
+    exu_lsu.stq_ready = 0;
+    dispatch[0].uop.execute.memory.store = 1;
+    dispatch[0].uop.execute.int_op.alu = {1'b0, `RAPT_CBO_ZERO_WALU};
+    dispatch[0].pr1 = 8;
+    dispatch[0].dest = 3;
+    disp.accept[0] = 1;
+    tick(1);
+    dispatch[0] = '0;
+    dispatch[0].uop.execute.memory.load = 1;
+    dispatch[0].uop.execute.int_op.alu = 6'(`RAPT_ALU_LW__);
+    dispatch[0].uop.pc = LoadPC;
+    dispatch[0].op1 = Addr + XLEN'(offset);
+    dispatch[0].dest = 5;
+    tick(1);
+    disp.accept[0] = 0;
+    tick(8);
+    check(!exu_lsu.rvalid && !exu_lsu.rvalid_b, "load passed unresolved CBO.ZERO");
+    wake(8, Addr + XLEN'(55));
+    tick(10);
+    check(stores == 0, "CBO.ZERO escaped SQ backpressure");
+    if (alias_expected || dut.SpecLoadBypass)
+      check(!exu_lsu.rvalid && !exu_lsu.rvalid_b, "load passed CBO.ZERO barrier");
+    else
+      check(exu_lsu.rvalid && exu_lsu.raddr == Addr + XLEN'(offset),
+            "disjoint load blocked by CBO.ZERO");
   endtask
 
   task automatic check_pair(input bit aliases);
@@ -2731,11 +2767,11 @@ module tb_ioq_memory_dependence;
     restart();
     pair(1, 0);
     await_lookup();
-    // Keep the speculative load in-flight on A while the older store resolves
-    // to the SAME address and drains into the SQ.
+    // SQ admission would hide this A request from a buffered cache response.
     wake(8, Addr);
-    for (int n = 0; n < 12 && stores == 0; n++) tick(1);
-    check(stores == 1 && publications == 0, "store did not drain while speculative load held A");
+    tick(64);
+    check(exu_lsu.rvalid && stores == 0 && publications == 0 && !sq_forward_pending,
+          "store intercepted a poisoned A request");
     // Now return stale data on A: IOQ must drop it and replay cleanly.
     exu_lsu.rdata = 'hbeef;
     exu_lsu.rready = 1;
@@ -2745,9 +2781,80 @@ module tb_ioq_memory_dependence;
     check(publications == 0, "poisoned in-flight load published stale data");
     respond('h55);
     tick(8);
-    check(lookups == 2 && publications == 1 && published_data == 'h55,
+    check(stores == 1 && lookups == 2 && publications == 1 && published_data == 'h55,
           "poisoned in-flight load failed to replay fresh data");
   endtask
+
+`ifdef RAPT_LSU_HUM
+  task automatic check_spec_ports(input bit retry_a, flush);
+    if (!dut.SpecLoadBypass) return;
+    restart();
+    // Different virtual pages may name the same physical word.
+    csr_bcast.dmmu_en = 1;
+    pair(1, 0);
+    await_lookup();
+    dispatch[0].dest = 6;
+    dispatch[0].prd = 12;
+    dispatch[0].pr1 = 10;
+    disp.accept[0] = 1;
+    tick(1);
+    disp.accept[0] = 0;
+    wake(10, Addr);
+    for (int n = 0; n < 16 && !exu_lsu.rvalid_b; n++) tick(1);
+    check(exu_lsu.rvalid && exu_lsu.rvalid_b && exu_lsu.raddr_b == Addr,
+          "missing concurrent speculative requests");
+    wake(8, Addr + XLEN'(4096));
+    for (int n = 0; n < 16 && !exu_l1d.valid; n++) tick(1);
+    check(exu_l1d.valid && exu_l1d.mmu_en, "missing store translation");
+    exu_l1d.paddr = Addr;
+    exu_l1d.ready = 1;
+    tick(1);
+    exu_l1d.ready = 0;
+    tick($urandom_range(100, 50));
+    check(dut.ioq_spec_poison[2:1] == 2'b11 && !sq_forward_pending && stores == 0,
+          "page alias lost a held load or intercepted A");
+
+    // Release both owners together. A must replay after a miss or become
+    // ordered on retry. B either retries or returns stale data.
+    exu_lsu.rretry = retry_a;
+    exu_lsu.rmiss = !retry_a;
+    exu_lsu.rready_b = retry_a;
+    exu_lsu.rretry_b = !retry_a;
+    exu_lsu.rdata_b = 'hdead;
+    cmu_bcast.flush_pipe = flush;
+    tick(1);
+    exu_lsu.rretry = 0;
+    exu_lsu.rmiss = 0;
+    exu_lsu.rready_b = 0;
+    exu_lsu.rretry_b = 0;
+    cmu_bcast.flush_pipe = 0;
+    check(!(|dut.ioq_spec_poison) && !(|dut.ioq_spec_issued) && !(|dut.ioq_complete),
+          "stale A/B response or speculation survived release");
+    if (flush) begin
+      tick(4);
+      check(dut.ioq_valid == 0 && dut.ioq_miss_wait == 0 && stores == 0 && publications == 0,
+            "flush leaked a speculative owner");
+      return;
+    end
+    check(dut.ioq_needs_ordered[1] == retry_a && dut.ioq_miss_wait[1] == !retry_a,
+          "poison changed retry or miss disposition");
+    for (int n = 0; n < 16 && stores == 0; n++) tick(1);
+    check(stores == 1 && publications == 0, "store blocked after A released");
+    cmu_bcast.rob_head = 5;
+    exu_lsu.miss_wake = 1;
+    tick(1);
+    exu_lsu.miss_wake = 0;
+    exu_lsu.rdata = 'h55;
+    exu_lsu.rdata_b = 'h55;
+    exu_lsu.rready = 1;
+    exu_lsu.rready_b = 1;
+    tick(16);
+    check(
+        dut.ioq_valid == 0 && publications == 1 && second_publications == 1
+              && published_data == 'h55,
+        "A/B replay failed to drain with fresh data");
+  endtask
+`endif
 
   task automatic rewind_load;
     restart();
@@ -2776,9 +2883,19 @@ module tb_ioq_memory_dependence;
   endtask
 
   initial begin
+    check_zero(0, 1);
+    check_zero(60, 1);
+    check_zero(4096, 1);
+    check_zero(-2, 1);
+    check_zero(64, 0);
     check_pair(1);
     check_pair(0);
     check_poison_in_flight();
+`ifdef RAPT_LSU_HUM
+    check_spec_ports(0, 0);
+    check_spec_ports(1, 0);
+    check_spec_ports(0, 1);
+`endif
     rewind_load();
     $display("PASS: IOQ memory dependence XLEN=%0d", XLEN);
     $finish;
@@ -3316,6 +3433,258 @@ module tb_mmio_load_retry;
     for (int c = 0; c < 20 && dut.ioq_valid != 0; c++) tick(1);
     check(dut.ioq_valid == 0, "retried MMIO did not complete");
     $display("PASS: older RAM then ordered MMIO retry XLEN=%0d", XLEN);
+    $finish;
+  end
+endmodule
+
+// ---- tb_ioq_mshr_alias ----
+`include "tb_l1d_unused_release_ports.svh"
+
+// The oldest store resolves on the replay of a younger load. A byte store
+// cannot forward the whole word. If the SQ masks the outstanding A request,
+// the cache holds its buffered response and the store cannot drain.
+module tb_ioq_mshr_alias;
+  import rapt_pkg::*;
+  localparam int XLEN = `RAPT_XLEN;
+  localparam int LastByte = XLEN / 8 - 1;
+  localparam int Words = `RAPT_CACHE_LINE_BYTES / (XLEN / 8);
+  localparam logic [XLEN-1:0] Addr = XLEN'('h80000000);
+  localparam logic [XLEN-1:0] OldData = XLEN'('h12345678);
+  completion_t producer;
+  logic clock = 0, reset = 1;
+  always #5 clock = ~clock;
+  cmu_bcast_if cmu_bcast ();
+  csr_bcast_if csr_bcast ();
+  pmp_update_if pmp_update ();
+  lsu_l1d_if lsu_l1d ();
+  lsu_l1d_mmu_if exu_l1d ();
+  l1d_bus_if l1d_bus ();
+  rou_lsu_if rou_lsu ();
+  dpu_ioq_if disp_ioq ();
+  dispatch_slot_t dispatch[DispatchWidth];
+  completion_t completion[CompletionPorts], exu_ioq_bcast;
+  completion_t local_fp_wake[CompletionPorts];
+  logic pmu_sq_full;
+  assign local_fp_wake = '{default: '0};
+  for (genvar p = 0; p < CompletionPorts; p++) begin : g_completion
+    assign completion[p] = p == 0 ? producer : p == completion_memory_port(
+        CoreConfig
+    ) ? exu_ioq_bcast : '0;
+  end
+  `include "tb_lsu_integer_reads.svh"
+rapt_lsu #(
+      .LateOperands(1'b1),
+      .WithCoherentDma(1'b1)
+  ) dut (
+      .int_source_regs(test_int_sources),
+      .operand_read_address(test_operand_address),
+      .operand_read_value(test_operand_value),
+      .operand_read_valid(test_operand_valid),
+      .wb_accept(1'b1),
+      .cancel_pending(1'b0),
+      .cancel_valid(1'b0),
+      .cancel_head('0),
+      .cancel_owner('0),
+      .lsu_younger_busy(),
+      .*
+  );
+  rapt_l1d #(
+      .WriteBack(1),
+      .LineRefill(1),
+      .L1D_LEN(2),
+      .L1D_SIZE(4),
+      .L1D_N_WAYS(1)
+  ) cache (
+      .dma_hold_i(1'b0),
+      .dma_busy_o(),
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
+      .l2tlb_req_o(),
+      .l2tlb_ready_i(1'b0),
+      .l2tlb_rsp_i('0),
+      .coherent_request(1'b0),
+      .coherent_write(1'b0),
+      .coherent_ready(),
+      .writeback_idle(),
+      .writeback_error(),
+      .writeback_drain(1'b0),
+      .external_write_valid_i(1'b0),
+      .external_write_pending_i(1'b0),
+      .external_write_first_i('0),
+      .external_write_last_i('0),
+      `TB_L1D_UNUSED_RELEASE_PORTS,
+      .clock,
+      .reset,
+      .cmu_bcast,
+      .csr_bcast,
+      .pmp_update,
+      .lsu_l1d,
+      .exu_l1d,
+      .l1d_bus,
+      .coherent_addr('0),
+      .writeback_cbo_done(),
+      .writeback_cbo(1'b0),
+      .writeback_cbo_invalidate(1'b0),
+      .writeback_block('0)
+  );
+  `include "tb_common.svh"
+  `include "tb_core_bcast_defaults.svh"
+
+  bit pending, replayed, stored, loaded, split;
+  logic [XLEN-1:0] store_addr;
+  wire [XLEN-1:0] expected = split ? XLEN'('h56) : XLEN'('h12345655);
+  int requests;
+  assign l1d_bus.rready = !reset;
+  assign l1d_bus.idle = !pending;
+  assign l1d_bus.rerr = 0;
+  assign l1d_bus.ptw_rerr = 0;
+  assign l1d_bus.ptw_rvalid = 0;
+  assign l1d_bus.wready = 0;
+  assign l1d_bus.werr = 0;
+  assign l1d_bus.posted_busy = 0;
+  assign l1d_bus.posted_error = 0;
+  assign l1d_bus.posted_error_addr = 0;
+  assign l1d_bus.difftest_skip = 0;
+
+  always @(posedge clock) begin
+    if (reset) begin
+      pending <= 0;
+      replayed <= 0;
+      stored <= 0;
+      loaded <= 0;
+      requests <= 0;
+    end else begin
+      if (l1d_bus.arvalid && l1d_bus.rready) begin
+        check(l1d_bus.ar_mshr && l1d_bus.araddr == Addr && !pending, "unexpected refill");
+        pending <= 1;
+        requests <= requests + 1;
+      end
+      if (l1d_bus.rvalid && l1d_bus.rlast) pending <= 0;
+      if (cache.mshr_complete) begin
+        // Only the first buffered lookup races the unresolved store. A
+        // fresh lookup after the SQ drains must never be poisoned.
+        check(dut.u_ioq.spec_kill_live[1] == (!replayed && !split), "wrong byte alias verdict");
+        replayed <= 1;
+      end
+      if (exu_ioq_bcast.valid) begin
+        check(!exu_ioq_bcast.trap, "unexpected memory fault");
+        if (exu_ioq_bcast.dest == 3) begin
+          check(!stored && exu_ioq_bcast.wen, "invalid store completion");
+          stored <= 1;
+        end else begin
+          check(exu_ioq_bcast.dest == 4 && stored && !loaded, "load completion owner");
+          check(exu_ioq_bcast.result == expected, "stale MSHR data escaped");
+          loaded <= 1;
+        end
+      end
+    end
+  end
+
+  task automatic run_case(input bit split_store);
+    reset = 1;
+    split = split_store;
+    store_addr = split ? Addr + XLEN'(LastByte) : Addr;
+    producer = '0;
+    init_cmu_bcast_defaults();
+    init_csr_bcast_defaults(`RAPT_PRIV_M, '0, 1'b0);
+    dispatch = '{default: '0};
+    disp_ioq.accept = '{default: 0};
+    rou_lsu.store = 0;
+    rou_lsu.valid = 0;
+    rou_lsu.dest = 0;
+    rou_lsu.sq_vaddr = 0;
+    rou_lsu.pc = 0;
+    rou_lsu.second_store = '0;
+    rou_lsu.second_dest = '0;
+    rou_lsu.second_sq_vaddr = '0;
+    pmp_update.addr_we = 0;
+    pmp_update.addr_idx = 0;
+    pmp_update.raw_addr = 0;
+    pmp_update.napot_mask = 0;
+    pmp_update.cfg_we = 0;
+    pmp_update.cfg_r = 0;
+    pmp_update.cfg_w = 0;
+    pmp_update.cfg_x = 0;
+    pmp_update.cfg_l = 0;
+    pmp_update.mode_off = '1;
+    pmp_update.mode_tor = 0;
+    pmp_update.mode_na4 = 0;
+    pmp_update.mode_napot = 0;
+    l1d_bus.rvalid = 0;
+    l1d_bus.r_mshr = 1;
+    l1d_bus.r_mshr_id = 0;
+    l1d_bus.rdata = 0;
+    l1d_bus.rlast = 0;
+    repeat (4) @(negedge clock);
+    reset = 0;
+    cmu_bcast.rob_head = 3;
+
+    dispatch[0].uop.execute.memory.store = 1;
+    dispatch[0].uop.execute.int_op.alu = split ? 6'(`RAPT_SH_WSTRB) : 6'(`RAPT_SB_WSTRB);
+    dispatch[0].pr1 = 8;
+    dispatch[0].op2 = 'h55;
+    dispatch[0].dest = 3;
+    disp_ioq.accept[0] = 1;
+    tick(1);
+    dispatch[0] = '0;
+    dispatch[0].uop.execute.memory.load = 1;
+    dispatch[0].uop.execute.int_op.alu = split ? 6'(`RAPT_ALU_LBU_) : 6'(`RAPT_ALU_LW__);
+    dispatch[0].op1 = Addr + XLEN'(split);
+    dispatch[0].prd = 7;
+    dispatch[0].uop.rd = 7;
+    dispatch[0].dest = 4;
+    tick(1);
+    disp_ioq.accept[0] = 0;
+    tick($urandom_range(100, 50));
+    check(pending && dut.u_ioq.ioq_miss_wait[1], "speculative miss did not park");
+
+    // The first beat wakes the parked load. Its replay enters A on the
+    // edge that wakes the store base, one cycle before the AGU resolves it.
+    l1d_bus.rdata = OldData;
+    l1d_bus.rvalid = 1;
+    tick(1);
+    l1d_bus.rvalid = 0;
+    producer.valid = 1;
+    producer.prd = 8;
+    producer.result = store_addr;
+    tick(1);
+    producer = '0;
+    for (int n = 0; n < 32 && !stored; n++) tick(1);
+    check(replayed && stored, "missing buffered alias replay or store");
+    rou_lsu.valid = 1;
+    rou_lsu.store = 1;
+    rou_lsu.dest = 3;
+    rou_lsu.sq_vaddr = store_addr;
+    tick(1);
+    rou_lsu.valid = 0;
+    rou_lsu.store = 0;
+    cmu_bcast.rob_head = 4;
+    for (int w = 1; w < Words; w++) begin
+      tick(2);
+      l1d_bus.rvalid = 1;
+      l1d_bus.rlast = w == Words - 1;
+      tick(1);
+      l1d_bus.rvalid = 0;
+    end
+    tick(100);
+    if (!rou_lsu.sq_empty || !loaded || pending || requests != 1)
+      $fatal(
+          1,
+          "No progress: L1D=%0d A=%b cache_req=%b store=%b loaded=%b requests=%0d",
+          cache.l1d_state,
+          dut.exu_lsu.rvalid,
+          lsu_l1d.rvalid,
+          lsu_l1d.wvalid,
+          loaded,
+          requests
+      );
+  endtask
+
+  initial begin
+    run_case(0);
+    // SH straddles the word boundary. LBU at byte one is independent in
+    // the IOQ, but the SQ blocks both words of a split store until drain.
+    run_case(1);
+    $display("PASS: IOQ speculative alias during MSHR replay RV%0d", XLEN);
     $finish;
   end
 endmodule

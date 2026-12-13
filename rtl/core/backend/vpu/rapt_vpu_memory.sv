@@ -132,8 +132,12 @@ module rapt_vpu_memory #(
   wire [5:0] mask_bit_idx = {3'b0, index_q[2:0]};
 
   assign cmd_ready = !reset && state == IDLE && !prefetch_pending_q;
-  assign done_valid = !reset && state == COMPLETE && !prefetch_pending_q
-      && !spill_pending_q && !load_write_pending_q;
+  // LOAD_RSP consumes a registered VRF write acknowledgment. The final
+  // acknowledgment can retire the command on that edge. If backpressured,
+  // COMPLETE holds the same payload after the acknowledgment drains.
+  wire final_load_ack = state == LOAD_RSP && vr_rsp_valid && last_field && next_index == limit_q;
+  assign done_valid = !reset && !prefetch_pending_q && !spill_pending_q
+      && ((state == COMPLETE && !load_write_pending_q) || final_load_ack);
   assign load = insn_q[6:0] == 7'h07;
   assign indexed = insn_q[26];
   assign strided = insn_q[27:26] == 2'b10;
@@ -537,7 +541,7 @@ module rapt_vpu_memory #(
         field_q <= '0;
         probe_q <= fields_q > 1;
         if (next_index == limit_q) begin
-          state <= COMPLETE;
+          state <= final_load_ack && done_valid && done_ready ? IDLE : COMPLETE;
         end else if (stream) begin
           if (load) begin
             state <= REQUEST;

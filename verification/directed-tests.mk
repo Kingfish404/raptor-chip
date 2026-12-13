@@ -99,8 +99,12 @@ $(eval $(call DIRECTED_PRESET,verilator-rapt-smp-coherence-atomics-l2-rv32 \
     verilator-rapt-smp4-stress-l2-rv64,default-w4-l2))
 $(eval $(call XLEN_TEST,router-clint-strobe,tb_router_clint_strobe,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,lsu-split-fault,tb_lsu_split_fault,,-d RAPT_ASSERT_EN))
+$(eval $(call XLEN_TEST,ioq-mshr-alias,tb_ioq_mshr_alias,,\
+  -d RAPT_ASSERT_EN -d RAPT_L1D_MSHRS=4 -d RAPT_LSU_MDP_ENTRIES=64))
 $(eval $(call XLEN_TEST,ioq-memory-dependence,tb_ioq_memory_dependence,,\
   -d RAPT_ASSERT_EN -d RAPT_IOQ_LATE_TEST))
+$(eval $(call XLEN_TEST,ioq-speculative-loads,tb_ioq_memory_dependence,,\
+  -d RAPT_ASSERT_EN -d RAPT_IOQ_LATE_TEST -d RAPT_LSU_MDP_ENTRIES=64))
 $(eval $(call XLEN_TEST,ioq-store-snapshot,tb_ioq_store_translation_snapshot,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,ioq-store-stage,tb_ioq_store_stage,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,ioq-readonly-pma,tb_ioq_readonly_pma,,-d RAPT_ASSERT_EN))

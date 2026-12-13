@@ -122,8 +122,14 @@ set use_sys_margin [expr {
 if {$use_sys_margin} {
     set_clock_uncertainty -setup -from $sys_clk -to $sys_clk $sys_setup_margin_ns
 }
-opt_design
+if {$is_high_density} {
+    opt_design -directive ExploreArea
+} else {
+    opt_design
+}
 if {$with_ethernet} {source [file join $sources ethernet_cdc.tcl]}
+set board_placement [file join $sources board_placement.tcl]
+if {[file isfile $board_placement]} {source $board_placement}
 if {$is_high_density} {
     place_design -directive Explore
     phys_opt_design -directive Explore
@@ -141,30 +147,48 @@ if {$use_sys_margin} {
     # and final signoff (AMD UG949 Overconstraining the Design).
     set_clock_uncertainty -setup -from $sys_clk -to $sys_clk 0.0
 }
-phys_opt_design -directive Explore
 if {$with_ddr} {
     source [file join $sources vivado_retry_timing.tcl]
     # A smaller route-goal margin preserves setup headroom at high DDR rates.
     raptor_fix_phy_min_skew {ddr_subsystem/mig/*} 25
 }
-if {[llength [get_timing_paths -quiet -delay_type max -max_paths 1 -slack_lesser_than 0]]} {
-    phys_opt_design -directive AggressiveExplore
-    route_design -tns_cleanup
-    if {$with_ddr} {
-        raptor_fix_phy_min_skew {ddr_subsystem/mig/*} 25
+set post_route_fail [get_timing_paths -quiet -delay_type max -max_paths 1 -slack_lesser_than 0]
+if {[llength $post_route_fail]} {
+    set post_route_wns [get_property SLACK [lindex $post_route_fail 0]]
+    # Deeply negative post-route WNS (< -0.25 ns) after clean placement is
+    # typically caused by routing detours rather than logic depth; skip the
+    # multi-ten-minute post-route phys_opt and let retry_iter 0 rip up and
+    # reroute failing nets first.
+    if {$post_route_wns >= -0.25} {
+        phys_opt_design -directive Explore
+        route_design -tns_cleanup
+        if {$with_ddr} {
+            raptor_fix_phy_min_skew {ddr_subsystem/mig/*} 25
+        }
     }
 }
-for {set retry_iter 0} {$retry_iter < 3} {incr retry_iter} {
+set prev_wns -1e9
+for {set retry_iter 0} {$retry_iter < 2} {incr retry_iter} {
     set retry_fail [get_timing_paths -quiet -delay_type max -max_paths 500 -slack_lesser_than 0]
     if {[llength $retry_fail] == 0} {break}
+    set cur_wns [get_property SLACK [lindex $retry_fail 0]]
+    if {$retry_iter > 0 && $cur_wns <= $prev_wns + 0.005} {
+        puts "INFO: retry_iter $retry_iter stalled ($prev_wns -> $cur_wns); stopping retries."
+        break
+    }
+    set prev_wns $cur_wns
     set retry_nets [get_nets -quiet -of_objects $retry_fail \
         -filter {TYPE == SIGNAL && ROUTE_STATUS != INTRASITE}]
     if {[llength $retry_nets] > 0} {
         route_design -unroute -nets $retry_nets
-        route_design -directive AggressiveExplore
+        # Avoid AggressiveExplore here: repeated full-chip aggressive passes
+        # leak ~26 GiB/iter in Vivado 2026.1 and add 2-4h wall time on KU15P.
+        route_design -directive Explore
     }
-    phys_opt_design -directive AggressiveExplore
-    route_design -tns_cleanup
+    if {[llength [get_timing_paths -quiet -delay_type max -max_paths 1 -slack_lesser_than 0]]} {
+        phys_opt_design -directive Explore
+        route_design -tns_cleanup
+    }
     if {$with_ddr} {
         raptor_fix_phy_min_skew {ddr_subsystem/mig/*} 8
     }

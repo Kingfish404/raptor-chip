@@ -202,7 +202,9 @@ vector-stream-bench vector-page-cache-diff vector-retire-diff vector-first-use-d
 	    >"$$out.log" 2>&1 || { tail -30 "$$out.log"; exit 1; }; \
 	  grep 'HIT GOOD TRAP' "$$out.log"; \
 	  if [[ $$mode == bare || $$mode == sv39 ]]; then \
-	    for row in copy512 copy4096 copy512off2 copy4096off2 memset4096 strlen4096 move32 add32 compare32; do \
+	    for row in copy512 copy4096 copy512off2 copy4096off2 memset4096 strlen4096 \
+	      move32 add32 compare32 copy64 strlen16 vsaddu32 vaadd32 vssra32 vsmul32 vnclip32 \
+	      vredsum32 vredmax32 vslideup32 vslide1down32; do \
 	      grep -E "^$$row [[:xdigit:]]{$(if $(filter 64,$(XLEN)),16,8)}" "$$out.log"; \
 	    done; \
 	  fi; \

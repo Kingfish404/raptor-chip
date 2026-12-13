@@ -1,4 +1,5 @@
 !/constraints/*.xdc
+!/constraints/*.tcl
 !/ip/*.tcl
 /build/
 *.jou

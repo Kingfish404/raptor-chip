@@ -31,12 +31,15 @@ module rapt_vpu_muldiv_core #(
     input logic [2:0] simd_op,
     input logic [1:0] simd_sew,
     input logic simd_widen,
+    input logic simd_fraction,
+    input logic [1:0] simd_vxrm,
     input logic simd_mac,
     input logic simd_sub,
     input logic [63:0] simd_a,
     input logic [63:0] simd_b,
     input logic [63:0] simd_addend,
     output logic simd_rsp_valid,
+    output logic [7:0] simd_saturated,
     output logic [63:0] simd_result
 );
   typedef enum logic [2:0] {
@@ -59,7 +62,11 @@ module rapt_vpu_muldiv_core #(
   logic [62:0] quotient_q;
   logic [64:0] trial;
   logic trial_ge;
-  logic [63:0] quotient_signed, remainder_signed;
+  logic [63:0] magnitude_q;
+  logic negate_q;
+  // Correct the sign on the response side of the result register. This
+  // keeps the final restoring subtraction off the negation carry chain.
+  assign result = negate_q ? (-magnitude_q & mask_q_val) : magnitude_q;
 
   // ---------------- Pipelined split-SIMD multiplier ----------------
   logic m_launch, m_in_simd, m_in_mac, m_in_sub;
@@ -149,8 +156,6 @@ module rapt_vpu_muldiv_core #(
     trial_ge = trial >= {1'b0, op_b_q};
     remainder_next = trial_ge ? 64'(trial - {1'b0, op_b_q}) : 64'(trial);
     quotient_next = {quotient_q[62:0], trial_ge};
-    quotient_signed = negative_q ? -quotient_next : quotient_next;
-    remainder_signed = remainder_negative_q ? -remainder_next : remainder_next;
 
     // Shared multiplier launch mux (SIMD and scalar never fire concurrently)
     m_launch = simd_valid || (req_valid && req_ready && op[2]);
@@ -299,9 +304,47 @@ module rapt_vpu_muldiv_core #(
     assign mac_word_c[i*8+:8] = m1_mac_q ? mac_sum[i*9+1+:8] : prod_word_c[i*8+:8];
   end
 
+  // Fractional products reuse the registered signed sub-products. The
+  // command and rounding mode are stable until both halves have drained.
+  // Only min * min can exceed the representable fractional range.
+  logic [3:0][127:0] products;
+  assign products[0] = {s7_q, s6_q, s5_q, s4_q, p3_q[15:0], p2_q[15:0], p1_q[15:0], p0_q[15:0]};
+  assign products[1] = {p3_q[31:0], p2_q[31:0], p1_q[31:0], p0_q[31:0]};
+  assign products[2] = {p1_q[63:0], p0_q[63:0]};
+  assign products[3] = full_128_c;
+  logic [3:0][63:0] fraction;
+  logic [3:0][7:0] saturation;
+  for (genvar s = 0; s < 4; s++) begin : g_fraction
+    localparam int Width = 8 << s;
+    localparam int Lanes = 64 / Width;
+    for (genvar i = 0; i < Lanes; i++) begin : g_lane
+      wire [2*Width-1:0] prod = products[s][2*Width*i+:2*Width];
+      wire [Width-1:0] base = prod[2*Width-2:Width-1];
+      wire half = prod[Width-2];
+      wire sticky = |prod[Width-3:0];
+      logic increment;
+      always_comb begin
+        case (simd_vxrm)
+          0: increment = half;
+          1: increment = half && (sticky || base[0]);
+          2: increment = 1'b0;
+          default: increment = (half || sticky) && !base[0];
+        endcase
+      end
+      assign saturation[s][i] = !prod[2*Width-1] && base[Width-1];
+      assign fraction[s][Width*i+:Width] = saturation[s][i]
+          ? {1'b0, {(Width-1){1'b1}}} : base + Width'(increment);
+    end
+    if (Lanes < 8) begin : g_unused
+      assign saturation[s][7:Lanes] = '0;
+    end
+  end
+
   always_ff @(posedge clock) begin
     if (reset) begin
       state <= IDLE;
+      negate_q <= 1'b0;
+      simd_saturated <= '0;
       div_rem_q <= 1'b0;
       sew_q <= 2'd0;
       count_q <= 7'd0;
@@ -311,7 +354,7 @@ module rapt_vpu_muldiv_core #(
       product_q <= 128'd0;
       op_b_q <= 64'd0;
       quotient_q <= 63'd0;
-      result <= 64'd0;
+      magnitude_q <= 64'd0;
       m0_valid_q <= 1'b0;
       m0_simd_q <= 1'b0;
       m0_widen_q <= 1'b0;
@@ -404,13 +447,15 @@ module rapt_vpu_muldiv_core #(
 
       simd_rsp_valid <= m1_valid_q && m1_simd_q;
       if (m1_valid_q && m1_simd_q) begin
-        simd_result <= mac_word_c;
+        simd_result <= simd_fraction ? fraction[m1_sew_q] : mac_word_c;
+        simd_saturated <= saturation[m1_sew_q];
       end
 
       // Scalar request/response + divider FSM
       case (state)
         IDLE:
         if (req_valid && req_ready) begin
+          negate_q <= 1'b0;
           div_rem_q <= op[1];
           sew_q <= sew;
           count_q <= bits;
@@ -420,13 +465,13 @@ module rapt_vpu_muldiv_core #(
           if (op[2]) begin
             state <= MUL_S1;
           end else if (bu == 64'd0) begin
-            result <= op[1] ? au : mask;
+            magnitude_q <= op[1] ? au : mask;
             state <= DONE;
           end else if (EarlyOut && amag < bmag) begin
-            result <= op[1] ? au : 64'd0;
+            magnitude_q <= op[1] ? au : 64'd0;
             state <= DONE;
           end else if (EarlyOut && bmag == 64'd1) begin
-            result <= op[1] ? 64'd0 : ((aneg ^ bneg ? -amag : amag) & mask);
+            magnitude_q <= op[1] ? 64'd0 : ((aneg ^ bneg ? -amag : amag) & mask);
             state <= DONE;
           end else begin
             op_b_q <= bmag;
@@ -438,7 +483,7 @@ module rapt_vpu_muldiv_core #(
         MUL_S1: state <= MUL_S2;
         MUL_S2: begin
           product_q <= scalar_full_c;
-          result <= scalar_mul_res_c;
+          magnitude_q <= scalar_mul_res_c;
           state <= DONE;
         end
         DIVIDE: begin
@@ -446,7 +491,8 @@ module rapt_vpu_muldiv_core #(
           quotient_q <= quotient_next[62:0];
           count_q <= count_q - 7'd1;
           if (count_q == 7'd1) begin
-            result <= (div_rem_q ? remainder_signed : quotient_signed) & mask_q_val;
+            negate_q <= div_rem_q ? remainder_negative_q : negative_q;
+            magnitude_q <= (div_rem_q ? remainder_next : quotient_next) & mask_q_val;
             state <= DONE;
           end
         end
@@ -482,6 +528,7 @@ module rapt_vpu_muldiv #(
     output logic [127:0] full_product
 );
   /* verilator lint_off UNUSEDSIGNAL */
+  logic [7:0] unused_simd_saturated;
   logic unused_simd_rsp_valid;
   logic [63:0] unused_simd_result;
   /* verilator lint_on UNUSEDSIGNAL */
@@ -505,6 +552,9 @@ module rapt_vpu_muldiv #(
       .simd_op(3'd0),
       .simd_sew(2'd0),
       .simd_widen(1'b0),
+      .simd_fraction(1'b0),
+      .simd_vxrm(2'b00),
+      .simd_saturated(unused_simd_saturated),
       .simd_mac(1'b0),
       .simd_sub(1'b0),
       .simd_a(64'd0),

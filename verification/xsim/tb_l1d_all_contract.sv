@@ -6302,9 +6302,8 @@ module tb_wb_mshr #(
     $display("PASS: RV%0d whole-word store survives a failed refill beat", XLEN);
 
     // Linux clear_page() regression: an unsent MSHR load miss for pa(0)
-    // collides with a targeted CBO.ZERO to pa(1). Deferring target_clear until
-    // !mshr_busy lets pa(0) issue and drain, after which CBO.ZERO reaches the
-    // bus and still invalidates the clean resident copy of pa(1).
+    // collides with CBO.ZERO to a clean resident pa(1). A local zero can
+    // finish before the refill. A bus zero must wait and invalidate pa(1).
     init();
     csr_bcast.dmmu_en = 0;
     lookup(pa(1), 1);
@@ -6323,24 +6322,24 @@ module tb_wb_mshr #(
     lsu_l1d.waddr = pa(1);
     lsu_l1d.walu = 8'({Bytes{1'b1}});
     hold_ar = 0;
-    for (int n = 0; n < 40 && !outstanding[1]; n++) @(posedge clock);
-    if (!outstanding[1])
-      $fatal(
-          1,
-          "CBO.ZERO target_clear starved unsent MSHR read (mshr_busy=%b target_clear=%b)",
-          dut.mshr_busy,
-          dut.target_clear
-      );
-    refill(1);
-    for (int n = 0; n < 60 && !lsu_l1d.wready; n++) @(posedge clock);
-    if (!lsu_l1d.wready) $fatal(1, "CBO.ZERO failed to complete after MSHR drained");
-    @(negedge clock);
-    lsu_l1d.wvalid = 0;
-    lsu_l1d.wzero = 0;
+    fork
+      begin
+        for (int n = 0; n < 40 && !outstanding[1]; n++) @(posedge clock);
+        if (!outstanding[1]) $fatal(1, "CBO.ZERO starved unsent MSHR read");
+        refill(1);
+      end
+      begin
+        for (int n = 0; n < 140 && !lsu_l1d.wready; n++) @(posedge clock);
+        if (!lsu_l1d.wready) $fatal(1, "CBO.ZERO failed to complete");
+        @(negedge clock);
+        lsu_l1d.wvalid = 0;
+        lsu_l1d.wzero = 0;
+      end
+    join
     repeat (4) @(negedge clock);
-    lookup(pa(1), 1);
+    lookup(pa(1), !dut.LocalZeroEn, '0);
     for (int i = 0; i < 4; i++) if (outstanding[i]) refill(i);
-    $display("PASS: RV%0d CBO.ZERO does not starve unsent MSHR and invalidates clean copy", XLEN);
+    $display("PASS: RV%0d CBO.ZERO does not starve unsent MSHR or expose stale data", XLEN);
 
     // Same targeted-store hazard for a non-cacheable (PBMT=NC) RAM store.
     init();

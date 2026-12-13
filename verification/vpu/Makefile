@@ -30,7 +30,7 @@ TOP_SUITES := full fp-stream fp-mixed fp-divsqrt fp-misc fp-wide fp-convert int-
   transfer fp-reduce encoding config-encoding memory-encoding geometry geometry-overlap catalog \
   catalog-matrix indexed-geometry context \
   store-completion \
-  predicate-cache predicate-semantics packed-logic memory move zvkt row-latency
+  predicate-cache predicate-semantics packed-logic memory move zvkt row-latency integer-rows
 ifeq ($(filter $(TOP_SUITE),$(TOP_SUITES)),)
 $(error unsupported TOP_SUITE=$(TOP_SUITE))
 endif

@@ -497,6 +497,40 @@ module tb_cache_stream #(
     $display("PASS: eight consecutive resident byte stores RV%0d", XLEN);
   endtask
 
+  task automatic load_during_store_update;
+    localparam logic [XLEN-1:0] Base = XLEN'('h80075100);
+    logic [XLEN-1:0] expected;
+    load(Base, ram[index_of(Base)]);
+    load(Base + 8, ram[index_of(Base+8)], 1);
+    lsu_l1d.ordered = 0;
+    for (int collision = 0; collision < 2; collision++) begin
+      @(negedge clock);
+      lsu_l1d.waddr = Base;
+      lsu_l1d.walu = 1;
+      lsu_l1d.wdata = XLEN'(128 + collision);
+      lsu_l1d.wvalid = 1;
+      resident_store_hit();
+      @(negedge clock);
+      lsu_l1d.wvalid = 0;
+      lsu_l1d.raddr = collision == 0 ? Base + 8 : Base;
+      lsu_l1d.rvalid = 1;
+      expected = ram[index_of(lsu_l1d.raddr)];
+      if (collision != 0) expected[7:0] = 8'd129;
+      @(negedge clock);
+      if (collision != 0) begin
+        if (lsu_l1d.rready) $fatal(1, "load consumed a bank reserved by the store");
+        @(negedge clock);
+      end
+      if (!lsu_l1d.rready || lsu_l1d.trap || lsu_l1d.rdata != expected)
+        $fatal(1, "incorrect load timing or data during resident write, collision=%0d", collision);
+      @(negedge clock);
+      lsu_l1d.rvalid = 0;
+      idle();
+    end
+    lsu_l1d.ordered = 1;
+    $display("PASS: resident store overlap and bank replay RV%0d", XLEN);
+  endtask
+
   task automatic store_response_hit_transition;
     logic [XLEN-1:0] base;
     base = XLEN'('h80078000);
@@ -1630,7 +1664,10 @@ module tb_cache_stream #(
       if (l1_requests != before_probe_req + 1)
         $fatal(1, "actual L2 replacement left a stale L1D copy");
     end
-    if (WriteBack && L2WriteBack && !dut.L2Inclusive) noninclusive_eviction();
+    if (WriteBack && L2WriteBack && !dut.L2Inclusive) begin
+      noninclusive_eviction();
+      load_during_store_update();
+    end
     if (WriteBack && L2WriteBack && dut.L2Inclusive) begin
       int before_probe_req;
       int clean_before, dirty_before, ack_before;

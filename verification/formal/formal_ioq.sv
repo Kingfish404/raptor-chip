@@ -373,6 +373,17 @@ module formal_ioq_owner (
   wire [I-1:0] second = head + I'(1);
   wire pop_second = dut.ioq_valid_found && live[second] && (completed[second]
       || (completed[head] && response_known[second] && result.valid && wb_accept && dut.bcast_idx == second));
+  // SQ forwarding may suppress the cache request even before allocation.
+  // Preserve A until the cache releases a poisoned response. Check the
+  // forwarding hint and the IOQ pop independently of the SQ payload.
+  if (`RAPT_LSU_MDP_ENTRIES > 0) begin : g_spec_handoff
+    always_comb begin
+      if (exu_lsu.rvalid && dut.ioq_spec_poison[a_owner]) begin
+        no_sq_intercept : assert (!dut.sq_forward_pending);
+        no_store_pop : assert (!(dut.ioq_valid_found && dut.ioq_wen[dut.ioq_head]));
+      end
+    end
+  end
   // A saved successor must win even when another load returns on A or B.
   // Check arbitration independently of the history-based ownership monitor.
   wire [I-1:0] successor = dut.ioq_head + I'(1);
@@ -627,6 +638,12 @@ module formal_ioq_owner (
     always_ff @(posedge clock) begin
       if (past_valid) ring_membership : assert (live[e] == (int'(age) < int'(count)));
       if (past_valid) begin
+        // A speculative owner persists only in a request stage or in the
+        // saved response. Poison cannot coexist with a saved response.
+        if (dut.ioq_spec_issued[e])
+          spec_request_or_response :
+          assert (dut.ioq_complete[e] || (exu_lsu.rvalid && a_owner == I'(e))
+              || (exu_lsu.rvalid_b && b_owner == I'(e)));
         spec_poison_requires_issued : assert (!dut.ioq_spec_poison[e] || dut.ioq_spec_issued[e]);
         if (dut.ioq_spec_issued[e])
           spec_issued_plain_load :

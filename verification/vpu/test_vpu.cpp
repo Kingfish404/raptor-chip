@@ -507,6 +507,32 @@ static void test_row_predicate_writeback() {
     fixed_bus_delay = saved_delay;
 }
 
+// Make the final byte of the last row the only saturating lane. Exercise
+// the packed ALU, the second wide input row, and the high multiplier response.
+static void test_row_saturation() {
+    if (TEST_VLEN != 128) return;
+    for (unsigned op : {0x20u, 0x2eu, 0x27u}) {
+        const bool clip = op == 0x2e;
+        const bool fraction = op == 0x27;
+        const uint64_t operand = fraction ? 0x80 : clip ? 0 : 1;
+        const uint64_t input = fraction ? 0x80 : clip ? 0x100 : 0xff;
+        const uint32_t insn = integer(op, 4, 8, 16, 1, false);
+        initialize();
+        for (unsigned i = 0; i < 32; ++i)
+            host(true, 16 * 16 + (i << clip), clip, i == 31 ? input : 0);
+        for (unsigned mode = 0; mode < 3; ++mode) {
+            configure(1, mode == 0 ? 31 : 32);
+            host(true, 0, 2, mode == 1 ? 0x7fffffff : 0xffffffff);
+            host(true, 8 * 16 + 31, 0, 0x55);
+            write_csr(0x009, 0);
+            require(!command(insn, operand).trap, "row saturation rejected");
+            require(read_csr(0x009) == (mode == 2), "last lane saturation flag");
+            const unsigned expected = mode != 2 ? 0x55 : fraction ? 0x7f : 0xff;
+            require(host(false, 8 * 16 + 31, 0, 0) == expected, "last lane saturation data");
+        }
+    }
+}
+
 // Measure decode through execution completion at the public command interface.
 static void test_row_latency() {
     require(TEST_VLEN == 128 && TEST_ELEN == 64, "row latency geometry");
@@ -575,6 +601,14 @@ static void test_row_latency() {
     for (unsigned lm : {2u, 3u}) {
         configure(lm, 16u << lm);
         std::printf("e8,m%u\n", 1u << lm);
+        run("vsaddu.vv", integer(0x20, 0, 8, 16, 24, true));
+        run("vaadd.vv", integer(0x09, 2, 8, 16, 24, true));
+        run("vssra.vv", integer(0x2b, 0, 8, 16, 24, true));
+        run("vsmul.vv", integer(0x27, 0, 8, 16, 24, true));
+        run("vredsum.vs", integer(0, 2, 8, 16, 24, true));
+        run("vredmax.vs", integer(7, 2, 8, 16, 24, true));
+        run("vslideup.vx", integer(0x0e, 4, 8, 16, 1, true), 19);
+        run("vslide1down.vx", integer(0x0f, 6, 8, 16, 1, true), 19);
         run("vmul.vv", integer(0x25, 2, 8, 16, 24, true));
         run("vmacc.vv", integer(0x2d, 2, 8, 16, 24, true));
         if (lm == 2) {
@@ -603,6 +637,17 @@ int main(int argc, char** argv) {
         dut.retire_cfg_valid = 0;
         dut.retire_cfg = 0;
         dut.reset = 1; tick(); tick(); dut.reset = 0; dut.vector_enabled = 1; eval();
+        if (argc == 2 && std::string(argv[1]) == "--integer-rows") {
+            test_row_saturation();
+            test_vector_slide();
+            test_vector_reduce();
+            test_vector_wide();
+            test_vector_fixed();
+            test_vector_muldiv();
+            test_row_predicate_writeback();
+            dut.final();
+            return 0;
+        }
         if (argc == 2 && std::string(argv[1]) == "--row-latency") {
             test_row_latency();
             dut.final();
@@ -828,6 +873,7 @@ int main(int argc, char** argv) {
         test_vector_carry();
         test_vector_wide();
         test_vector_fixed();
+        test_row_saturation();
         test_vector_reduce();
         test_vector_move();
         test_vector_scalar_move();

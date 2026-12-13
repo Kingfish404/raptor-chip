@@ -1,8 +1,8 @@
 `include "rapt.svh"
 `include "rapt_soc_if.svh"
 
-// One cache-line ownership transfer per AXI beat. Releasing the link between
-// beats allows a stalled R or a missing W to coexist with CPU and device MMIO.
+// Keep each memory transaction within the probed line. A stalled DMA reader
+// must not retain ownership of the link and prevent CPU or device MMIO.
 // Dirty probe responses transfer ownership into a one-line buffer. This lets
 // L2 issue its own victim probes while those words subsequently drain via A/B.
 module rapt_io_coherent_dma #(
@@ -50,7 +50,8 @@ module rapt_io_coherent_dma #(
     ReadR,
     ReadNext,
     WriteB,
-    Reject
+    Reject,
+    ReadDrain
   } state_t;
   state_t state_q;
 
@@ -118,13 +119,20 @@ module rapt_io_coherent_dma #(
   wire pick_write = wr_offer && (!rd_offer || prefer_write_q);
   wire pick = state_q == Idle && (start_allowed_i || writeback_error_o) && !reset;
   wire start = pick && (rd_offer || wr_offer);
-  wire done = (state_q == ReadR && mem.rd_rsp_valid) || (state_q == WriteB && mem.wr_rsp_valid)
+  wire read_space = !rvalid_q || dma_i.rready;
+  wire done = (state_q == ReadR && mem.rd_rsp_valid && read_space) || (state_q == WriteB && mem.wr_rsp_valid)
       || state_q == Reject;
   wire failed = state_q == Reject || (write_q ? mem.wr_rsp_error : mem.rd_rsp_error);
   wire [11:0] wr_next_off = next_offset(wr_q);
-  wire [11:0] rd_next_off = next_offset(rd_q);
-  wire wr_same_line = wr_next_off[11:LineBits] == addr_q[11:LineBits];
-  wire rd_same_line = rd_next_off[11:LineBits] == addr_q[11:LineBits];
+  // A FIXED or short WRAP burst cannot leave its line. Otherwise a
+  // carry out of the aligned beat offset changes the probe address.
+  function automatic logic stays_in_line(input burst_t d);
+    logic [LineBits-1:0] last_byte;
+    last_byte = d.addr[LineBits-1:0] | (LineBits'(d.step) - 1'b1);
+    return !d.mask[LineBits] || !(&last_byte);
+  endfunction
+  wire wr_same_line = stays_in_line(wr_q);
+  wire rd_same_line = stays_in_line(rd_q);
   wire wr_fast_ok = (state_q == WriteB) && write_q && mem.wr_rsp_valid && !mem.wr_rsp_error
       && !bad_q && !wr_q.bad && !writeback_error_o
       && (wr_q.left != 8'd0) && wr_same_line && !reset;
@@ -188,12 +196,18 @@ module rapt_io_coherent_dma #(
   assign mem.rd_req_addr = word_addr;
   assign mem.rd_req_size = 3'(ByteBits);
   assign mem.rd_req_id = '0;
-  assign mem.rd_req_len = '0;
+  // Only naturally aligned full-width INCR beats map one-to-one to RAM
+  // words. Limit the request to the current line even for a longer AXI burst.
+  wire word_t last_offset = ~addr_q[LineBits-1:ByteBits];
+  wire [7:0] line_left = 8'(last_offset);
+  wire burst_read = rd_cacheable_o && (&rd_q.mask) && rd_q.step == 12'(Bytes)
+      && addr_q[ByteBits-1:0] == '0;
+  assign mem.rd_req_len = burst_read ? (rd_q.left < line_left ? rd_q.left : line_left) : '0;
   assign mem.rd_req_burst = 2'b01;
   assign mem.rd_req_pbmt = '0;
   assign mem.rd_req_noallocate = 1'b0;
   assign rd_cacheable_o = rapt_pkg::addr_cacheable(addr_q);
-  assign mem.rd_rsp_ready = state_q == ReadR;
+  assign mem.rd_rsp_ready = state_q == ReadR || state_q == ReadDrain;
   assign mem.wr_req_valid = (flush_word && |dirty_q) || (state_q == Access && write_q);
   assign mem.wr_req_addr = flush_word
       ? {addr_q[XLEN-1:LineBits], word_idx, {ByteBits{1'b0}}} : word_addr;
@@ -280,7 +294,14 @@ module rapt_io_coherent_dma #(
         end
         Access: if (write_q ? mem.wr_req_ready : mem.rd_req_ready)
           state_q <= write_q ? WriteB : ReadR;
-        ReadR: if (done) state_q <= rd_fast_ok ? ReadNext : Idle;
+        ReadR: if (mem.rd_rsp_valid) begin
+          // The response register normally turns over every cycle. On a
+          // stall, drain the unused RAM suffix without advancing rd_q. Resume
+          // at the first undelivered word after a fresh ownership transfer.
+          if (!read_space) state_q <= mem.rd_rsp_last ? Idle : ReadDrain;
+          else if (mem.rd_rsp_last) state_q <= rd_fast_ok ? ReadNext : Idle;
+        end
+        ReadDrain: if (mem.rd_rsp_valid && mem.rd_rsp_last) state_q <= Idle;
         ReadNext: begin
           if (dma_i.rready) begin
             addr_q <= rd_q.addr;

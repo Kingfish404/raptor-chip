@@ -902,17 +902,19 @@ module rapt_l1d #(
       || (l1d_state == LD_A && !cacheable_r && lsu_l1d.ordered)))
       || (target_request && wb_target_hold)
       || (l1d_state == LD_A && wb_read_match && (!mshr_eligible || mshr_buffered || |load_way_hit));
-  assign probe_wb_hold = WriteBack && ((dirty_any && wb_drain_request)
+  wire probe_hold = WriteBack && ((dirty_any && wb_drain_request)
       || wb_queue_hold
       || target_dirty_request
-      || wb_state != WB_IDLE || writeback_error
-      || (update_dirty && l1d_update));
+      || wb_state != WB_IDLE || writeback_error);
+  wire dirty_update_pending = WriteBack && update_dirty && l1d_update;
+  assign probe_wb_hold = probe_hold || dirty_update_pending;
   wire wb_probe_dirty_hold = probe_valid_i && (probe_dirty_request || target_request);
   wire wb_ordinary_dirty_hold = WriteBack && dirty_any
       && (wb_probe_dirty_hold || wb_global_pending || wb_victim_request
           || wb_store_victim || store_resident_dirty || wb_fill_capture);
-  assign wb_hold = probe_wb_hold || wb_ordinary_dirty_hold
+  wire ownership_hold = probe_hold || wb_ordinary_dirty_hold
       || (WriteBack && L2Release && (wb_victim_request || wb_store_victim || wb_fill_victim));
+  assign wb_hold = ownership_hold || dirty_update_pending;
   // Only the load victim (or a store-fill victim during store_fill_window)
   // can be requested in LD_A. Express that state contract before the shared
   // tag probe so store selection cannot reach a load's retry/miss response.
@@ -1184,9 +1186,15 @@ module rapt_l1d #(
       && !(coherent_request && pte_resident);
   `RAPT_SVA_IMPLY(clock, reset, L1D_ATOMIC_ADMISSION_DRAINED, l1d_state == LD_A && l1d_atomic_lock,
                   !mshr_busy)
+  // A resident byte write occupies just one SRAM bank. Admit a normal
+  // load alongside it. LD_A still requires the registered bank-valid bit,
+  // so a collision rereads the bank before the hit can return data.
+  wire overlap_store = resident_update_q && !lsu_l1d.atomic_lock && !lsu_l1d.ordered
+      && !exu_l1d.valid && !probe_valid_i && !coherent_request && !dma_hold_i;
+  wire lookup_hold = ownership_hold || (dirty_update_pending && !overlap_store);
   logic load_speculate;
   assign load_speculate = (l1d_state == IDLE && lsu_l1d.rvalid
-      && !cmu_bcast.flush_pipe && !fence_clear_busy && !wb_hold && !local_store_ready);
+      && !cmu_bcast.flush_pipe && !fence_clear_busy && !lookup_hold && !local_store_ready);
 
 `ifdef RAPT_LSU_HUM
   // Hit-under-miss B channel arm (full logic further below): in LD_D the
@@ -1476,7 +1484,7 @@ module rapt_l1d #(
       .lookup_vtag(lookup_vpn),
       .lookup_valid(l1d_state == IDLE && load_admit && lsu_l1d.rcontext.mmu_en
           && !(exu_l1d.mmu_en && exu_l1d.valid) && !mis_align_load
-          && !cmu_bcast.flush_pipe && !fence_clear_busy && !wb_hold && !local_store_ready
+          && !cmu_bcast.flush_pipe && !fence_clear_busy && !lookup_hold && !local_store_ready
           && !(WriteBack && coherent_write)
           && (!lsu_l1d.atomic_lock || !exu_l1d.reservation_blocked)),
       .lookup_asid(lookup_asid),
@@ -1550,7 +1558,7 @@ module rapt_l1d #(
                        && !(exu_l1d.mmu_en && exu_l1d.valid);
   wire cancel_walk = cmu_bcast.flush_pipe || cmu_bcast.fence_time
       || cmu_bcast.sfence_valid || pmp_flush || hgatp_dtlb_flush;
-  wire idle_can_admit = !cmu_bcast.flush_pipe && !fence_clear_busy && !wb_hold && !local_store_ready
+  wire idle_can_admit = !cmu_bcast.flush_pipe && !fence_clear_busy && !lookup_hold && !local_store_ready
       && !(WriteBack && coherent_write)
       && (!lsu_l1d.atomic_lock || !exu_l1d.reservation_blocked);
   // The L1D must take ownership on the same edge as the walker. Only
@@ -2903,10 +2911,10 @@ module rapt_l1d #(
           end
         end
         LD_MSHR_RSP: begin
-          // Hold the single buffered response until its owner handshakes.
-          // A flush cancels it through the rready gate without publishing it.
-          if (cmu_bcast.flush_pipe || (lsu_l1d.rvalid && rec_addr == lsu_l1d.raddr))
-            l1d_state <= IDLE;
+          // Hold across a pause, but yield to a store even if the SQ masks
+          // the load (e.g. a split store covering different bytes). Only a
+          // matching request sees rready. A masked load retries after drain.
+          if (cmu_bcast.flush_pipe || lsu_l1d.rvalid || lsu_l1d.wvalid) l1d_state <= IDLE;
         end
         default: begin
           l1d_addr  <= '0;

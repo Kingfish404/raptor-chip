@@ -81,13 +81,14 @@ module formal_io_dma_bytes #(
       .mem
   );
   logic read_q, write_q;
+  index_t read_left;
   assign mem.rd_req_ready = mem_ready && !read_q;
   assign mem.wr_req_ready = mem_ready && !write_q;
   assign mem.rd_rsp_valid = read_q && mem_respond;
   assign mem.wr_rsp_valid = write_q && mem_respond;
   assign mem.rd_rsp_error = 0;
   assign mem.wr_rsp_error = mem_error;
-  assign mem.rd_rsp_last = 1;
+  assign mem.rd_rsp_last = read_left == 0;
   assign mem.rd_rsp_data = 0;
   assign mem.rd_rsp_id = 0;
   assign mem.wr_rsp_id = 0;
@@ -109,8 +110,16 @@ module formal_io_dma_bytes #(
       write_q <= 0;
       flush_pending <= 0;
     end else begin
-      if (mem.rd_req_valid && mem.rd_req_ready) read_q <= 1;
-      if (mem.rd_rsp_valid && mem.rd_rsp_ready) read_q <= 0;
+      if (mem.rd_req_valid && mem.rd_req_ready) begin
+        assert (mem.rd_req_len <= dut.rd_q.left);
+        assert (mem.rd_req_len <= 8'(Words - 1) - 8'(mem.rd_req_addr[LineBits-1:ByteBits]));
+        read_q <= 1;
+        read_left <= index_t'(mem.rd_req_len);
+      end
+      if (mem.rd_rsp_valid && mem.rd_rsp_ready) begin
+        read_q <= !mem.rd_rsp_last;
+        read_left <= read_left - 1'b1;
+      end
       if (mem.wr_req_valid && mem.wr_req_ready) begin
         write_q <= 1;
         flush_pending <= |owed;
@@ -150,7 +159,8 @@ module formal_io_dma_bytes #(
   // A held cache-line burst has a finite, strictly decreasing lexicographic rank:
   // (effective remaining beats in the burst, phase, sub-phase remaining mask).
   // Continuing a same-line beat reduces effective remaining beats by 1 while
-  // staying in Access (WriteB -> Access, or ReadR -> ReadNext -> Access).
+  // retaining the link. Discarding a stalled suffix decreases read_left
+  // even when the upstream descriptor and held AXI response cannot advance.
   wire in_read_next = dut.state_q == 4'd7;
   logic [2:0] phase;
   logic [Words+NHARTS:0] remaining;
@@ -179,7 +189,8 @@ module formal_io_dma_bytes #(
       advance = dut.write_q ? mem.wr_req_ready : mem.rd_req_ready;
     end else if (mem.rd_rsp_ready || mem.wr_rsp_ready || dut.done) begin
       phase = 2;
-      advance = dut.done;
+      if (mem.rd_rsp_ready) remaining[0+:$bits(index_t)] = read_left;
+      advance = dut.done || (mem.rd_rsp_valid && mem.rd_rsp_ready);
     end else if (in_read_next) begin
       phase = 1;
       advance = 1'b1;
@@ -190,7 +201,13 @@ module formal_io_dma_bytes #(
   always_ff @(posedge clk) begin
     past_valid <= !reset;
     if (past_valid) begin
-      assert (dut.state_q <= 4'd9);
+      assert (dut.state_q <= 4'd10);
+      assert (read_q == mem.rd_rsp_ready);
+      if (read_q) assert (!dut.write_q && read_left <= dut.rd_q.left);
+      if ($past(rsp.rvalid && !req.rready)) begin
+        assert (rsp.rvalid);
+        assert ($stable({rsp.rid, rsp.rdata, rsp.rresp, rsp.rlast}));
+      end
       assert ((rank == 0) == idle);
       assert (!(dut.wr_pending_q && rsp.bvalid));
       if (dut.state_q == 4'd6) assert (!dut.write_q);
@@ -198,7 +215,7 @@ module formal_io_dma_bytes #(
       if (in_read_next) assert (!dut.write_q && rsp.rvalid && dut.rd_pending_q);
       if (!idle && dut.write_q) assert (dut.wr_pending_q);
       if (!idle && !dut.write_q)
-        assert (dut.rd_pending_q && (in_read_next ? rsp.rvalid : !rsp.rvalid));
+        assert (dut.rd_pending_q && (in_read_next ? rsp.rvalid : read_q || !rsp.rvalid));
       if ($past(rank != 0)) begin
         assert (rank <= $past(rank));
         if ($past(advance)) assert (rank < $past(rank));

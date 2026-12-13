@@ -7,6 +7,7 @@ module tb_io_dma_bursts;
   localparam int X = `RAPT_XLEN;
   localparam int Bytes = X / 8;
   localparam int Size = $clog2(Bytes);
+  localparam int Line = `RAPT_CACHE_LINE_BYTES;
   localparam logic [X-1:0] Base = X'('h80000000);
   logic clk = 0, reset = 1;
   always #5 clk = !clk;
@@ -16,6 +17,8 @@ module tb_io_dma_bursts;
   logic hold, probe, release_ready, inject_error, released, wb_error;
   logic [X-1:0] probe_addr;
   logic read_live, write_live;
+  logic [7:0] read_left;
+  logic read_error;
   int reads, writes, probes;
   rapt_io_coherent_dma #(
       .XLEN(X),
@@ -49,9 +52,9 @@ module tb_io_dma_bursts;
   );
   assign mem.rd_req_ready = !read_live;
   assign mem.rd_rsp_valid = read_live;
-  assign mem.rd_rsp_last = 1;
+  assign mem.rd_rsp_last = read_left == 0;
   assign mem.rd_rsp_id = 0;
-  assign mem.rd_rsp_error = 0;
+  assign mem.rd_rsp_error = read_error && mem.rd_rsp_data == Base + X'(Bytes);
   assign mem.wr_req_ready = !write_live;
   assign mem.wr_rsp_valid = write_live;
   assign mem.wr_rsp_error = inject_error;
@@ -68,10 +71,18 @@ module tb_io_dma_bursts;
       if (probe && (!inject_error || released)) probes <= probes + 1;
       if (probe && inject_error && release_ready) released <= 1;
       if (mem.rd_req_valid && mem.rd_req_ready) begin
+        if (mem.rd_req_burst != 1 || mem.rd_req_size != 3'(Size)
+            || int'(mem.rd_req_addr % X'(Line)) + int'(mem.rd_req_len) * Bytes >= Line)
+          $fatal(1, "RAM read escaped the probed line");
         reads <= reads + 1;
         read_live <= 1;
+        read_left <= mem.rd_req_len;
         mem.rd_rsp_data <= mem.rd_req_addr;
-      end else if (mem.rd_rsp_ready) read_live <= 0;
+      end else if (read_live && mem.rd_rsp_ready) begin
+        read_live <= !mem.rd_rsp_last;
+        read_left <= read_left - 1'b1;
+        mem.rd_rsp_data <= mem.rd_rsp_data + X'(Bytes);
+      end
       if (mem.wr_req_valid && mem.wr_req_ready) begin
         writes <= writes + 1;
         write_live <= 1;
@@ -94,8 +105,10 @@ module tb_io_dma_bursts;
     return a;
   endfunction
   task automatic read_beat(input int offset, input bit last, input logic [1:0] resp);
-    wait (rsp.rvalid);
-    @(negedge clk);
+    if (!rsp.rvalid) begin
+      wait (rsp.rvalid);
+      @(negedge clk);
+    end
     if (rsp.rid != 11 || rsp.rresp != resp || rsp.rlast != last
         || (resp == 0 && rsp.rdata != Base + X'(offset)))
       $fatal(1, "unexpected R data %h resp %b last %b", rsp.rdata, rsp.rresp, rsp.rlast);
@@ -120,6 +133,7 @@ module tb_io_dma_bursts;
   endtask
   initial begin
     req = '0;
+    read_error = 0;
     repeat (3) @(negedge clk);
     reset = 0;
     req.aw = address(3*Bytes, 2, 0);
@@ -130,6 +144,7 @@ module tb_io_dma_bursts;
     write_beat(0, 0);
     write_beat(1, 1);
     wait (rsp.bvalid);
+    @(negedge clk);
     if (rsp.bresp != 0 || rsp.bid != 11) $fatal(1, "unexpected FIXED B");
     read_beat(2 * Bytes, 0, 0);
     read_beat(3 * Bytes, 0, 0);
@@ -159,26 +174,55 @@ module tb_io_dma_bursts;
     if (probes != 4 || reads != 6)
       $fatal(1, "invalid burst reached RAM (probes=%0d reads=%0d)", probes, reads);
 
-    // Verify M1: continuous same-cache-line INCR read burst probes only once.
+    // One probe and one RAM request. Keep the response register turning
+    // over on consecutive clocks, including across a middle-beat error.
     req.rready = 1;
+    read_error = 1;
     issue_read(0, 4, 1);
-    repeat (4) begin
-      do @(posedge clk); while (!rsp.rvalid);
-      if (rsp.rresp != 0) $fatal(1, "same-line read burst error");
+    for (int i = 0; i < 4; i++) begin
+      if (i == 0) begin
+        do @(posedge clk); while (!rsp.rvalid);
+      end else @(posedge clk);
+      if (!rsp.rvalid || rsp.rid != 11 || rsp.rdata != Base + X'(i*Bytes)
+          || rsp.rlast != (i == 3) || rsp.rresp != (i == 1 ? 2 : 0))
+        $fatal(1, "bad streaming beat %0d", i);
     end
     @(negedge clk);
     req.rready = 0;
-    if (probes != 5 || reads != 10)
-      $fatal(1, "same-line INCR read burst probed %0d times (expected 5)", probes);
+    read_error = 0;
+    if (probes != 5 || reads != 7) $fatal(1, "same-line read did not coalesce");
+
+    issue_read(Line - 2 * Bytes, 4, 1);
+    read_beat(Line - 2 * Bytes, 0, 0);
+    read_beat(Line - Bytes, 0, 0);
+    read_beat(Line, 0, 0);
+    read_beat(Line + Bytes, 1, 0);
+    if (probes != 7 || reads != 9) $fatal(1, "missing line split");
+
+    // With R stalled, the link must become available independently of
+    // RREADY. Only the suffix after the held word may be reissued.
+    issue_read(0, 4, 1);
+    wait (rsp.rvalid);
+    repeat (8) begin
+      @(posedge clk);
+      if (!rsp.rvalid || rsp.rdata != Base || rsp.rlast) $fatal(1, "stalled R changed");
+    end
+    @(negedge clk);
+    if (hold || read_live) $fatal(1, "stalled R retained link");
+    read_beat(0, 0, 0);
+    read_beat(Bytes, 0, 0);
+    read_beat(2 * Bytes, 0, 0);
+    read_beat(3 * Bytes, 1, 0);
+    if (probes != 9 || reads != 11) $fatal(1, "bad retry after R stall");
 
     inject_error = 1;
     issue_read(0, 1, 1);
     read_beat(0, 1, 2);
-    if (!wb_error || !released || !hold || writes != 3 || reads != 10)
+    if (!wb_error || !released || !hold || writes != 3 || reads != 11)
       $fatal(1, "dirty writeback error lost");
     issue_read(Bytes, 1, 1);
     read_beat(0, 1, 2);
-    if (writes != 3 || reads != 10) $fatal(1, "escaped failed writeback");
+    if (writes != 3 || reads != 11) $fatal(1, "escaped failed writeback");
     $display("PASS: coherent DMA burst shapes, backpressure, aperture and WB errors RV%0d", X);
     $finish;
   end

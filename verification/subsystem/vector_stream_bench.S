@@ -35,10 +35,14 @@ _start:
     la s6, source
     la s7, destination
 
+    // Timestamp reads can issue before older vector work has retired.
+    // Serialize both samples, including the closing fence in the delta.
     .macro measure kernel, label
     call \kernel
+    fence iorw, iorw
     rdcycle s3
     call \kernel
+    fence iorw, iorw
     rdcycle s4
     sub s4, s4, s3
     la a0, \label
@@ -92,6 +96,30 @@ _start:
     measure move, moves
     measure add, adds
     measure compare, compares
+    li s2, 64
+    measure copy, copy64
+    sb zero, 16(s7)
+    mv s6, s7
+    measure scan, strlen16
+    li t0, 16
+    bne s5, t0, fail
+
+    // Packed arithmetic, reductions and cross-register slides. Use m4 so
+    // the double-width source of vnclip also fits in a legal register group.
+    vsetvli t0, zero, e8, m4, tu, mu
+    vmv.v.i v8, 3
+    vmv.v.i v16, -1
+    vmv.v.i v20, 4
+    li s1, 19
+    measure sat, sats
+    measure avg, avgs
+    measure shr, shrs
+    measure frac, fracs
+    measure clip, clips
+    measure sum, sums
+    measure max, maxs
+    measure up, ups
+    measure down, downs
     fence iorw, iorw
     li a0, 0
     ebreak
@@ -169,6 +197,34 @@ report:
     sb t1, (t0)
     ret
 
+    .macro repeat_op name, op:vararg
+\name:
+    .rept 32
+    \op
+    .endr
+    ret
+    .endm
+    repeat_op sat, vsaddu.vv v24, v16, v8
+    repeat_op avg, vaadd.vv v24, v16, v8
+    repeat_op shr, vssra.vv v24, v16, v8
+    repeat_op frac, vsmul.vv v24, v16, v8
+    repeat_op clip, vnclip.wi v24, v16, 2
+    repeat_op sum, vredsum.vs v24, v16, v8
+    repeat_op max, vredmax.vs v24, v16, v8
+    repeat_op up, vslideup.vx v24, v16, s1
+    repeat_op down, vslide1down.vx v24, v16, s1
+
+copy64:     .asciz "copy64 "
+strlen16:   .asciz "strlen16 "
+sats:       .asciz "vsaddu32 "
+avgs:       .asciz "vaadd32 "
+shrs:       .asciz "vssra32 "
+fracs:      .asciz "vsmul32 "
+clips:      .asciz "vnclip32 "
+sums:       .asciz "vredsum32 "
+maxs:       .asciz "vredmax32 "
+ups:        .asciz "vslideup32 "
+downs:      .asciz "vslide1down32 "
 digits:     .ascii "0123456789abcdef"
 copy512:    .asciz "copy512 "
 copy4096:   .asciz "copy4096 "

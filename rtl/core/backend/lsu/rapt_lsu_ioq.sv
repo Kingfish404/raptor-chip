@@ -608,7 +608,14 @@ module rapt_lsu_ioq #(
   wire [1:0] unused_col_span[IOQ_SIZE];
   for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_compare_addr
     for (genvar o = 0; o < IOQ_SIZE; o++) begin : g_byte_overlap
-      assign ioq_overlap[e][o] = word_overlap[e][o] && |(byte_lanes[e] & byte_lanes[o]);
+      // CBO.ZERO covers an aligned 64-byte block even on smaller cache lines.
+      // Translation preserves bits 11:6. Keep split loads conservative so a
+      // second fragment across a block or page boundary cannot escape.
+      wire zero_alias = ioq_alu[o][4:0] ==
+      `RAPT_CBO_ZERO_WALU
+      && (ioq_eff_addr[e][11:6] == ioq_eff_addr[o][11:6] || |ioq_span_words[e]);
+      assign ioq_overlap[e][o] = zero_alias
+          || (word_overlap[e][o] && |(byte_lanes[e] & byte_lanes[o]));
     end
     assign unused_col_addr[e] = '0;
     assign unused_col_span[e] = '0;
@@ -679,7 +686,7 @@ module rapt_lsu_ioq #(
     wire cbo_zero_store = ioq_alu[e][4:0] == `RAPT_CBO_ZERO_WALU;
     wire cbo_mgmt_store = ioq_alu[e][4:0] == `RAPT_CBO_MGMT_WALU;
     wire cbo_store = cbo_zero_store || cbo_mgmt_store;
-    wire unresolved = !ioq_addr_ready[e] || cbo_zero_store;
+    wire unresolved = !ioq_addr_ready[e];
     assign barriers[e] = (ioq_valid[e] && ioq_atom[e] && ioq_acquire[e])
         || (stores[e] && unresolved);
     assign hard_barriers[e] = (ioq_valid[e] && ioq_atom[e]
@@ -2230,6 +2237,13 @@ module rapt_lsu_ioq #(
       && ((ioq_ren[ioq_head] && head_skip_lsu)
           || (ioq_wen[ioq_head] && !head_is_cbo_mgmt && head_store_mmio));
 
+  // An alias entering the SQ would mask A's request while L1D holds its
+  // buffered MSHR response. A partial store in turn needs L1D idle to drain.
+  // The registered store check gives poison time to latch before handoff.
+  // Hold both the store and its forwarding hint until A consumes or retries
+  // the request. B has no buffered response and can retry independently.
+  wire store_admit = exu_lsu.stq_ready && !(load_req_valid_q && ioq_spec_poison[active_idx]);
+
   // Keep ordinary and atomic head admission separate. The shared completion
   // outlet still arbitrates one packet, while only the atomic branch sees
   // reservation state and the special AMO write-fault rule.
@@ -2237,7 +2251,7 @@ module rapt_lsu_ioq #(
       && !(cancel_pending && ioq_younger[ioq_head])
       && ioq_base_ready[ioq_head]
       && ioq_data_ready[ioq_head] && (!ioq_wen[ioq_head] || head_store_check_valid_q)
-      && (!ioq_wen[ioq_head] || (ioq_mmu_en[ioq_head] == 0 && exu_lsu.stq_ready))
+      && (!ioq_wen[ioq_head] || (ioq_mmu_en[ioq_head] == 0 && store_admit))
       && head_fpr_ready;
   assign head_nonatomic_ready = head_common_ready
       && (ioq_ren[ioq_head] ? head_load_done : ioq_mmu_en[ioq_head] == 0);
@@ -2268,7 +2282,7 @@ module rapt_lsu_ioq #(
       && !head_store_fault
       && (ioq_ren[ioq_head] ? ioq_complete[ioq_head] : ioq_mmu_en[ioq_head] == 0)
       && ioq_mmu_en[ioq_head] == 0
-      && exu_lsu.stq_ready
+      && store_admit
       && !head_is_cbo_mgmt
       && !(ioq_atom[ioq_head] && ioq_alu[ioq_head] ==
       `RAPT_ATO_SC__
