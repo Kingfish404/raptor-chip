@@ -1728,7 +1728,8 @@ module tb_ioq_store_stage;
     cmu_bcast.sfence_valid = 1;
     tick(1);
     cmu_bcast.sfence_valid = 0;
-    check(dut.g_store_utlb.utlb_valid_q == 0, "sfence retained store translations");
+    check(dut.u_store_precheck.g_store_utlb.utlb_valid_q == 0,
+          "sfence retained store translations");
     exu_l1d.paddr = Pa + XLEN'(4096);
     exu_l1d.ready = 1;
     tick(1);
@@ -1798,36 +1799,40 @@ module tb_ioq_store_stage;
     csr_bcast.dmmu_en = 1;
     exu_lsu.stq_ready = 1;
     for (int i = 0; i < 4; i++) refill_page(Va + XLEN'(4096 * i), Pa + XLEN'(4096 * i), 0);
-    check(&dut.g_store_utlb.utlb_valid_q, "four translations did not occupy four ways");
+    check(&dut.u_store_precheck.g_store_utlb.utlb_valid_q,
+          "four translations did not occupy four ways");
     refill_page(Va, Pa + 4096, 0);
-    check(dut.g_store_utlb.utlb_rr_q == 0, "duplicate consumed a replacement way");
+    check(dut.u_store_precheck.g_store_utlb.utlb_rr_q == 0, "duplicate consumed a replacement way");
     refill_page(Va + 16384, Pa, 0);
-    check(dut.g_store_utlb.utlb_rr_q == 1, "replacement did not advance");
+    check(dut.u_store_precheck.g_store_utlb.utlb_rr_q == 1, "replacement did not advance");
     csr_bcast.satp_ppn += 1'b1;
     tick(1);
-    check(dut.g_store_utlb.utlb_valid_q == 0, "new root retained old PPNs");
+    check(dut.u_store_precheck.g_store_utlb.utlb_valid_q == 0, "new root retained old PPNs");
     refill_page(Va, Pa, 0);
     csr_bcast.satp_asid += 1'b1;
     refill_page(Va, Pa + 4096, 0);
-    check($countones(dut.g_store_utlb.utlb_valid_q) == 2, "distinct ASIDs shared a way");
+    check($countones(dut.u_store_precheck.g_store_utlb.utlb_valid_q) == 2,
+          "distinct ASIDs shared a way");
     // Drive the fence's invalidation broadcast as the production CMU does.
     cmu_bcast.fence_time = 1;
     cmu_bcast.mem_context_invalidate = 1;
     tick(1);
     cmu_bcast.fence_time = 0;
     cmu_bcast.mem_context_invalidate = 0;
-    check(dut.g_store_utlb.utlb_valid_q == 0, "fence retained store translations");
+    check(dut.u_store_precheck.g_store_utlb.utlb_valid_q == 0, "fence retained store translations");
     refill_page(Va, Pa, 1);
-    check(dut.g_store_utlb.utlb_valid_q == 0, "non-default PBMT populated a way");
+    check(dut.u_store_precheck.g_store_utlb.utlb_valid_q == 0, "non-default PBMT populated a way");
 `ifdef RAPT_H_EXTENSION
     csr_bcast.eff_data_guest = 1;
     refill_page(Va, Pa, 0);
-    check(dut.g_store_utlb.utlb_valid_q == 0, "guest translation populated a host way");
+    check(dut.u_store_precheck.g_store_utlb.utlb_valid_q == 0,
+          "guest translation populated a host way");
     csr_bcast.eff_data_guest = 0;
     refill_page(Va, Pa, 0);
     csr_bcast.hgatp_flush = 1;
     tick(1);
-    check(dut.g_store_utlb.utlb_valid_q == 0, "HGATP flush retained store translations");
+    check(dut.u_store_precheck.g_store_utlb.utlb_valid_q == 0,
+          "HGATP flush retained store translations");
     csr_bcast.hgatp_flush = 0;
 `endif
   endtask

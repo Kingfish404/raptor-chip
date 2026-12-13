@@ -49,7 +49,11 @@ static void check(uint32_t insn,unsigned sew,unsigned rm,bool enabled,bool vill)
  const unsigned form=(insn>>12)&7;
  const Entry* entry=nullptr;
  for(const auto&e:table)if((insn&127)==0x57&&(form==1||form==5)&&(insn>>26)==e.funct&&(!e.scalar_only||form==5)&&(!e.sqrt||(form==1&&((insn>>15)&31)==0))&&(e.misc!=5||(form==1&&((insn>>15)&31)==16))&&(e.misc<12||(form==1&&((insn>>15)&31)==(e.misc==12?5u:4u)))&&(e.convert<0||(form==1&&((insn>>15)&31)==(e.convert==0?12u:e.convert==1?20u:21u))))entry=&e;
- const bool legal=entry&&enabled&&!vill&&rm<5&&(sew==2||(sew==3&&TEST_ELEN==64))&&(!(entry->widen||entry->convert>=0)||(sew==2&&TEST_ELEN==64));
+ const bool uses_frm = entry && !(entry->misc >= 0 && entry->misc != 12)
+     && !(entry->convert == 0 || entry->convert == 2);
+ const bool legal = entry && enabled && !vill && (!uses_frm || rm < 5)
+     && (sew == 2 || (sew == 3 && TEST_ELEN == 64))
+     && (!(entry->widen || entry->convert >= 0) || (sew == 2 && TEST_ELEN == 64));
  uint64_t scalar=d.scalar;
  if(sew==2&&(scalar>>32)!=UINT32_MAX)scalar=0x7fc00000;
  const uint64_t data[]={d.vs2,form==5?scalar:uint64_t(d.vs1),d.old_destination,0};

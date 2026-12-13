@@ -1009,7 +1009,7 @@ def layout_nodes(modules: list[dict[str, Any]], values: dict[str, Any], extra: d
             {
                 "id": "rapt_operand_stage",
                 "short": "OPS",
-                "file": "rtl/core/backend/rob/rapt_rou.sv",
+                "file": "rtl/core/backend/rob/rapt_operand_stage.sv",
                 "domain": "backend",
                 "stage": 3,
                 "summary": "Operand stage: registers one renamed group before the ROU UOQ reads PRF operands.",

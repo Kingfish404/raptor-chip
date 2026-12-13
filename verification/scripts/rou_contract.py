@@ -201,6 +201,8 @@ KEEP_PREFIX = (
     # Preserve the head, flags and prefix reductions across that edge.
     "dut_rou.rob_head", "dut_rou.registered_flags", "dut_rou.head_wen_q",
     "dut_rou.prefix_ready_q", "dut_rou.prefix_store_q", "dut_rou.prefix_drain_q",
+    "dut_rou.u_commit_window.head_wen_q", "dut_rou.u_commit_window.prefix_ready_q",
+    "dut_rou.u_commit_window.prefix_store_q", "dut_rou.u_commit_window.prefix_drain_q",
 )
 
 COMPOSED_MUTATIONS = {

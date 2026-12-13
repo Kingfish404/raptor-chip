@@ -232,59 +232,27 @@ module rapt_csr #(
   assign vstime_irq = HypEn64 && sstc_en && henvcfg_q[HenvStceBit]
       && ((time64 + 64'(htimedelta_q)) >= vstimecmp_q);
 
-  // PMP CSR slots are packed according to XLEN; only RAPT_PMP_NUM are usable.
-  // Reserved bits [6:5] of each cfg byte are WARL-zero (mask 8'h9F).
-  // pmpaddr is stored in its raw CSR form (byte_addr >> 2).
   localparam int PMPAddrW = `RAPT_PMPADDR_BITS;
-  localparam int PMPGrain = `RAPT_PMP_GRANULARITY_LOG2 - 2;
-  localparam logic [PMPAddrW-1:0] PMPTorLow = (PMPAddrW'(1) << PMPGrain) - 1;
-  localparam logic [PMPAddrW-1:0] PMPNapotLow =
-      (PMPAddrW'(1) << (PMPGrain > 0 ? PMPGrain - 1 : 0)) - 1;
-  // Match pmp_update_if.IDX_W without a hierarchical constant expression.
-  localparam int PMPIndexW = $clog2(`RAPT_PMP_NUM);
-  localparam int PMPCheckAddrW = `RAPT_PADDR_BITS - 2;
-  localparam logic [11:0] PMPAddrBase = `RAPT_CSR_PMPADDR0;
-  localparam logic [11:0] PMPAddrLast = `RAPT_CSR_PMPADDR15;
-  // Only pmpcfg0-3 / pmpaddr0-15 are decoded (4-bit slot index), so more
-  // usable entries would alias onto the decoded slots.
-  if (`RAPT_PMP_NUM < 1 || `RAPT_PMP_NUM > 16 || `RAPT_PMP_NUM > `RAPT_PMP_CSR_NUM)
-  begin : g_invalid_pmp_num
-    $error("rapt_csr decodes at most 16 PMP entries (RAPT_PMP_NUM=%0d)", `RAPT_PMP_NUM);
-  end
-  // Legalize reserved W=1/R=0 to no permissions, preserving mode and lock.
-  // Storage and distributed permission replicas must receive the same byte.
-  function automatic logic [7:0] legalize_pmpcfg(input logic [7:0] raw);
-    logic [7:0] value;
-    value = raw & 8'h9f;
-    if (PMPGrain > 0 && value[`RAPT_PMPCFG_A_] == `RAPT_PMP_A_NA4)
-      value[`RAPT_PMPCFG_A_] = `RAPT_PMP_A_OFF;
-    if (!value[0] && value[1]) value[2:0] = 3'b000;
-    return value;
-  endfunction
-
-  logic [XLEN-1:0] pmpcfg_legal_wdata;
-  for (genvar lane = 0; lane < XLEN / 8; lane++) begin : g_pmpcfg_legal
-    assign pmpcfg_legal_wdata[lane*8+:8] = legalize_pmpcfg(rou_csr.csr_wdata[lane*8+:8]);
-  end
-  logic [7:0]          pmpcfg_r [`RAPT_PMP_CSR_NUM];
-  logic [PMPAddrW-1:0] pmpaddr_r[`RAPT_PMP_CSR_NUM];
-  for (genvar i = `RAPT_PMP_NUM; i < `RAPT_PMP_CSR_NUM; i++) begin : g_pmp_roz
-    assign pmpcfg_r[i] = '0;
-    assign pmpaddr_r[i] = '0;
-  end
-
-  // A locked TOR entry also protects the preceding address (its lower bound).
-  function automatic logic pmp_addr_locked(input logic [3:0] index);
-    return pmpcfg_r[index][`RAPT_PMPCFG_L_]
-        || ((index < 4'(`RAPT_PMP_NUM - 1))
-            && pmpcfg_r[index + 4'd1][`RAPT_PMPCFG_L_]
-            && (pmpcfg_r[index + 4'd1][`RAPT_PMPCFG_A_] == `RAPT_PMP_A_TOR));
-  endfunction
-
-  // trap handle
-  logic smode_medeleg;
-  logic smode_mideleg;
-  logic smode_handle;
+  logic [7:0] pmpcfg_r[`RAPT_PMP_CSR_NUM] /* verilator public_flat_rd */;
+  logic [PMPAddrW-1:0] pmpaddr_r[`RAPT_PMP_CSR_NUM] /* verilator public_flat_rd */;
+  logic pmp_read_hit;
+  logic [XLEN-1:0] pmp_rdata;
+  rapt_csr_pmp #(
+      .XLEN(XLEN)
+  ) u_pmp (
+      .clock(clock),
+      .reset(reset),
+      .write_csr(write_csr),
+      .csr_waddr(rou_csr.csr_addr),
+      .eff_waddr(eff_waddr),
+      .eff_raddr(eff_raddr),
+      .csr_wdata(rou_csr.csr_wdata),
+      .pmp_update(pmp_update),
+      .pmp_read_hit(pmp_read_hit),
+      .pmp_rdata(pmp_rdata),
+      .pmpcfg_o(pmpcfg_r),
+      .pmpaddr_o(pmpaddr_r)
+  );
 
   // mip read-back: CLINT and PLIC levels are reflected as hardware-pending
   // bits. SSIP/STIP/SEIP remain software-writable in csr[MIP____]; SEIP is
@@ -305,24 +273,37 @@ module rapt_csr #(
   // Priv v1.11 mcountinhibit: CY(0), IR(2), and HPM3(3) when Sscofpmf is enabled;
   // bit 1 (time) and unimplemented HPM bits [31:4] are hardwired zero.
   localparam logic [3:0] McountinhibitWmask = rapt_pkg::SscofpmfEnable ? 4'b1101 : 4'b0101;
-  localparam logic [4:0] HpmEvent3InhMask = HypEn64 ? 5'b11111 : 5'b11100;
   logic [3:0] mcountinhibit_q;
-  logic [63:0] mhpmcounter3_q;
-  logic mhpmevent3_of_q;
-  logic [4:0] mhpmevent3_inh_q;
-  logic [7:0] mhpmevent3_sel_q;
-  logic [63:0] mhpmevent3_val;
-  logic hpm3_inhibited, hpm3_inc, scountovf_en;
-  assign mhpmevent3_val = {mhpmevent3_of_q, mhpmevent3_inh_q, 50'b0, mhpmevent3_sel_q};
-  assign hpm3_inhibited = (priv_mode == `RAPT_PRIV_M) ? mhpmevent3_inh_q[4]
-      : (HypEn64 && virt_q)
-        ? ((priv_mode == `RAPT_PRIV_S) ? mhpmevent3_inh_q[1] : mhpmevent3_inh_q[0])
-        : ((priv_mode == `RAPT_PRIV_S) ? mhpmevent3_inh_q[3] : mhpmevent3_inh_q[2]);
-  assign hpm3_inc = rapt_pkg::SscofpmfEnable && rou_csr.fence_retired
-      && (mhpmevent3_sel_q == 8'd1) && !hpm3_inhibited
-      && !mcountinhibit_q[`RAPT_CSR_MCOUNTINHIBIT_HPM3];
-  assign scountovf_en = (priv_mode == `RAPT_PRIV_M) ? 1'b1
-      : (HypEn64 && virt_q) ? (csr[MCOUNTE][3] & hcounteren_q[3]) : csr[MCOUNTE][3];
+  logic aux_read_hit, hpm3_overflow_pulse;
+  logic [XLEN-1:0] aux_rdata;
+  rapt_csr_aux #(
+      .XLEN(XLEN),
+      .HypEn64(HypEn64)
+  ) u_aux (
+      .clock(clock),
+      .reset(reset),
+      .write_csr(write_csr),
+      .debug_access(rou_csr.debug_access),
+      .debug_enable(rou_csr.debug_enable),
+      .eff_raddr(eff_raddr),
+      .eff_waddr(eff_waddr),
+      .csr_wdata(rou_csr.csr_wdata),
+      .priv_mode(priv_mode),
+      .virt_q(virt_q),
+      .mcountinhibit_hpm3(mcountinhibit_q[`RAPT_CSR_MCOUNTINHIBIT_HPM3]),
+      .mcounteren_hpm3(csr[MCOUNTE][3]),
+      .hcounteren_hpm3(hcounteren_q[3]),
+      .fence_retired(rou_csr.fence_retired),
+      .aux_read_hit(aux_read_hit),
+      .aux_rdata(aux_rdata),
+      .hpm3_overflow_pulse(hpm3_overflow_pulse),
+      .trigger_enable(csr_bcast.trigger_enable),
+      .trigger_pc(csr_bcast.trigger_pc),
+      .mstateen_se0(mstateen_se0_q),
+      .mstateen0_envcfg(mstateen0_envcfg_q),
+      .hstateen_se0(hstateen_se0_q),
+      .hstateen0_envcfg(hstateen0_envcfg_q)
+  );
   localparam logic [XLEN-1:0] VirtIrqMask = HypEn64 ? XLEN'(12'h444) : '0;
   localparam logic [XLEN-1:0] MedelegWmask = XLEN'(`RAPT_CSR_MEDELEG_WMASK)
       | (HypEn64 ? XLEN'(24'hf0_0400) : '0);
@@ -489,50 +470,8 @@ module rapt_csr #(
       default:             waddr_reg = MNONE__;
     endcase
   end
-  logic trigger_select;
-  logic [1:0][XLEN-1:0] trigger_data;
-  logic [1:0][5:0] trigger_mode;  // VS, VU, M, S, U, execute
-  wire [XLEN-1:0] trigger_control = (XLEN'(6) << (XLEN-4)) | (XLEN'(1) << (XLEN-5))
-      | (HypEn64 ? (XLEN'(trigger_mode[trigger_select][5:4]) << 23) : '0)
-      | (XLEN'(1) << 12) | (XLEN'(trigger_mode[trigger_select][3]) << 6)
-      | (XLEN'(trigger_mode[trigger_select][2:0]) << 2);
-  always_ff @(posedge clock) begin
-    if (reset) begin
-      trigger_select <= 1'b0;
-      trigger_mode <= '0;
-      trigger_data <= '0;
-    end else if (write_csr) begin
-      // Retain the last legal index when the debugger enumerates past it.
-      if (eff_waddr == 12'h7a0 && rou_csr.csr_wdata <= 1) trigger_select <= rou_csr.csr_wdata[0];
-      if (rou_csr.debug_access && eff_waddr == 12'h7a1)
-        trigger_mode[trigger_select] <= rou_csr.csr_wdata[XLEN-1-:4] == 6 ? {
-          HypEn64 ? rou_csr.csr_wdata[24:23] : 2'b00,
-          rou_csr.csr_wdata[6],
-          rou_csr.csr_wdata[4:2]
-        } : '0;
-      if (rou_csr.debug_access && eff_waddr == 12'h7a2)
-        trigger_data[trigger_select] <= rou_csr.csr_wdata;
-    end
-  end
-  for (genvar t = 0; t < 2; t++) begin : g_trigger
-    localparam int PcBits = `RAPT_PC_BITS_OF(XLEN);
-    wire [PcBits-1:0] pc = PcBits'(trigger_data[t]);
-    wire mode_enabled = virt_q
-        ? (priv_mode == `RAPT_PRIV_S ? trigger_mode[t][5] : trigger_mode[t][4])
-        : (priv_mode == `RAPT_PRIV_M ? trigger_mode[t][3]
-           : priv_mode == `RAPT_PRIV_S ? trigger_mode[t][2] : trigger_mode[t][1]);
-    assign csr_bcast.trigger_enable[t] = rou_csr.debug_enable && mode_enabled && trigger_mode[t][0]
-        && trigger_data[t] == `RAPT_PC_SEXT(XLEN, pc);
-    assign csr_bcast.trigger_pc[t] = pc;
-  end
-
   always_comb begin
     case (eff_raddr)
-      12'h7a0: exu_csr.rdata = XLEN'(trigger_select);
-      12'h7a1: exu_csr.rdata = trigger_control;
-      12'h7a2: exu_csr.rdata = trigger_data[trigger_select];
-      12'h7a4: exu_csr.rdata = XLEN'(32'h0100_0040);
-      12'h7a3, 12'h7a5: exu_csr.rdata = '0;
       `RAPT_CSR_FFLAGS: exu_csr.rdata = XLEN'(csr[FCSR][4:0]);
       `RAPT_CSR_FRM: exu_csr.rdata = XLEN'(csr[FCSR][7:5]);
       `RAPT_CSR_FCSR: exu_csr.rdata = XLEN'(csr[FCSR][7:0]);
@@ -577,57 +516,9 @@ module rapt_csr #(
       `RAPT_CSR_IMPID____: exu_csr.rdata = '0;
       `RAPT_CSR_MHARTID__: exu_csr.rdata = hart_id_i;
       default: begin
-        // PMP CSR reads. RV32: pmpcfg0..3 each packs 4 cfg bytes (entries 4*i..4*i+3).
-        // RV64: pmpcfg0 packs entries 0..7 (8 bytes), pmpcfg2 packs entries 8..15;
-        //       pmpcfg1/pmpcfg3 are illegal (rejected before CSR execution).
-        // Upper read-only-zero slots are supplied by g_pmp_roz.
-        if (eff_raddr == `RAPT_CSR_PMPCFG0) begin
-          exu_csr.rdata = (XLEN == 64)
-                        ? XLEN'({pmpcfg_r[7], pmpcfg_r[6], pmpcfg_r[5], pmpcfg_r[4],
-                                 pmpcfg_r[3], pmpcfg_r[2], pmpcfg_r[1], pmpcfg_r[0]})
-                        : XLEN'({pmpcfg_r[3], pmpcfg_r[2], pmpcfg_r[1], pmpcfg_r[0]});
-        end else if (eff_raddr == `RAPT_CSR_PMPCFG1) begin
-          exu_csr.rdata = (XLEN == 64) ? '0
-              : XLEN'({pmpcfg_r[7], pmpcfg_r[6], pmpcfg_r[5], pmpcfg_r[4]});
-        end else if (eff_raddr == `RAPT_CSR_PMPCFG2) begin
-          exu_csr.rdata = (XLEN == 64)
-                        ? XLEN'({pmpcfg_r[15], pmpcfg_r[14], pmpcfg_r[13], pmpcfg_r[12],
-                                 pmpcfg_r[11], pmpcfg_r[10], pmpcfg_r[9],  pmpcfg_r[8]})
-                        : XLEN'({pmpcfg_r[11], pmpcfg_r[10], pmpcfg_r[9], pmpcfg_r[8]});
-        end else if (eff_raddr == `RAPT_CSR_PMPCFG3) begin
-          exu_csr.rdata = (XLEN == 64) ? '0
-                        : XLEN'({pmpcfg_r[15], pmpcfg_r[14], pmpcfg_r[13], pmpcfg_r[12]});
-        end else if (eff_raddr >= PMPAddrBase && eff_raddr <= PMPAddrLast) begin
-          // Read masking never changes the underlying bit G-1, which must
-          // survive NAPOT -> TOR/OFF -> NAPOT without an address write.
-          if (int'(eff_raddr[3:0]) >= `RAPT_PMP_NUM) exu_csr.rdata = '0;
-          else if (pmpcfg_r[eff_raddr[3:0]][4])
-            exu_csr.rdata = XLEN'(pmpaddr_r[eff_raddr[3:0]]) | XLEN'(PMPNapotLow);
-          else exu_csr.rdata = XLEN'(pmpaddr_r[eff_raddr[3:0]]) & ~XLEN'(PMPTorLow);
-        end else if (rapt_pkg::SscofpmfEnable
-            && (eff_raddr == `RAPT_CSR_MHPMCOUNTER3 || eff_raddr == `RAPT_CSR_HPMCOUNTER3)) begin
-          exu_csr.rdata = XLEN'(mhpmcounter3_q[XLEN-1:0]);
-        end else if (rapt_pkg::SscofpmfEnable && XLEN == 32
-            && (eff_raddr == `RAPT_CSR_MHPMCOUNTER3H || eff_raddr == `RAPT_CSR_HPMCOUNTER3H)) begin
-          exu_csr.rdata = XLEN'(mhpmcounter3_q[63:32]);
-        end else if (rapt_pkg::SscofpmfEnable && eff_raddr == `RAPT_CSR_MHPMEVENT3) begin
-          exu_csr.rdata = XLEN'(mhpmevent3_val[XLEN-1:0]);
-        end else if (rapt_pkg::SscofpmfEnable && XLEN == 32
-            && eff_raddr == `RAPT_CSR_MHPMEVENT3H) begin
-          exu_csr.rdata = XLEN'(mhpmevent3_val[63:32]);
-        end else if (rapt_pkg::SscofpmfEnable && eff_raddr == `RAPT_CSR_SCOUNTOVF) begin
-          exu_csr.rdata = (scountovf_en && mhpmevent3_of_q) ? XLEN'(32'h0000_0008) : '0;
-        end else if (rapt_pkg::SmstateenEnable && XLEN == 64 && eff_raddr >=
-            `RAPT_CSR_MSTATEEN0
-            && eff_raddr <= `RAPT_CSR_MSTATEEN3) begin
-          exu_csr.rdata = (XLEN'(mstateen_se0_q[eff_raddr[1:0]]) << 63)
-              | (eff_raddr[1:0] == 2'd0 ? (XLEN'(mstateen0_envcfg_q) << 62) : '0);
-        end else if (rapt_pkg::SmstateenEnable && XLEN == 32 && eff_raddr >=
-            `RAPT_CSR_MSTATEEN0H
-            && eff_raddr <= `RAPT_CSR_MSTATEEN3H) begin
-          exu_csr.rdata = (XLEN'(mstateen_se0_q[eff_raddr[1:0]]) << 31)
-              | (eff_raddr[1:0] == 2'd0 ? (XLEN'(mstateen0_envcfg_q) << 30) : '0);
-        end else if (HypEn64) begin
+        if (pmp_read_hit) exu_csr.rdata = pmp_rdata;
+        else if (aux_read_hit) exu_csr.rdata = aux_rdata;
+        else if (HypEn64) begin
           case (eff_raddr)
             `RAPT_CSR_VSSTATUS:   exu_csr.rdata = vsstatus_q;
             `RAPT_CSR_VSIE_____:  exu_csr.rdata = (csr[MIE____] & hideleg_q & VirtIrqMask) >> 1;
@@ -653,13 +544,7 @@ module rapt_csr #(
             `RAPT_CSR_HGATP:      exu_csr.rdata = hgatp_q;
             `RAPT_CSR_MTINST:     exu_csr.rdata = mtinst_q;
             `RAPT_CSR_MTVAL2:     exu_csr.rdata = mtval2_q;
-            `RAPT_CSR_HSTATEEN0, `RAPT_CSR_HSTATEEN1, `RAPT_CSR_HSTATEEN2, `RAPT_CSR_HSTATEEN3:
-              exu_csr.rdata = rapt_pkg::SmstateenEnable
-                  ? ((XLEN'(hstateen_se0_q[eff_raddr[1:0]] & mstateen_se0_q[eff_raddr[1:0]]) << 63)
-                     | (eff_raddr[1:0] == 2'd0
-                        ? (XLEN'(hstateen0_envcfg_q & mstateen0_envcfg_q) << 62) : '0))
-                  : '0;
-            default: exu_csr.rdata = '0;
+            default:              exu_csr.rdata = '0;
           endcase
         end else exu_csr.rdata = '0;
       end
@@ -684,83 +569,70 @@ module rapt_csr #(
 
   logic [XLEN-1:0] mret_mstatus_next, sret_mstatus_next;
   logic trap_enter, trap_to_s, trap_to_vs;
-  logic [XLEN-1:0] trap_cause, vs_trap_cause, trap_tval, trap_epc;
-  logic final_is_int;
-  logic [5:0] final_code;
+  logic [XLEN-1:0] trap_cause, vs_trap_cause, trap_tval;
+  logic [XLEN-1:1] trap_epc_half;
   logic is_guest_pf, is_data_gva_cause, is_any_gva_cause, d_mprv_guest;
+  logic [1:0] priv_next;
+  logic virt_next;
 
-  assign final_is_int = trap_cause[XLEN-1];
-  assign final_code = trap_cause[5:0];
-  // medeleg/hedeleg only apply to synchronous exceptions (cause MSB=0) and
-  // mideleg/hideleg only to interrupts (cause MSB=1): both cause spaces share
-  // the low index bits, e.g. M-timer (7) versus store/AMO access fault (7).
-  // ecall/ebreak causes are resolved first, so they use the same delegation.
-  assign smode_medeleg = !final_is_int && (7'(final_code) < 7'(XLEN))
-      && csr[MEDELEG][final_code[$clog2(XLEN)-1:0]];
-  assign smode_mideleg = final_is_int && (7'(final_code) < 7'(XLEN))
-      && csr[MIDELEG][final_code[$clog2(XLEN)-1:0]];
-  assign smode_handle = (priv_mode == `RAPT_PRIV_S || priv_mode == `RAPT_PRIV_U)
-      && (smode_medeleg || smode_mideleg);
-  assign trap_to_vs = HypEn64 && virt_q && smode_handle
-      && (final_is_int ? hideleg_q[final_code[$clog2(XLEN)-1:0]]
-                       : hedeleg_q[final_code[$clog2(XLEN)-1:0]]);
-  assign trap_to_s = smode_handle && !trap_to_vs;
-  assign vs_trap_cause = (final_is_int
-      && (final_code == 6'd2 || final_code == 6'd6 || final_code == 6'd10))
-      ? ((XLEN'(1) << (XLEN - 1)) | XLEN'(final_code - 6'd1)) : trap_cause;
-  assign is_guest_pf = !final_is_int
-      && (final_code == 6'd20 || final_code == 6'd21 || final_code == 6'd23);
-  assign is_data_gva_cause = !final_is_int && (
-      final_code == 6'd4 || final_code == 6'd5 || final_code == 6'd6 || final_code == 6'd7
-      || final_code == 6'd13 || final_code == 6'd15
-      || final_code == 6'd21 || final_code == 6'd23);
-  assign is_any_gva_cause = is_data_gva_cause || (!final_is_int && (
-      final_code == 6'd0 || final_code == 6'd1 || final_code == 6'd3
-      || final_code == 6'd12 || final_code == 6'd20));
-  assign d_mprv_guest = HypEn64 && (priv_mode == `RAPT_PRIV_M)
-      && csr[MSTATUS][`RAPT_CSR_MSTATUS_MPRV]
-      && (csr[MSTATUS][`RAPT_CSR_MSTATUS_MPP_] != `RAPT_PRIV_M)
-      && mstatus64[39];
-
-  always_comb begin
-    trap_enter = 1'b0;
-    trap_cause = rou_csr.cause;
-    trap_tval = rou_csr.tval;
-    trap_epc = `RAPT_PC_SEXT(XLEN, rou_csr.pc);
-    if (rou_csr.ecall) begin
-      trap_enter = 1'b1;
-      trap_cause = priv_mode == `RAPT_PRIV_M ? `RAPT_CAUSE_ECALL_M
-          : priv_mode == `RAPT_PRIV_S
-            ? ((HypEn64 && virt_q) ? `RAPT_CAUSE_ECALL_VS : `RAPT_CAUSE_ECALL_S)
-            : `RAPT_CAUSE_ECALL_U;
-      trap_tval = '0;
-    end else if (!rou_csr.mret && !rou_csr.sret) begin
-      if (rou_csr.ebreak) begin
-        trap_enter = 1'b1;
-        trap_cause = `RAPT_CAUSE_BREAKPOINT;
-        trap_tval = trap_epc;
-      end else if (rou_csr.trap) begin
-        trap_enter = 1'b1;
-      end
-    end
-  end
-
-  always_comb begin
-    mret_mstatus_next = csr[MSTATUS];
-    mret_mstatus_next[`RAPT_CSR_MSTATUS_MPP_] = `RAPT_PRIV_U;
-    mret_mstatus_next[`RAPT_CSR_MSTATUS_MPIE] = 1'b1;
-    mret_mstatus_next[`RAPT_CSR_MSTATUS_MIE_] = csr[MSTATUS][`RAPT_CSR_MSTATUS_MPIE];
-    if (HypEn64) mret_mstatus_next[MpvBit] = 1'b0;
-    if (csr[MSTATUS][`RAPT_CSR_MSTATUS_MPP_] != `RAPT_PRIV_M) begin
-      mret_mstatus_next[`RAPT_CSR_MSTATUS_MPRV] = 1'b0;
-    end
-
-    sret_mstatus_next = csr[MSTATUS];
-    sret_mstatus_next[`RAPT_CSR_MSTATUS_SPP_] = 1'b0;
-    sret_mstatus_next[`RAPT_CSR_MSTATUS_SPIE] = 1'b1;
-    sret_mstatus_next[`RAPT_CSR_MSTATUS_SIE_] = csr[MSTATUS][`RAPT_CSR_MSTATUS_SPIE];
-    sret_mstatus_next[`RAPT_CSR_MSTATUS_MPRV] = 1'b0;
-  end
+  rapt_csr_irq_trap #(
+      .XLEN(XLEN),
+      .HypEn64(HypEn64),
+      .SscofpmfIrqMask(SscofpmfIrqMask),
+      .VirtIrqMask(VirtIrqMask)
+  ) u_irq_trap (
+      .clock(clock),
+      .reset(reset),
+      .rou_csr(rou_csr),
+      .priv_mode(priv_mode),
+      .virt_q(virt_q),
+      .mstatus(csr[MSTATUS]),
+      .vsstatus_spp(vsstatus_q[8]),
+      .vsstatus_sie(vsstatus_q[`RAPT_CSR_MSTATUS_SIE_]),
+      .hstatus_spv(hstatus_q[7]),
+      .medeleg(csr[MEDELEG]),
+      .mideleg(csr[MIDELEG]),
+      .hedeleg_q(hedeleg_q),
+      .hideleg_q(hideleg_q),
+      .mie(csr[MIE____]),
+      .mip_raw(csr[MIP____]),
+      .hvip_q(hvip_q),
+      .mtvec(csr[MTVEC__]),
+      .stvec(csr[STVEC__]),
+      .vstvec_q(vstvec_q),
+      .sstc_en(sstc_en),
+      .timer_irq_i(timer_irq_i),
+      .sw_irq_i(sw_irq_i),
+      .m_ext_irq_i(m_ext_irq_i),
+      .s_ext_irq_i(s_ext_irq_i),
+      .stime_irq(stime_irq),
+      .vstime_irq(vstime_irq),
+      .bus_error_pending(bus_error_pending),
+      .trap_enter(trap_enter),
+      .trap_to_s(trap_to_s),
+      .trap_to_vs(trap_to_vs),
+      .trap_cause(trap_cause),
+      .vs_trap_cause(vs_trap_cause),
+      .trap_tval(trap_tval),
+      .trap_epc_half(trap_epc_half),
+      .is_guest_pf(is_guest_pf),
+      .is_data_gva_cause(is_data_gva_cause),
+      .is_any_gva_cause(is_any_gva_cause),
+      .d_mprv_guest(d_mprv_guest),
+      .mret_mstatus_next(mret_mstatus_next),
+      .sret_mstatus_next(sret_mstatus_next),
+      .priv_next(priv_next),
+      .virt_next(virt_next),
+      .tvec(csr_bcast.tvec),
+      .timer_int_en(csr_bcast.timer_int_en),
+      .sw_int_en(csr_bcast.sw_int_en),
+      .ext_int_en(csr_bcast.ext_int_en),
+      .bus_error_int(csr_bcast.bus_error_int),
+      .mip_eff(mip_eff),
+      .wrs_irq_pending(csr_bcast.wrs_irq_pending),
+      .s_int_pending(s_int_pending),
+      .s_int_cause(s_int_cause)
+  );
 
   assign csr_bcast.priv = priv_mode;
   assign csr_bcast.satp_ppn = csr[SATP___][`RAPT_CSR_SATP_PPN_W-1:0];
@@ -774,28 +646,6 @@ module rapt_csr #(
   wire write_satp = write_csr && waddr_reg == SATP___ && (XLEN == 32 || legal_satp_mode);
   wire satp_en_next = write_satp ? |rou_csr.csr_wdata[`RAPT_CSR_SATP_MODE_]
       : |csr[SATP___][`RAPT_CSR_SATP_MODE_];
-  logic [1:0] priv_next;
-  logic virt_next;
-  always_comb begin
-    priv_next = priv_mode;
-    virt_next = virt_q;
-    if (rou_csr.debug_resume) begin
-      priv_next = rou_csr.resume_prv;
-      virt_next = virt_q && rou_csr.resume_prv != `RAPT_PRIV_M;
-    end else if (rou_csr.valid) begin
-      if (trap_enter) begin
-        priv_next = (trap_to_vs || trap_to_s) ? `RAPT_PRIV_S : `RAPT_PRIV_M;
-        virt_next = trap_to_vs;
-      end else if (rou_csr.mret) begin
-        priv_next = csr[MSTATUS][`RAPT_CSR_MSTATUS_MPP_];
-        virt_next = HypEn64 && priv_next != `RAPT_PRIV_M && mstatus64[39];
-      end else if (rou_csr.sret) begin
-        priv_next = ((HypEn64 && virt_q) ? vsstatus_q[8] : csr[MSTATUS][`RAPT_CSR_MSTATUS_SPP_])
-            ? `RAPT_PRIV_S : `RAPT_PRIV_U;
-        virt_next = HypEn64 && (virt_q || hstatus_q[7]);
-      end
-    end
-  end
   logic immu_en_q, vsatp_en_q, hgatp_en_q;
   always_ff @(posedge clock) begin
     priv_mode <= reset ? `RAPT_PRIV_M : priv_next;
@@ -821,134 +671,6 @@ module rapt_csr #(
                  && (csr[MSTATUS][`RAPT_CSR_MSTATUS_MPP_] != `RAPT_PRIV_M))
               : 1'b1);
   assign csr_bcast.mtvec = csr[MTVEC__];
-  // Trap target PC:
-  //   - Exceptions (cause[MSB]=0) always go to BASE (MODE ignored).
-  //   - Interrupts in Vectored mode (MODE=01) go to BASE + 4*cause. VS-level
-  //     interrupts taken in VS-mode use the VS cause (VSEI/VSSI/VSTI - 1).
-  //   - Reserved MODE values coerced to Direct by the tvec write mask.
-  // BASE is tvec with [1:0] stripped (4-byte aligned).
-  logic [XLEN-1:0] mtvec_base, stvec_base, vstvec_base;
-  logic [1:0] mtvec_mode, stvec_mode, vstvec_mode;
-  logic [XLEN-1:0] vec_offset, vs_vec_offset;
-  assign mtvec_base    = {csr[MTVEC__][XLEN-1:2], 2'b00};
-  assign stvec_base    = {csr[STVEC__][XLEN-1:2], 2'b00};
-  assign vstvec_base   = {vstvec_q[XLEN-1:2], 2'b00};
-  assign mtvec_mode    = csr[MTVEC__][1:0];
-  assign stvec_mode    = csr[STVEC__][1:0];
-  assign vstvec_mode   = vstvec_q[1:0];
-  assign vec_offset    = {trap_cause[XLEN-3:0], 2'b00};
-  assign vs_vec_offset = {vs_trap_cause[XLEN-3:0], 2'b00};
-  assign csr_bcast.tvec = trap_to_vs
-    ? (final_is_int && (vstvec_mode == `RAPT_TVEC_MODE_VECTORED)
-        ? (vstvec_base + vs_vec_offset) : vstvec_base)
-    : trap_to_s
-    ? (final_is_int && (stvec_mode == `RAPT_TVEC_MODE_VECTORED)
-        ? (stvec_base + vec_offset) : stvec_base)
-    : (final_is_int && (mtvec_mode == `RAPT_TVEC_MODE_VECTORED)
-        ? (mtvec_base + vec_offset) : mtvec_base);
-
-  // Interrupt eligibility (RISC-V priv spec 1.12 Sec.3.1.9):
-  //   An M-mode interrupt i is taken iff mip[i] && mie[i] && !mideleg[i]
-  //   AND (priv < M) OR (priv == M && mstatus.MIE).
-  //   M-timer/M-sw are NOT delegatable (WARL 0 in mideleg), so the
-  //   source-level is always M.
-  // CLINT drives only MTIP/MSIP (no S-timer source); we gate them here.
-  logic m_int_mask;
-  assign m_int_mask = (priv_mode != `RAPT_PRIV_M)
-                   || (priv_mode == `RAPT_PRIV_M
-                       && csr[MSTATUS][`RAPT_CSR_MSTATUS_MIE_]);
-  assign csr_bcast.timer_int_en = m_int_mask && csr[MIE____][`RAPT_CSR_MIE_MTIE];
-  assign csr_bcast.sw_int_en    = m_int_mask && csr[MIE____][`RAPT_CSR_MIE_MSIE];
-  assign csr_bcast.ext_int_en   = m_int_mask && csr[MIE____][`RAPT_CSR_MIE_MEIE];
-
-  assign csr_bcast.bus_error_int = bus_error_pending && m_int_mask
-      && csr[MIE____][`RAPT_BUS_ERROR_IRQ];
-
-  assign mip_eff = (csr[MIP____]
-                    & ~((XLEN'(1) << `RAPT_CSR_MIE_MSIE)
-                      | (XLEN'(1) << `RAPT_CSR_MIE_MTIE)
-                      | (XLEN'(1) << `RAPT_CSR_MIE_MEIE)
-                      | (sstc_en ? (XLEN'(1) << `RAPT_CSR_MIE_STIE) : XLEN'(0))
-                      | VirtIrqMask))
-                 | ({{(XLEN-1){1'b0}}, sw_irq_i} << `RAPT_CSR_MIE_MSIE)
-                 | ({{(XLEN-1){1'b0}}, timer_irq_i} << `RAPT_CSR_MIE_MTIE)
-                 | ({{(XLEN-1){1'b0}}, stime_irq} << `RAPT_CSR_MIE_STIE)
-                 | ({{(XLEN-1){1'b0}}, m_ext_irq_i} << `RAPT_CSR_MIE_MEIE)
-                 | ({{(XLEN-1){1'b0}}, s_ext_irq_i} << `RAPT_CSR_MIE_SEIE)
-                 | (HypEn64 ? ((hvip_q & VirtIrqMask)
-                     | (XLEN'(vstime_irq) << `RAPT_CSR_MIE_VSTIE)) : '0)
-                 | (XLEN'(bus_error_pending) << `RAPT_BUS_ERROR_IRQ);
-`ifdef RAPT_ZAWRS
-  // WRS resumes on an individually enabled pending interrupt (mip & mie != 0).
-  assign csr_bcast.wrs_irq_pending = |(mip_eff & csr[MIE____]);
-`else
-  assign csr_bcast.wrs_irq_pending = 1'b0;
-`endif
-
-  // ----- S-level interrupt source evaluation (Priv Sec.3.1.9, H Sec.9.2) ----
-  // SEI/SSI/STI/LCOFI and the VS-level sources trap to the mode selected by
-  // mideleg and hideleg:
-  //   * mideleg[i]=0: M-mode target, gated like MEI/MSI/MTI by m_int_mask.
-  //   * mideleg[i]=1, hideleg[i]=0: HS-mode target. Taken iff mip[i] && mie[i]
-  //     && ((priv<S) || V=1 || (HS-mode && sstatus.SIE)). M-mode is never
-  //     preempted by an S-mode target.
-  //   * mideleg[i]=1, hideleg[i]=1 (VS sources only): VS-mode target, taken
-  //     only while V=1 and (VU-mode || vsstatus.SIE).
-  // M targets win over HS targets, which win over VS targets; within a target
-  // the order is SEI > SSI > STI > VSEI > VSSI > VSTI > LCOFI. ROU ranks the
-  // bus-error, MEI, MSI and MTI sources above this cause. The trap router
-  // consults mideleg/hideleg[cause] to pick the handler.
-  // Note: with sstc absent, OpenSBI manually sets mip.STIP from M-mode to
-  // signal pending S-timer; mip.STIP/SSIP remain software-writable.
-  localparam logic [XLEN-1:0] SLevelIrqMask = (XLEN'(1) << `RAPT_CSR_MIE_SEIE)
-                                            | (XLEN'(1) << `RAPT_CSR_MIE_SSIE)
-                                            | (XLEN'(1) << `RAPT_CSR_MIE_STIE)
-                                            | SscofpmfIrqMask
-                                            | VirtIrqMask;
-  logic s_int_global_en, vs_int_global_en;
-  logic [XLEN-1:0] s_int_enabled;
-  logic [XLEN-1:0] s_int_to_m;
-  logic [XLEN-1:0] s_int_to_s;
-  logic [XLEN-1:0] s_int_to_vs;
-  logic [XLEN-1:0] s_int_active;
-  assign s_int_global_en = (HypEn64 && virt_q)
-      || (priv_mode == `RAPT_PRIV_U)
-      || ((priv_mode == `RAPT_PRIV_S) && csr[MSTATUS][`RAPT_CSR_MSTATUS_SIE_]);
-  assign vs_int_global_en = HypEn64 && virt_q && (
-      (priv_mode == `RAPT_PRIV_U)
-      || ((priv_mode == `RAPT_PRIV_S) && vsstatus_q[`RAPT_CSR_MSTATUS_SIE_]));
-  assign s_int_enabled = mip_eff & csr[MIE____] & SLevelIrqMask;
-  assign s_int_to_m = s_int_enabled & ~csr[MIDELEG] & {XLEN{m_int_mask}};
-  assign s_int_to_s = s_int_enabled & csr[MIDELEG]
-      & ~(HypEn64 ? (hideleg_q & VirtIrqMask) : '0) & {XLEN{s_int_global_en}};
-  assign s_int_to_vs = HypEn64
-      ? (s_int_enabled & csr[MIDELEG] & hideleg_q & VirtIrqMask & {XLEN{vs_int_global_en}})
-      : '0;
-  assign s_int_active = (|s_int_to_m) ? s_int_to_m : (|s_int_to_s) ? s_int_to_s : s_int_to_vs;
-  assign s_int_pending = |s_int_active;
-  assign s_int_cause = (XLEN'(1) << (XLEN-1)) | (
-      s_int_active[`RAPT_CSR_MIE_SEIE]  ? XLEN'(`RAPT_CAUSE_SEI)
-    : s_int_active[`RAPT_CSR_MIE_SSIE]  ? XLEN'(`RAPT_CAUSE_SSI)
-    : s_int_active[`RAPT_CSR_MIE_STIE]  ? XLEN'(`RAPT_CAUSE_STI)
-    : s_int_active[`RAPT_CSR_MIE_VSEIE] ? XLEN'(`RAPT_CAUSE_VSEI)
-    : s_int_active[`RAPT_CSR_MIE_VSSIE] ? XLEN'(`RAPT_CAUSE_VSSI)
-    : s_int_active[`RAPT_CSR_MIE_VSTIE] ? XLEN'(`RAPT_CAUSE_VSTI)
-    :                                     XLEN'(`RAPT_CAUSE_LCOFI)
-  );
-`ifdef RAPT_SVA_ACTIVE
-  // The selected cause must be one of the active sources, and its mideleg bit
-  // must agree with the chosen target: an M-mode target always wins, and an
-  // S-mode target is never taken while running in M-mode.
-  logic [$clog2(XLEN)-1:0] s_int_cause_bit;
-  logic s_int_cause_active, s_int_cause_deleg;
-  assign s_int_cause_bit = s_int_cause[$clog2(XLEN)-1:0];
-  assign s_int_cause_active = s_int_active[s_int_cause_bit];
-  assign s_int_cause_deleg = csr[MIDELEG][s_int_cause_bit];
-`endif
-  `RAPT_SVA_IMPLY(clock, reset, CSR_S_INT_CAUSE_ACTIVE, s_int_pending, s_int_cause_active)
-  `RAPT_SVA_IMPLY(clock, reset, CSR_S_INT_M_TARGET_FIRST, |s_int_to_m, !s_int_cause_deleg)
-  `RAPT_SVA_IMPLY(clock, reset, CSR_S_INT_S_TARGET_BELOW_M, s_int_pending && s_int_cause_deleg,
-                  priv_mode != `RAPT_PRIV_M)
 
   // MPRV / MPP broadcast (consumed by L1D effective-privilege logic)
   assign csr_bcast.mprv = csr[MSTATUS][`RAPT_CSR_MSTATUS_MPRV];
@@ -1022,110 +744,6 @@ module rapt_csr #(
       && (eff_waddr == `RAPT_CSR_HGATP || eff_waddr == `RAPT_CSR_MENVCFG
           || eff_waddr == `RAPT_CSR_HENVCFG);
 
-  // Incremental PMP update command. Consumers keep local decoded state; only
-  // accepted writes toggle this core-wide bus.
-  always_comb begin
-    automatic int cfg_base;
-    automatic int cfg_count;
-    automatic logic cfg_write;
-    automatic logic [3:0] pidx;
-    automatic logic addr_locked;
-
-    pmp_update.addr_we    = 1'b0;
-    pmp_update.addr_idx   = '0;
-    pmp_update.raw_addr   = '0;
-    pmp_update.napot_mask = '0;
-    pmp_update.cfg_we     = '0;
-    pmp_update.cfg_r      = '0;
-    pmp_update.cfg_w      = '0;
-    pmp_update.cfg_x      = '0;
-    pmp_update.cfg_l      = '0;
-    pmp_update.mode_off   = '0;
-    pmp_update.mode_tor   = '0;
-    pmp_update.mode_na4   = '0;
-    pmp_update.mode_napot = '0;
-
-    cfg_base  = 0;
-    cfg_count = 0;
-    cfg_write = 1'b0;
-    unique case (rou_csr.csr_addr)
-      `RAPT_CSR_PMPCFG0: begin
-        cfg_write = 1'b1;
-        cfg_count = (XLEN == 64) ? 8 : 4;
-      end
-      `RAPT_CSR_PMPCFG1: begin
-        cfg_write = (XLEN == 32);
-        cfg_base  = 4;
-        cfg_count = 4;
-      end
-      `RAPT_CSR_PMPCFG2: begin
-        cfg_write = 1'b1;
-        cfg_base  = 8;
-        cfg_count = (XLEN == 64) ? 8 : 4;
-      end
-      `RAPT_CSR_PMPCFG3: begin
-        cfg_write = (XLEN == 32);
-        cfg_base  = 12;
-        cfg_count = 4;
-      end
-      default: begin
-      end
-    endcase
-
-    if (write_csr && cfg_write) begin
-      for (int i = 0; i < `RAPT_PMP_NUM; i++) begin
-        if (i >= cfg_base && i < cfg_base + cfg_count && !pmpcfg_r[i][`RAPT_PMPCFG_L_]) begin
-          pmp_update.cfg_we[i]      = 1'b1;
-          pmp_update.cfg_r[i]       = pmpcfg_legal_wdata[(i-cfg_base)*8 + `RAPT_PMPCFG_R_];
-          pmp_update.cfg_w[i]       = pmpcfg_legal_wdata[(i-cfg_base)*8 + `RAPT_PMPCFG_W_];
-          pmp_update.cfg_x[i]       = pmpcfg_legal_wdata[(i-cfg_base)*8 + `RAPT_PMPCFG_X_];
-          pmp_update.cfg_l[i]       = pmpcfg_legal_wdata[(i-cfg_base)*8 + `RAPT_PMPCFG_L_];
-          pmp_update.mode_off[i]    = (pmpcfg_legal_wdata[(i-cfg_base)*8 + 3 +: 2]
-                                       == `RAPT_PMP_A_OFF);
-          pmp_update.mode_tor[i]    = (pmpcfg_legal_wdata[(i-cfg_base)*8 + 3 +: 2]
-                                       == `RAPT_PMP_A_TOR);
-          pmp_update.mode_na4[i]    = (pmpcfg_legal_wdata[(i-cfg_base)*8 + 3 +: 2]
-                                       == `RAPT_PMP_A_NA4);
-          pmp_update.mode_napot[i]  = (pmpcfg_legal_wdata[(i-cfg_base)*8 + 3 +: 2]
-                                       == `RAPT_PMP_A_NAPOT);
-        end
-      end
-    end
-
-    pidx = rou_csr.csr_addr[3:0];
-    addr_locked = pmp_addr_locked(pidx);
-    if (write_csr
-      && rou_csr.csr_addr >= PMPAddrBase
-      && rou_csr.csr_addr <= PMPAddrLast
-      && int'(pidx) <
-        `RAPT_PMP_NUM
-        && !addr_locked) begin
-      pmp_update.addr_we    = 1'b1;
-      pmp_update.addr_idx   = PMPIndexW'(pidx);
-      pmp_update.raw_addr   = rou_csr.csr_wdata[PMPCheckAddrW-1:0];
-      // Predecode the NAPOT interpretation even while OFF/TOR is selected.
-      // A later mode-only write can then reuse the preserved address state.
-      pmp_update.napot_mask = (pmp_update.raw_addr | PMPCheckAddrW'(PMPNapotLow))
-          ^ ((pmp_update.raw_addr | PMPCheckAddrW'(PMPNapotLow)) + PMPCheckAddrW'(1));
-    end
-    // Even an ignored (locked or unimplemented) PMP write invalidates cached
-    // data-access verdicts. Refresh entry zero unchanged to carry that event
-    // over the existing update interface without weakening its lock semantics.
-    if (write_csr && !pmp_update.addr_we && !(|pmp_update.cfg_we)
-        && ((rou_csr.csr_addr >= `RAPT_CSR_PMPCFG0 && rou_csr.csr_addr <= `RAPT_CSR_PMPCFG3)
-            || (rou_csr.csr_addr >= PMPAddrBase && rou_csr.csr_addr <= PMPAddrLast))) begin
-      pmp_update.cfg_we[0] = 1'b1;
-      pmp_update.cfg_r[0] = pmpcfg_r[0][`RAPT_PMPCFG_R_];
-      pmp_update.cfg_w[0] = pmpcfg_r[0][`RAPT_PMPCFG_W_];
-      pmp_update.cfg_x[0] = pmpcfg_r[0][`RAPT_PMPCFG_X_];
-      pmp_update.cfg_l[0] = pmpcfg_r[0][`RAPT_PMPCFG_L_];
-      pmp_update.mode_off[0] = pmpcfg_r[0][4:3] == `RAPT_PMP_A_OFF;
-      pmp_update.mode_tor[0] = pmpcfg_r[0][4:3] == `RAPT_PMP_A_TOR;
-      pmp_update.mode_na4[0] = pmpcfg_r[0][4:3] == `RAPT_PMP_A_NA4;
-      pmp_update.mode_napot[0] = pmpcfg_r[0][4:3] == `RAPT_PMP_A_NAPOT;
-    end
-  end
-
   wire retired_fp_dirty = rapt_pkg::FpuEnable && rou_csr.valid && (rou_csr.fp_dirty
       || (rou_csr.csr_wen && waddr_reg inside {FFLAGS, FRM, FCSR}));
 `ifdef RAPT_V_EXTENSION
@@ -1167,12 +785,6 @@ module rapt_csr #(
       csr_state[SENVCFG] <= '0;
       csr_state[MIDELEG] <= VirtIrqMask;
       mcountinhibit_q <= '0;
-      mhpmcounter3_q <= '0;
-      mhpmevent3_of_q <= 1'b0;
-      mhpmevent3_inh_q <= '0;
-      mhpmevent3_sel_q <= '0;
-      mstateen_se0_q <= '0;
-      mstateen0_envcfg_q <= 1'b0;
       hstatus_q <= HypEn64 ? (XLEN'(2) << 32) : '0;
       hedeleg_q <= '0;
       hideleg_q <= '0;
@@ -1180,8 +792,6 @@ module rapt_csr #(
       htimedelta_q <= '0;
       hcounteren_q <= '0;
       henvcfg_q <= '0;
-      hstateen_se0_q <= '0;
-      hstateen0_envcfg_q <= 1'b0;
       htval_q <= '0;
       htinst_q <= '0;
       hgatp_q <= '0;
@@ -1196,10 +806,6 @@ module rapt_csr #(
       vsatp_q <= '0;
       vstimecmp_q <= 64'hFFFF_FFFF_FFFF_FFFF;
       stimecmp <= 64'hFFFF_FFFF_FFFF_FFFF;
-      for (int i = 0; i < `RAPT_PMP_NUM; i++) begin
-        pmpcfg_r[i]  <= '0;
-        pmpaddr_r[i] <= '0;
-      end
     end else begin
       // A vector configuration and scalar FP writer may retire together.
       if (fs_dirty || vs_dirty) begin
@@ -1226,12 +832,8 @@ module rapt_csr #(
           csr_state[MINSTRETH] <= csr[MINSTRETH] + 1;
         end
       end
-      if (hpm3_inc) begin
-        mhpmcounter3_q <= mhpmcounter3_q + 64'd1;
-        if (&mhpmcounter3_q && !mhpmevent3_of_q) begin
-          mhpmevent3_of_q <= 1'b1;
-          csr_state[MIP____][`RAPT_CSR_MIE_LCOFIE] <= 1'b1;
-        end
+      if (hpm3_overflow_pulse) begin
+        csr_state[MIP____][`RAPT_CSR_MIE_LCOFIE] <= 1'b1;
       end
       if (rou_csr.valid || rou_csr.debug_access) begin
         if (rou_csr.valid && rou_csr.fp_flags_valid) begin
@@ -1246,80 +848,8 @@ module rapt_csr #(
             csr_state[FCSR][7:5] <= rou_csr.csr_wdata[2:0];
           end else if (waddr_reg == FCSR) begin
             csr_state[FCSR][7:0] <= rou_csr.csr_wdata[7:0];
-          end else if (eff_waddr == `RAPT_CSR_PMPCFG0) begin
-            // pmpcfg0: RV32 packs entries 0..3 (4 bytes); RV64 packs entries 0..7 (8 bytes).
-            // L-bit locked cfgs ignore further writes (until reset).
-            for (int pi = 0; pi < (XLEN == 64 ? 8 : 4); pi++) begin
-              if (pi < `RAPT_PMP_NUM && !pmpcfg_r[pi][`RAPT_PMPCFG_L_]) begin
-                pmpcfg_r[pi] <= legalize_pmpcfg(rou_csr.csr_wdata[pi*8+:8]);
-              end
-            end
-          end else if (eff_waddr == `RAPT_CSR_PMPCFG1 && XLEN == 32) begin
-            for (int pi = 0; pi < 4; pi++) begin
-              if (pi + 4 < `RAPT_PMP_NUM && !pmpcfg_r[pi+4][`RAPT_PMPCFG_L_]) begin
-                pmpcfg_r[pi+4] <= legalize_pmpcfg(rou_csr.csr_wdata[pi*8+:8]);
-              end
-            end
-          end else if (eff_waddr == `RAPT_CSR_PMPCFG2) begin
-            for (int pi = 0; pi < (XLEN == 64 ? 8 : 4); pi++) begin
-              if (pi + 8 < `RAPT_PMP_NUM && !pmpcfg_r[pi+8][`RAPT_PMPCFG_L_]) begin
-                pmpcfg_r[pi+8] <= legalize_pmpcfg(rou_csr.csr_wdata[pi*8+:8]);
-              end
-            end
-          end else if (eff_waddr == `RAPT_CSR_PMPCFG3 && XLEN == 32) begin
-            for (int pi = 0; pi < 4; pi++) begin
-              if (pi + 12 < `RAPT_PMP_NUM && !pmpcfg_r[pi+12][`RAPT_PMPCFG_L_]) begin
-                pmpcfg_r[pi+12] <= legalize_pmpcfg(rou_csr.csr_wdata[pi*8+:8]);
-              end
-            end
-          end else if (eff_waddr >= PMPAddrBase && eff_waddr <= PMPAddrLast) begin
-            // pmpaddr[i] writable unless entry i is locked OR the next entry
-            // is locked AND its A-mode is TOR (entry i then forms TOR's lower bound).
-            automatic logic [3:0] pidx = eff_waddr[3:0];
-            for (int pi = 0; pi < `RAPT_PMP_NUM; pi++) begin
-              if (pidx == 4'(pi) && !pmp_addr_locked(pidx)) begin
-                pmpaddr_r[pi] <= rou_csr.csr_wdata[PMPAddrW-1:0];
-              end
-            end
           end else if (eff_waddr == `RAPT_CSR_MCOUNTINHIBIT) begin
             // Updated above via mcountinhibit_next so CY/IR take effect on this cycle.
-          end else if (rapt_pkg::SscofpmfEnable && eff_waddr == `RAPT_CSR_MHPMCOUNTER3) begin
-            if (XLEN == 64) mhpmcounter3_q <= wdata64;
-            else mhpmcounter3_q[31:0] <= rou_csr.csr_wdata[31:0];
-          end else if (rapt_pkg::SscofpmfEnable && XLEN == 32
-              && eff_waddr == `RAPT_CSR_MHPMCOUNTER3H) begin
-            mhpmcounter3_q[63:32] <= rou_csr.csr_wdata[31:0];
-          end else if (rapt_pkg::SscofpmfEnable && eff_waddr == `RAPT_CSR_MHPMEVENT3) begin
-            mhpmevent3_sel_q <= rou_csr.csr_wdata[7:0];
-            if (XLEN == 64) begin
-              mhpmevent3_of_q <= wdata64[63];
-              mhpmevent3_inh_q <= wdata64[62:58] & HpmEvent3InhMask;
-            end
-          end else if (rapt_pkg::SscofpmfEnable && XLEN == 32
-              && eff_waddr == `RAPT_CSR_MHPMEVENT3H) begin
-            mhpmevent3_of_q <= rou_csr.csr_wdata[31];
-            mhpmevent3_inh_q <= rou_csr.csr_wdata[30:26] & HpmEvent3InhMask;
-          end else if (rapt_pkg::SmstateenEnable && XLEN == 64 && eff_waddr >=
-              `RAPT_CSR_MSTATEEN0
-              && eff_waddr <= `RAPT_CSR_MSTATEEN3) begin
-            mstateen_se0_q[eff_waddr[1:0]] <= wdata64[63];
-            if (eff_waddr[1:0] == 2'd0) mstateen0_envcfg_q <= wdata64[62];
-            // hstateen bits are read-only zero while the matching mstateen bit
-            // is clear; drop them so re-enabling mstateen exposes zero.
-            if (HypEn64) begin
-              hstateen_se0_q[eff_waddr[1:0]] <= hstateen_se0_q[eff_waddr[1:0]] & wdata64[63];
-              if (eff_waddr[1:0] == 2'd0) hstateen0_envcfg_q <= hstateen0_envcfg_q & wdata64[62];
-            end
-          end else if (rapt_pkg::SmstateenEnable && XLEN == 32 && eff_waddr >=
-              `RAPT_CSR_MSTATEEN0H
-              && eff_waddr <= `RAPT_CSR_MSTATEEN3H) begin
-            mstateen_se0_q[eff_waddr[1:0]] <= rou_csr.csr_wdata[31];
-            if (eff_waddr[1:0] == 2'd0) mstateen0_envcfg_q <= rou_csr.csr_wdata[30];
-          end else if (HypEn64 && rapt_pkg::SmstateenEnable && eff_waddr >=
-              `RAPT_CSR_HSTATEEN0
-              && eff_waddr <= `RAPT_CSR_HSTATEEN3) begin
-            hstateen_se0_q[eff_waddr[1:0]] <= wdata64[63] & mstateen_se0_q[eff_waddr[1:0]];
-            if (eff_waddr[1:0] == 2'd0) hstateen0_envcfg_q <= wdata64[62] & mstateen0_envcfg_q;
           end else if (HypEn64 && (eff_waddr[11:8] == 4'h2 || eff_waddr[11:8] == 4'h6
               || eff_waddr == `RAPT_CSR_MTINST || eff_waddr == `RAPT_CSR_MTVAL2)) begin
             case (eff_waddr)
@@ -1468,14 +998,14 @@ module rapt_csr #(
       if (rou_csr.valid) begin
         if (trap_enter) begin
           if (trap_to_vs) begin
-            vsepc_half_q <= trap_epc[XLEN-1:1];
+            vsepc_half_q <= trap_epc_half;
             vscause_q <= vs_trap_cause;
             vstval_q <= trap_tval;
             vsstatus_q[5] <= vsstatus_q[1];
             vsstatus_q[1] <= 1'b0;
             vsstatus_q[8] <= (priv_mode == `RAPT_PRIV_S);
           end else if (trap_to_s) begin
-            sepc_half_q <= trap_epc[XLEN-1:1];
+            sepc_half_q <= trap_epc_half;
             csr_state[SCAUSE_] <= trap_cause;
             csr_state[STVAL__] <= trap_tval;
             csr_state[MSTATUS][`RAPT_CSR_MSTATUS_SPIE] <= csr[MSTATUS][`RAPT_CSR_MSTATUS_SIE_];
@@ -1489,7 +1019,7 @@ module rapt_csr #(
               if (virt_q) hstatus_q[8] <= (priv_mode == `RAPT_PRIV_S);
             end
           end else begin
-            mepc_half_q <= trap_epc[XLEN-1:1];
+            mepc_half_q <= trap_epc_half;
             csr_state[MCAUSE_] <= trap_cause;
             csr_state[MTVAL__] <= trap_tval;
             csr_state[MSTATUS][`RAPT_CSR_MSTATUS_MPP_] <= priv_mode;

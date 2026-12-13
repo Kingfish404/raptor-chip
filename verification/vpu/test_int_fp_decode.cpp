@@ -15,7 +15,10 @@ static void check(uint32_t insn,unsigned sew,unsigned frm,bool enable,bool vill)
  for(const auto& t:table)if((insn&127)==0x57&&(insn>>26)==0x12&&((insn>>12)&7)==1&&((insn>>15)&31)==t.selector)e=&t;
  unsigned is=0,fs=0;
  if(e){unsigned src=sew+e->source_delta,dst=sew+e->dest_delta;is=e->tofp?src:dst;fs=e->tofp?dst:src;}
- const bool legal=e&&enable&&!vill&&frm<5&&(fs==2||fs==3)&&is>=1&&is<=3&&(8u<<fs)<=TEST_ELEN&&(8u<<is)<=TEST_ELEN;
+ const bool uses_frm = e && !(e->rtz || (e->tofp && e->dest_delta));
+ const bool legal = e && enable && !vill && (!uses_frm || frm < 5)
+     && (fs == 2 || fs == 3) && is >= 1 && is <= 3
+     && (8u << fs) <= TEST_ELEN && (8u << is) <= TEST_ELEN;
  d.insn=insn;d.sew=sew;d.frm=frm;d.enabled=enable;d.vill=vill;d.eval();
  if(d.recognized!=bool(e)||d.legal!=legal||d.to_float!=(legal&&e->tofp)||d.unsigned_integer!=(legal&&e->uns)
    ||d.widen!=(legal&&e->dest_delta)||d.narrow!=(legal&&e->source_delta)||d.float_double!=(legal&&fs==3)

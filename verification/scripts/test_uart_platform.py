@@ -82,7 +82,11 @@ void add_mmio_map(const char *, paddr_t, void *, uint32_t, io_callback_t);
                     compatible=subprocess.run(['fdtget',str(output),'/soc/'+node,'compatible'],capture_output=True,text=True)
                     if 'ns16550' not in compatible.stdout: continue
                     irq=subprocess.check_output(['fdtget','-t','i',str(output),'/soc/'+node,'interrupts'],text=True).strip()
-                    self.assertEqual(irq,'10',str(source));checked+=1
+                    fpga_ebbr = (
+                        'raptor-ku15p-', 'raptor-ku5p-', 'raptor-rva23-uefi'
+                    )
+                    expected_irq = '1' if source.name.startswith(fpga_ebbr) else '10'
+                    self.assertEqual(irq, expected_irq, str(source)); checked += 1
             self.assertGreaterEqual(checked,8)
         for preset in (ROOT/'nemu/configs').glob('riscv*linux_defconfig'):
             self.assertIn('CONFIG_SERIAL_PLIC_IRQ=10',preset.read_text(),str(preset))

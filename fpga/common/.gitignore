@@ -1,4 +1,5 @@
 !/scripts/*.py
+!/scripts/distro_lib/*.py
 !/scripts/*.tcl
 !/scripts/*.awk
 !/tests/test_*.py

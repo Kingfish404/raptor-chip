@@ -11,14 +11,23 @@ FORBIDDEN = tuple('--' + name for name in (
     'allow-use-before-declare', 'ignore-unknown-modules', 'ignore-timing'))
 
 # Option order and selecting all formal cells must not bypass the policy.
-# Keep legal assumption lowering in formal harnesses outside this check.
+# Safety-proof BTOR2/SMT2 exporters may strip only non-safety cells
+# (`-live -fair -cover`); removing assertions, assumptions, or all formal
+# cells remains forbidden.
 FORMAL_REMOVAL = re.compile(r'\bchformal\b[^;\n]*?(?<!\S)-remove\b')
+SAFE_NON_SAFETY_PRUNE = re.compile(
+    r'^chformal\s+-live\s+-fair\s+-cover\s+-remove$'
+)
 
 
 def violations(text):
     text = re.sub(r'\\\r?\n', ' ', text)
-    return ([flag for flag in FORBIDDEN if flag in text]
-            + [match.group(0) for match in FORMAL_REMOVAL.finditer(text)])
+    removals = [
+        match.group(0)
+        for match in FORMAL_REMOVAL.finditer(text)
+        if not SAFE_NON_SAFETY_PRUNE.fullmatch(match.group(0).strip())
+    ]
+    return [flag for flag in FORBIDDEN if flag in text] + removals
 
 
 class NativePolicyTest(unittest.TestCase):

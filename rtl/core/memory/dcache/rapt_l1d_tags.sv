@@ -41,7 +41,7 @@ module rapt_l1d_tags #(
     input logic [L1D_LEN-1:0] probe_idx,
     input logic [L1D_LINE_LEN-1:0] probe_offset,
     input logic [L1dTagW-1:0] probe_tag,
-    input logic load_hit,
+    input logic load_hit  /* verilator public_flat_rd */,
     input logic load_replace,
     input logic store_replace,
     output logic [L1D_N_WAYS-1:0] load_way_hit,

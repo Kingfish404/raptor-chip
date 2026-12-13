@@ -55,7 +55,8 @@ module rapt_vpu_fp_reduce_control #(
   logic [2:0] rm_q;
   logic [CountBits-1:0] remaining_q;
   logic [63:0] operand_q, expanded;
-  assign bad_request = op == 3 || rm > 4 || (widen && (source_double || op != 0))
+  // vfredmin/vfredmax (op != 0) do not round and ignore dynamic frm > 4.
+  assign bad_request = op == 3 || (op == 0 && rm > 4) || (widen && (source_double || op != 0))
       || (ELEN < 64 && (source_double || widen)) || ELEN < 32;
   assign req_ready = !reset && state == IDLE;
   assign element_ready = !reset && state == FEED;

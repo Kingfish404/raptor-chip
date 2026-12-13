@@ -138,7 +138,7 @@ module formal_prf_contract #(
       if (write_valid[p] && write_rd[p] != 0) begin
         any_write = 1;
         legal_addresses &= int'(write_address[p]) < Entries;
-        if (write_address[p] == watched_address) begin
+        if (write_address[p] == watched_address && watched_address != '0) begin
           observed_write = 1;
           incoming_byte = write_data[p][int'(watched_byte)*8+:8];
           incoming_port = WriterBits'(p);
@@ -152,8 +152,8 @@ module formal_prf_contract #(
       if (commit_valid[c] && commit_rd[c] != 0) begin
         any_commit = 1;
         legal_addresses &= int'(commit_prd[c]) < Entries && int'(commit_prs[c]) < Entries;
-        reclaim |= commit_prs[c] == watched_address;
-        settle |= commit_prd[c] == watched_address;
+        reclaim |= commit_prs[c] == watched_address && watched_address != '0;
+        settle |= commit_prd[c] == watched_address && watched_address != '0;
       end
     end
     for (int r = 0; r < ReadPorts; r++)
@@ -164,7 +164,7 @@ module formal_prf_contract #(
   end
   localparam int ArchBits = rapt_pkg::index_bits(ArchRegs);
   wire debug_write = dbg_we && dbg_address != 0 && int'(dbg_address) < ArchRegs
-      && rat[ArchBits'(dbg_address)] == watched_address;
+      && rat[ArchBits'(dbg_address)] == watched_address && watched_address != '0;
   logic past_valid = 0, known = 0, expected_valid, expected_transient;
   logic [7:0] expected_byte;
   logic [WriterBits-1:0] last_writer;
@@ -203,6 +203,9 @@ module formal_prf_contract #(
       end else if (!flush && observed_write) begin
         expected_valid <= 1;
         expected_transient <= 1;
+      end else if (debug_write) begin
+        expected_valid <= 1;
+        expected_transient <= 0;
       end
     end
     if (past_valid) begin

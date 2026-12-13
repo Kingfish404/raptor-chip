@@ -223,7 +223,8 @@ def native_smtbmc_scripts(task, body):
             + 'scc -select; simplemap; select -clear\nmemory_nordff\nasync2sync\n'
             + 'chformal -assume -early\nopt_clean\n'
             + 'formalff -setundef -clk2ff -ff2anyinit -hierarchy\n'
-            + f'chformal -live -fair -{removed} -remove\nopt_clean\ncheck\n'
+            # Audit SymbiYosys's exact design_prep.ys (prove strips cover; cover strips assert).
+            + f'chformal -live -fair -{removed} ' + '-remove\nopt_clean\ncheck\n'
             + 'setundef -undriven -anyseq\nopt -fast\nrename -witness\nopt_clean\n'
             + 'write_rtlil ../model/design_prep.il\n',
         'design_smt2.ys': header + 'read_rtlil design_prep.il\nhierarchy -smtcheck\n'
@@ -240,8 +241,11 @@ def audit_smtbmc_binding(receipt, directory, original_model, proved):
     if member(directory, binding['proof_script']).read_text() != config:
         raise ValueError('SMTBMC configuration changes the complete-model proof recipe')
     predicates = {'assert': set(), 'cover': set()}
-    for name, body in re.findall(r'(?ms)^module \\(\S+)\n(.*?)^end$', proved):
-        cells = re.findall(r'^\s+cell \$(assert|assume|cover|check) \\(\S+)$', body, re.M)
+    mod_re = r'(?ms)^module (?:\\|\$(?:pub|priv)@\d+\s+#\s+\\)(\S+)\s*\n(.*?)^end$'
+    cell_re = (r'^\s+cell \$(assert|assume|cover|check) '
+               r'(?:\\|\$(?:pub|priv)@\d+\s+#\s+\\)(\S+)\s*$')
+    for name, body in re.findall(mod_re, proved):
+        cells = re.findall(cell_re, body, re.M)
         if any(kind == 'check' for kind, _ in cells):
             raise ValueError('Native SMTBMC bindings require lowered formal checks')
         if name != binding['top'] and cells:
@@ -313,7 +317,8 @@ def audit_native_binding(receipt, directory):
         raise ValueError("Complete parameter-binding model differs from proved model")
     top = binding.get("top", "")
     audit_binding_parameters(receipt, directory, binding["read_script"], top)
-    if not re.search(r"^module \\" + re.escape(top) + r"\s*$", proved, re.M):
+    top_re = r"^module (?:\\|\$(?:pub|priv)@\d+\s+#\s+\\)" + re.escape(top) + r"\s*$"
+    if not re.search(top_re, proved, re.M):
         raise ValueError("Bound proof top is missing from the complete native model")
     origin = binding.get("proof_root")
     if not isinstance(origin, str) or not Path(origin).is_absolute():

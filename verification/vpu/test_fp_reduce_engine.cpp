@@ -25,7 +25,8 @@ static void check(unsigned kind,unsigned sew,int lm,unsigned count,unsigned star
  bool wide=kind>=4,dbl=sew==3||wide;unsigned bytes=1u<<(sew+0),outbytes=wide?bytes*2:bytes;
  unsigned group=lm>0?1u<<lm:1;
  unsigned max=TEST_VLEN/(8*bytes);max=lm>=0?max<<lm:max>>(-lm);
- bool legal=enabled&&!vill&&rm<5&&start==0&&(sew==2||(sew==3&&TEST_ELEN==64))
+ bool legal = enabled && !vill && ((kind == 2 || kind == 3) || rm < 5) && start == 0
+  && (sew == 2 || (sew == 3 && TEST_ELEN == 64))
   &&(!wide||(sew==2&&TEST_ELEN==64))&&lm>=-(TEST_ELEN==64?3:2)&&lm<=3
   &&(lm>=0||(8*bytes<=unsigned(TEST_ELEN)>>(-lm)))&&count<=max&&src%group==0
   &&src+group<=32;

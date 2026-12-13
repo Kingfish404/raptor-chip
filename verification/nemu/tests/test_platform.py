@@ -94,8 +94,14 @@ class RVA23ClockTest(unittest.TestCase):
                 select.restype = ctypes.c_int
                 self.assertEqual(select(b'none'), 0)
                 self.assertEqual(select(b'rva23'), 0 if timer == 'CYCLE' else -1)
+                supported = library.riscv_isa_supported
+                supported.argtypes = []
+                supported.restype = ctypes.c_uint64
                 mask = ctypes.c_uint64.in_dll(library, 'riscv_isa_extensions')
-                self.assertEqual(mask.value, 0xfff if timer == 'CYCLE' else 0)
+                self.assertEqual(
+                    mask.value, supported() if timer == 'CYCLE' else 0
+                )
+                self.assertEqual(mask.value, 0x1fff if timer == 'CYCLE' else 0)
                 self.assertEqual(select(b'none'), 0)
                 self.assertEqual(mask.value, 0)
 

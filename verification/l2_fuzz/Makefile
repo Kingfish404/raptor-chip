@@ -8,18 +8,27 @@ JOBS      ?= 16
 RTL_SRCS := \
 	$(REPO_ROOT)/rtl/rapt_pkg.sv \
 	$(REPO_ROOT)/rtl/sram/rapt_sram_1rw.sv \
+	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_burst_ctrl.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_bypass_ctrl.sv \
+	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_cbo_ctrl.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_data_array.sv \
+	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_dir_arb.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_directory.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_evict_ctrl.sv \
+	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_forward_journal.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_hit_ctrl.sv \
+	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_mshr_engine.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_mshr_frontend.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_mshr_scheduler.sv \
+	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_prefetcher.sv \
+	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_read_ctrl.sv \
 	$(REPO_ROOT)/rtl/common/rapt_stream_queue.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_refill_ctrl.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_refill_mshrs.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_release_buffer.sv \
+	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_release_ctrl.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_secondary_buffer.sv \
+	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_write_ctrl.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2.sv \
 	$(REPO_ROOT)/verification/l2_fuzz/tb_l2_fuzz_top.sv
 

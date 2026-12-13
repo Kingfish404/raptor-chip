@@ -270,7 +270,7 @@ class LiveRepoTest(unittest.TestCase):
         self.assertEqual(data["config"]["values"]["tage_tagged_entries"], 1024)
         self.assertEqual(data["config"]["values"]["iq_reclaim_on_issue"], 0)
         operand = next(m for m in data["modules"] if m["id"] == "rapt_operand_stage")
-        self.assertEqual(operand["file"], "rtl/core/backend/rob/rapt_rou.sv")
+        self.assertEqual(operand["file"], "rtl/core/backend/rob/rapt_operand_stage.sv")
         shown = {n["id"] for n in data["graph"]["nodes"] if n.get("display")}
         for required in (
             "rapt_completion_stage",

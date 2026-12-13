@@ -131,23 +131,25 @@ module formal_ioq_owner (
     localparam int Rows = E + 2;
     always_ff @(posedge clock) begin
       if (past_valid) begin
-        fp_write_row_in_range : assert (int'(dut.g_fp_ram.write_row_q) < Rows);
+        fp_write_row_in_range : assert (int'(dut.u_fp_data.g_fp_ram.write_row_q) < Rows);
       end
     end
     for (genvar e = 0; e < E; e++) begin : g_entry
       always_ff @(posedge clock) begin
         if (past_valid && dut.ioq_valid[e]) begin
-          fp_live_row_in_range : assert (int'(dut.g_fp_ram.row[e]) < Rows);
-          fp_write_row_free : assert (dut.g_fp_ram.row[e] != dut.g_fp_ram.write_row_q);
+          fp_live_row_in_range : assert (int'(dut.u_fp_data.g_fp_ram.row[e]) < Rows);
+          fp_write_row_free :
+          assert (dut.u_fp_data.g_fp_ram.row[e] != dut.u_fp_data.g_fp_ram.write_row_q);
           fp_source_in_range :
-          assert (int'(dut.g_fp_ram.source[e]) <= dut.LoadA
-              || (X == 64 && int'(dut.g_fp_ram.source[e]) == dut.LoadB));
+          assert (int'(dut.u_fp_data.g_fp_ram.source[e]) <= dut.u_fp_data.LoadA
+              || (X == 64 && int'(dut.u_fp_data.g_fp_ram.source[e]) == dut.u_fp_data.LoadB));
           if (dut.ioq_complete[e] && dut.ioq_fp_valid[e] && dut.ioq_fp_op[e] == `RAPT_FP_OP_FLD)
             fp_response_source :
-            assert (int'(dut.g_fp_ram.source[e]) == dut.LoadA
-                || (X == 64 && int'(dut.g_fp_ram.source[e]) == dut.LoadB));
+            assert (int'(dut.u_fp_data.g_fp_ram.source[e]) == dut.u_fp_data.LoadA
+                || (X == 64 && int'(dut.u_fp_data.g_fp_ram.source[e]) == dut.u_fp_data.LoadB));
           if (dut.ioq_fp_op[e] != `RAPT_FP_OP_FLD)
-            fp_operand_source : assert (int'(dut.g_fp_ram.source[e]) < dut.LoadA);
+            fp_operand_source :
+            assert (int'(dut.u_fp_data.g_fp_ram.source[e]) < dut.u_fp_data.LoadA);
         end
       end
     end
@@ -489,7 +491,7 @@ module formal_ioq_owner (
           && tail == dut.ioq_tail_a && int'(count) + int'(dut.ioq_free_q) == E);
       count_matches_slots : assert ($countones(live) == int'(count));
       ring_tail : assert (tail == I'(int'(head) + int'(count)));
-      if (dut.g_precheck_state.legacy_check_valid)
+      if (dut.u_store_precheck.g_precheck_state.legacy_check_valid)
         checked_head_owner : assert (live[head] && dut.ioq_wen[head]);
       if (!reset && !cmu_bcast.flush_pipe) begin
         second_completion_owned : assert (dut.ioq_pop_two == pop_second);
@@ -638,16 +640,7 @@ module formal_ioq_owner (
     always_ff @(posedge clock) begin
       if (past_valid) ring_membership : assert (live[e] == (int'(age) < int'(count)));
       if (past_valid) begin
-        // A speculative owner persists only in a request stage or in the
-        // saved response. Poison cannot coexist with a saved response.
-        if (dut.ioq_spec_issued[e])
-          spec_request_or_response :
-          assert (dut.ioq_complete[e] || (exu_lsu.rvalid && a_owner == I'(e))
-              || (exu_lsu.rvalid_b && b_owner == I'(e)));
         spec_poison_requires_issued : assert (!dut.ioq_spec_poison[e] || dut.ioq_spec_issued[e]);
-        if (dut.ioq_spec_issued[e])
-          spec_issued_plain_load :
-          assert (live[e] && is_load[e] && !dut.ioq_wen[e] && !dut.ioq_atom[e] && !completed[e]);
       end
       if (past_valid && dut.store_prechecked[e])
         prechecked_owner : assert (live[e] && dut.ioq_wen[e] && !dut.ioq_atom[e]);
@@ -673,6 +666,25 @@ module formal_ioq_owner (
           if (is_fp[e] && fp_op[e] == `RAPT_FP_OP_FLD)
             stored_fp_data : assert (dut.ioq_fp_rdata64[e] == response_fp[e]);
         end
+      end
+    end
+    if (`RAPT_LSU_MDP_ENTRIES > 0) begin : g_spec_issued
+      always_ff @(posedge clock) begin
+        if (past_valid) begin
+          // A speculative owner persists only in a request stage or in the
+          // saved response. Poison cannot coexist with a saved response.
+          if (dut.ioq_spec_issued[e])
+            spec_request_or_response :
+            assert (dut.ioq_complete[e] || (exu_lsu.rvalid && a_owner == I'(e))
+                || (exu_lsu.rvalid_b && b_owner == I'(e)));
+          if (dut.ioq_spec_issued[e])
+            spec_issued_plain_load :
+            assert (live[e] && is_load[e] && !dut.ioq_wen[e] && !dut.ioq_atom[e] && !completed[e]);
+        end
+      end
+    end else begin : g_spec_disabled
+      always_ff @(posedge clock) begin
+        if (past_valid) spec_disabled : assert (!dut.ioq_spec_issued[e] && !dut.ioq_spec_poison[e]);
       end
     end
     for (genvar s = 0; s < N; s++) begin : g_bank

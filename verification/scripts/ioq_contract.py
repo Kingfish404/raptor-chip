@@ -23,6 +23,8 @@ TOP = 'formal_ioq_owner'
 HARNESS = ROOT / 'verification/formal/formal_ioq.sv'
 
 DUT = ROOT / 'rtl/core/backend/lsu/rapt_lsu_ioq.sv'
+COMPLETION_DUT = ROOT / 'rtl/core/backend/lsu/rapt_ioq_completion.sv'
+FP_DATA_DUT = ROOT / 'rtl/core/backend/lsu/rapt_ioq_fp_data.sv'
 
 SCOPE = ('Full production IOQ + actual DPU and capacity adapter; independent dispatch '
          'and response histories prove admission, queue ownership, request hold, A/B '
@@ -103,7 +105,7 @@ def audit_frontend(model):
     return counts
 
 
-def read_command(case, rtl, *, dut=DUT):
+def read_command(case, rtl, *, dut=DUT, target=DUT):
     profile = contract_profile(case.get('contract', 'owner'))
     top = profile['top']
     flags = '-DRAPT_RV64 ' if case['xlen'] == 64 else '-URAPT_RV64 '
@@ -118,7 +120,7 @@ def read_command(case, rtl, *, dut=DUT):
     flags += f'-DRAPT_IOQ_LOAD_RESPONSE_STAGE={case["response_stage"]} '
     flags += '-DRAPT_RVFI ' if case['metadata'] == 'rvfi' else '-URAPT_RVFI '
     flags += '-DRAPT_KEEP_UOP_INST ' if case['metadata'] == 'instruction' else '-URAPT_KEEP_UOP_INST '
-    files = [dut if path == DUT else path for path in rtl]
+    files = [dut if path == target else path for path in rtl]
     return ('read_slang --threads 1 --single-unit '
             '--allow-toplevel-iface-ports ' + flags
             + f'-I{ROOT}/rtl/configs/{case["preset"]} -I{ROOT}/rtl/include '
@@ -126,12 +128,13 @@ def read_command(case, rtl, *, dut=DUT):
             + ' '.join(map(str, files + [HARNESS])))
 
 
-def compile_case(directory, case, rtl, timeout, yosys, *, dut=DUT):
+def compile_case(directory, case, rtl, timeout, yosys, *, dut=DUT, target=DUT):
     top = contract_profile(case.get('contract', 'owner'))['top']
     directory.mkdir(parents=True)
     raw = directory / 'frontend.json'
     script = directory / 'read.ys'
-    script.write_text(read_command(case, rtl, dut=dut) + f'\nhierarchy -check -top {top}\n'
+    script.write_text(read_command(case, rtl, dut=dut, target=target)
+                      + f'\nhierarchy -check -top {top}\n'
                       + f'write_json {raw}\n')
     with (directory / 'compile.log').open('w') as stream:
         child = run_bounded([yosys, '-Q', '-T', '-m', 'slang', '-s', str(script)],
@@ -352,13 +355,17 @@ def negative_worker(arguments):
     name, mutation, case, output, rtl, timeout, depth, cover_depth, yosys, solver = arguments
     directory = output / 'controls' / name
     directory.mkdir(parents=True)
-    old, new = mutation
-    text = DUT.read_text()
+    if len(mutation) == 3:
+        target, old, new = mutation
+    else:
+        target = DUT
+        old, new = mutation
+    text = target.read_text()
     if text.count(old) != 1:
         raise ValueError('IOQ mutation anchor changed: ' + name)
     dut = directory / 'mutant.sv'
     dut.write_text(text.replace(old, new))
-    compiled = compile_case(directory / 'model', case, rtl, timeout, yosys, dut=dut)
+    compiled = compile_case(directory / 'model', case, rtl, timeout, yosys, dut=dut, target=target)
     evidence = prove(directory / 'proof', compiled, directory / 'model', timeout,
                      max(8, depth), cover_depth, yosys, negative=True, solver=solver)
     return dict(name=name, detected=evidence['negative_detected'],
@@ -368,17 +375,18 @@ def negative_worker(arguments):
 MUTATIONS = {
     'generation': ('generation: dispatch[s].generation,',
                    "generation: dispatch[s].generation ^ GenBits'(1),"),
-    'completion-bank': ('completion_head_lane[ioq_payload_lane[ioq_head]]',
+    'completion-bank': (COMPLETION_DUT, 'completion_head_lane[ioq_payload_lane[ioq_head]]',
                         'completion_head_lane[0]'),
-    'destination': ('assign ioq_completion_result.dest = completion_control.destination;',
+    'destination': (COMPLETION_DUT,
+                    'assign ioq_completion_result.dest = completion_control.destination;',
                     "assign ioq_completion_result.dest = completion_control.destination ^ 1'b1;"),
-    'early-duplicate': ("ioq_early_bcasted[early_bcast_idx] <= 1'b1;",
+    'early-duplicate': (COMPLETION_DUT, "ioq_early_bcasted[early_bcast_idx] <= 1'b1;",
                         "ioq_early_bcasted[early_bcast_idx] <= 1'b0;"),
     'flush-completion': ('wire completion_kill = reset || cmu_bcast.flush_pipe;',
                          'wire completion_kill = reset;'),
     'response-data': ('ioq_rdata[i] <= exu_lsu.rdata;',
                        "ioq_rdata[i] <= exu_lsu.rdata ^ XLEN'(1);"),
-    'fp-boxing': ("{32'hffff_ffff, ioq_completion_result.result[31:0]}",
+    'fp-boxing': (COMPLETION_DUT, "{32'hffff_ffff, ioq_completion_result.result[31:0]}",
                   "{32'h0000_0000, ioq_completion_result.result[31:0]}"),
 }
 
@@ -398,17 +406,19 @@ STORE_MUTATIONS = {
     'integer-wake': ('ioq_vk[i] <= ioq_fwd2_val[i];',
                      "ioq_vk[i] <= ioq_fwd2_val[i] ^ XLEN'(1);"),
     'fp-allocation': (
+        FP_DATA_DUT,
         'alloc_fp_value[s] = dispatch[s].fp_value[1] & {64{!(|hit)}};',
         'alloc_fp_value[s] = dispatch[s].fp_value[0] & {64{!(|hit)}};'),
     'fp-local-wake': (
+        FP_DATA_DUT,
         'assign fp_wake_data[2*p+1] = local_fp_wake[p].fp_result;',
         "assign fp_wake_data[2*p+1] = local_fp_wake[p].fp_result ^ 64'(1);"),
-    'amo-add': ('head_amo_wdata = head_store_data + ioq_rdata[ioq_head];',
-                'head_amo_wdata = head_store_data - ioq_rdata[ioq_head];'),
-    'amo-word-compare': ('assign head_amo_less_unsigned = ioq_word[ioq_head]',
-                        "assign head_amo_less_unsigned = 1'b0"),
-    'sc-result': ('? (reservation_match ? 0 : 1)', '? (reservation_match ? 1 : 0)'),
-    'sc-notification': ('&& (sc_reservation_blocked || !sc_decision_ready))',
+    'amo-add': (COMPLETION_DUT, 'head_amo_wdata = head_store_data + ioq_rdata_head;',
+                'head_amo_wdata = head_store_data - ioq_rdata_head;'),
+    'amo-word-compare': (COMPLETION_DUT, 'assign head_amo_less_unsigned = ioq_word[ioq_head]',
+                         "assign head_amo_less_unsigned = 1'b0"),
+    'sc-result': (COMPLETION_DUT, '? (reservation_match ? 0 : 1)', '? (reservation_match ? 1 : 0)'),
+    'sc-notification': (COMPLETION_DUT, '&& (sc_reservation_blocked || !sc_decision_ready))',
                         '&& (!sc_decision_ready))'),
 }
 

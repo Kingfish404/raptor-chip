@@ -105,9 +105,10 @@ module formal_l2_rw_order (
   always_comb begin
     assert (dut.WbufDepth == WriteSlots);
     for (int i = 0; i < WriteSlots; i++) begin
-      if (axi_s.arready && dut.wbuf[i].busy) begin
-        assert (dut.wbuf[i].posted && dut.wbuf[i].lookup_ready && dut.wbuf[i].lookup_hit);
-        assert (dut.wbuf[i].addr[6+:`RAPT_L2_LEN] != axi_s.araddr[6+:`RAPT_L2_LEN]);
+      if (axi_s.arready && dut.u_write_ctrl.wbuf[i].busy) begin
+        assert (dut.u_write_ctrl.wbuf[i].posted && dut.u_write_ctrl.wbuf[i].lookup_ready
+                && dut.u_write_ctrl.wbuf[i].lookup_hit);
+        assert (dut.u_write_ctrl.wbuf[i].addr[6+:`RAPT_L2_LEN] != axi_s.araddr[6+:`RAPT_L2_LEN]);
       end
     end
   end

@@ -14,13 +14,13 @@ static uint64_t cases,seed=0x416c9fa3d72805beULL;
 static uint64_t random64(){seed^=seed<<13;seed^=seed>>7;seed^=seed<<17;return seed;}
 static void check(){
  d.eval();int op=-1;for(unsigned i=0;i<6;++i)if((d.insn&enc[i].mask)==enc[i].match)op=i;
- bool legal=op>=0&&d.enabled&&!d.vill&&d.frm<5&&(d.sew==2||(d.sew==3&&TEST_ELEN==64));
+ bool legal=op>=0&&d.enabled&&!d.vill&&(d.sew==2||(d.sew==3&&TEST_ELEN==64));
  bool wv=false,wf=false,read=false;unsigned si=0,di=0;uint64_t value=0;
  uint64_t scalar=d.sew==2?((d.scalar>>32)==UINT32_MAX?uint32_t(d.scalar):0x7fc00000):d.scalar;
  uint64_t vector=d.sew==2?uint32_t(d.vector_element):d.vector_element;
  if(legal){
   if(op==2){wf=read=true;value=d.sew==2?(0xffffffff00000000ULL|uint32_t(d.vector_element)):d.vector_element;}
-  else if(op==3){wv=d.vstart<d.vl;if(wv)value=scalar;}
+  else if(op==3){wv=(d.vstart==0&&d.vl>0);if(wv)value=scalar;}
   else if(d.index>=d.vstart&&d.index<d.vl){
    if(op<2){wv=true;read=op==0&&!d.mask_bit;di=d.index;si=read?d.index:0;value=read?vector:scalar;}
    else if((d.insn&(1u<<25))||d.mask_bit){

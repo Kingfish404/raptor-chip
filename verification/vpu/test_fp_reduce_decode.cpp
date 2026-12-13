@@ -9,7 +9,10 @@ static Vrapt_vpu_fp_reduce_decode d;
 static uint64_t cases=0;
 static void check(uint32_t insn,unsigned sew,unsigned frm,bool enabled,bool vill){
  int kind=-1;for(unsigned i=0;i<6;++i)if((insn&0xfc00707f)==enc[i])kind=i;
- bool legal=kind>=0&&enabled&&!vill&&frm<5&&(sew==2||(sew==3&&TEST_ELEN>=64))&&(kind<4||(sew==2&&TEST_ELEN>=64));
+ const bool uses_frm = (kind != 2 && kind != 3);
+ bool legal = kind >= 0 && enabled && !vill && (!uses_frm || frm < 5)
+     && (sew == 2 || (sew == 3 && TEST_ELEN >= 64))
+     && (kind < 4 || (sew == 2 && TEST_ELEN >= 64));
  d.insn=insn;d.sew=sew;d.frm=frm;d.enabled=enabled;d.vill=vill;d.eval();
  unsigned op=legal?(kind==2?1:kind==3?2:0):0;
  if(bool(d.recognized)!=(kind>=0)||bool(d.legal)!=legal||d.operation!=op||

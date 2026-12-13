@@ -11,6 +11,12 @@ void difftest_skip_ref() {}
 void mmio_virtio_blk_handle(paddr_t, word_t, char, bool, word_t *) { abort(); }
 void mmio_sdhci_handle(paddr_t, word_t, char, bool, word_t *) { abort(); }
 void mmio_litex_spi_handle(paddr_t, word_t, char, bool, word_t *) { abort(); }
+bool qemu_io_bridge_active() { return false; }
+void mmio_qemu_bridge_handle(paddr_t, word_t, char, bool, word_t *) { abort(); }
+void mmio_pcie_nvme_handle(paddr_t, word_t, char, bool, word_t *) { abort(); }
+void mmio_virtio_rng_handle(paddr_t, word_t, char, bool, word_t *) { abort(); }
+void mmio_virtio_net_handle(paddr_t, word_t, char, bool, word_t *) { abort(); }
+void mmio_goldfish_rtc_handle(paddr_t, word_t, char, bool, word_t *) { abort(); }
 int main() {
     // A real enabled RX interrupt must use the same source as QEMU's UART.
     ier = UART_IER_RDI;

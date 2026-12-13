@@ -162,7 +162,7 @@
      input rapt_pkg::sram_ctrl_t sram_ctrl_i,
      input logic data_idle_i,
      input logic writeback_done,
-@@ -127,6 +130,21 @@ module rapt_backend #(
+@@ -128,6 +131,21 @@ module rapt_backend #(
    rou_cmu_if rou_cmu ();  // Commit
  
    rou_csr_if rou_csr ();
@@ -184,7 +184,7 @@
  
    dpu_iq_if disp_alq ();
    rapt_pkg::dispatch_grant_t alu_grant;
-@@ -1884,6 +1902,9 @@ module rapt_backend #(
+@@ -1104,6 +1122,9 @@ module rapt_backend #(
    assign debug.csr_rdata = exu_csr.rdata;
    rapt_csr csrs (
        .clock  (clock),
@@ -219,7 +219,7 @@
    for (genvar i = 0; i < 64; i++) begin : g_csr_view
      if (i == int'(MISA___)) begin : g_misa
        assign csr[i] = XLEN'(rapt_pkg::Misa);
-@@ -1499,7 +1508,21 @@ module rapt_csr #(
+@@ -1046,7 +1055,21 @@ module rapt_csr #(
            end
          end
        end

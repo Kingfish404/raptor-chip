@@ -239,52 +239,100 @@ module tb_dw_wdt;
     // 6. Verify rapt_eth_rqio_mux decouples ARP + RQIO from stalled vnet_rx_ready_i == 0
     for (int i = 0; i < 64; i++) pkt[i] = 8'h00;
     // (a) Guest unicast IPv4 frame -> must drop cleanly without stalling mac_rx_ready
-    pkt[0] = 8'h02; pkt[1] = 8'h52; pkt[2] = 8'h41; pkt[3] = 8'h50; pkt[4] = 8'h15; pkt[5] = 8'h01;
-    pkt[12] = 8'h08; pkt[13] = 8'h00;
+    pkt[0] = 8'h02;
+    pkt[1] = 8'h52;
+    pkt[2] = 8'h41;
+    pkt[3] = 8'h50;
+    pkt[4] = 8'h15;
+    pkt[5] = 8'h01;
+    pkt[12] = 8'h08;
+    pkt[13] = 8'h00;
     send_eth_frame(pkt, 60);
 
     // (b) Broadcast ARP request for BridgeIp while vnet_rx_ready == 0!
     for (int i = 0; i < 64; i++) pkt[i] = 8'h00;
     for (int i = 0; i < 6; i++) pkt[i] = 8'hff;
-    pkt[6] = 8'haa; pkt[7] = 8'hbb; pkt[8] = 8'hcc;
-    pkt[9] = 8'hdd; pkt[10] = 8'hee; pkt[11] = 8'h01;
-    pkt[12] = 8'h08; pkt[13] = 8'h06;  // ARP
-    pkt[14] = 8'h00; pkt[15] = 8'h01;  // HTYPE=Eth
-    pkt[16] = 8'h08; pkt[17] = 8'h00;  // PTYPE=IPv4
-    pkt[18] = 8'h06; pkt[19] = 8'h04;  // HLEN=6, PLEN=4
-    pkt[20] = 8'h00; pkt[21] = 8'h01;  // OPER=Request
-    pkt[22] = 8'haa; pkt[23] = 8'hbb; pkt[24] = 8'hcc;
-    pkt[25] = 8'hdd; pkt[26] = 8'hee; pkt[27] = 8'h01;
-    pkt[28] = 8'h0a; pkt[29] = 8'h00; pkt[30] = 8'h00; pkt[31] = 8'h01;  // Peer SPA
-    pkt[38] = BridgeIp[31:24]; pkt[39] = BridgeIp[23:16];
-    pkt[40] = BridgeIp[15:8];  pkt[41] = BridgeIp[7:0];  // TPA == BridgeIp
+    pkt[6] = 8'haa;
+    pkt[7] = 8'hbb;
+    pkt[8] = 8'hcc;
+    pkt[9] = 8'hdd;
+    pkt[10] = 8'hee;
+    pkt[11] = 8'h01;
+    pkt[12] = 8'h08;
+    pkt[13] = 8'h06;  // ARP
+    pkt[14] = 8'h00;
+    pkt[15] = 8'h01;  // HTYPE=Eth
+    pkt[16] = 8'h08;
+    pkt[17] = 8'h00;  // PTYPE=IPv4
+    pkt[18] = 8'h06;
+    pkt[19] = 8'h04;  // HLEN=6, PLEN=4
+    pkt[20] = 8'h00;
+    pkt[21] = 8'h01;  // OPER=Request
+    pkt[22] = 8'haa;
+    pkt[23] = 8'hbb;
+    pkt[24] = 8'hcc;
+    pkt[25] = 8'hdd;
+    pkt[26] = 8'hee;
+    pkt[27] = 8'h01;
+    pkt[28] = 8'h0a;
+    pkt[29] = 8'h00;
+    pkt[30] = 8'h00;
+    pkt[31] = 8'h01;  // Peer SPA
+    pkt[38] = BridgeIp[31:24];
+    pkt[39] = BridgeIp[23:16];
+    pkt[40] = BridgeIp[15:8];
+    pkt[41] = BridgeIp[7:0];  // TPA == BridgeIp
     send_eth_frame(pkt, 60);
     repeat (80) @(posedge clk);
     if (!arp_reply_seen || arp_reply_len != 60 || arp_reply[21] != 8'h02)
-      $fatal(1, "hardware ARP failed under vnet_rx_ready=0: seen=%b len=%0d op=%h",
-             arp_reply_seen, arp_reply_len, arp_reply[21]);
+      $fatal(
+          1,
+          "hardware ARP failed under vnet_rx_ready=0: seen=%b len=%0d op=%h",
+          arp_reply_seen,
+          arp_reply_len,
+          arp_reply[21]
+      );
 
     // (c) UDP RQIO management frame to BridgeMac:RqioPort while vnet_rx_ready == 0!
     for (int i = 0; i < 64; i++) pkt[i] = 8'h00;
-    pkt[0] = BridgeMac[7:0];   pkt[1] = BridgeMac[15:8];  pkt[2] = BridgeMac[23:16];
-    pkt[3] = BridgeMac[31:24]; pkt[4] = BridgeMac[39:32]; pkt[5] = BridgeMac[47:40];
-    pkt[6] = 8'haa; pkt[7] = 8'hbb; pkt[8] = 8'hcc;
-    pkt[9] = 8'hdd; pkt[10] = 8'hee; pkt[11] = 8'h01;
-    pkt[12] = 8'h08; pkt[13] = 8'h00;  // IPv4
-    pkt[14] = 8'h45; pkt[23] = 8'd17;  // IPv4 IHL=5, UDP
-    pkt[26] = 8'h0a; pkt[27] = 8'h00; pkt[28] = 8'h00; pkt[29] = 8'h01;
-    pkt[30] = BridgeIp[31:24]; pkt[31] = BridgeIp[23:16];
-    pkt[32] = BridgeIp[15:8];  pkt[33] = BridgeIp[7:0];
-    pkt[34] = RqioPort[15:8]; pkt[35] = RqioPort[7:0];
-    pkt[36] = RqioPort[15:8]; pkt[37] = RqioPort[7:0];
-    pkt[38] = 8'h00; pkt[39] = 8'h18;  // udp len = 24 (8 hdr + 16 payload)
-    for (int i = 0; i < 16; i++) pkt[42 + i] = 8'(8'h50 + i);
+    pkt[0] = BridgeMac[7:0];
+    pkt[1] = BridgeMac[15:8];
+    pkt[2] = BridgeMac[23:16];
+    pkt[3] = BridgeMac[31:24];
+    pkt[4] = BridgeMac[39:32];
+    pkt[5] = BridgeMac[47:40];
+    pkt[6] = 8'haa;
+    pkt[7] = 8'hbb;
+    pkt[8] = 8'hcc;
+    pkt[9] = 8'hdd;
+    pkt[10] = 8'hee;
+    pkt[11] = 8'h01;
+    pkt[12] = 8'h08;
+    pkt[13] = 8'h00;  // IPv4
+    pkt[14] = 8'h45;
+    pkt[23] = 8'd17;  // IPv4 IHL=5, UDP
+    pkt[26] = 8'h0a;
+    pkt[27] = 8'h00;
+    pkt[28] = 8'h00;
+    pkt[29] = 8'h01;
+    pkt[30] = BridgeIp[31:24];
+    pkt[31] = BridgeIp[23:16];
+    pkt[32] = BridgeIp[15:8];
+    pkt[33] = BridgeIp[7:0];
+    pkt[34] = RqioPort[15:8];
+    pkt[35] = RqioPort[7:0];
+    pkt[36] = RqioPort[15:8];
+    pkt[37] = RqioPort[7:0];
+    pkt[38] = 8'h00;
+    pkt[39] = 8'h18;  // udp len = 24 (8 hdr + 16 payload)
+    for (int i = 0; i < 16; i++) pkt[42+i] = 8'(8'h50 + i);
     send_eth_frame(pkt, 60);
     repeat (10) @(posedge clk);
     if (!rqio_seen || rqio_len != 16 || rqio_payload[0] != 8'h50 || rqio_payload[15] != 8'h5f)
       $fatal(1, "RQIO UDP blocked under vnet_rx_ready=0: seen=%b len=%0d", rqio_seen, rqio_len);
 
-    $display("PASS: rapt_dw_wdt (snps,dw-wdt + Sticky Flight Recorder) & eth_rqio_mux ARP/RQIO decoupling");
+    $display(
+        "PASS: rapt_dw_wdt (snps,dw-wdt + Sticky Flight Recorder) & eth_rqio_mux ARP/RQIO decoupling");
     $finish;
   end
 endmodule

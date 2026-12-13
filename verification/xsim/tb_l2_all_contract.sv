@@ -670,8 +670,10 @@ module tb_l2_forwarded_client;
     // cacheability bits remain set, so the resident L2 line must stay coherent.
     send_l2_aw(LineAddr, 4'h4, 4'he);
     send_l2_w_full(NewWord);
-    check(dut.wbuf[dut.d_rptr].lookup_hit && dut.wbuf[dut.d_rptr].lookup_clients,
-          "test did not reach a resident D-client-owned line");
+    check(
+        dut.u_write_ctrl.wbuf[dut.d_rptr].lookup_hit
+          && dut.u_write_ctrl.wbuf[dut.d_rptr].lookup_clients,
+        "test did not reach a resident D-client-owned line");
     accept_l2_downstream_write(outer_id, outer_addr, outer_data, outer_strb, outer_last);
     check(
         outer_id == 4'h4 && outer_addr == LineAddr && outer_data == NewWord
@@ -1340,8 +1342,10 @@ module tb_l2_forwarded_client;
     probe_ready  = 1'b0;
     send_l2_aw(BoundaryAddr, 4'h7, 4'he);
     send_l2_w_full(FailedWord);
-    check(dut.wbuf[dut.d_rptr].lookup_hit && dut.wbuf[dut.d_rptr].lookup_clients,
-          "failed-write test did not reach the D-owned line");
+    check(
+        dut.u_write_ctrl.wbuf[dut.d_rptr].lookup_hit
+          && dut.u_write_ctrl.wbuf[dut.d_rptr].lookup_clients,
+        "failed-write test did not reach the D-owned line");
     accept_l2_downstream_write(outer_id, outer_addr, outer_data, outer_strb, outer_last);
     check(outer_id == 4'h7 && outer_addr == BoundaryAddr && outer_data == FailedWord,
           "failed forwarded write outer shape");

@@ -81,10 +81,10 @@ module rapt_fpga_soc #(
   axi4_if #(.XLEN(XLEN)) legacy_dma ();
 
   localparam int RstCntW = (ResetQuiesceCycles > 256) ? $clog2(ResetQuiesceCycles + 1) : 9;
-  localparam logic [3:0] CauseCold            = 4'd0;
-  localparam logic [3:0] CauseSwWarm          = 4'd1;
-  localparam logic [3:0] CauseSwHardFallback  = 4'd2;
-  localparam logic [3:0] CauseWdtWarm         = 4'd3;
+  localparam logic [3:0] CauseCold = 4'd0;
+  localparam logic [3:0] CauseSwWarm = 4'd1;
+  localparam logic [3:0] CauseSwHardFallback = 4'd2;
+  localparam logic [3:0] CauseWdtWarm = 4'd3;
   localparam logic [3:0] CauseWdtHardFallback = 4'd4;
 
   logic uart_irq, rtc_irq, vnet_irq, bus_idle, core_reset;
@@ -660,14 +660,12 @@ module rapt_fpga_soc #(
             sw_rst_q           <= SwRstWarmPulse;
             sw_rst_cnt_q       <= RstCntW'(255);
             last_reset_cause_q <= rst_from_wdt_q ? CauseWdtWarm : CauseSwWarm;
-            if (rst_from_wdt_q && wdt_warm_cnt_q != 8'hff)
-              wdt_warm_cnt_q <= wdt_warm_cnt_q + 8'd1;
+            if (rst_from_wdt_q && wdt_warm_cnt_q != 8'hff) wdt_warm_cnt_q <= wdt_warm_cnt_q + 8'd1;
           end else if (sw_rst_cnt_q == '0) begin
             sw_rst_q           <= SwRstHardPulse;
             sw_rst_cnt_q       <= RstCntW'(255);
             last_reset_cause_q <= rst_from_wdt_q ? CauseWdtHardFallback : CauseSwHardFallback;
-            if (hard_fallback_cnt_q != 8'hff)
-              hard_fallback_cnt_q <= hard_fallback_cnt_q + 8'd1;
+            if (hard_fallback_cnt_q != 8'hff) hard_fallback_cnt_q <= hard_fallback_cnt_q + 8'd1;
           end else begin
             sw_rst_cnt_q <= sw_rst_cnt_q - RstCntW'(1);
           end
