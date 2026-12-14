@@ -216,7 +216,8 @@ module rapt_l1d_wb_ctrl #(
 
   wire wb_store_lookup = l1d_is_idle && req_i.wvalid && !tag_probe_fill;
   wire wb_store_probe = wb_store_lookup && st_i.store_allocate && !st_i.store_to_mshr;
-  assign store_fill_window = MergeStores && l1d_is_ld_a && !mshr_eligible && load_mshr_store_match;
+  assign store_fill_window = MergeStores && l1d_is_ld_a && !mshr_eligible
+      && (load_mshr_store_match || (!cacheable_r && req_i.ordered && store_mshr_pending));
   wire wb_load_lookup = l1d_is_ld_a && !store_fill_window;
   wire wb_fill_probe = tag_probe_fill && mshr_fill_valid
       && (l1d_is_idle || l1d_is_ld_check || store_fill_window);
@@ -303,11 +304,15 @@ module rapt_l1d_wb_ctrl #(
   logic ordinary_reserved_q;
   assign dma_busy_o = WriteBack && (store_mshr_pending || wb_busy || wb_state != WB_IDLE
       || st_i.l1d_update || ordinary_reserved_q);
-  wire ordinary_candidate = (!dma_hold_i || store_mshr_pending) && capture_available
-      && ordinary_state && !probe_window_i
+  wire ordinary_base = (!dma_hold_i || store_mshr_pending || ordinary_reserved_q)
+      && capture_available && ordinary_state
       && (L2Inclusive ? req_i.bus_idle : local_bus_available)
       && ordinary_request && (dirty_any || release_victim);
-  always_ff @(posedge clock) ordinary_reserved_q <= !reset && ordinary_candidate;
+  wire ordinary_candidate = ordinary_base && !probe_window_i;
+  always_ff @(posedge clock) begin
+    ordinary_reserved_q <= !reset && !probe_valid_i
+        && (ordinary_candidate || (L2Inclusive && ordinary_reserved_q && ordinary_base));
+  end
   wire ordinary_start = ordinary_candidate && (!L2Inclusive || ordinary_reserved_q);
   wire probe_start = capture_available && probe_dirty_request && !wb_busy
       && (L2Inclusive || dma_hold_i || local_bus_available) && (dirty_any || release_victim);

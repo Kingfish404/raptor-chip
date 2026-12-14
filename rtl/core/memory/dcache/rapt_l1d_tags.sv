@@ -23,9 +23,6 @@ module rapt_l1d_tags #(
     input logic reset,
     input logic fence_time,
     input logic probe_read,
-    input logic inspect_read,
-    // 0: load/probe, 1: store/inspect, 2: physical clear, 3: update.
-    input logic [1:0] inspect_source,
     input logic [L1D_SIZE-1:0] clear_set,
     input logic clear_enable,
     input logic clear_line_valid,
@@ -104,7 +101,7 @@ module rapt_l1d_tags #(
   assign clear_any = clear_enable && |clear_set;
   logic [L1D_LEN-1:0] load_read_idx, store_read_idx;
   assign load_read_idx = SharedReadPorts && probe_read ? probe_idx : addr_idx;
-  assign store_read_idx = SharedReadPorts && inspect_read ? inspect_set : waddr_idx;
+  assign store_read_idx = waddr_idx;
 
   for (genvar set_idx = 0; set_idx < L1D_SIZE; set_idx++) begin : g_set_vec
     for (genvar way = 0; way < L1D_N_WAYS; way++) begin : g_way_bit
@@ -146,14 +143,7 @@ module rapt_l1d_tags #(
     assign entry_clear[way] = entries[clear_line_idx];
     if (SharedReadPorts) begin : g_shared
       assign entry_probe[way] = entry_addr[way];
-      always_comb begin
-        case (inspect_source)
-          2'd0: entry_inspect[way] = entry_addr[way];
-          2'd1: entry_inspect[way] = entry_waddr[way];
-          2'd2: entry_inspect[way] = entry_clear[way];
-          default: entry_inspect[way] = entry_update[way];
-        endcase
-      end
+      assign entry_inspect[way] = entries[inspect_set];
     end else begin : g_independent
       assign entry_probe[way] = entries[probe_idx];
       assign entry_inspect[way] = entries[inspect_set];

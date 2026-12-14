@@ -1,0 +1,34 @@
+[tasks]
+bmc_rv64_inc0 bmc rv64 rv64_inc0
+bmc_rv32_inc0 bmc rv32 rv32_inc0
+bmc_rv64_inc1 bmc rv64 rv64_inc1
+bmc_rv32_inc1 bmc rv32 rv32_inc1
+cover_rv64_inc0 cover rv64 rv64_inc0
+cover_rv64_inc1 cover rv64 rv64_inc1
+
+[options]
+bmc:
+mode bmc
+depth 44
+--
+cover:
+mode cover
+depth 44
+--
+
+[engines]
+bmc: abc bmc3
+cover: smtbmc --unroll bitwuzla
+
+[script]
+plugin -i slang
+rv64_inc0: read_slang --single-unit --top formal_l1d_dma_progress -G L2Inclusive=0 l1d_dma_progress_rv64.sv
+rv32_inc0: read_slang --single-unit --top formal_l1d_dma_progress -G L2Inclusive=0 l1d_dma_progress_rv32.sv
+rv64_inc1: read_slang --single-unit --top formal_l1d_dma_progress -G L2Inclusive=1 l1d_dma_progress_rv64.sv
+rv32_inc1: read_slang --single-unit --top formal_l1d_dma_progress -G L2Inclusive=1 l1d_dma_progress_rv32.sv
+prep -top formal_l1d_dma_progress
+opt -fast
+
+[files]
+rv64: l1d_dma_progress_rv64.sv build/l1d_dma_progress_rv64.sv
+rv32: l1d_dma_progress_rv32.sv build/l1d_dma_progress_rv32.sv

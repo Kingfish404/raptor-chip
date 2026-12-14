@@ -361,7 +361,8 @@ formal_plru: check-tools ## Prove 2/4/8-way PLRU selection and state updates
 formal_clint: check-tools ## Qualify CLINT byte lanes and timer/interrupt state
 	$(call run-native-contract,clint,FORMAL_CLINT)
 
-.PHONY: formal_clint_smp formal_plic_smp formal_coherence_hub formal_l1d_smp_probe
+.PHONY: formal_clint_smp formal_plic_smp formal_coherence_hub formal_l1d_smp_probe \
+	formal_l1d_dma_progress
 formal_clint_smp: check-tools ## Prove multi-hart (NHARTS=2/4) CLINT registers and IRQs
 	$(SBY_RUN) -f -j $(FORMAL_JOBS) clint_smp.sby
 
@@ -405,6 +406,31 @@ L1D_SMP_PROBE_DEPS := check-tools build/l1d_smp_probe_rv64.sv build/l1d_smp_prob
 formal_l1d_smp_probe: $(L1D_SMP_PROBE_DEPS) ## Prove L1D+bus probe progress and LR/refill safety
 	$(SBY_RUN) -f -j $(FORMAL_JOBS) l1d_smp_probe.sby \
 		bmc_rv64_wt bmc_rv32_wt bmc_rv64_wb bmc_rv32_wb cover_rv64_wt cover_rv64_wb
+
+L1D_DMA_PROGRESS_SRCS := $(RAPTOR_HOME)/rtl/rapt_pkg.sv \
+	$(shell find $(RAPTOR_HOME)/rtl/common $(RAPTOR_HOME)/rtl/sram \
+		$(RAPTOR_HOME)/rtl/core/pmp $(RAPTOR_HOME)/rtl/core/memory/dcache \
+		$(RAPTOR_HOME)/rtl/core/memory/mmu $(RAPTOR_HOME)/rtl/core/memory/replacement \
+		-name "*.sv" | sort) \
+	$(RAPTOR_HOME)/rtl/core/memory/rapt_bus.sv \
+	$(RAPTOR_HOME)/verification/formal/formal_l1d_dma_progress.sv
+
+build/l1d_dma_progress_rv64.sv: $(L1D_DMA_PROGRESS_SRCS) $(FORMAL_BUS_HEADERS)
+	@mkdir -p $(@D)
+	cd $(RAPTOR_HOME) && verilator -E -P -DSYNTHESIS -DRAPT_RV64 -DRAPT_L1D_MSHRS=2 \
+		-DRAPT_L1D_TARGETED_COHERENCE=1 $(L1D_SMP_PROBE_INC) \
+		$(L1D_DMA_PROGRESS_SRCS) > $(CURDIR)/$@
+
+build/l1d_dma_progress_rv32.sv: $(L1D_DMA_PROGRESS_SRCS) $(FORMAL_BUS_HEADERS)
+	@mkdir -p $(@D)
+	cd $(RAPTOR_HOME) && verilator -E -P -DSYNTHESIS -DRAPT_L1D_MSHRS=2 \
+		-DRAPT_L1D_TARGETED_COHERENCE=1 $(L1D_SMP_PROBE_INC) \
+		$(L1D_DMA_PROGRESS_SRCS) > $(CURDIR)/$@
+
+L1D_DMA_PROGRESS_DEPS := check-tools build/l1d_dma_progress_rv64.sv build/l1d_dma_progress_rv32.sv
+formal_l1d_dma_progress: $(L1D_DMA_PROGRESS_DEPS) ## Prove L1D+bus DMA/MMIO progress and tag ownership
+	$(SBY_RUN) -f -j $(FORMAL_JOBS) l1d_dma_progress.sby \
+		bmc_rv64_inc0 bmc_rv32_inc0 bmc_rv64_inc1 bmc_rv32_inc1 cover_rv64_inc0 cover_rv64_inc1
 
 formal_dtm: check-tools ## Prove single-clock JTAG TAP and DMI transport behavior
 	$(SBY_RUN) -f dtm.sby

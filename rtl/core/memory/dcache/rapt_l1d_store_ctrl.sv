@@ -247,7 +247,7 @@ module rapt_l1d_store_ctrl #(
   wire local_zero_fire = local_zero && local_store_ready;
 
   assign store_bus_waits_mshr = MergeStores && !lsu_bus_write_pending_q
-      && (store_mshr_pending || tag_probe_fill);
+      && (store_mshr_pending || mshr_fill_owned || tag_probe_fill);
   assign bus_wzero = !wb_bus_valid && req_i.wzero;
 
   wire store_line_installing = l1d_update && l1d_valid_u && !lsu_bus_write_pending_q

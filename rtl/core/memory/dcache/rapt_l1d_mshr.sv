@@ -130,7 +130,7 @@ module rapt_l1d_mshr #(
       kill_store[i] = (StoreMerge ? installed[i] : !any_inflight) && store_valid
           && tag[i] == store_addr[Xlen-1:OffsetBits];
       kill_line[i] = kill_store[i]
-          || (invalidate_line && tag[i] == invalidate_addr[Xlen-1:OffsetBits]);
+          || (invalidate_line && tag[i] == invalidate_addr[Xlen-1:OffsetBits] && !store_dirty[i]);
       store_hit[i] = StoreMerge && line_busy_hit;
       kill_ext_base[i] = invalidate_range
           && tag[i] >= invalidate_first_line && tag[i] <= invalidate_last_line

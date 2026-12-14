@@ -481,8 +481,10 @@ module rapt_l1d #(
   wire lookup_hold = wb_if.ownership_hold || (wb_if.dirty_update_pending && !overlap_store);
   wire load_speculate = l1d_is_idle && lsu_l1d.rvalid
       && !cmu_bcast.flush_pipe && !wb_if.fence_clear_busy && !lookup_hold && !local_store_ready;
+  wire local_store_dma_wait = dma_hold_i && lsu_l1d.wvalid && !st_if.store_rsp_valid_q
+      && local_store;
   wire idle_can_admit = !cmu_bcast.flush_pipe && !wb_if.fence_clear_busy && !lookup_hold
-      && !local_store_ready && !(WriteBack && coherent_write)
+      && !local_store_ready && !local_store_dma_wait && !(WriteBack && coherent_write)
       && (!lsu_l1d.atomic_lock || !exu_l1d.reservation_blocked);
   assign dtlb_fill = l1d_is_ptwait && ptw_done;
 
@@ -740,8 +742,6 @@ module rapt_l1d #(
   ) u_tags (
       .update_dirty(st_if.update_dirty),
       .inspect_set(!wb_is_idle ? wb_set : tag_store_idx),
-      .inspect_read(!wb_is_idle),
-      .inspect_source(2'd1),
       .inspect_way(wb_is_idle ? store_fill_way : wb_if.wb_way),
       .clean_valid(WriteBack && wb_state == WB_CLEAN),
       .clean_mask('1),
@@ -796,6 +796,14 @@ module rapt_l1d #(
       .l1d_off(st_if.l1d_off),
       .l1d_way(st_if.l1d_way)
   );
+`ifdef RAPT_SVA_ACTIVE
+  logic sva_uncached_legacy_ar;
+  assign sva_uncached_legacy_ar = legacy_arvalid && !ptw_arvalid && !cacheable_r;
+  `RAPT_SVA_IMPLY(clock, reset, L1D_BUS_STORE_HIT_TAG_OWNER, st_if.bus_store_hit_update,
+                  u_tags.store_read_idx == waddr_idx)
+  `RAPT_SVA_IMPLY(clock, reset, L1D_UNCACHED_READ_NO_STORE_MSHR, sva_uncached_legacy_ar,
+                  !store_mshr_pending)
+`endif
 
   // Bus read arbitration.
   assign legacy_arvalid = !wb_hold
@@ -810,6 +818,7 @@ module rapt_l1d #(
           && (cacheable_r || lsu_l1d.ordered)
           && !cmu_bcast.flush_pipe
           && !load_mshr_store_match
+          && (cacheable_r || !store_mshr_pending)
           && (!line_read_request || !lsu_l1d.wvalid || local_store || !lsu_bus_write_allowed
               || st_if.store_bus_waits_mshr));
   assign mshr_select = !legacy_arvalid && mshr_req_valid && !cmu_bcast.flush_pipe
