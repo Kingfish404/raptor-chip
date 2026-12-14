@@ -33,17 +33,83 @@ module rapt_vpu_packed_alu #(
 
   // A guard bit before each byte propagates carry within an element. At its
   // low byte it generates the subtract carry-in or kills the add carry-in.
+  wire carry_op = !fixed_point && funct6[5:2] == 4'b0100;
   wire subtract_a = funct6 == 6'h03;
-  wire subtract_b = fixed_point ? fixed_op[1] : funct6 == 6'h02;
+  wire subtract_b = fixed_point ? fixed_op[1]
+      : (funct6 == 6'h02 || funct6 == 6'h12 || funct6 == 6'h13);
   wire [71:0] add_a, add_b;
   wire [71:0] sum = add_a + add_b;
   wire [63:0] arithmetic;
   for (genvar k = 0; k < 8; k++) begin : g_byte
     wire first = (k == 0) || sew == 0 || (k % 2 == 0 && sew == 1) || (k % 4 == 0 && sew == 2);
-    assign add_a[9*k+:9] = {vs2[8*k+:8] ^ {8{subtract_a}}, !first || subtract_a || subtract_b};
-    assign add_b[9*k+:9] = {rhs[8*k+:8] ^ {8{subtract_b}}, first && (subtract_a || subtract_b)};
+    wire lane_pred = sew == 2'd0 ? predicate[k]
+        : sew == 2'd1 ? predicate[k / 2]
+        : sew == 2'd2 ? predicate[k / 4] : predicate[0];
+    wire eff_cin = carry_op ? (subtract_b ? !lane_pred : lane_pred) : (subtract_a || subtract_b);
+    assign add_a[9*k+:9] = {vs2[8*k+:8] ^ {8{subtract_a}}, !first || eff_cin};
+    assign add_b[9*k+:9] = {rhs[8*k+:8] ^ {8{subtract_b}}, first && eff_cin};
     assign arithmetic[8*k+:8] = sum[9*k+1+:8];
     wire unused_guard = sum[9*k];
+  end
+
+  logic [3:0][63:0] clz_word, ctz_word, pop_word;
+  if (Zvbb) begin : g_zvbb_cnt
+    logic [7:0][3:0] pop8;
+    logic [7:0] nz8;
+    logic [7:0][2:0] ctz8, clz8;
+    for (genvar k = 0; k < 8; k++) begin : g_cnt8
+      wire [7:0] bval = vs2[8*k+:8];
+      assign pop8[k] = 4'($countones(bval));
+      assign nz8[k] = |bval;
+      always_comb begin
+        ctz8[k] = 3'd0;
+        clz8[k] = 3'd0;
+        for (int b = 7; b >= 0; b--) begin
+          if (bval[b]) ctz8[k] = 3'(b);
+        end
+        for (int b = 0; b < 8; b++) begin
+          if (bval[b]) clz8[k] = 3'(7 - b);
+        end
+      end
+      assign clz_word[0][8*k+:8] = nz8[k] ? {5'd0, clz8[k]} : 8'd8;
+      assign ctz_word[0][8*k+:8] = nz8[k] ? {5'd0, ctz8[k]} : 8'd8;
+      assign pop_word[0][8*k+:8] = {4'd0, pop8[k]};
+    end
+    logic [3:0][4:0] pop16;
+    logic [3:0] nz16;
+    logic [3:0][3:0] ctz16, clz16;
+    for (genvar i = 0; i < 4; i++) begin : g_cnt16
+      assign pop16[i] = {1'b0, pop8[2*i]} + {1'b0, pop8[2*i+1]};
+      assign nz16[i] = nz8[2*i] || nz8[2*i+1];
+      assign ctz16[i] = nz8[2*i] ? {1'b0, ctz8[2*i]} : {1'b1, ctz8[2*i+1]};
+      assign clz16[i] = nz8[2*i+1] ? {1'b0, clz8[2*i+1]} : {1'b1, clz8[2*i]};
+      assign clz_word[1][16*i+:16] = nz16[i] ? {12'd0, clz16[i]} : 16'd16;
+      assign ctz_word[1][16*i+:16] = nz16[i] ? {12'd0, ctz16[i]} : 16'd16;
+      assign pop_word[1][16*i+:16] = {11'd0, pop16[i]};
+    end
+    logic [1:0][5:0] pop32;
+    logic [1:0] nz32;
+    logic [1:0][4:0] ctz32, clz32;
+    for (genvar i = 0; i < 2; i++) begin : g_cnt32
+      assign pop32[i] = {1'b0, pop16[2*i]} + {1'b0, pop16[2*i+1]};
+      assign nz32[i] = nz16[2*i] || nz16[2*i+1];
+      assign ctz32[i] = nz16[2*i] ? {1'b0, ctz16[2*i]} : {1'b1, ctz16[2*i+1]};
+      assign clz32[i] = nz16[2*i+1] ? {1'b0, clz16[2*i+1]} : {1'b1, clz16[2*i]};
+      assign clz_word[2][32*i+:32] = nz32[i] ? {27'd0, clz32[i]} : 32'd32;
+      assign ctz_word[2][32*i+:32] = nz32[i] ? {27'd0, ctz32[i]} : 32'd32;
+      assign pop_word[2][32*i+:32] = {26'd0, pop32[i]};
+    end
+    wire [6:0] pop64 = {1'b0, pop32[0]} + {1'b0, pop32[1]};
+    wire nz64 = nz32[0] || nz32[1];
+    wire [5:0] ctz64 = nz32[0] ? {1'b0, ctz32[0]} : {1'b1, ctz32[1]};
+    wire [5:0] clz64 = nz32[1] ? {1'b0, clz32[1]} : {1'b1, clz32[0]};
+    assign clz_word[3] = nz64 ? {58'd0, clz64} : 64'd64;
+    assign ctz_word[3] = nz64 ? {58'd0, ctz64} : 64'd64;
+    assign pop_word[3] = {57'd0, pop64};
+  end else begin : g_no_zvbb_cnt
+    assign clz_word = '0;
+    assign ctz_word = '0;
+    assign pop_word = '0;
   end
 
   logic [3:0][63:0] shifts, bit_values, fixed_values;
@@ -63,13 +129,24 @@ module rapt_vpu_packed_alu #(
       wire take_b = funct6 == 6'h17 ? predicate[i] : (funct6[1] ? lt : !lt);
       assign select_rhs[s][i*(Width/8)+:Width/8] = {(Width/8){take_b}};
       assign enables[s][i*(Width/8)+:Width/8] = {(Width/8){active_lanes[i]}};
+
+      // Recover the extra sum bit from the input and result signs. This
+      // works for both addition and subtraction, including unsigned borrow.
+      wire [Width-1:0] total = arithmetic[i*Width+:Width];
+      wire as = a[Width-1];
+      wire bs = b[Width-1];
+      wire ts = total[Width-1];
+      wire overflow = (as == (bs ^ fixed_op[1])) && (ts != as);
+      wire carry = subtract_b ? (as == bs ? ts : bs) : (as == bs ? as : !ts);
       always_comb begin
-        case (funct6[2:1])
-          0: bits[s][i] = eq ^ funct6[0];
-          1: bits[s][i] = lt;
-          2: bits[s][i] = lt || eq;
-          default: bits[s][i] = !lt && !eq;
-        endcase
+        if (carry_op) bits[s][i] = carry;
+        else
+          case (funct6[2:1])
+            0: bits[s][i] = eq ^ funct6[0];
+            1: bits[s][i] = lt;
+            2: bits[s][i] = lt || eq;
+            default: bits[s][i] = !lt && !eq;
+          endcase
       end
 
       // Reverse the lane around a right shift for left shifts and rotates.
@@ -87,14 +164,6 @@ module rapt_vpu_packed_alu #(
       assign {shifted, guard_bit} = (Width+1)'({high, low, 1'b0} >> amount);
       assign shifts[s][i*Width+:Width] = left ? reversed_shift : shifted;
 
-      // Recover the extra sum bit from the input and result signs. This
-      // works for both addition and subtraction, including unsigned borrow.
-      wire [Width-1:0] total = arithmetic[i*Width+:Width];
-      wire as = a[Width-1];
-      wire bs = b[Width-1];
-      wire ts = total[Width-1];
-      wire overflow = (as == (bs ^ fixed_op[1])) && (ts != as);
-      wire carry = fixed_op[1] ? (as == bs ? ts : bs) : (as == bs ? as : !ts);
       wire extension = fixed_op[0] ? ts ^ overflow : carry;
       wire add_sat = fixed_op[0] ? overflow : carry;
       wire negative = fixed_op[0] ? as : fixed_op[1];
@@ -158,7 +227,7 @@ module rapt_vpu_packed_alu #(
     if (fixed_point) result = fixed_values[sew];
     else
       case (funct6)
-        6'h00, 6'h02, 6'h03: result = arithmetic;
+        6'h00, 6'h02, 6'h03, 6'h10, 6'h12: result = arithmetic;
         6'h04, 6'h05, 6'h06, 6'h07, 6'h17: result = selected;
         6'h09: result = vs2 & rhs;
         6'h0a: result = vs2 | rhs;
@@ -166,6 +235,9 @@ module rapt_vpu_packed_alu #(
         6'h01: result = Zvbb ? vs2 & ~rhs : '0;
         6'h14, 6'h15: result = Zvbb ? shifts[sew] : '0;
         6'h25, 6'h28, 6'h29: result = shifts[sew];
+        6'h34: result = Zvbb ? clz_word[sew] : '0;
+        6'h35: result = Zvbb ? ctz_word[sew] : '0;
+        6'h36: result = Zvbb ? pop_word[sew] : '0;
         default: result = bit_values[sew];
       endcase
   end

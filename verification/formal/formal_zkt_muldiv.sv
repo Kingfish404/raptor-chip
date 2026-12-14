@@ -85,6 +85,13 @@ module formal_zkt_muldiv (
       // proved from reset, not assumptions equating the two secret operands.
       assert (left_dut.div_active == right_dut.div_active);
       if (left_dut.div_active) begin
+        assert (left_dut.div_norm == right_dut.div_norm);
+        assert (left_dut.div_neg_pend == right_dut.div_neg_pend);
+        assert (left_dut.div_op == right_dut.div_op);
+        assert (left_dut.div_sign == right_dut.div_sign);
+        assert (left_dut.div_s2 == right_dut.div_s2);
+        assert (left_dut.div_divisor == right_dut.div_divisor);
+        assert (left_dut.div_dividend_shifted == right_dut.div_dividend_shifted);
         assert (left_dut.div_counter == right_dut.div_counter);
         assert (left_dut.div_tag == right_dut.div_tag);
       end

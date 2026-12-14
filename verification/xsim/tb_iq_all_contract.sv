@@ -2026,10 +2026,10 @@ module tb_mdq_selective_recovery;
     cancel_valid = 0;
     wait_returns(7);
 
-    // Exercise normalizer and several active divider iterations, each
+    // Exercise normalizer and several active radix-8 divider iterations, each
     // followed immediately by reuse with a different generation and payload.
-    for (int cut = 0; cut < Xlen / 2; cut += 3) begin
-      enqueue(1, `RAPT_ALU_DIVU__, '1, 3, Xlen'('1) / 3);
+    for (int cut = 0; cut < Xlen / 3; cut += 3) begin
+      enqueue(1, `RAPT_ALU_DIVU__, '1, 3, Xlen'('1) / 3, 0, 0);
       repeat (cut + 1) tick();
       cancel_younger(1);
       enqueue(2, `RAPT_ALU_MUL___, Xlen'(cut + 2), 7, Xlen'((cut + 2) * 7), 0, 1, cut % 15 + 1);

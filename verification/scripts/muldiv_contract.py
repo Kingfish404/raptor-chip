@@ -312,13 +312,18 @@ def divide_main():
         print(f"PASS: RV{xlen} divider refinement, progress and cover witnesses", flush=True)
 
     text = DUT.read_text()
-    sign_anchor = ("assign div_q_signed = (div_sign == 2'b00 || div_sign == 2'b11) "
-                   "? div_quotient : -div_quotient;")
+    norm_anchor = ("assign div_norm_num = div_dividend_shifted "
+                   "<< ((DivLog2W + 1)'(DivNumW) - div_norm_bits);")
+    sign_anchor = ("assign div_neg_raw = (div_op == `RAPT_ALU_DIV___) "
+                   "? -div_quotient : -div_rem;")
     mutations = [
-        ("normalization", "div_normalized << 1", "div_normalized << 2", 37, 5),
-        ("signed-result", sign_anchor, "assign div_q_signed = div_quotient;", -37, 5),
-        ("zero-divisor", "if (div_s2 == 0) div_out_r <= ~'h0;",
-         "if (div_s2 == 0) div_out_r <= '0;", 37, 0),
+        ("normalization", norm_anchor,
+         "assign div_norm_num = div_dividend_shifted << 1;", 37, 5),
+        ("signed-result", sign_anchor,
+         "assign div_neg_raw = (div_op == `RAPT_ALU_DIV___) ? div_quotient : -div_rem;",
+         -37, 5),
+        ("zero-divisor", "if (div_early_zero) div_early_res = ~'0;",
+         "if (div_early_zero) div_early_res = '0;", 37, 0),
     ]
     for name, old, new, a, b in mutations:
         if old not in text:
@@ -519,7 +524,7 @@ def mixed_main():
         print(f"PASS: RV{xlen} mixed MUL/DIV refinement, arbitration and covers", flush=True)
     text = DUT.read_text()
     for name, old, new in (
-        ("divider-double-book", "assign div_ready = !div_active && !div_out_valid;",
+        ("divider-double-book", "assign div_ready = !div_active && (!div_out_valid || !m2_v);",
          "assign div_ready = 1'b1;"),
         ("lose-colliding-divide", "else if (!emit_mul || cancel_tags[div_out_tag]) begin",
          "else begin"),

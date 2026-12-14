@@ -118,3 +118,110 @@ module rapt_vpu_fp_misc #(
       .illegal(illegal)
   );
 endmodule
+
+// 128-bit row-parallel simple FP unit (4xFP32 or 2xFP64 per cycle):
+// vfmin, vfmax, vfsgnj/n/x, vfclass, vmfeq/ne/lt/le/gt/ge.
+// Lane 0 is also exposed directly for scalar/reduction/legacy callers.
+/* verilator lint_off DECLFILENAME */
+module rapt_vpu_fp_misc_row #(
+    parameter bit SupportDouble = 1
+) (
+    input logic double_precision,
+    input logic [127:0] a,
+    input logic [127:0] b,
+    input logic [3:0] operation,
+    input logic [3:0] lane_active,
+    output logic [127:0] result,
+    output logic [3:0] cmp_bits,
+    output logic [4:0] flags,
+    output logic illegal,
+    output logic [63:0] lane0_result,
+    output logic [4:0] lane0_flags,
+    output logic lane0_illegal
+);
+  wire use_double = SupportDouble && double_precision;
+  // FP32-only lanes (and all lanes when !SupportDouble) use only bits [31:0].
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [63:0] res0, res1, res2, res3;
+  /* verilator lint_on UNUSEDSIGNAL */
+  logic [4:0] flg0, flg1, flg2, flg3;
+  logic ill0, ill1, ill2, ill3;
+
+  if (SupportDouble) begin : g_double_lanes
+    rapt_vpu_fp_misc_multi u_lane0 (
+        .double_precision(use_double),
+        .a(a[63:0]),
+        .b(b[63:0]),
+        .operation(operation),
+        .result(res0),
+        .flags(flg0),
+        .illegal(ill0)
+    );
+    rapt_vpu_fp_misc_multi u_lane2 (
+        .double_precision(use_double),
+        .a(a[127:64]),
+        .b(b[127:64]),
+        .operation(operation),
+        .result(res2),
+        .flags(flg2),
+        .illegal(ill2)
+    );
+  end else begin : g_single_lanes
+    rapt_vpu_fp_misc #(
+        .Double(1'b0)
+    ) u_lane0 (
+        .a({32'b0, a[31:0]}),
+        .b({32'b0, b[31:0]}),
+        .operation(operation),
+        .result(res0),
+        .flags(flg0),
+        .illegal(ill0)
+    );
+    rapt_vpu_fp_misc #(
+        .Double(1'b0)
+    ) u_lane2 (
+        .a({32'b0, a[95:64]}),
+        .b({32'b0, b[95:64]}),
+        .operation(operation),
+        .result(res2),
+        .flags(flg2),
+        .illegal(ill2)
+    );
+  end
+
+  rapt_vpu_fp_misc #(
+      .Double(1'b0)
+  ) u_lane1 (
+      .a({32'b0, a[63:32]}),
+      .b({32'b0, b[63:32]}),
+      .operation(operation),
+      .result(res1),
+      .flags(flg1),
+      .illegal(ill1)
+  );
+  rapt_vpu_fp_misc #(
+      .Double(1'b0)
+  ) u_lane3 (
+      .a({32'b0, a[127:96]}),
+      .b({32'b0, b[127:96]}),
+      .operation(operation),
+      .result(res3),
+      .flags(flg3),
+      .illegal(ill3)
+  );
+
+  assign lane0_result = res0;
+  assign lane0_flags = flg0;
+  assign lane0_illegal = ill0;
+  assign result = use_double ? {res2, res0} : {res3[31:0], res2[31:0], res1[31:0], res0[31:0]};
+  assign cmp_bits = use_double ? {2'b00, res2[0], res0[0]} : {res3[0], res2[0], res1[0], res0[0]};
+  assign flags = use_double
+      ? ((lane_active[0] ? flg0 : 5'd0) | (lane_active[1] ? flg2 : 5'd0))
+      : ((lane_active[0] ? flg0 : 5'd0) | (lane_active[1] ? flg1 : 5'd0)
+          | (lane_active[2] ? flg2 : 5'd0) | (lane_active[3] ? flg3 : 5'd0));
+  assign illegal = use_double
+      ? ((lane_active[0] && ill0) || (lane_active[1] && ill2))
+      : ((lane_active[0] && ill0) || (lane_active[1] && ill1)
+          || (lane_active[2] && ill2) || (lane_active[3] && ill3));
+endmodule
+/* verilator lint_on DECLFILENAME */

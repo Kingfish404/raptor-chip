@@ -471,6 +471,24 @@ module rapt_ieu #(
     assign brq_combo[p] = (TagOnly && RegisteredIssueRead) ? alq_combo[p] : branch_wake[p];
   end
 
+  // All integer ALU pipes implement lightweight Zbb count ops (CLZ/CTZ/CPOP
+  // and W forms), so widen their ALQ issue port mask to all integer ports.
+  SlotT alq_dispatch[NumSlots];
+  always_comb begin
+    for (int s = 0; s < NumSlots; s++) begin
+      alq_dispatch[s] = dispatch[s];
+      if (!rapt_pkg::uop_requires_alu_csr(
+              dispatch[s].uop
+          ) && (dispatch[s].uop.execute.int_op.alu ==
+          `RAPT_ALU_CLZ_
+          || dispatch[s].uop.execute.int_op.alu ==
+          `RAPT_ALU_CTZ_
+          || dispatch[s].uop.execute.int_op.alu == `RAPT_ALU_CPOP)) begin
+        alq_dispatch[s].uop.schedule.issue_ports = rapt_pkg::IntegerAluPortMask;
+      end
+    end
+  end
+
   rapt_iq #(
       .SlotT(SlotT),
       .NumSlots(NumSlots),
@@ -509,7 +527,7 @@ module rapt_ieu #(
       .clock        (clock),
       .reset        (reset),
       .cmu_bcast    (cmu_bcast),
-      .dispatch(dispatch),
+      .dispatch(alq_dispatch),
       .disp         (disp_alq),
 
       .issue_enable (integer_issue_enable),

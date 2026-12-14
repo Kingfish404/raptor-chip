@@ -696,9 +696,10 @@ module rapt_feu #(
       .flags(fp_addsub_flags),
       .result_valid(fp_addsub_valid)
   );
-  // S and D streams share one 53x53 product resource; FMUL exits after stage 4.
+  // S and D streams share one 53x53 product resource; both FMUL and FMA exit after stage 4.
   rapt_fpu_fp_product #(
-      .SplitMulResult(1'b1)
+      .SplitMulResult(1'b1),
+      .FmaLatency(4)
   ) u_mul_fma (
       .clock(clock),
       .reset(reset),
@@ -964,11 +965,11 @@ module rapt_feu #(
   end
 
   for (genvar unit_id = 0; unit_id < Units; unit_id++) begin : g_unit
-    // The eight-stage product pipe can launch every cycle. A three-stage
+    // The four-stage product and mul pipes can launch every cycle. A three-stage
     // pipe needs five credits to launch while its oldest completion pops.
     // DIV/SQRT keeps one iterative owner.
     localparam int Credits = unit_id == DivSqrt ? 1
-        : (unit_id == Product) ? 12 : (unit_id == Mul) ? 8 : 5;
+        : (unit_id == Product || unit_id == Mul) ? 8 : 5;
     // Fixed pipelines accept every cycle outside recovery. Their ready outputs
     // include reset/flush, which must qualify transfer rather than selection.
     // Only the iterative engine contributes a registered busy condition.

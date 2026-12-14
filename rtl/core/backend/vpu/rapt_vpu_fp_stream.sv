@@ -1,8 +1,9 @@
 `include "rapt_sva.svh"
 
-// Independent 128-bit VRF read and write ports feed the element FMA. Prefetch,
-// issue and in-order retirement have independent cursors, so row writebacks
-// overlap with next-row operand reads on the 1R1W VRF.
+// Independent 128-bit VRF read and write ports feed both the pipelined element
+// units (FMA, format/int-fp converts, estimates) and the 128-bit row-parallel
+// simple FP unit (min/max, sgnj, class, compares). Prefetch, issue/execute and
+// writeback overlap on the 1R1W VRF.
 module rapt_vpu_fp_stream #(
     parameter int VLEN = 128,
     parameter int RowBits = $clog2(32 * VLEN / 128),
@@ -12,7 +13,10 @@ module rapt_vpu_fp_stream #(
     input logic reset,
     input logic start,
     input logic active,
-    input logic double_precision,
+    input logic [1:0] src_size,
+    input logic [1:0] dst_size,
+    input logic row_mode,
+    input logic mask_result,
     input logic masked,
     input logic vector_vs1,
     input logic uses_vd,
@@ -35,38 +39,61 @@ module rapt_vpu_fp_stream #(
     output logic [127:0] vs2_data,
     vs1_data,
     vd_data,
-    output logic [1:0] issue_word,
+    output logic [2:0] issue_half,
     output logic req_valid,
     input logic req_ready,
     input logic rsp_valid,
     output logic rsp_ready,
     input logic [63:0] result,
+    output logic row_exec_valid,
+    output logic [3:0] row_lane_active,
+    input logic [127:0] row_result,
+    input logic [3:0] row_cmp_bits,
     output logic done
 );
-  // An LMUL=8 group has at most VLEN/4 FP32 elements. Cache one predicate row at a time.
+  // An LMUL=8 FP32 group or LMUL=4 FP16 widening/narrowing group has at most
+  // VLEN/4 elements. Cache one 128-bit predicate page at a time.
   localparam int MaskBits   = VLEN / 4 < 128 ? VLEN / 4 : 128;
   localparam int OffsetBits = $clog2(8 * VLEN / 128);
   typedef enum logic [2:0] {
     NONE,
     MASK,
+    OLD_MASK,
     VS2,
     VS1,
     VD
   } source_t;
   source_t fetch_q, returned_q, read_source, last_source;
-  logic [OffsetBits-1:0] fetch_offset_q, wb_offset_q;
+  logic [OffsetBits-1:0] fetch_offset_q, exec_row_q, wb_offset_q;
   logic [MaskBits-1:0] mask_q;
   logic [127:0] prefetch_vs2_q, prefetch_vs1_q, prefetch_vd_q;
-  logic prepared_q, issuing_q, write_pending_q;
+  logic prepared_q, issuing_q, write_pending_q, mask_dirty_q;
   logic [IndexBits-1:0] issue_q, retire_q;
-  logic [3:0] written_q;
+  logic [7:0] written_q;
 
-  function automatic logic [OffsetBits-1:0] row_offset(input logic [IndexBits-1:0] idx);
-    return double_precision ? OffsetBits'(idx >> 1) : OffsetBits'(idx >> 2);
+  function automatic logic [OffsetBits-1:0] elem_row_offset(input logic [IndexBits-1:0] idx,
+                                                            input logic [1:0] size);
+    case (size)
+      2'd1: return OffsetBits'(idx >> 3);
+      2'd2: return OffsetBits'(idx >> 2);
+      default: return OffsetBits'(idx >> 1);
+    endcase
   endfunction
 
-  function automatic logic [1:0] word_offset(input logic [1:0] lane);
-    return double_precision ? {lane[0], 1'b0} : lane;
+  function automatic logic is_row_end(input logic [2:0] idx_lo, input logic [1:0] size);
+    case (size)
+      2'd1: return &idx_lo[2:0];
+      2'd2: return &idx_lo[1:0];
+      default: return idx_lo[0];
+    endcase
+  endfunction
+
+  function automatic logic [2:0] half_offset(input logic [2:0] lane, input logic [1:0] size);
+    case (size)
+      2'd1: return lane;
+      2'd2: return {lane[1:0], 1'b0};
+      default: return {lane[0], 2'b00};
+    endcase
   endfunction
 
   wire [IndexBits-1:0] vl_last = vl - 1'b1;
@@ -80,27 +107,35 @@ module rapt_vpu_fp_stream #(
       else if (next_mask) mask_page_q <= mask_page_q + 1'b1;
     end
     assign mask_addr = RowBits'(mask_page_q);
-    assign last = masked && mask_page_q != vl_last[IndexBits-1:7] ? {mask_page_q, 7'h7f} : vl_last;
+    assign last = (masked || (row_mode && mask_result)) && mask_page_q != vl_last[IndexBits-1:7]
+        ? {mask_page_q, 7'h7f} : vl_last;
   end else begin : g_one_mask_row
     assign mask_addr = '0;
     assign last = vl_last;
   end
+
+  wire row_double = src_size == 2'd3;
   wire issue_enabled = !masked || mask_q[$clog2(MaskBits)'(issue_q)];
   wire retire_enabled = !masked || mask_q[$clog2(MaskBits)'(retire_q)];
-  wire issue_step = active && issuing_q && (!issue_enabled || req_ready);
-  wire issue_end = issue_q == last || (double_precision ? issue_q[0] : (&issue_q[1:0]));
-  assign issue_word = active ? word_offset(issue_q[1:0]) : 2'd0;
-  assign req_valid = active && issuing_q && issue_enabled;
+  wire issue_step = active && !row_mode && issuing_q && (!issue_enabled || req_ready);
+  wire issue_end = issue_q == last || is_row_end(issue_q[2:0], src_size);
+  assign issue_half = active && !row_mode ? half_offset(issue_q[2:0], src_size) : 3'd0;
+  assign req_valid = active && !row_mode && issuing_q && issue_enabled;
+
+  wire write_done = active && write_pending_q && (!wr_valid || wr_ready);
+  wire row_can_exec = active && row_mode && issuing_q
+      && (mask_result || !write_pending_q || write_done);
+  assign row_exec_valid = row_can_exec;
 
   assign last_source = uses_vd ? VD : vector_vs1 ? VS1 : VS2;
   wire returning_last = rd_rsp_valid && returned_q == last_source;
   assign load_operands = active && (prepared_q || returning_last)
-      && (!issuing_q || (issue_step && issue_end));
+      && (!issuing_q || (row_mode ? row_can_exec : (issue_step && issue_end)));
   // Forward the last synchronous read directly into the issue bank on a row handoff.
   assign vs2_data = returning_last && returned_q == VS2 ? rd_rdata : prefetch_vs2_q;
   assign vs1_data = returning_last && returned_q == VS1 ? rd_rdata : prefetch_vs1_q;
   assign vd_data = returning_last && returned_q == VD ? rd_rdata : prefetch_vd_q;
-  wire next_row = load_operands && fetch_offset_q != row_offset(last);
+  wire next_row = load_operands && fetch_offset_q != elem_row_offset(last, src_size);
   wire [OffsetBits-1:0] read_offset = fetch_offset_q + OffsetBits'(next_row);
   assign read_source = next_row ? VS2 : fetch_q;
   logic [4:0] regno;
@@ -113,30 +148,81 @@ module rapt_vpu_fp_stream #(
   end
   wire [RowBits-1:0] read_base = RowBits'(regno) * RowBits'(VLEN / 128);
   assign wr_valid = active && write_pending_q && (|written_q);
-  assign wr_addr = RowBits'(vd) * RowBits'(VLEN / 128) + RowBits'(wb_offset_q);
+  assign wr_addr = RowBits'(vd) * RowBits'(VLEN / 128)
+      + (row_mode && mask_result ? mask_addr : RowBits'(wb_offset_q));
   assign rd_valid = active && read_source != NONE;
-  assign rd_addr = read_source == MASK ? mask_addr : read_base + RowBits'(read_offset);
+  assign rd_addr = read_source == MASK ? mask_addr
+      : read_source == OLD_MASK ? read_base + mask_addr
+      : read_base + RowBits'(read_offset);
   wire read_fire = rd_valid && rd_ready;
-  wire write_done = active && write_pending_q && (!wr_valid || wr_ready);
   assign done = write_done && retire_q == vl;
   // Drain the old predicate before replacing it. Masked destinations cannot overlap v0.
   assign next_mask = write_done && last != vl_last && retire_q == last + 1'b1;
 
-  // Both cursors walk [vstart, vl) against the same predicate snapshot. Disabled lanes need
-  // neither an FMA request nor a result tag. Byte enables preserve the original destination.
-  wire can_retire = active && retire_q != issue_q && (!write_pending_q || write_done);
+  // Row-parallel active lane mask, element indices and bit positions.
+  logic [3:0][6:0] row_bit_pos;
+  logic [IndexBits-1:0] row_next_idx, load_next_idx;
+  wire row_is_last = exec_row_q == elem_row_offset(last, src_size);
+  wire load_is_last = fetch_offset_q == elem_row_offset(last, src_size);
+  always_comb begin
+    for (int k = 0; k < 4; k++) begin
+      logic [IndexBits-1:0] elem_idx;
+      logic in_range;
+      elem_idx = row_double ? IndexBits'({exec_row_q, 1'(k)})
+          : IndexBits'({exec_row_q, 2'(k)});
+      in_range = (elem_idx >= vstart) && (elem_idx <= last) && (!row_double || k < 2);
+      row_lane_active[k] = in_range && (!masked || mask_q[$clog2(MaskBits)'(elem_idx)]);
+      row_bit_pos[k] = 7'(elem_idx);
+    end
+    row_next_idx = row_is_last ? (last + IndexBits'(1))
+        : row_double ? (IndexBits'({exec_row_q, 1'b0}) + IndexBits'(2))
+        : (IndexBits'({exec_row_q, 2'b00}) + IndexBits'(4));
+    load_next_idx = load_is_last ? (last + IndexBits'(1))
+        : row_double ? (IndexBits'({fetch_offset_q, 1'b0}) + IndexBits'(2))
+        : (IndexBits'({fetch_offset_q, 2'b00}) + IndexBits'(4));
+  end
+  wire [7:0] row_vec_we = row_double
+      ? {{4{row_lane_active[1]}}, {4{row_lane_active[0]}}}
+      : {{2{row_lane_active[3]}}, {2{row_lane_active[2]}},
+         {2{row_lane_active[1]}}, {2{row_lane_active[0]}}};
+  wire row_mask_any = mask_dirty_q || (|row_lane_active);
+
+  // Element-streamed retirement (FMA, converts, estimates). Disabled lanes need
+  // neither a request nor a tag. Byte enables preserve undisturbed destination lanes.
+  wire can_retire = active && !row_mode && retire_q != issue_q && (!write_pending_q || write_done);
   assign rsp_ready = can_retire && retire_enabled;
   wire retire_step = can_retire && (!retire_enabled || rsp_valid);
-  wire retire_end = retire_q == last || (double_precision ? retire_q[0] : (&retire_q[1:0]));
-  wire [1:0] retire_word = word_offset(retire_q[1:0]);
-  wire [3:0] lane_we;
-  for (genvar w = 0; w < 4; w++) begin : g_word
-    assign lane_we[w] = retire_enabled && (retire_word == 2'(w)
-        || (w % 2 == 1 && double_precision && retire_word[1] == 1'(w / 2)));
-    assign wr_be[w*4+:4] = {4{written_q[w]}};
-    always_ff @(posedge clock) begin
-      if (retire_step && lane_we[w])
-        wr_wdata[w*32+:32] <= w % 2 == 1 && double_precision ? result[63:32] : result[31:0];
+  wire retire_end = retire_q == last || is_row_end(retire_q[2:0], dst_size);
+  wire [2:0] retire_half = half_offset(retire_q[2:0], dst_size);
+  logic [7:0] lane_we;
+  logic [7:0][15:0] half_wdata;
+  for (genvar h = 0; h < 8; h++) begin : g_half
+    assign lane_we[h] = retire_enabled && (dst_size == 2'd1 ? (retire_half == 3'(h))
+        : dst_size == 2'd2 ? (retire_half[2:1] == 2'(h / 2))
+        : (retire_half[2] == 1'(h / 4)));
+    assign half_wdata[h] = dst_size == 2'd1 ? result[15:0]
+        : dst_size == 2'd2 ? ((h % 2 == 1) ? result[31:16] : result[15:0])
+        : result[(h%4)*16+:16];
+    assign wr_be[h*2+:2] = {2{written_q[h]}};
+  end
+
+  wire load_old_mask = active && rd_rsp_valid && row_mode && mask_result
+      && (returned_q == OLD_MASK || (returned_q == MASK && vd == 5'd0));
+  always_ff @(posedge clock) begin
+    if (load_old_mask) begin
+      wr_wdata <= rd_rdata;
+    end else if (row_can_exec) begin
+      if (!mask_result) begin
+        wr_wdata <= row_result;
+      end else begin
+        for (int k = 0; k < 4; k++) begin
+          if (row_lane_active[k]) wr_wdata[row_bit_pos[k]] <= row_cmp_bits[k];
+        end
+      end
+    end else if (retire_step) begin
+      for (int h = 0; h < 8; h++) begin
+        if (lane_we[h]) wr_wdata[h*16+:16] <= half_wdata[h];
+      end
     end
   end
 
@@ -154,14 +240,17 @@ module rapt_vpu_fp_stream #(
 
   always_ff @(posedge clock) begin
     if (reset || start) begin
-      fetch_q <= masked ? MASK : VS2;
+      fetch_q <= masked ? MASK : (row_mode && mask_result) ? OLD_MASK : VS2;
       returned_q <= NONE;
-      fetch_offset_q <= row_offset(vstart);
+      fetch_offset_q <= elem_row_offset(vstart, src_size);
+      exec_row_q <= elem_row_offset(vstart, src_size);
+      wb_offset_q <= '0;
       issue_q <= vstart;
       retire_q <= vstart;
       prepared_q <= 1'b0;
       issuing_q <= 1'b0;
       write_pending_q <= 1'b0;
+      mask_dirty_q <= 1'b0;
       written_q <= '0;
     end else if (active) begin
       returned_q <= read_fire ? read_source : NONE;
@@ -170,12 +259,14 @@ module rapt_vpu_fp_stream #(
         fetch_q <= VS2;
       end
       if (next_mask) begin
-        fetch_offset_q <= row_offset(retire_q);
-        fetch_q <= MASK;
+        fetch_offset_q <= elem_row_offset(retire_q, src_size);
+        fetch_q <= masked ? MASK : (row_mode && mask_result) ? OLD_MASK : VS2;
+        mask_dirty_q <= 1'b0;
       end
       if (read_fire) begin
         case (read_source)
-          MASK: fetch_q <= VS2;
+          MASK: fetch_q <= (row_mode && mask_result && vd != 5'd0) ? OLD_MASK : VS2;
+          OLD_MASK: fetch_q <= VS2;
           VS2: fetch_q <= vector_vs1 ? VS1 : uses_vd ? VD : NONE;
           VS1: fetch_q <= uses_vd ? VD : NONE;
           default: fetch_q <= NONE;
@@ -186,19 +277,37 @@ module rapt_vpu_fp_stream #(
         issue_q <= issue_q + 1'b1;
         if (issue_end) issuing_q <= 1'b0;
       end
+      if (row_can_exec) begin
+        issuing_q <= 1'b0;
+      end
       if (load_operands) begin
         prepared_q <= 1'b0;
         issuing_q <= 1'b1;
+        exec_row_q <= fetch_offset_q;
+        if (row_mode) issue_q <= load_next_idx;
       end
       if (write_done) begin
         written_q <= '0;
         write_pending_q <= 1'b0;
       end
-      if (retire_step) begin
-        written_q <= (write_pending_q ? 4'b0 : written_q) | lane_we;
+      if (row_can_exec) begin
+        retire_q <= row_next_idx;
+        if (!mask_result) begin
+          written_q <= row_vec_we;
+          wb_offset_q <= exec_row_q;
+          write_pending_q <= 1'b1;
+        end else begin
+          mask_dirty_q <= row_mask_any;
+          if (row_is_last) begin
+            written_q <= row_mask_any ? 8'hff : 8'h00;
+            write_pending_q <= 1'b1;
+          end
+        end
+      end else if (retire_step) begin
+        written_q <= (write_pending_q ? 8'b0 : written_q) | lane_we;
         retire_q <= retire_q + 1'b1;
         if (retire_end) begin
-          wb_offset_q <= row_offset(retire_q);
+          wb_offset_q <= elem_row_offset(retire_q, dst_size);
           write_pending_q <= 1'b1;
         end
       end

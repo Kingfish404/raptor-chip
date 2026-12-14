@@ -1177,13 +1177,14 @@ module tb_fpu_multiformat;
   logic [4:0] mul_flags_o;
   logic mul_result_valid_o;
   /* verilator lint_on UNUSEDSIGNAL */
+  localparam int PipeLatency = 4;
   logic [1:0] reference_ready, reference_valid;
   logic [63:0] reference_result[2];
   logic [4:0] reference_flags[2];
-  logic [7:0] expected_valid = '0, expected_double = '0;
-  logic [63:0] history_a[8], history_b[8], history_c[8];
-  logic [5:0] history_op[8];
-  logic [2:0] history_rm[8];
+  logic [PipeLatency-1:0] expected_valid = '0, expected_double = '0;
+  logic [63:0] history_a[PipeLatency], history_b[PipeLatency], history_c[PipeLatency];
+  logic [5:0] history_op[PipeLatency];
+  logic [2:0] history_rm[PipeLatency];
   logic [63:0] counts[2][5][5] = '{default: '0};
   logic [63:0] directed = 0, accepted = 0, completed = 0, killed = 0;
   logic [63:0] rng = 64'hac5317e4682f9bd1;
@@ -1311,10 +1312,10 @@ module tb_fpu_multiformat;
     operation_index = is_fma ? 1 + ((int'(op) - 51) / 2) : 0;
     @(posedge clock);
     if (reset || flush) begin
-      killed += 64'($countones(expected_valid[6:0]));
+      killed += 64'($countones(expected_valid[PipeLatency-2:0]));
       expected_valid = '0;
     end else begin
-      for (int stage = 7; stage > 0; stage--) begin
+      for (int stage = PipeLatency - 1; stage > 0; stage--) begin
         history_a[stage] = history_a[stage-1];
         history_b[stage] = history_b[stage-1];
         history_c[stage] = history_c[stage-1];
@@ -1326,8 +1327,8 @@ module tb_fpu_multiformat;
       history_c[0] = operand_c;
       history_op[0] = op;
       history_rm[0] = rounding_mode;
-      expected_valid = {expected_valid[6:0], take};
-      expected_double = {expected_double[6:0], target_double};
+      expected_valid = {expected_valid[PipeLatency-2:0], take};
+      expected_double = {expected_double[PipeLatency-2:0], target_double};
       if (take) begin
         accepted++;
         counts[int'(target_double)][operation_index][int'(rounding_mode)]++;
@@ -1336,18 +1337,20 @@ module tb_fpu_multiformat;
     #1;
     assert (ready == (&reference_ready))
     else $fatal(1, "format-dependent launch stall");
-    assert (result_valid == expected_valid[7] && result_valid == (|reference_valid))
+    assert (result_valid == expected_valid[PipeLatency-1] && result_valid == (|reference_valid))
     else $fatal(1, "multi-format latency changed");
     if (result_valid) begin
-      assert (reference_valid == (expected_double[7] ? 2'b10 : 2'b01))
+      assert (reference_valid == (expected_double[PipeLatency-1] ? 2'b10 : 2'b01))
       else $fatal(1, "wrong format owner");
-      assert (result == reference_result[expected_double[7]]
-              && flags == reference_flags[expected_double[7]])
+      assert (result == reference_result[expected_double[PipeLatency-1]]
+              && flags == reference_flags[expected_double[PipeLatency-1]])
       else begin
-        $display("fmt=%0d op=%0d rm=%0d a=%h b=%h c=%h", expected_double[7], history_op[7],
-                 history_rm[7], history_a[7], history_b[7], history_c[7]);
-        $fatal(1, "got=%h/%h expected=%h/%h", result, flags, reference_result[expected_double[7]],
-               reference_flags[expected_double[7]]);
+        $display("fmt=%0d op=%0d rm=%0d a=%h b=%h c=%h", expected_double[PipeLatency-1],
+                 history_op[PipeLatency-1], history_rm[PipeLatency-1], history_a[PipeLatency-1],
+                 history_b[PipeLatency-1], history_c[PipeLatency-1]);
+        $fatal(1, "got=%h/%h expected=%h/%h", result, flags,
+               reference_result[expected_double[PipeLatency-1]],
+               reference_flags[expected_double[PipeLatency-1]]);
       end
       completed++;
     end

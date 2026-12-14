@@ -3,11 +3,12 @@
 // Multi-format FMUL/FMA endpoint with one shared 53x53 product resource.
 // S significands occupy the high 24 bits of the same arithmetic window as D;
 // the format travels with each owner through one MUL and one FMA pipeline.
-// Both operations use the product in stage 2. Pad the four-stage FMUL result
-// to the FMA's eight-stage latency so a mixed stream has one ordered result
-// per cycle and never collides at the shared result endpoint.
+// Both operations use the product in stage 2. When SplitMulResult is clear,
+// pad the four-stage FMUL result to FmaLatency (default 4, zero padding) so
+// a mixed stream has one ordered result per cycle at the shared endpoint.
 module rapt_fpu_fp_product #(
-    parameter bit SplitMulResult = 1'b0
+    parameter bit SplitMulResult = 1'b0,
+    parameter int FmaLatency = 4
 ) (
     input logic clock,
     reset,
@@ -29,6 +30,7 @@ module rapt_fpu_fp_product #(
     output logic result_valid
 );
   localparam int MantBits = 53;
+  localparam int MulPad   = FmaLatency > 4 ? FmaLatency - 4 : 0;
   logic mul_ready, fma_ready, mul_valid, fma_valid;
   logic mul_product_valid, fma_product_valid;
   logic [MantBits-1:0] mul_a, mul_b, fma_a, fma_b, selected_a, selected_b;
@@ -70,7 +72,8 @@ module rapt_fpu_fp_product #(
   rapt_fpu_fma_pipeline #(
       .BankMagnitude(`RAPT_FPGA_LUTRAM),
       .TARGET_DOUBLE(1'b1),
-      .MultiFormat(1'b1)
+      .MultiFormat(1'b1),
+      .Latency(FmaLatency)
   ) u_fma (
       .clock(clock),
       .reset(reset),
@@ -98,14 +101,26 @@ module rapt_fpu_fp_product #(
     assign result_valid = fma_result_valid;
     assign result = fma_result;
     assign flags = fma_flags;
+  end else if (MulPad == 0) begin : g_direct_mul
+    assign mul_result_o = mul_result;
+    assign mul_flags_o = mul_flags;
+    assign mul_result_valid_o = mul_result_valid;
+    assign result_valid = mul_result_valid || fma_result_valid;
+    assign result = mul_result_valid ? mul_result : fma_result;
+    assign flags = mul_result_valid ? mul_flags : fma_flags;
+    `RAPT_SVA(clock, reset || flush, FP_PRODUCT_ONE_RESULT, !(mul_result_valid && fma_result_valid))
   end else begin : g_pad_mul
-    logic [3:0] mul_delay_valid;
+    logic [MulPad-1:0] mul_delay_valid;
     logic [68:0] delayed_mul;
     always_ff @(posedge clock) begin
       if (reset || flush) mul_delay_valid <= '0;
-      else mul_delay_valid <= {mul_delay_valid[2:0], mul_result_valid};
+      else begin
+        mul_delay_valid[0] <= mul_result_valid;
+        for (int stage = 1; stage < MulPad; stage++)
+        mul_delay_valid[stage] <= mul_delay_valid[stage-1];
+      end
     end
-    if (`RAPT_FPGA_LUTRAM) begin : g_mul_delay_ram
+    if (`RAPT_FPGA_LUTRAM && MulPad == 4) begin : g_mul_delay_ram
       logic [1:0] phase;
       // Read each word when the write cursor wraps, at the fourth pipeline stage.
       logic [68:0] words[4];
@@ -116,22 +131,22 @@ module rapt_fpu_fp_product #(
       end
       assign delayed_mul = words[phase];
     end else begin : g_mul_delay_registers
-      logic [68:0] stages[4];
+      logic [68:0] stages[MulPad];
       always_ff @(posedge clock) begin
         if (mul_result_valid) stages[0] <= {mul_result, mul_flags};
-        for (int stage = 1; stage < 4; stage++)
+        for (int stage = 1; stage < MulPad; stage++)
         if (mul_delay_valid[stage-1]) stages[stage] <= stages[stage-1];
       end
-      assign delayed_mul = stages[3];
+      assign delayed_mul = stages[MulPad-1];
     end
     assign mul_result_o = mul_result;
     assign mul_flags_o = mul_flags;
     assign mul_result_valid_o = mul_result_valid;
-    assign result_valid = mul_delay_valid[3] || fma_result_valid;
-    assign result = mul_delay_valid[3] ? delayed_mul[68:5] : fma_result;
-    assign flags = mul_delay_valid[3] ? delayed_mul[4:0] : fma_flags;
+    assign result_valid = mul_delay_valid[MulPad-1] || fma_result_valid;
+    assign result = mul_delay_valid[MulPad-1] ? delayed_mul[68:5] : fma_result;
+    assign flags = mul_delay_valid[MulPad-1] ? delayed_mul[4:0] : fma_flags;
     `RAPT_SVA(clock, reset || flush, FP_PRODUCT_ONE_RESULT,
-              !(mul_delay_valid[3] && fma_result_valid))
+              !(mul_delay_valid[MulPad-1] && fma_result_valid))
   end
 
   `RAPT_SVA(clock, reset || flush, FP_PRODUCT_ONE_OWNER, !(mul_product_valid && fma_product_valid))

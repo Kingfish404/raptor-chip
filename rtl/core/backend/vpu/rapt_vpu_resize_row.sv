@@ -16,9 +16,10 @@ module rapt_vpu_resize_row (
 );
   logic [2:0][127:0] expanded_a, expanded_b;
   logic [2:0][63:0] compacted;
-  for (genvar s = 0; s < 3; s++) begin : g_size
+  for (genvar s = 0; s < 3; s++) begin : g_sew
     localparam int Width = 8 << s;
-    for (genvar i = 0; i < 64 / Width; i++) begin : g_lane
+    localparam int Count = 64 / Width;
+    for (genvar i = 0; i < Count; i++) begin : g_lane
       localparam int Base = i * Width;
       wire [Width-1:0] a = half_a[Base+:Width];
       wire [Width-1:0] b = half_b[Base+:Width];
@@ -27,7 +28,7 @@ module rapt_vpu_resize_row (
       assign compacted[s][Base+:Width] = result[2*Base+:Width];
     end
   end
-  assign wide_a = expanded_a[sew];
-  assign wide_b = expanded_b[sew];
-  assign narrow_result = compacted[sew];
+  assign wide_a = expanded_a[sew == 2'd3 ? 2'd0 : sew];
+  assign wide_b = expanded_b[sew == 2'd3 ? 2'd0 : sew];
+  assign narrow_result = compacted[sew == 2'd3 ? 2'd0 : sew];
 endmodule

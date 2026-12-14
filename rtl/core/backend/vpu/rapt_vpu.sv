@@ -448,9 +448,14 @@ module rapt_vpu #(
       .legal(geometry_legal)
   );
 
-  wire [20:0] row_dec_flags = {d_integer, d_narrow, d_widen, d_wide_a, d_fixed, d_fraction, d_carry,
+  wire fp_slide1 = ft_recognized && (ft_operation == 3'd4 || ft_operation == 3'd5);
+  wire [63:0] fp_slide_scalar = vtype[4:3] == 2'd2
+      ? (command_q.frs1[63:32] == 32'hffffffff ? {32'd0, command_q.frs1[31:0]} : 64'h7fc00000)
+      : command_q.frs1;
+  wire [24:0] row_dec_flags = {d_integer, d_narrow, d_widen, d_wide_a, d_fixed, d_fraction, d_carry,
       d_muldiv, d_mac, d_merge, d_vs2, d_src_vector, d_mask_result, d_reduce, d_gather, d_slide,
-      d_mask_scan, d_a_signed, d_b_signed, d_illegal, fp_recognized};
+      d_mask_scan, d_a_signed, d_b_signed, d_illegal, fp_recognized, d_mask_logic, d_mask_prefix,
+      fp_slide1, fp_legal};
   wire [17:0] row_state_oh = {state == DECODE, state == ROW_MASK_REQ,
       state == ROW_MASK_RSP, state == ROW_FILL, state == ROW_A_REQ, state == ROW_B_REQ,
       state == ROW_OLD_REQ, state == ROW_WRITE, state == ROW_MUL_LO, state == ROW_MUL_HI,
@@ -807,6 +812,7 @@ module rapt_vpu #(
               state <= COMPLETE;
             end else if (XLEN'(vstart) >= vl) begin
               result_q.dirty <= csr_dirty;
+              result_q.fp_dirty <= fp_recognized;
               state <= COMPLETE;
             end else begin
               index_q <= IndexBits'(vstart) & ~(IndexBits'(15) >> g_d_size);
@@ -815,7 +821,7 @@ module rapt_vpu #(
               d_size_q <= g_d_size;
               a_q <= '0;
               row_a_hi_q <= '0;
-              b_q <= row_gather_op ? '0 : b_init;
+              b_q <= row_gather_op ? '0 : fp_slide1 ? fp_slide_scalar : b_init;
               row_b_hi_q <= '0;
               row_old_hi_q <= '0;
               mask_q <= 1;
@@ -1168,8 +1174,9 @@ module rapt_vpu #(
         ROW_WRITE:
         if ((&bank_rsp_valid) && (&bank_wr_ready)) begin
           if (slide_pair) {row_a_hi_q, a_q} <= {bank_hi64, bank_lo64};
-          if (XLEN'(next_row_index) >= vl) begin
+          if (!row_more) begin
             result_q.dirty <= csr_dirty;
+            result_q.fp_dirty <= fp_recognized;
             state <= COMPLETE;
           end else begin
             index_q <= next_row_index;

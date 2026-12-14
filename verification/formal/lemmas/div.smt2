@@ -33,24 +33,31 @@
 
 (reset)
 
-; Canonical MSB-first division preserves prefix = quotient * divisor + remainder.
+; Canonical MSB-first radix-8 restoring step preserves prefix = quotient * divisor + remainder.
 ; This lemma is unbounded over integers. The RTL refinement separately proves
-; bit consumption, nonnegative representations and absence of truncation.
+; bit consumption, nonnegative representations, d3/d5/d7 multiples, and absence of truncation.
 (set-option :produce-proofs true)
 (set-logic QF_NIA)
 (declare-const p Int)
 (declare-const q Int)
 (declare-const r Int)
 (declare-const d Int)
-(declare-const bit Int)
-(define-fun appended () Int (+ (* 2 r) bit))
-(define-fun quotient_bit () Int (ite (>= appended d) 1 0))
-(define-fun q_next () Int (+ (* 2 q) quotient_bit))
-(define-fun r_next () Int (- appended (* quotient_bit d)))
-(define-fun p_next () Int (+ (* 2 p) bit))
+(declare-const digit Int)
+(define-fun appended () Int (+ (* 8 r) digit))
+(define-fun q_step () Int
+  (ite (>= appended (* 7 d)) 7
+  (ite (>= appended (* 6 d)) 6
+  (ite (>= appended (* 5 d)) 5
+  (ite (>= appended (* 4 d)) 4
+  (ite (>= appended (* 3 d)) 3
+  (ite (>= appended (* 2 d)) 2
+  (ite (>= appended d) 1 0))))))))
+(define-fun q_next () Int (+ (* 8 q) q_step))
+(define-fun r_next () Int (- appended (* q_step d)))
+(define-fun p_next () Int (+ (* 8 p) digit))
 (assert (> d 0))
 (assert (and (>= q 0) (>= r 0) (< r d) (>= p 0)))
-(assert (or (= bit 0) (= bit 1)))
+(assert (and (>= digit 0) (< digit 8)))
 (assert (= p (+ (* q d) r)))
 (assert (not (and (= p_next (+ (* q_next d) r_next))
                  (>= q_next 0) (>= r_next 0) (< r_next d)

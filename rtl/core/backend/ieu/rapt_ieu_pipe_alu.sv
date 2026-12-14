@@ -1,11 +1,11 @@
 `include "rapt.svh"
 `include "rapt_if.svh"
 
-// ALU pipe: simple arithmetic + JAL/JALR link write.
+// ALU pipe: simple arithmetic + count ops (CLZ/CTZ/CPOP) + JAL/JALR link write.
 //
 // Pure combinational function unit + writeback drive for the ALU CDB
 // port. Dispatch routing guarantees this pipe never sees CSR / system /
-// trap / conditional-branch / MUL-DIV / count / CLMUL uops, so the only
+// trap / conditional-branch / MUL-DIV / CLMUL / Zkn uops, so the only
 // taken-redirect source is an unconditional jump (jen).
 /* verilator lint_off UNUSEDSIGNAL */
 module rapt_ieu_pipe_alu #(
@@ -24,7 +24,8 @@ module rapt_ieu_pipe_alu #(
   logic [XLEN-1:0] alu_result;
   rapt_ieu_alu #(
       .XLEN(XLEN),
-      .EnableRareOps(1'b0)
+      .EnableRareOps(1'b1),
+      .EnableClmul(1'b0)
   ) gen_alu (
       .s1(iss.op1),
       .s2(iss.op2),

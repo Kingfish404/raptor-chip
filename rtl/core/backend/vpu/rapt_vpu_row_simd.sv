@@ -20,7 +20,7 @@ module rapt_vpu_row_simd #(
     input logic reset,
     input logic kill_valid,
     input logic [32+XLEN+9:0] row_cmd_in,
-    input logic [20:0] row_dec_flags,
+    input logic [24:0] row_dec_flags,
     input logic [XLEN+$clog2(VLEN)+IndexBits+12:0] row_csr_in,
     input logic [IndexBits+14:0] row_exec_in,
     input logic [127:0] op_a,
@@ -52,10 +52,12 @@ module rapt_vpu_row_simd #(
   wire d_integer, d_narrow, d_widen, d_wide_a, d_fixed, d_fraction, d_carry;
   wire d_muldiv, d_mac, d_merge, d_vs2, d_src_vector, d_mask_result, d_reduce;
   wire d_gather, d_slide, d_mask_scan, d_a_signed, d_b_signed, d_illegal, fp_recognized;
+  wire d_mask_logic, d_mask_prefix, fp_slide1, fp_legal;
   /* verilator lint_on UNUSEDSIGNAL */
   assign {d_integer, d_narrow, d_widen, d_wide_a, d_fixed, d_fraction, d_carry, d_muldiv, d_mac,
           d_merge, d_vs2, d_src_vector, d_mask_result, d_reduce, d_gather, d_slide, d_mask_scan,
-          d_a_signed, d_b_signed, d_illegal, fp_recognized} = row_dec_flags;
+          d_a_signed, d_b_signed, d_illegal, fp_recognized, d_mask_logic, d_mask_prefix,
+          fp_slide1, fp_legal} = row_dec_flags;
 
   /* verilator lint_off UNUSEDSIGNAL */
   logic enabled_q, bad_group, vtype_vill;
@@ -146,24 +148,25 @@ module rapt_vpu_row_simd #(
   logic [127:0] wide_a, wide_b;
   logic [7:0] sat_lo, sat_hi;
   logic upper_source_half;
+  wire [2:0] row_offset = 3'((int'(index_q) << sew_q) >> 4);
   /* verilator lint_on UNUSEDSIGNAL */
 
   // Common word/row operations. The row scheduler also handles fixed point and resizing.
   always_comb begin
     packed_op = 1'b0;
-    if (PackLogic && VLEN >= 64 && d_integer && !d_narrow && !d_widen && !d_fixed && !d_carry) begin
+    if (PackLogic && VLEN >= 64 && d_integer && !d_narrow && !d_widen && !d_fixed) begin
       if (insn[14:12] inside {3'd0, 3'd3, 3'd4}) begin
         case (d_alu_op)
           6'h00, 6'h02, 6'h03, 6'h04, 6'h05, 6'h06, 6'h07, 6'h09, 6'h0a, 6'h0b,
-          6'h17, 6'h18, 6'h19, 6'h1a, 6'h1b, 6'h1c, 6'h1d, 6'h1e, 6'h1f,
-          6'h25, 6'h28, 6'h29:
+          6'h10, 6'h11, 6'h12, 6'h13, 6'h17, 6'h18, 6'h19, 6'h1a, 6'h1b, 6'h1c,
+          6'h1d, 6'h1e, 6'h1f, 6'h25, 6'h28, 6'h29:
             packed_op = 1'b1;
           6'h01, 6'h14, 6'h15:
             packed_op = Zvbb;
           default: packed_op = 1'b0;
         endcase
       end else if (Zvbb && insn[14:12] == 3'd2 && insn[31:26] == 6'h12) begin
-        packed_op = d_alu_op inside {6'h30, 6'h31, 6'h32};
+        packed_op = d_alu_op inside {6'h30, 6'h31, 6'h32, 6'h34, 6'h35, 6'h36};
       end
     end
   end
@@ -173,19 +176,25 @@ module rapt_vpu_row_simd #(
   wire row_mul_op = RowSimd && d_integer && d_muldiv && !fp_recognized
       && (d_widen || d_mac || insn[28]);
   wire row_resize_op = RowSimd && d_integer && !fp_recognized
-      && (d_narrow || (d_widen && !d_muldiv && insn[13]));
+      && (d_narrow || (d_widen && !d_muldiv));
   wire row_reduce_op = RowSimd && d_reduce && insn[13];
   wire read_b_first = row_reduce_op || (row_resize_op && d_src_vector);
   wire row_b_ready = read_b_first || !d_vs2 || (&bank_rsp_valid);
   wire row_gather_op = RowSimd && d_gather && !d_src_vector;
-  wire row_slide_op = RowSimd && d_slide;
+  wire row_slide_op = RowSimd && (d_slide || fp_slide1);
   wire slide_pair = row_slide_op && !vtype_low[2] && vtype_low[1:0] != 0;
+  wire mask_byte_aligned = (vstart == 0) && (vl[2:0] == 3'd0) && (vl <= XLEN'(VLEN));
+  wire row_mask_logic_op = RowSimd && d_integer && d_mask_logic && !d_mask_prefix
+      && !fp_recognized && mask_byte_aligned;
+  wire row_mask_prefix_op = RowSimd && d_integer && d_mask_prefix && !fp_recognized
+      && mask_byte_aligned && insn[25];
+  wire row_one_shot = row_mask_logic_op || row_mask_prefix_op;
   wire row_simd_op = row_simd_alu_op || row_mul_op || row_resize_op || row_fixed_op
-      || row_gather_op || row_slide_op || row_reduce_op;
+      || row_gather_op || row_slide_op || row_reduce_op || row_one_shot;
   wire word_simd_op = !RowSimd && packed_op;
   // Only incomplete destination bytes need a read/modify/write. A legal overlapping
   // source starts at vd, so its first row is consumed before these writes can touch it.
-  wire cmp_read_old = d_mask_result
+  wire cmp_read_old = d_mask_result && !d_mask_logic
       && (!insn[25] || vtype_low[4] || vstart != 0 || vl[2:0] != 0);
   wire gather_in_range = gather_index < 64'(element_vlmax);
   wire row_scan_decode = RowSimd && in_decode && enabled_q && !d_illegal && d_mask_scan;
@@ -201,7 +210,7 @@ module rapt_vpu_row_simd #(
   assign next_word = index_q + IndexBits'(packed_count);
   assign next_row_index = index_q + (IndexBits'(packed_count) << 1);
   wire [IndexBits-1:0] mul_wb_next_index = mul_wb_index_q + (IndexBits'(packed_count) << 1);
-  wire row_more = XLEN'(next_row_index) < vl;
+  wire row_more = !row_one_shot && XLEN'(next_row_index) < vl;
   wire in_row_mul = RowSimd
       && (in_row_mul_lo || in_row_mul_hi || in_row_mul_old || in_row_mul_drain);
   wire row_mul_write = in_row_mul && md_simd_rsp_valid && mul_wb_hi_q;
@@ -217,7 +226,7 @@ module rapt_vpu_row_simd #(
         && lane < IndexBits'(vl);
   end
   assign packed_predicate = RowSimd ? row_pred_lo : (insn[25] ? 8'hff : packed_predicate_q);
-  assign packed_enable = packed_range & (d_merge ? 8'hff : packed_predicate);
+  assign packed_enable = packed_range & ((d_merge || d_carry) ? 8'hff : packed_predicate);
   assign packed_compare_mask = packed_enable << index_q[2:0];
   assign packed_old = packed_q && d_mask_result
       && (sew_q != 0 || !insn[25] || packed_range != 8'hff);
@@ -275,14 +284,15 @@ module rapt_vpu_row_simd #(
       .vs2(packed_vs2_lo),
       .operand(packed_op_lo),
       .broadcast(!RowSimd && !d_src_vector),
-      .predicate(packed_predicate),
+      .predicate(d_carry && insn[25] ? 8'h00 : packed_predicate),
       .active_lanes(packed_enable),
       .result(packed_result),
       .comparison(packed_compare),
       .byte_enable(packed_byte_enable)
   );
 
-  wire row_decode_legal = in_decode && enabled_q && !d_illegal && !fp_recognized
+  wire row_decode_legal = in_decode && enabled_q
+      && ((!d_illegal && !fp_recognized) || (fp_slide1 && fp_legal))
       && row_simd_op && !vtype_vill && !bad_group;
   /* verilator lint_off UNUSEDSIGNAL */
   wire row_decode_start = row_decode_legal && XLEN'(vstart) < vl;
@@ -294,7 +304,7 @@ module rapt_vpu_row_simd #(
   wire row_decode_zero = row_decode_legal && XLEN'(vstart) >= vl;
   wire row_fill_done = RowSimd && in_row_fill && (&bank_wr_ready) && XLEN'(next_row_index) >= vl;
   wire row_write_done = RowSimd && in_row_write && (&bank_rsp_valid)
-      && (&bank_wr_ready) && XLEN'(next_row_index) >= vl;
+      && (&bank_wr_ready) && !row_more;
   wire row_mul_write_done = row_mul_write && (&bank_wr_ready) && XLEN'(mul_wb_next_index) >= vl;
   wire resize_fire = in_row_resize && (&bank_rsp_valid) && (&bank_wr_ready);
   wire resize_done = resize_fire && !need_high && !row_more;
@@ -333,7 +343,7 @@ module rapt_vpu_row_simd #(
       endcase
       if (insn[25]) {row_pred_hi, row_pred_lo} = '1;
     end
-    assign packed_enable_hi = packed_range_hi & (d_merge ? 8'hff : row_pred_hi);
+    assign packed_enable_hi = packed_range_hi & ((d_merge || d_carry) ? 8'hff : row_pred_hi);
     wire [63:0] packed_vs2_hi = expand_a ? wide_a[127:64] : packed_bank_a ? bank_hi64 : row_a_hi_q;
     wire [63:0] packed_op_hi = row_resize_op ? wide_b[127:64]
         : d_src_vector ? bank_hi64 : scalar_b_bcast;
@@ -350,7 +360,7 @@ module rapt_vpu_row_simd #(
         .vs2(packed_vs2_hi),
         .operand(packed_op_hi),
         .broadcast(1'b0),
-        .predicate(row_pred_hi),
+        .predicate(d_carry && insn[25] ? 8'h00 : row_pred_hi),
         .active_lanes(packed_enable_hi),
         .result(packed_result_hi),
         .comparison(packed_compare_hi),
@@ -468,7 +478,6 @@ module rapt_vpu_row_simd #(
         || row_mul_write || fold_done;
     wire scan_read = row_scan_decode && !scan_illegal && vl != 0;
     wire row_decode_read = scan_read || row_first_read;
-    wire [2:0] row_offset = 3'((int'(index_q) << sew_q) >> 4);
     wire [2:0] mul_wb_offset = 3'((int'(mul_wb_index_q) << sew_q) >> 4);
     // Overlap row writebacks on the write port with next-row operand prefetches
     // on the independent read port.
@@ -485,10 +494,10 @@ module rapt_vpu_row_simd #(
         || (in_row_resize && !need_high)
         || in_row_mul_lo || in_row_mul_hi || in_row_mul_old;
     wire [2:0] read_offset = row_offset + 3'(row_prefetch_next);
-    wire [2:0] a_offset = d_narrow
-        ? {read_offset[1:0], in_row_resize ? need_high : narrow_hi_q}
+    wire [2:0] a_offset = row_one_shot ? 3'd0
+        : d_narrow ? {read_offset[1:0], in_row_resize ? need_high : narrow_hi_q}
         : d_widen && !d_wide_a ? read_offset >> 1 : read_offset;
-    wire [2:0] b_offset = d_widen ? read_offset >> 1 : read_offset;
+    wire [2:0] b_offset = row_one_shot ? 3'd0 : d_widen ? read_offset >> 1 : read_offset;
     // Write a fixed pair of byte lanes in the mask register. SEW selects the
     // 16/8/4/2 consecutive compare bits supplied by this pair of ALUs.
     logic [3:0][15:0] cmp_values, cmp_enables;
@@ -520,6 +529,49 @@ module rapt_vpu_row_simd #(
         .value(row_scan_value),
         .missing(row_scan_missing)
     );
+    // Byte-aligned 128-bit mask logical (vmand..vmxnor) and 2-level byte-tree
+    // mask prefix (vmsbf/vmsof/vmsif) without a 128-bit carry chain or bit merge.
+    wire [127:0] bank_row128 = {bank_hi64, bank_lo64};
+    wire [127:0] ml_a = row_single_source ? bank_row128 : {row_a_hi_q, a_q};
+    wire [127:0] ml_b = bank_row128;
+    logic [127:0] ml_raw, pfx_raw;
+    logic [15:0] one_shot_be, pfx_bnz;
+    for (genvar k = 0; k < 16; k++) begin : g_mask_byte_en
+      assign one_shot_be[k] = 5'(k) < vl[7:3];
+      assign pfx_bnz[k] = one_shot_be[k] && (|bank_row128[8*k+:8]);
+    end
+    always_comb begin
+      case (insn[28:26])
+        3'd0: ml_raw = ml_a & ~ml_b;
+        3'd1: ml_raw = ml_a & ml_b;
+        3'd2: ml_raw = ml_a | ml_b;
+        3'd3: ml_raw = ml_a ^ ml_b;
+        3'd4: ml_raw = ml_a | ~ml_b;
+        3'd5: ml_raw = ~(ml_a & ml_b);
+        3'd6: ml_raw = ~(ml_a | ml_b);
+        default: ml_raw = ~(ml_a ^ ml_b);
+      endcase
+    end
+    for (genvar k = 0; k < 16; k++) begin : g_pfx_byte
+      wire prior_nz;
+      if (k == 0) begin : g_p0
+        assign prior_nz = 1'b0;
+      end else begin : g_pn
+        assign prior_nz = |pfx_bnz[k-1:0];
+      end
+      wire [7:0] b = bank_row128[8*k+:8];
+      wire [7:0] bm1 = b - 8'd1;
+      wire [7:0] b_before = bm1 & ~b;
+      wire [7:0] b_incl = bm1 ^ b;
+      wire [7:0] b_only = b_incl & ~b_before;
+      wire [7:0] b_sel = insn[16:15] == 2'd1 ? b_before
+          : insn[16:15] == 2'd2 ? b_only : b_incl;
+      assign pfx_raw[8*k+:8] = prior_nz ? 8'h00
+          : pfx_bnz[k] ? b_sel
+          : (insn[16:15] == 2'd2 ? 8'h00 : 8'hff);
+    end
+    wire [127:0] one_shot_wdata = row_mask_prefix_op ? pfx_raw : ml_raw;
+
     logic [2:0] slide_offset;
     logic [127:0] slide_data;
     logic [15:0] slide_enable;
@@ -531,7 +583,7 @@ module rapt_vpu_row_simd #(
         .clock(clock),
         .start(in_decode && row_slide_op),
         .up(!insn[26]),
-        .single(insn[14:12] == 6),
+        .single(insn[14:12] == 6 || fp_slide1),
         .offset(insn[14:12] == 3 ? XLEN'(insn[19:15]) : rs1),
         .sew(vtype_low[4:3]),
         .vl(8'(vl)),
@@ -590,10 +642,13 @@ module rapt_vpu_row_simd #(
         : in_row_resize && d_narrow
         ? {narrow_result, narrow_hi_q ? mul_res_lo_q : narrow_result}
         : row_slide_op ? slide_data
+        : row_one_shot ? one_shot_wdata
         : d_mask_result ? {8{cmp_pair}} : {packed_result_hi, packed_result};
     wire [15:0] data_be = {packed_byte_enable_hi, packed_byte_enable}
         & (row_slide_op ? slide_enable : 16'hffff);
-    assign row_vrf_be = row_reduce_op ? {8'd0, seed_be} : d_mask_result ? cmp_be : data_be;
+    assign row_vrf_be = row_reduce_op ? {8'd0, seed_be}
+        : row_one_shot ? one_shot_be
+        : d_mask_result ? cmp_be : data_be;
   end else begin : g_no_row_vrf_mux
     assign upper_source_half = 1'b0;
     assign row_scan_value = '0;
