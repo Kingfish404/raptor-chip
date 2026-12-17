@@ -76,6 +76,8 @@ static void sync_hypervisor_reference()
          "Hypervisor reference rejected the CSR state");
 }
 
+static uint32_t pending_vreg_check_mask = 0;
+
 static void sync_vector_reference()
 {
   if (npc.vreg == nullptr) return;
@@ -83,7 +85,20 @@ static void sync_vector_reference()
          "Vector reference APIs are unavailable");
   NemuDiffVectorState registers;
   NemuDiffVectorCSRs csrs;
-  memcpy(registers.reg, npc.vreg, sizeof(registers.reg));
+  const uint32_t wr_busy = (npc.vector_wr_busy != nullptr) ? *npc.vector_wr_busy : 0u;
+  if (wr_busy != 0u)
+  {
+    Assert(vector_reference->get_state(0, &registers) == 0,
+           "Cannot read reference vector registers");
+    for (unsigned reg = 0; reg < 32; reg++)
+      if ((wr_busy & (1u << reg)) == 0u)
+        memcpy(registers.reg[reg], npc.vreg + reg * npc.vector_vlenb, npc.vector_vlenb);
+  }
+  else
+  {
+    memcpy(registers.reg, npc.vreg, sizeof(registers.reg));
+    pending_vreg_check_mask = 0;
+  }
   for (unsigned index = 0; index < NEMU_DIFF_VECTOR_CSR_COUNT; index++)
     csrs.value[index] = npc.vector_csrs[index];
   Assert(vector_reference->set_state(0, &registers) == 0,
@@ -528,10 +543,18 @@ static void checkregs(NPCState *ref, vaddr_t pc)
            "Cannot read reference vector registers");
     Assert(vector_csr_reference->get_state(0, &csrs) == 0,
            "Cannot read reference vector CSRs");
-    if (memcmp(registers.reg, npc.vreg, sizeof(registers.reg)) != 0)
+    const uint32_t wr_busy = (npc.vector_wr_busy != nullptr) ? *npc.vector_wr_busy : 0u;
+    for (unsigned reg = 0; reg < 32; reg++)
     {
-      is_same = false;
-      for (unsigned reg = 0; reg < 32; reg++)
+      if ((wr_busy & (1u << reg)) != 0u)
+      {
+        pending_vreg_check_mask |= (1u << reg);
+        continue;
+      }
+      pending_vreg_check_mask &= ~(1u << reg);
+      if (memcmp(registers.reg[reg], npc.vreg + reg * npc.vector_vlenb, npc.vector_vlenb) != 0)
+      {
+        is_same = false;
         for (unsigned byte = 0; byte < npc.vector_vlenb; byte++)
         {
           const uint8_t dut_byte = npc.vreg[reg * npc.vector_vlenb + byte];
@@ -539,6 +562,7 @@ static void checkregs(NPCState *ref, vaddr_t pc)
             printf(FMT_RED("[ERROR] v%u byte %u differs: ref=%02x dut=%02x\n"), reg, byte,
                    registers.reg[reg][byte], dut_byte);
         }
+      }
     }
     static const char *names[] = {"vstart", "vxsat", "vxrm", "vcsr", "vl", "vtype", "vlenb"};
     for (unsigned index = 0; index < NEMU_DIFF_VECTOR_CSR_COUNT; index++)
@@ -799,6 +823,38 @@ static void check_store(const StoreObservation &store, const NPCState &ref, vadd
          store.prefix - 1, pc, store.address, store.data, len, ref.pwaddr, ref.wdata, (int)ref.len);
   reg_display(32);
   npc.state = NPC_ABORT;
+}
+
+void difftest_check_pending_vregs(vaddr_t pc)
+{
+  if (!difftest_enabled || npc.vreg == nullptr || npc.vector_wr_busy == nullptr
+      || pending_vreg_check_mask == 0u || difftest_batch_pending > 0)
+    return;
+  const uint32_t wr_busy = *npc.vector_wr_busy;
+  const uint32_t ready_mask = pending_vreg_check_mask & ~wr_busy;
+  if (ready_mask == 0u) return;
+  NemuDiffVectorState registers;
+  Assert(vector_reference->get_state(0, &registers) == 0,
+         "Cannot read reference vector registers");
+  bool is_same = true;
+  for (unsigned reg = 0; reg < 32; reg++)
+  {
+    if ((ready_mask & (1u << reg)) == 0u) continue;
+    if (memcmp(registers.reg[reg], npc.vreg + reg * npc.vector_vlenb, npc.vector_vlenb) != 0)
+    {
+      is_same = false;
+      for (unsigned byte = 0; byte < npc.vector_vlenb; byte++)
+      {
+        const uint8_t dut_byte = npc.vreg[reg * npc.vector_vlenb + byte];
+        if (registers.reg[reg][byte] != dut_byte)
+          printf(FMT_RED("[ERROR] post-commit v%u byte %u differs at pc=" FMT_WORD_NO_PREFIX
+                         ": ref=%02x dut=%02x\n"),
+                 reg, byte, pc, registers.reg[reg][byte], dut_byte);
+      }
+    }
+  }
+  pending_vreg_check_mask &= ~ready_mask;
+  if (!is_same) npc.state = NPC_ABORT;
 }
 
 void difftest_step(vaddr_t pc, uint32_t retire_count, bool commit_trap)

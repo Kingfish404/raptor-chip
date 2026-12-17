@@ -82,6 +82,21 @@
 `ifndef RAPT_VRF_BANKS
 `define RAPT_VRF_BANKS 2
 `endif
+// Decoupled Vector Issue Queue depth (1..4), row-level VLSU <-> VALU chaining,
+// single-row 128-bit vrgather crossbar, and 32B segment transpose engine.
+// Compact presets retain VIQ=1 and element-wise gather/segment; wide presets opt in.
+`ifndef RAPT_VPU_VIQ_ENTRIES
+`define RAPT_VPU_VIQ_ENTRIES 1
+`endif
+`ifndef RAPT_VPU_CHAINING
+`define RAPT_VPU_CHAINING 0
+`endif
+`ifndef RAPT_VPU_ROW_GATHER
+`define RAPT_VPU_ROW_GATHER 0
+`endif
+`ifndef RAPT_VPU_SEG_TRANSPOSE
+`define RAPT_VPU_SEG_TRANSPOSE 0
+`endif
 `include "rapt_sva.svh"
 // Safe memory-macro control setting for presets without an explicit override.
 `ifndef RAPT_SRAM_CTRL_RESET

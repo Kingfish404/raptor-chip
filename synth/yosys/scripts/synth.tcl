@@ -31,7 +31,9 @@ select -assert-none {t:$check} {t:$assert} {t:$assume} {t:$cover}
 # missing functional driver. Ordinary opt removes transient frontend mux loops.
 opt
 check -assert
-set synth_args [list -top $top]
+set synth_args [list -top $top -nofsm]
+# -nofsm works around Yosys 0.72 fsm_extract ConstEval crash (#6676) on coupled
+# FSMs and preserves explicit RTL state encodings for Liberty ABC mapping.
 if {[info exists ::env(YS_SYNTH_SHARE)] && $::env(YS_SYNTH_SHARE) eq "0"} {
     lappend synth_args -noshare
 }

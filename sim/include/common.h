@@ -268,6 +268,7 @@ typedef struct
   // Local observation sidecars; outside the legacy NEMU scalar-copy prefix.
   uint8_t *vreg;
   word_t *vector_csrs;
+  uint32_t *vector_wr_busy;
   uint32_t vector_vlenb;
   uint8_t *virt;
   uint64_t *hypervisor_csrs;

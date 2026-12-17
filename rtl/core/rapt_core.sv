@@ -170,6 +170,42 @@ module rapt_core #(
     end
   end
 `endif
+  // Partition rapt_debug_if outputs strictly by owning submodule so every
+  // interface output has a single driver across synthesis boundaries.
+  rapt_debug_if #(.XLEN(XLEN)) backend_debug ();
+  rapt_debug_if #(.XLEN(XLEN)) mem_debug ();
+
+  assign backend_debug.enable = debug.enable;
+  assign backend_debug.step = debug.step;
+  assign backend_debug.stepie = debug.stepie;
+  assign backend_debug.stopcount = debug.stopcount;
+  assign backend_debug.ebreak = debug.ebreak;
+  assign backend_debug.resume_valid = debug.resume_valid;
+  assign backend_debug.resume_pc = debug.resume_pc;
+  assign backend_debug.resume_prv = debug.resume_prv;
+  assign backend_debug.csr_sel = debug.csr_sel;
+  assign backend_debug.csr_we = debug.csr_we;
+  assign backend_debug.fpr_sel = debug.fpr_sel;
+  assign backend_debug.fpr_we = debug.fpr_we;
+  assign backend_debug.reg_addr = debug.reg_addr;
+  assign backend_debug.reg_wdata = debug.reg_wdata;
+  assign debug.resume_ack = backend_debug.resume_ack;
+  assign debug.cause = backend_debug.cause;
+  assign debug.prv = backend_debug.prv;
+  assign debug.fetch_block = backend_debug.fetch_block;
+  assign debug.csr_supported = backend_debug.csr_supported;
+  assign debug.csr_rdata = backend_debug.csr_rdata;
+  assign debug.fpr_rdata = backend_debug.fpr_rdata;
+
+  assign mem_debug.mem_valid = debug.mem_valid;
+  assign mem_debug.mem_write = debug.mem_write;
+  assign mem_debug.mem_size = debug.mem_size;
+  assign mem_debug.mem_addr = debug.mem_addr;
+  assign mem_debug.mem_wdata = debug.mem_wdata;
+  assign debug.mem_ready = mem_debug.mem_ready;
+  assign debug.mem_error = mem_debug.mem_error;
+  assign debug.mem_rdata = mem_debug.mem_rdata;
+
   rapt_backend #(
       .WithCoherentDma(WithCoherentDma),
       .XLEN(XLEN),
@@ -227,7 +263,7 @@ module rapt_core #(
       .s_ext_irq_i(s_ext_irq_i),
       .hart_id_i(hart_id_i),
       .dm_haltreq_i(dm_haltreq_i),
-      .debug(debug),
+      .debug(backend_debug),
       .halted_o(halted_o),
       .halt_pc_o(halt_pc_o),
       .commit_fire_o(commit_fire_o),
@@ -276,7 +312,7 @@ module rapt_core #(
       // This is exactly the ROU event that updates commit_npc_q, including
       // asynchronous traps taken without an ordinary instruction retirement.
       .frontier_advance(commit_fire_o || cmu_bcast.time_trap),
-      .blocked(ifu_l1i.cancel || cmu_bcast.fence_time || dm_haltreq_i || debug.fetch_block),
+      .blocked(ifu_l1i.cancel || cmu_bcast.fence_time || dm_haltreq_i || backend_debug.fetch_block),
       .pipeline_empty(frontend_empty && backend_empty),
       .memory_idle(sq_empty && memory_data_idle),
       .io_start(ifetch_io_start),
@@ -287,7 +323,7 @@ module rapt_core #(
   ) debug_memory (
       .clock(clock),
       .reset(reset),
-      .debug(debug),
+      .debug(mem_debug),
       .core(lsu_l1d),
       .cache(cache_l1d)
   );

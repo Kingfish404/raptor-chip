@@ -22,6 +22,12 @@ SYNTH_WRAPPER = """proc synth {args} {
     if {[info exists ::env(SYNTH_GENERIC_ABC)] && $::env(SYNTH_GENERIC_ABC) eq "0"} {
         lappend args -noabc
     }
+    # Skip Yosys fsm_extract/fsm_recode: works around Yosys 0.72 ConstEval crash
+    # (YosysHQ/yosys#6676) on coupled FSMs (e.g. VLSU u_element -> u_memory) and
+    # lets explicit RTL state encodings map directly through opt/techmap/ABC.
+    if {[lsearch -exact $args -nofsm] < 0} {
+        lappend args -nofsm
+    }
     yosys synth {*}$args
 }
 proc insbuf {args} {

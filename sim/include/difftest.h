@@ -9,6 +9,7 @@ void difftest_skip_dut(int nr_ref, int nr_dut);
 
 void difftest_raise_intr(uint64_t NO);
 void difftest_apply_store_error();
+void difftest_check_pending_vregs(vaddr_t pc);
 
 bool difftest_is_enabled();
 

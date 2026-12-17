@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 YOSYS = os.environ.get("RAPTOR_YOSYS_REAL", "yosys")
 SAT_SUCCESS = "SAT proof finished - no model found: SUCCESS!"
 DUT = ROOT / "rtl/core/backend/vpu/rapt_vpu_memory.sv"
+TRANSPOSE = ROOT / "rtl/core/backend/vpu/rapt_vpu_seg_transpose.sv"
 HARNESS = ROOT / "verification/vpu/formal_memory_response.sv"
 
 
@@ -192,7 +193,7 @@ def main():
     assert states and [x.strip() for x in states[1].split(",")].index("RESPONSE") == 11
     records = []
     bases = []
-    files = [DUT, HARNESS, Path(__file__), ROOT / "rtl/include/rapt_sva.svh"]
+    files = [DUT, TRANSPOSE, HARNESS, Path(__file__), ROOT / "rtl/include/rapt_sva.svh"]
     source_hashes = {
         str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in files
@@ -201,7 +202,7 @@ def main():
         name = f"response-{xlen}-{elen}-{tag}"
         base = ("read_slang --top formal_vpu_memory_response -Irtl/include "
                 f"-GOwnershipOnly={int(args.ownership_only)} -GXLEN={xlen} -GVLEN=128 -GELEN={elen} -GTagBits={tag} "
-                f"{DUT} {HARNESS}; prep -top formal_vpu_memory_response; "
+                f"{TRANSPOSE} {DUT} {HARNESS}; prep -top formal_vpu_memory_response; "
                 "flatten; memory_map; opt; ")
         bases.append(base)
         composition = None

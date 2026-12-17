@@ -8,7 +8,7 @@ module rapt_debug_l1d #(
 ) (
     input logic clock,
     input logic reset,
-    rapt_debug_if.hart debug,
+    rapt_debug_if.mem_access debug,
     lsu_l1d_if.slave core,
     lsu_l1d_if.master cache
 );

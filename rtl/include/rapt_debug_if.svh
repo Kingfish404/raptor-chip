@@ -38,5 +38,19 @@ interface rapt_debug_if #(
       output resume_ack, cause, prv, fetch_block, csr_supported, csr_rdata, fpr_rdata, mem_ready,
       mem_error, mem_rdata
   );
+  modport backend(
+      input enable, step, stepie, stopcount, ebreak, resume_valid, resume_pc, resume_prv,
+      csr_sel, csr_we, fpr_sel, fpr_we, reg_addr, reg_wdata,
+      output resume_ack, cause, prv, fetch_block, csr_supported, csr_rdata, fpr_rdata
+  );
+  modport rou(
+      input enable, step, stepie, stopcount, ebreak, resume_valid, resume_pc, resume_prv,
+      csr_sel, csr_we, fpr_sel, fpr_we, reg_addr, reg_wdata,
+      output resume_ack, cause, prv, fetch_block, fpr_rdata
+  );
+  modport mem_access(
+      input mem_valid, mem_write, mem_size, mem_addr, mem_wdata,
+      output mem_ready, mem_error, mem_rdata
+  );
 endinterface
 `endif

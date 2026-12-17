@@ -1,0 +1,30 @@
+[tasks]
+bmc_chain1 bmc chain1
+bmc_chain0 bmc chain0
+cover_chain1 cover chain1
+
+[options]
+bmc: mode bmc
+bmc: depth 16
+cover: mode cover
+cover: depth 18
+
+[engines]
+bmc: smtbmc bitwuzla
+cover: smtbmc bitwuzla
+
+[script]
+plugin -i slang
+chain1: read_slang --single-unit -DSYNTHESIS -DRAPT_RV64 -I. rapt_vpu_decode.sv rapt_vpu_geometry.sv rapt_vpu_viq.sv rapt_vpu_scoreboard.sv rapt_vpu_vrf_arb.sv formal_vpu_viq_chaining.sv
+chain0: read_slang --single-unit -DSYNTHESIS -DRAPT_RV64 -I. -G Chaining=0 rapt_vpu_decode.sv rapt_vpu_geometry.sv rapt_vpu_viq.sv rapt_vpu_scoreboard.sv rapt_vpu_vrf_arb.sv formal_vpu_viq_chaining.sv
+prep -top formal_vpu_viq_chaining
+memory_map
+
+[files]
+rapt_sva.svh formal_sva.svh
+../../rtl/core/backend/vpu/rapt_vpu_decode.sv
+../../rtl/core/backend/vpu/rapt_vpu_geometry.sv
+../../rtl/core/backend/vpu/rapt_vpu_viq.sv
+../../rtl/core/backend/vpu/rapt_vpu_scoreboard.sv
+../../rtl/core/backend/vpu/rapt_vpu_vrf_arb.sv
+formal_vpu_viq_chaining.sv

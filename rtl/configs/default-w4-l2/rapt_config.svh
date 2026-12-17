@@ -8,6 +8,18 @@
 `define RAPT_V_EXTENSION
 `endif
 `endif
+`ifndef RAPT_VPU_VIQ_ENTRIES
+`define RAPT_VPU_VIQ_ENTRIES 4
+`endif
+`ifndef RAPT_VPU_CHAINING
+`define RAPT_VPU_CHAINING 1
+`endif
+`ifndef RAPT_VPU_ROW_GATHER
+`define RAPT_VPU_ROW_GATHER 1
+`endif
+`ifndef RAPT_VPU_SEG_TRANSPOSE
+`define RAPT_VPU_SEG_TRANSPOSE 1
+`endif
 
 /**
  * default-w4-l2 preset: 4-wide decode/rename/dispatch/commit core (3 integer

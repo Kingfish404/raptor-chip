@@ -86,7 +86,7 @@ module rapt_rou #(
     rou_csr_if.out rou_csr,
     rou_lsu_if.out rou_lsu,
     input logic dm_haltreq_i,
-    rapt_debug_if.hart debug,
+    rapt_debug_if.rou debug,
     output logic halted_o,
     output logic [`RAPT_PC_BITS_OF(XLEN)-1:0] halt_pc_o,
     output logic commit_fire_o,

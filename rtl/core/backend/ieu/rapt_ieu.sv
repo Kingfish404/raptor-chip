@@ -385,7 +385,7 @@ module rapt_ieu #(
     integer_issue_enable[IntegerSystemPort] &= !wrs_active;
 `endif
     if (TagOnly && RegisteredIssueRead && alq_execute[IntegerSystemPort].valid
-        && (sys_port_is_vector
+        && ((sys_port_is_vector && (rapt_pkg::VectorViqEntries <= 1))
             || alq_execute[IntegerSystemPort].uop.execute.sys.valid)) begin
       integer_issue_enable[IntegerSystemPort] = 1'b0;
     end

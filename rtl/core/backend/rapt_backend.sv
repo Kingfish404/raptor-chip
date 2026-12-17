@@ -55,7 +55,7 @@ module rapt_backend #(
     input logic s_ext_irq_i,
     input logic [XLEN-1:0] hart_id_i,
     input logic dm_haltreq_i,
-    rapt_debug_if.hart debug,
+    rapt_debug_if.backend debug,
     output logic halted_o,
     output logic [`RAPT_PC_BITS_OF(XLEN)-1:0] halt_pc_o,
     output logic commit_fire_o,
@@ -191,16 +191,21 @@ module rapt_backend #(
   rapt_pkg::issue_packet_t vector_issue;
   rapt_pkg::completion_t vector_completion;
   vector_metadata_t vector_command_metadata, vector_response_metadata;
-  logic vector_command_ready, vector_response_valid, vector_authorized;
+  logic vector_command_ready, vector_response_valid, vector_kill_blocked;
   /* verilator lint_off UNUSEDSIGNAL */
-  logic vector_authorize_ready;
+  logic vector_authorize_ready, vector_authorized, vector_cancelled;
+  logic vector_busy, vector_response_dropped;
+  logic [2:0] vector_viq_count;
   /* verilator lint_on UNUSEDSIGNAL */
-  logic vector_cancelled, vector_kill_blocked, vector_busy, vector_response_dropped;
+  logic vector_post_commit_busy, vector_auth_head_valid, vector_auth_is_memory;
+  logic [VectorTagBits-1:0] vector_auth_head_tag;
+  logic [4:0] vector_auth_frs1;
+  logic [31:0] vector_vreg_wr_busy;
   logic vector_trap, vector_dirty, vector_fp_dirty, vector_fp_write, vector_mem_valid;
   logic [4:0] vector_rd, vector_fflags, vector_frs1;
   logic [XLEN-1:0] vector_cause, vector_tval, vector_result;
   logic [63:0] vector_fp_result, vector_fp_scalar;
-  logic [VectorTagBits-1:0] vector_response_tag, vector_owner_tag;
+  logic [VectorTagBits-1:0] vector_response_tag;
   logic vector_head_valid, vector_head_safe;
 
   localparam int VectorIndexBits = $clog2(rapt_pkg::VectorLength) + 1;
@@ -218,7 +223,7 @@ module rapt_backend #(
   logic vector_mem_rsp_valid, vector_mem_rsp_ready, vector_mem_rsp_probe;
   logic vector_mem_fault, vector_mem_nonidempotent, vector_mem_response_dropped;
   logic [XLEN-1:0] vector_mem_cause, vector_mem_tval;
-  logic vector_memory_q, vector_drain_request;
+  logic vector_drain_request;
 
   logic vset_issue, retire_vset;
   rapt_pkg::vector_config_t retire_cfg, arch_cfg;
@@ -306,61 +311,81 @@ module rapt_backend #(
   wire vector_result_ready = accept_vector_result && vm_bridge_idle;
   wire vector_wb = vector_response_valid && vector_result_ready
       && completion_guard_accepted[IntegerSystemPort];
+  // Track VS/FS dirty per ROB slot so back-to-back or multi-wide vector
+  // retirements never clobber an incoming vector_wb pulse.
+  logic [rapt_pkg::CoreConfig.rob_entries-1:0] rob_vec_dirty, rob_vec_fp_dirty;
   logic retire_vector_dirty, retire_vector_fp_dirty;
-  // Only the head can receive an irrevocable grant. Hold partial-fault VS
-  // updates as well as successful FP/VS updates until that instruction retires.
+  int unsigned rob_commit_count;
+  always_comb begin
+    retire_vector_dirty = 1'b0;
+    retire_vector_fp_dirty = 1'b0;
+    rob_commit_count = 0;
+    for (int lane = 0; lane < rapt_pkg::CommitWidth; lane++) begin
+      automatic
+      rapt_pkg::rob_index_t
+      idx = VectorRobBits'((int'(rou_cmu.rob_head) + lane) % rapt_pkg::CoreConfig.rob_entries);
+      if (rou_cmu.slot[lane].valid) begin
+        rob_commit_count = lane + 1;
+        retire_vector_dirty |= rob_vec_dirty[idx];
+        retire_vector_fp_dirty |= rob_vec_fp_dirty[idx];
+      end
+    end
+  end
   always_ff @(posedge clock) begin
-    if (reset || cmu_bcast.flush_pipe || rou_cmu.slot[0].valid) begin
-      retire_vector_dirty <= 1'b0;
-      retire_vector_fp_dirty <= 1'b0;
-    end else if (vector_wb) begin
-      retire_vector_dirty <= vector_dirty;
-      retire_vector_fp_dirty <= vector_fp_dirty && !vector_trap;
+    if (reset || cmu_bcast.flush_pipe) begin
+      rob_vec_dirty <= '0;
+      rob_vec_fp_dirty <= '0;
+    end else begin
+      for (int lane = 0; lane < rapt_pkg::CommitWidth; lane++) begin
+        automatic
+        rapt_pkg::rob_index_t
+        idx = VectorRobBits'((int'(rou_cmu.rob_head) + lane) % rapt_pkg::CoreConfig.rob_entries);
+        if (rou_cmu.slot[lane].valid) begin
+          rob_vec_dirty[idx] <= 1'b0;
+          rob_vec_fp_dirty[idx] <= 1'b0;
+        end
+      end
+      if (vector_wb) begin
+        rob_vec_dirty[vector_response_tag[VectorRobBits-1:0]] <= vector_dirty;
+        rob_vec_fp_dirty[vector_response_tag[VectorRobBits-1:0]] <= vector_fp_dirty && !vector_trap;
+      end
     end
   end
   wire vector_issue_rewound = recovery.fast_rewind
       && `RAPT_ROB_YOUNGER(vector_issue.dest, recovery.owner, recovery.head);
   wire vector_cmd_valid = vector_issue.valid && !vector_issue_rewound;
-  wire vector_younger_cancel = vector_busy && !vector_authorized
-      && (recovery.redirect_valid || recovery.fast_rewind)
-      && `RAPT_ROB_YOUNGER(vector_owner_tag[VectorRobBits-1:0], recovery.owner, recovery.head);
-  wire vector_kill_valid = cmu_bcast.flush_pipe || vector_younger_cancel;
-  wire [VectorTagBits-1:0] vector_kill_tag = vector_busy ? vector_owner_tag
-      : {vector_issue.generation, vector_issue.dest};
+  // Direct VIQ command ready (combinational RR in rapt_ieu has no extra in-flight stage).
+  wire vector_iq_ready = vector_command_ready;
   `RAPT_SVA_IMPLY(clock, reset, VECTOR_ISSUE_READY, vector_cmd_valid, vector_command_ready)
-`ifdef RAPT_SVA_ACTIVE
-  wire vector_head_matches_owner = vector_owner_tag
-      == {completion_owner.generation[rou_cmu.rob_head], rou_cmu.rob_head};
-`endif
-  `RAPT_SVA_IMPLY(clock, reset, VECTOR_AUTHORIZE_AT_HEAD, vector_authorize_ready,
-                  vector_head_matches_owner)
   // Vector memory reaches the irrevocable owner only after older scalar stores
   // and cache/bus activity have drained. With targeted coherence and a
   // registered memory-idle view, check quiescence directly without an extra
   // global writeback-drain handshake.
   localparam bit FastVectorMemIdle =
       RegisteredDrainCompletion && (1'(`RAPT_L1D_TARGETED_COHERENCE) != 0);
-  assign vector_head_valid = bridge_head_valid;
-  assign vector_drain_request = vector_busy && vector_memory_q && vector_head_valid
-      && vector_owner_tag == {completion_owner.generation[rou_cmu.rob_head], rou_cmu.rob_head}
-      && !vector_authorized && !cmu_bcast.flush_pipe;
   wire vector_mem_quiescent = FastVectorMemIdle
       ? (rou_lsu.sq_empty && data_idle_i)
       : (rou_lsu.sq_empty && writeback_done);
+  // Authorize strictly at architectural ROB head so no vector instruction can
+  // mutate VRF or CSRs ahead of an older retiring instruction.
+  wire rapt_pkg::rob_index_t vector_auth_slot = rou_cmu.rob_head;
+  wire [VectorTagBits-1:0] vector_auth_tag = {
+      completion_owner.generation[vector_auth_slot], vector_auth_slot
+  };
+  assign vector_head_valid = completion_owner.live[vector_auth_slot]
+      && completion_owner.executing[vector_auth_slot];
+  assign vector_drain_request = vector_auth_head_valid && vector_auth_is_memory
+      && vector_head_valid && (vector_auth_head_tag == vector_auth_tag)
+      && !cmu_bcast.flush_pipe;
   assign vector_head_safe = !cmu_bcast.flush_pipe
-      && (!vector_memory_q || (vector_drain_request && vector_mem_quiescent));
+      && (!vector_auth_is_memory || (vector_drain_request && vector_mem_quiescent));
+  assign vector_frs1 = vector_auth_frs1;
   assign vector_command_metadata = {vector_issue.uop.pc, vector_issue.prd, vector_issue.uop.rd};
-  always_ff @(posedge clock) begin
-    if (reset) begin
-      vector_owner_tag <= '0;
-      vector_memory_q <= 1'b0;
-    end else if (vector_cmd_valid && vector_command_ready) begin
-      vector_frs1 <= vector_issue.uop.imm[19:15];
-      vector_owner_tag <= {vector_issue.generation, vector_issue.dest};
-      vector_memory_q <= vector_issue.uop.imm[6:0] == 7'h07
-          || vector_issue.uop.imm[6:0] == 7'h27;
-    end
-  end
+`ifdef RAPT_SVA_ACTIVE
+  wire vector_head_matches_owner = vector_auth_head_tag == vector_auth_tag;
+`endif
+  `RAPT_SVA_IMPLY(clock, reset, VECTOR_AUTHORIZE_AT_HEAD, vector_authorize_ready,
+                  vector_head_matches_owner)
   always_comb begin
     vector_completion = '0;
     vector_completion.valid = vector_response_valid;
@@ -392,6 +417,10 @@ module rapt_backend #(
       .ScalarFpAtHead(1'b1),
       .FastHandshake(1'b0),
       .FastResponse(1'b1),
+      .ViqEntries(rapt_pkg::VectorViqEntries),
+      .Chaining(rapt_pkg::VectorChaining),
+      .RowGather(rapt_pkg::VectorRowGather),
+      .SegTranspose(rapt_pkg::VectorSegTranspose),
       .XLEN(XLEN),
       .VLEN(rapt_pkg::VectorLength),
       .ELEN(rapt_pkg::VectorElen),
@@ -425,12 +454,23 @@ module rapt_backend #(
       .cmd_fp_enabled(rapt_pkg::FpuEnable && csr_bcast.fs != 2'b00),
       .authorize_valid(vector_head_valid),
       .authorize_ready(vector_authorize_ready),
-      .authorize_tag({completion_owner.generation[rou_cmu.rob_head], rou_cmu.rob_head}),
-      .kill_valid(vector_kill_valid),
-      .kill_tag(vector_kill_tag),
+      .authorize_tag(vector_auth_tag),
+      .kill_valid(1'b0),
+      .kill_tag('0),
+      .flush_spec_valid(cmu_bcast.flush_pipe),
+      .rewind_valid(recovery.fast_rewind),
+      .rewind_owner(recovery.owner),
+      .rewind_head(recovery.head),
+      .auth_head_valid(vector_auth_head_valid),
+      .auth_head_tag(vector_auth_head_tag),
+      .auth_is_memory(vector_auth_is_memory),
+      .auth_frs1(vector_auth_frs1),
       .cancelled(vector_cancelled),
       .kill_blocked(vector_kill_blocked),
       .busy(vector_busy),
+      .post_commit_busy(vector_post_commit_busy),
+      .vreg_wr_busy(vector_vreg_wr_busy),
+      .viq_count(vector_viq_count),
       .rsp_valid(vector_response_valid),
       .rsp_ready(vector_result_ready && completion_guard_accepted[IntegerSystemPort]),
       .rsp_tag(vector_response_tag),
@@ -484,6 +524,8 @@ module rapt_backend #(
   // from completed instructions. These views add no synthesis hardware.
   logic [7:0] vector_byte_view[32*rapt_pkg::VectorLength/8] /* verilator public_flat_rd */;
   logic [XLEN-1:0] vector_csr_view[7] /* verilator public_flat_rd */;
+  logic [31:0] vector_wr_busy_view /* verilator public_flat_rd */;
+  assign vector_wr_busy_view = vector_vreg_wr_busy;
   for (
       genvar byte_index = 0; byte_index < 32 * rapt_pkg::VectorLength / 8; byte_index++
   ) begin : g_vector_observe
@@ -519,6 +561,7 @@ module rapt_backend #(
   logic [XLEN-1:0] vector_mem_cause, vector_mem_tval;
   /* verilator lint_on UNUSEDSIGNAL */
   wire vector_drain_request = 1'b0, vector_response_valid = 1'b0, direct_writeback = 1'b0;
+  wire vector_post_commit_busy = 1'b0;
   wire accept_vector_result = 1'b0, vector_result_ready = 1'b0;
   wire rapt_pkg::completion_t direct_completion = '0, vector_completion = '0;
   wire vector_mem_valid = 1'b0, vector_mem_write = 1'b0, vector_mem_probe = 1'b0;
@@ -612,6 +655,7 @@ module rapt_backend #(
 `endif
 `else
   localparam bit FullSystemCompletion = 1'b0;
+  wire vector_post_commit_busy = 1'b0;
   /* verilator lint_off UNUSEDSIGNAL */
   wire unused_data_idle = data_idle_i;
   /* verilator lint_on UNUSEDSIGNAL */
@@ -778,12 +822,13 @@ module rapt_backend #(
   logic drain_completion;
   if (RegisteredDrainCompletion) begin : g_registered_drain
     // The integrated memory drain already registers the complete ordering point.
-    assign drain_completion = writeback_done;
+    assign drain_completion = writeback_done && !vector_post_commit_busy;
   end else begin : g_live_drain
     // Standalone clients may provide live cache status. Capture that status and
     // SQ quiescence together, and discard it when its serialized owner leaves.
     always_ff @(posedge clock) begin
-      drain_completion <= writeback_drain && writeback_done && rou_lsu.sq_empty;
+      drain_completion <= writeback_drain && writeback_done && rou_lsu.sq_empty
+          && !vector_post_commit_busy;
       if (reset || cmu_bcast.flush_pipe) drain_completion <= 1'b0;
     end
   end
@@ -808,6 +853,29 @@ module rapt_backend #(
   for (genvar s = 0; s < rapt_pkg::DispatchWidth; s++) begin : g_operand_int_dispatch
     assign int_source_regs[s] = {exu_prf.pr2[s], exu_prf.pr1[s]};
   end
+  // Route ROU-owned debug outputs through a narrow interface instance so
+  // debug.csr_supported and debug.csr_rdata remain exclusively driven here.
+  rapt_debug_if #(.XLEN(XLEN)) rou_debug ();
+  assign rou_debug.enable = debug.enable;
+  assign rou_debug.step = debug.step;
+  assign rou_debug.stepie = debug.stepie;
+  assign rou_debug.stopcount = debug.stopcount;
+  assign rou_debug.ebreak = debug.ebreak;
+  assign rou_debug.resume_valid = debug.resume_valid;
+  assign rou_debug.resume_pc = debug.resume_pc;
+  assign rou_debug.resume_prv = debug.resume_prv;
+  assign rou_debug.csr_sel = debug.csr_sel;
+  assign rou_debug.csr_we = debug.csr_we;
+  assign rou_debug.fpr_sel = debug.fpr_sel;
+  assign rou_debug.fpr_we = debug.fpr_we;
+  assign rou_debug.reg_addr = debug.reg_addr;
+  assign rou_debug.reg_wdata = debug.reg_wdata;
+  assign debug.resume_ack = rou_debug.resume_ack;
+  assign debug.cause = rou_debug.cause;
+  assign debug.prv = rou_debug.prv;
+  assign debug.fetch_block = rou_debug.fetch_block;
+  assign debug.fpr_rdata = rou_debug.fpr_rdata;
+
   rapt_rou #(
 `ifdef RAPT_V_EXTENSION
       .ShareVectorFpPort(1'b1),
@@ -880,7 +948,7 @@ module rapt_backend #(
       .rou_lsu(rou_lsu),
 
       .dm_haltreq_i (dm_haltreq_i),
-      .debug        (debug),
+      .debug        (rou_debug),
       .halted_o     (halted_o),
       .halt_pc_o    (halt_pc_o),
       .commit_fire_o(commit_fire_o),
@@ -996,7 +1064,7 @@ module rapt_backend #(
   rapt_ieu #(
       .LocalIntegerWake(LocalIntegerWake),
       .TagOnly(TagOnlyBackend),
-      .PreIssueVector(DirectDispatch)
+      .PreIssueVector(DirectDispatch || (rapt_pkg::VectorViqEntries > 1))
   ) ieu (
       .early_completion(completion_accepted),
       .int_source_regs,
@@ -1025,7 +1093,7 @@ module rapt_backend #(
       .wrs_debug_wakeup(dm_haltreq_i || debug.step),
 `endif
 `ifdef RAPT_V_EXTENSION
-      .vector_issue_ready(vector_command_ready),
+      .vector_issue_ready(vector_iq_ready),
       .vector_issue(vector_issue),
       .vset_issue,
 `endif
@@ -1129,8 +1197,8 @@ module rapt_backend #(
       .store_error_addr_i(lsu_l1d.waddr),
       .store_error_strb_i(lsu_l1d.walu),
 `ifdef RAPT_V_EXTENSION
-      .vector_dirty_i(retire_vset || (rou_cmu.slot[0].valid && retire_vector_dirty)),
-      .vector_fp_dirty_i(rou_cmu.slot[0].valid && retire_vector_fp_dirty),
+      .vector_dirty_i(retire_vset || retire_vector_dirty),
+      .vector_fp_dirty_i(retire_vector_fp_dirty),
 `endif
 
       .reset(reset)
@@ -1215,7 +1283,8 @@ module rapt_backend #(
 
   // A draining group can accept refill while still occupied; use explicit
   // registered emptiness for I/O-fetch authorization.
-  assign empty_o = !(|completion_owner.live) && rnu_operand.empty && rou_rename_empty;
+  assign empty_o = !(|completion_owner.live) && rnu_operand.empty && rou_rename_empty
+      && !vector_post_commit_busy;
   assign sq_empty_o = rou_lsu.sq_empty;
 endmodule
 `undef RAPT_BACKEND_VM_BRIDGE

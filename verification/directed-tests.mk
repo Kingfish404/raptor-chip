@@ -779,6 +779,10 @@ $(eval $(call DIRECTED_TEST,fpga-soc-scene-w4-l2,fpga_soc_scene_w4_l2,tb_fpga_so
   $$(FPGA_SOC_SCENE_SOURCES),$$(FPGA_SOC_SCENE_DEFINES)))
 $(eval $(call DIRECTED_PRESET,verilator-fpga-soc-scene-w4-l2,default-w4-l2))
 
+$(eval $(call XLEN_TEST,vpu-viq-chaining,tb_vpu_viq_chaining,,-d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_PRESET,verilator-vpu-viq-chaining-rv32 \
+    verilator-vpu-viq-chaining-rv64,default-w4-l2))
+$(eval $(call XLEN_TEST,vpu-seg-gather,tb_vpu_seg_gather,,--build-jobs 8 -d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,io-dma-bursts,tb_io_dma_bursts))
 
 # The same uncompressed RV32I/A program runs on either XLEN.

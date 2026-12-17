@@ -466,11 +466,12 @@ def main():
         f'{case.get("stride", 0) & reference.mask:x} {case["seed"]:x} '
         f'{case.get("index_pattern", 0):x}\n' for case in cases))
     rtl = ROOT / 'rtl/core/backend/vpu/rapt_vpu_memory.sv'
+    transpose_rtl = ROOT / 'rtl/core/backend/vpu/rapt_vpu_seg_transpose.sv'
     testbench = ROOT / 'verification/nemu/tb_vector_memory_rtl.sv'
     build = args.output / 'obj_dir'
     command = ['verilator', '--binary', '--timing', '-Wall', '--top-module',
                'tb_vector_memory_rtl', '--Mdir', str(build), f'-GXLEN={args.xlen}',
-               '-I' + str(ROOT / 'rtl/include'), str(rtl), str(testbench)]
+               '-I' + str(ROOT / 'rtl/include'), str(transpose_rtl), str(rtl), str(testbench)]
     with (args.output / 'build.log').open('w') as log:
         subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
     result = subprocess.run([build / 'Vtb_vector_memory_rtl', '+vectors=' + str(vectors)],

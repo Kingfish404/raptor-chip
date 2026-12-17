@@ -56,6 +56,10 @@ FORMAL_RESULTS_DIR ?= $(or $(TMPDIR),/tmp)/raptor-formal
 formal_vset: check-tools ## Prove rename-stage vector configuration and scalar AVL results
 	$(SBY_RUN) --prefix "$(FORMAL_RESULTS_DIR)/vset" -f vset.sby
 
+.PHONY: formal_vpu_viq_chaining
+formal_vpu_viq_chaining: check-tools ## Prove W5 VPU VIQ, scoreboard RAW/WAW/WAR, chaining, and VRF arbitration
+	$(SBY_RUN) --prefix "$(FORMAL_RESULTS_DIR)/vpu_viq_chaining" -f vpu_viq_chaining.sby
+
 .PHONY: zkt-mul
 zkt-mul: ## Prove default RV32/RV64 multiply operand-independent completion timing
 	$(SBY_RUN) -f zkt_mul.sby

@@ -75,12 +75,12 @@ disabled:
     sw zero, 4(s1)
     fence iorw, iorw
 updates:
-    .rept 32
+    .rept 64
     vadd.vi v8, v8, 1
     .endr
 updates_end:
     vmv.x.s t0, v8
-    li t1, 32
+    li t1, 64
     bne t0, t1, fail
     li t0, 2
     bne s0, t0, fail

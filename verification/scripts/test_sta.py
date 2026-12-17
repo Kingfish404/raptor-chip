@@ -111,6 +111,7 @@ class DffFlowTest(unittest.TestCase):
         self.assertIn("abc=[+strash;&get,-n;&fraig,-x;", fast.stdout)
         wrapper = (self.work / "synth-scripts/yosys.tcl").read_text()
         self.assertIn("lappend args -noabc", wrapper)
+        self.assertIn("lappend args -nofsm", wrapper)
         self.assertIn("proc insbuf {args}", wrapper)
         self.assertIn("yosys opt_clean", wrapper)
         self.assertIn("proc write_json {args} {}", wrapper)
@@ -342,6 +343,48 @@ endmodule
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertLess(result.stdout.index("Executing MEMORY_COLLECT"),
                         result.stdout.index("Executing SYNTH"))
+
+    @unittest.skipUnless(shutil.which("yosys"), "Yosys is not installed")
+    def test_coupled_fsms_skip_fsm_extract(self):
+        rtl = self.root / "coupled_fsm.v"
+        rtl.write_text("""module coupled_fsm(input clock, input go, output busy);
+  reg [1:0] a = 2'd0;
+  reg [1:0] b = 2'd0;
+  always @(posedge clock) begin
+    case (a)
+      2'd0: if (go) a <= 2'd1;
+      2'd1: a <= 2'd2;
+      2'd2: if (b == 2'd2) a <= 2'd0;
+      default: a <= 2'd0;
+    endcase
+  end
+  always @(posedge clock) begin
+    case (b)
+      2'd0: if (a == 2'd2) b <= 2'd1;
+      2'd1: b <= 2'd2;
+      default: b <= 2'd0;
+    endcase
+  end
+  assign busy = (a != 2'd0) || (b != 2'd0);
+endmodule
+""")
+        self.script.write_text(
+            f"yosys -import\nyosys read_verilog {rtl}\n"
+            "synth -top coupled_fsm -noabc\n"
+            "yosys select -assert-none {t:$fsm}\n"
+            "yosys check -assert\n")
+        (self.backend / "Makefile").write_text(
+            ".PHONY: sta show\nsta:\n"
+            '\tyosys -Q -T -p "tcl $(SCRIPT_DIR)/yosys.tcl"\n'
+            "\tmkdir -p result/nangate45-rapt-50MHz\n"
+            "\techo passed > result/nangate45-rapt-50MHz/sta.log\nshow:\n\t@:\n")
+        result = subprocess.run(
+            [sys.executable, str(RUNNER), "--backend", str(self.backend),
+             "--work-dir", str(self.work), "--rtl", str(rtl),
+             "--platform", "nangate45", "--frequency", "50"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("Executing FSM_EXTRACT", result.stdout)
 
 
 # --- test_fpga_synth_options.py ---

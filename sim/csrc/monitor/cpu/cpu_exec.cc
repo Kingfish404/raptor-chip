@@ -669,6 +669,7 @@ void cpu_exec(uint64_t n)
     // Apply external write failures after this cycle's retired CSR writes:
     // a same-cycle hardware event wins a W1C acknowledgement.
     difftest_apply_store_error();
+    difftest_check_pending_vregs(*npc.rpc);
     // An interrupt captured while the ROB is empty has no commit pulse on
     // which to synchronize REF. Inject it directly before the first handler
     // instruction commits; commit-associated interrupts are handled above.

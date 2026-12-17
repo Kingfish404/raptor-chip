@@ -283,17 +283,14 @@ package rapt_pkg;
   endfunction
 
   localparam int unsigned XLENPkg = CoreConfig.xlen;
-
   // cache only implemented physical page numbers. Bare-mode aliases
   // are handled separately by canonical_paddr, never by truncating a PTE PPN.
   localparam int TlbPpnBits = `RAPT_PADDR_BITS - 12;
   function automatic logic tlb_ppn_fits(input logic [XLENPkg-1:10] ptag);
     return ptag == (XLENPkg - 10)'(TlbPpnBits'(ptag));
   endfunction
-
   localparam unsigned RNUMPkg = CoreConfig.arch_regs;
   localparam unsigned RLENPkg = index_bits(CoreConfig.arch_regs);
-
   localparam unsigned PNUMPkg = CoreConfig.phys_regs;
   localparam unsigned PLENPkg = index_bits(CoreConfig.phys_regs);
 
@@ -528,6 +525,10 @@ package rapt_pkg;
   } vset_operand_t;
   localparam int unsigned VectorBankBits = `RAPT_VRF_BANK_BITS;
   localparam int unsigned VectorBanks = `RAPT_VRF_BANKS;
+  localparam int unsigned VectorViqEntries = `RAPT_VPU_VIQ_ENTRIES;
+  localparam bit VectorChaining = (`RAPT_VPU_CHAINING != 0);
+  localparam bit VectorRowGather = (`RAPT_VPU_ROW_GATHER != 0);
+  localparam bit VectorSegTranspose = (`RAPT_VPU_SEG_TRANSPOSE != 0);
 `ifdef RAPT_ZVBB
   localparam bit VectorBitManip = VectorEnable;
 `else

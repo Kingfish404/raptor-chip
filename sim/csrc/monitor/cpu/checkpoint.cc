@@ -257,8 +257,9 @@ bool checkpoint_save_tick(void)
    * the SQ or posted AXI buffers are overlaid into the memory image below;
    * complex SQ stores must drain normally before the snapshot can proceed. */
   bool rob_q = (npc.rob_empty != NULL) ? (*npc.rob_empty != 0) : true;
+  bool vec_q = (npc.vector_wr_busy != NULL) ? (*npc.vector_wr_busy == 0) : true;
   bool cache_q = cpu_cache_snapshot_ready();
-  if (!(rob_q && cache_q))
+  if (!(rob_q && vec_q && cache_q))
   {
     uint64_t cycle = current_pmu_cycle();
     if (cycle == quiesce_last_cycle)
@@ -269,8 +270,8 @@ bool checkpoint_save_tick(void)
     if (quiesce_wait_cycles < wait_max)
       return false;
     Error("checkpoint: quiesce wait exceeded %llu cycles "
-          "(rob_q=%d cache_q=%d) -- refusing inconsistent save",
-          (unsigned long long)wait_max, rob_q, cache_q);
+          "(rob_q=%d vec_q=%d cache_q=%d) -- refusing inconsistent save",
+          (unsigned long long)wait_max, rob_q, vec_q, cache_q);
     npc.state = NPC_ABORT;
     save_enabled = 0;
     return false;

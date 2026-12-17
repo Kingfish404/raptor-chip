@@ -381,7 +381,7 @@ module rapt_tb_top;
       if (u_dut.cpu.core.recovery.redirect_valid && u_dut.cpu.core.recovery.target == 32'h8000002c)
         vector_branch_recoveries <= vector_branch_recoveries + 1;
       if (u_dut.cpu.core.backend.vector_authorize_ready
-          && u_dut.cpu.core.backend.vpu.u_vpu.engine_command.insn == 32'h0280b457)
+          && u_dut.cpu.core.backend.vpu.u_vpu.u_viq.a_insn == 32'h0280b457)
         vector_poison_issues <= vector_poison_issues + 1;
       if (u_dut.cpu.core.backend.vector_authorize_ready)
         vector_issued_count <= vector_issued_count + 1;

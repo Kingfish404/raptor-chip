@@ -1,27 +1,25 @@
 // Elementwise integer execution cluster, sub-engines, host idle port,
 // predicate cache, operand unpacker, and element VRF arbiter: slide, scalar
 // fixed-point, ALU, mask write, integer mul/div/MAC (+ SIMD lane core), mask
-// scan, whole-reg move, integer reduction, memory sequencer, and element adapter.
+// scan, whole-reg move, integer reduction, and element adapter.
 module rapt_vpu_elem_subsys #(
     parameter int XLEN = 64,
     parameter int VLEN = 128,
     parameter int ELEN = 64,
-    parameter int TagBits = 10,
     parameter int BankBits = 64,
     parameter int Banks = 2,
     parameter bit CachePredicate = 1,
     parameter bit PackLogic = 1,
     parameter bit Zvbb = 0,
     parameter bit Zvkt = 0,
-    parameter bit MisalignedMemory = 0,
     parameter int AddrBits = $clog2(32 * VLEN / 8),
     parameter int IndexBits = $clog2(VLEN) + 1,
     parameter int RowBits = $clog2(32 * VLEN / BankBits / Banks)
 ) (
     input logic clock,
     input logic reset,
-    input logic [TagBits+3:0] elem_owner_in,
-    input logic [64+2*XLEN+9:0] elem_cmd_in,
+    input logic [3:0] elem_owner_in,
+    input logic [32+2*XLEN+9:0] elem_cmd_in,
     input logic [20:0] elem_dec_flags,
     input logic [2*XLEN+$clog2(VLEN)+IndexBits+4:0] elem_csr_in,
     input logic [2*IndexBits+328:0] elem_exec_in,
@@ -29,34 +27,29 @@ module rapt_vpu_elem_subsys #(
     input logic [6:0] elem_fp_in,
     input logic [AddrBits+3*IndexBits+68:0] fp_elem_links,
     input logic [192:0] md_simd_req,
-    input logic [31:0] elem_state_oh,
+    input logic [27:0] elem_state_oh,
     input logic [AddrBits+68:0] host_req,
     output logic [66:0] host_rsp,
-    output logic [XLEN+TagBits+IndexBits+73:0] mem_req_out,
-    input logic mem_ready,
-    input logic [2*XLEN+TagBits+IndexBits+70:0] mem_rsp,
     output logic [3*Banks+Banks*RowBits+Banks*BankBits+Banks*(BankBits/8)-1:0] elem_bank_req,
     input logic [2*Banks+Banks*BankBits-1:0] elem_bank_fb,
     output logic elem_ready,
-    output logic [31:0] elem_ctrl_out,
+    output logic [26:0] elem_ctrl_out,
     output logic [136:0] elem_row_links,
-    output logic [5*XLEN+2*RowBits+$clog2(VLEN)+463:0] elem_data_out
+    output logic [2*XLEN+2*RowBits+463:0] elem_data_out
 );
   localparam bit RowPort128 = Banks == 2 && BankBits == 64 && VLEN >= 128;
   localparam bit RowSimd = PackLogic && RowPort128 && (VLEN == 128);
 
   logic owner_ready, owner_busy, engine_valid, engine_ready;
-  logic [TagBits-1:0] tag_q;
-  assign {owner_ready, owner_busy, engine_valid, engine_ready, tag_q} = elem_owner_in;
+  assign {owner_ready, owner_busy, engine_valid, engine_ready} = elem_owner_in;
 
   /* verilator lint_off UNUSEDSIGNAL */
   logic [31:0] insn;
-  logic [31:0] engine_insn;
   logic [XLEN-1:0] rs1, rs2;
   logic [3:0] d_fixed_op;
   logic [5:0] d_alu_op;
   /* verilator lint_on UNUSEDSIGNAL */
-  assign {insn, engine_insn, rs1, rs2, d_fixed_op, d_alu_op} = elem_cmd_in;
+  assign {insn, rs1, rs2, d_fixed_op, d_alu_op} = elem_cmd_in;
 
   wire d_narrow, d_widen, d_fixed, d_fraction, d_carry, d_muldiv, d_mac;
   wire d_mask_result, d_mask_logic, d_mask_prefix, d_iota, d_compress;
@@ -107,10 +100,8 @@ module rapt_vpu_elem_subsys #(
   wire in_scalar_req, in_scalar_rsp, in_ft_req, in_ft_rsp, in_fp_pipe_wb;
   wire in_muldiv_start, in_muldiv_run, in_mask_write_start, in_mask_write_run;
   wire in_scan_start, in_scan_run, in_move_start, in_move_run;
-  wire in_reduce_start, in_reduce_run, in_memory_start, in_memory_run;
-  wire decode_memory_start, idle_memory_start;
-  assign {idle_memory_start, decode_memory_start, in_memory_run, in_memory_start, in_reduce_run,
-          in_reduce_start, in_move_run, in_move_start, in_scan_run, in_scan_start,
+  wire in_reduce_start, in_reduce_run;
+  assign {in_reduce_run, in_reduce_start, in_move_run, in_move_start, in_scan_run, in_scan_start,
           in_mask_write_run, in_mask_write_start, in_muldiv_run, in_muldiv_start, in_fp_pipe_wb,
           in_ft_rsp, in_ft_req, in_scalar_rsp, in_scalar_req, in_write_rsp, in_write_req,
           in_fill_word, in_old_rsp, in_old_req, in_b_rsp, in_b_req, in_a_rsp, in_a_req,
@@ -122,28 +113,12 @@ module rapt_vpu_elem_subsys #(
   logic [63:0] host_wdata;
   assign {host_valid, host_write, host_addr, host_size, host_wdata, host_rsp_ready} = host_req;
 
-  logic mem_rsp_valid, mem_rsp_probe, mem_fault, mem_non_idempotent;
-  logic [TagBits-1:0] mem_rsp_tag;
-  logic [IndexBits-1:0] mem_rsp_index;
-  logic [2:0] mem_rsp_field;
-  logic [63:0] mem_rdata;
-  logic [XLEN-1:0] mem_cause, mem_tval;
-  assign {mem_rsp_valid, mem_rsp_tag, mem_rsp_index, mem_rsp_field, mem_rsp_probe, mem_rdata,
-          mem_fault, mem_non_idempotent, mem_cause, mem_tval} = mem_rsp;
-
   logic [Banks-1:0] bank_ready, bank_rsp_valid;
   logic [Banks-1:0][BankBits-1:0] bank_rdata;
   assign {bank_ready, bank_rsp_valid, bank_rdata} = elem_bank_fb;
 
   logic host_ready, host_pending, host_rsp_valid;
   logic [63:0] host_rdata;
-  logic mem_valid, mem_write, mem_probe, mem_rsp_ready, mem_response_dropped;
-  logic [XLEN-1:0] mem_addr;
-  logic [1:0] mem_size;
-  logic [63:0] mem_wdata;
-  logic [TagBits-1:0] mem_tag;
-  logic [IndexBits-1:0] mem_index;
-  logic [2:0] mem_field;
   logic [Banks-1:0] bank_valid, bank_write, bank_rsp_ready;
   logic [Banks-1:0][RowBits-1:0] bank_row;
   logic [Banks-1:0][BankBits-1:0] bank_wdata;
@@ -180,14 +155,6 @@ module rapt_vpu_elem_subsys #(
   logic [AddrBits-1:0] r_vr_addr;
   logic [1:0] r_vr_size;
   logic [63:0] r_vr_wdata;
-  logic m_ready, m_done, m_trap, m_update, m_fof;
-  logic m_vr_valid, m_vr_write, m_vr_rsp_ready;
-  logic [AddrBits-1:0] m_vr_addr;
-  logic [1:0] m_vr_size;
-  logic [63:0] m_vr_wdata;
-  logic [7:0] m_vr_byte_enable;
-  logic [XLEN-1:0] m_cause, m_tval, m_vl;
-  logic [$clog2(VLEN)-1:0] m_vstart;
   logic mask_cache_hit, mask_cache_bit, mask_event, mask_value;
   logic [7:0] live_mask_byte, cached_predicate;
 
@@ -414,66 +381,6 @@ module rapt_vpu_elem_subsys #(
       .vr_rsp_ready(r_vr_rsp_ready),
       .vr_rdata(elem_rdata)
   );
-  rapt_vpu_memory #(
-      .XLEN(XLEN),
-      .VLEN(VLEN),
-      .MisalignedMemory(MisalignedMemory),
-      .ELEN(ELEN),
-      .TagBits(TagBits)
-  ) u_memory (
-      .clock(clock),
-      .reset(reset),
-      .cmd_valid(in_memory_start || decode_memory_start || idle_memory_start),
-      .cmd_ready(m_ready),
-      .cmd_insn(engine_insn),
-      .cmd_tag(tag_q),
-      .cmd_base(rs1),
-      .cmd_stride(rs2),
-      .cmd_vtype(sub_vtype),
-      .cmd_vl(vl),
-      .cmd_vstart(vstart),
-      .done_valid(m_done),
-      .done_ready(in_memory_run),
-      .done_trap(m_trap),
-      .done_update(m_update),
-      .done_fof(m_fof),
-      .done_cause(m_cause),
-      .done_tval(m_tval),
-      .done_vl(m_vl),
-      .done_vstart(m_vstart),
-      .vr_valid(m_vr_valid),
-      .vr_ready(elem_ready),
-      .vr_write(m_vr_write),
-      .vr_addr(m_vr_addr),
-      .vr_size(m_vr_size),
-      .vr_wdata(m_vr_wdata),
-      .vr_byte_enable(m_vr_byte_enable),
-      .vr_rsp_valid(elem_rsp_valid),
-      .vr_rsp_ready(m_vr_rsp_ready),
-      .vr_rdata(elem_rdata),
-      .mem_valid(mem_valid),
-      .mem_ready(mem_ready),
-      .mem_write(mem_write),
-      .mem_probe(mem_probe),
-      .mem_addr(mem_addr),
-      .mem_size(mem_size),
-      .mem_wdata(mem_wdata),
-      .mem_tag(mem_tag),
-      .mem_index(mem_index),
-      .mem_field(mem_field),
-      .mem_rsp_valid(mem_rsp_valid),
-      .mem_rsp_ready(mem_rsp_ready),
-      .mem_rsp_tag(mem_rsp_tag),
-      .mem_rsp_index(mem_rsp_index),
-      .mem_rsp_field(mem_rsp_field),
-      .mem_rsp_probe(mem_rsp_probe),
-      .mem_rdata(mem_rdata),
-      .mem_fault(mem_fault),
-      .mem_non_idempotent(mem_non_idempotent),
-      .mem_cause(mem_cause),
-      .mem_tval(mem_tval),
-      .response_dropped(mem_response_dropped)
-  );
 
   // Idle host traffic and the authorized engine share the same element port.
   // An accepted host request excludes commands until its response is consumed.
@@ -573,14 +480,6 @@ module rapt_vpu_elem_subsys #(
           elem_addr = AddrBits'(int'(insn[11:7]) * (VLEN / 8) + (int'(index_q) >> 3));
       end
     end
-    if (in_memory_start || in_memory_run) begin
-      elem_valid = m_vr_valid;
-      elem_write = m_vr_write;
-      elem_addr = m_vr_addr;
-      elem_size = m_vr_size;
-      elem_wdata = m_vr_wdata;
-      elem_rsp_ready = m_vr_rsp_ready;
-    end
     if (!RowSimd && (in_scan_start || in_scan_run)) begin
       elem_valid = s_vr_valid;
       elem_write = 0;
@@ -646,7 +545,7 @@ module rapt_vpu_elem_subsys #(
       .req_addr(elem_addr),
       .req_size(elem_size),
       .req_wdata(elem_wdata),
-      .req_byte_enable(in_memory_run ? m_vr_byte_enable : packed_write ? packed_byte_enable : '1),
+      .req_byte_enable(packed_write ? packed_byte_enable : '1),
       .rsp_valid(elem_rsp_valid),
       .rsp_ready(elem_rsp_ready),
       .rsp_rdata(elem_rdata),
@@ -662,16 +561,12 @@ module rapt_vpu_elem_subsys #(
   );
 
   assign host_rsp = {host_ready, host_pending, host_rsp_valid, host_rdata};
-  assign mem_req_out = {mem_valid, mem_write, mem_probe, mem_addr, mem_size, mem_wdata, mem_tag,
-      mem_index, mem_field, mem_rsp_ready, mem_response_dropped};
   assign elem_bank_req = {bank_valid, bank_write, bank_row, bank_wdata, bank_be, bank_rsp_ready};
   assign elem_ctrl_out = {elem_valid, elem_write, elem_rsp_valid, elem_rsp_ready,
       mask_cache_hit, mask_event, mask_value, fixed_saturated, slide_write, slide_read,
       slide_scalar, md_ready, md_valid, mw_ready, mw_done, s_ready, s_done, s_trap, c_ready,
-      c_done, c_trap, c_row_access, c_row_write, c_row_rd_valid, r_ready, r_done, r_trap, m_ready,
-      m_done, m_trap, m_update, m_fof};
+      c_done, c_trap, c_row_access, c_row_write, c_row_rd_valid, r_ready, r_done, r_trap};
   assign elem_row_links = {md_simd_rsp_valid, md_simd_result, md_simd_saturated, gather_index};
   assign elem_data_out = {elem_rdata, live_mask_byte, cached_predicate, md_result, md_addend,
-      a_input, b_input, scalar_b, b_init, scalar_rd_val, s_value, c_copy_row, c_copy_rd_row,
-      m_cause, m_tval, m_vl, m_vstart};
+      a_input, b_input, scalar_b, b_init, scalar_rd_val, s_value, c_copy_row, c_copy_rd_row};
 endmodule

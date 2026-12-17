@@ -11,6 +11,7 @@ module rapt_vpu_row_simd #(
     parameter bit OptimizeOperandReads = 1,
     parameter bit CachePredicate = 1,
     parameter bit PackLogic = 1,
+    parameter bit RowGather = 1,
     parameter bit Zvbb = 0,
     parameter int IndexBits = $clog2(VLEN) + 1,
     parameter int RowBits = $clog2(32 * VLEN / BankBits / Banks)
@@ -19,8 +20,8 @@ module rapt_vpu_row_simd #(
     input logic clock,
     input logic reset,
     input logic kill_valid,
-    input logic [32+XLEN+9:0] row_cmd_in,
-    input logic [24:0] row_dec_flags,
+    input logic [32+XLEN+11:0] row_cmd_in,
+    input logic [26:0] row_dec_flags,
     input logic [XLEN+$clog2(VLEN)+IndexBits+12:0] row_csr_in,
     input logic [IndexBits+14:0] row_exec_in,
     input logic [127:0] op_a,
@@ -29,10 +30,10 @@ module rapt_vpu_row_simd #(
     input logic [136:0] elem_row_links,
     input logic [3*Banks+Banks*BankBits-1:0] row_bank_fb,
     input logic [Banks+Banks*RowBits+Banks*BankBits+Banks*(BankBits/8)-1:0] vrf_wr_snoop,
-    input logic [17:0] row_state_oh,
+    input logic [19:0] row_state_oh,
     input logic gather_a_fire,
     /* verilator lint_on UNUSEDSIGNAL */
-    output logic [32:0] row_ctrl_flags,
+    output logic [35:0] row_ctrl_flags,
     output logic [2*IndexBits+363:0] row_data_out,
     output logic [192:0] md_simd_req,
     output logic [3*Banks+2*Banks*RowBits+Banks*BankBits+Banks*(BankBits/8):0] row_vrf_out
@@ -45,19 +46,20 @@ module rapt_vpu_row_simd #(
   logic [XLEN-1:0] rs1;
   logic [3:0] d_fixed_op;
   logic [5:0] d_alu_op;
+  logic [1:0] d_extend_shift;
   /* verilator lint_on UNUSEDSIGNAL */
-  assign {insn, rs1, d_fixed_op, d_alu_op} = row_cmd_in;
+  assign {insn, rs1, d_fixed_op, d_alu_op, d_extend_shift} = row_cmd_in;
 
   /* verilator lint_off UNUSEDSIGNAL */
   wire d_integer, d_narrow, d_widen, d_wide_a, d_fixed, d_fraction, d_carry;
   wire d_muldiv, d_mac, d_merge, d_vs2, d_src_vector, d_mask_result, d_reduce;
   wire d_gather, d_slide, d_mask_scan, d_a_signed, d_b_signed, d_illegal, fp_recognized;
-  wire d_mask_logic, d_mask_prefix, fp_slide1, fp_legal;
+  wire d_mask_logic, d_mask_prefix, fp_slide1, fp_legal, d_extend, d_gather16;
   /* verilator lint_on UNUSEDSIGNAL */
   assign {d_integer, d_narrow, d_widen, d_wide_a, d_fixed, d_fraction, d_carry, d_muldiv, d_mac,
           d_merge, d_vs2, d_src_vector, d_mask_result, d_reduce, d_gather, d_slide, d_mask_scan,
           d_a_signed, d_b_signed, d_illegal, fp_recognized, d_mask_logic, d_mask_prefix,
-          fp_slide1, fp_legal} = row_dec_flags;
+          fp_slide1, fp_legal, d_extend, d_gather16} = row_dec_flags;
 
   /* verilator lint_off UNUSEDSIGNAL */
   logic enabled_q, bad_group, vtype_vill;
@@ -107,12 +109,13 @@ module rapt_vpu_row_simd #(
   wire in_row_a_req, in_row_b_req, in_row_old_req, in_row_write;
   wire in_row_mul_lo, in_row_mul_hi, in_row_mul_old, in_row_mul_drain;
   wire in_row_resize, in_row_reduce, in_row_fold, in_row_slide_next;
-  wire in_row_cmp_old_req, in_row_scan_rsp;
+  wire in_row_cmp_old_req, in_row_scan_rsp, in_row_gather_exec, in_row_gather_wb;
   /* verilator lint_on UNUSEDSIGNAL */
   assign {in_decode, in_row_mask_req, in_row_mask_rsp, in_row_fill, in_row_a_req,
           in_row_b_req, in_row_old_req, in_row_write, in_row_mul_lo, in_row_mul_hi, in_row_mul_old,
           in_row_mul_drain, in_row_resize, in_row_reduce, in_row_fold, in_row_slide_next,
-          in_row_cmp_old_req, in_row_scan_rsp} = row_state_oh;
+          in_row_cmp_old_req, in_row_scan_rsp, in_row_gather_exec,
+          in_row_gather_wb} = row_state_oh;
 
   /* verilator lint_off UNUSEDSIGNAL */
   wire [63:0] bank_lo64 = 64'(bank_rdata[0]);
@@ -142,10 +145,10 @@ module rapt_vpu_row_simd #(
   logic [63:0] mul_res_lo_q;
   logic [IndexBits-1:0] mul_wb_index_q;
   logic mul_wb_hi_q;
-  logic narrow_hi_q;
+  logic narrow_hi_q, gather_hi_q;
   logic [1:0] fold_q;
   logic [63:0] narrow_result;
-  logic [127:0] wide_a, wide_b;
+  logic [127:0] wide_a, wide_b, gather_result_q;
   logic [7:0] sat_lo, sat_hi;
   logic upper_source_half;
   wire [2:0] row_offset = 3'((int'(index_q) << sew_q) >> 4);
@@ -176,11 +179,16 @@ module rapt_vpu_row_simd #(
   wire row_mul_op = RowSimd && d_integer && d_muldiv && !fp_recognized
       && (d_widen || d_mac || insn[28]);
   wire row_resize_op = RowSimd && d_integer && !fp_recognized
-      && (d_narrow || (d_widen && !d_muldiv));
+      && (d_narrow || d_extend || (d_widen && !d_muldiv));
   wire row_reduce_op = RowSimd && d_reduce && insn[13];
   wire read_b_first = row_reduce_op || (row_resize_op && d_src_vector);
   wire row_b_ready = read_b_first || !d_vs2 || (&bank_rsp_valid);
   wire row_gather_op = RowSimd && d_gather && !d_src_vector;
+  wire row_gather_vv_op = RowSimd && RowGather && d_gather && d_src_vector
+      && (vtype_low[2] || vtype_low[1:0] == 2'd0);
+  wire gather_need_hi = row_gather_vv_op && d_gather16 && (sew_q == 2'd0)
+      && !gather_hi_q && (vl > XLEN'(8));
+  wire row_gather_wb_done = RowSimd && in_row_gather_wb && (&bank_wr_ready);
   wire row_slide_op = RowSimd && (d_slide || fp_slide1);
   wire slide_pair = row_slide_op && !vtype_low[2] && vtype_low[1:0] != 0;
   wire mask_byte_aligned = (vstart == 0) && (vl[2:0] == 3'd0) && (vl <= XLEN'(VLEN));
@@ -190,7 +198,7 @@ module rapt_vpu_row_simd #(
       && mask_byte_aligned && insn[25];
   wire row_one_shot = row_mask_logic_op || row_mask_prefix_op;
   wire row_simd_op = row_simd_alu_op || row_mul_op || row_resize_op || row_fixed_op
-      || row_gather_op || row_slide_op || row_reduce_op || row_one_shot;
+      || row_gather_op || row_gather_vv_op || row_slide_op || row_reduce_op || row_one_shot;
   wire word_simd_op = !RowSimd && packed_op;
   // Only incomplete destination bytes need a read/modify/write. A legal overlapping
   // source starts at vd, so its first row is consumed before these writes can touch it.
@@ -203,8 +211,8 @@ module rapt_vpu_row_simd #(
   wire scan_needs_v0 = !insn[25] && insn[24:20] != 0;
   /* verilator lint_on UNUSEDSIGNAL */
   wire scan_read_v0 = scan_needs_v0 && !v0_cache_valid_q;
-  wire row_single_source = !d_vs2 || !d_src_vector
-      || (OptimizeOperandReads && insn[24:20] == insn[19:15]);
+  wire row_single_source = !row_gather_vv_op && (!d_vs2 || !d_src_vector
+      || (OptimizeOperandReads && insn[24:20] == insn[19:15]));
   wire three_reads = d_mac && !row_single_source;
   assign packed_count = 4'd8 >> sew_q;
   assign next_word = index_q + IndexBits'(packed_count);
@@ -265,8 +273,9 @@ module rapt_vpu_row_simd #(
     endcase
   end
   wire fold_done = in_row_fold && fold_q == sew_q;
-  wire [5:0] packed_funct = row_gather_op ? 6'h17 : row_reduce_op ? reduce_funct : d_alu_op;
-  wire expand_a = row_resize_op && d_widen && !d_wide_a;
+  wire [5:0] packed_funct = row_gather_op ? 6'h17 : row_reduce_op ? reduce_funct
+      : d_extend ? 6'h0a : d_alu_op;
+  wire expand_a = row_resize_op && ((d_widen && !d_wide_a) || d_extend);
   wire packed_bank_a = RowSimd && !row_reduce_op && (row_single_source || row_resize_op);
   wire [63:0] packed_vs2_lo = expand_a ? wide_a[63:0] : packed_bank_a ? bank_lo64 : a_q;
   wire [63:0] packed_op_lo = in_row_fold ? fold_rhs : row_resize_op ? wide_b[63:0]
@@ -399,9 +408,12 @@ module rapt_vpu_row_simd #(
       end
     end
     rapt_vpu_resize_row u_resize_row (
-        .sew(vtype_low[4:3]),
+        .sew(d_extend ? a_size_q : vtype_low[4:3]),
         .signed_a(d_a_signed),
         .signed_b(d_b_signed),
+        .extend(d_extend),
+        .extend_shift(d_extend_shift),
+        .extend_sub(row_offset[1:0]),
         .half_a(narrow_half),
         .half_b(d_src_vector ? row_b_hi_q : scalar_b_bcast),
         .result({packed_result_hi, packed_result}),
@@ -409,6 +421,22 @@ module rapt_vpu_row_simd #(
         .wide_b(wide_b),
         .narrow_result(narrow_result)
     );
+    if (RowGather) begin : g_gather_row
+      rapt_vpu_gather_row u_gather_row (
+          .clock(clock),
+          .reset(reset),
+          .capture(in_row_gather_exec && (&bank_rsp_valid)),
+          .gather16(d_gather16),
+          .hi_half(gather_hi_q),
+          .sew(sew_q),
+          .vlmax(element_vlmax[4:0]),
+          .src_row({row_a_hi_q, a_q}),
+          .idx_row({bank_hi64, bank_lo64}),
+          .result_q(gather_result_q)
+      );
+    end else begin : g_no_gather_row
+      assign gather_result_q = 128'd0;
+    end
 
     always_ff @(posedge clock) begin
       if (reset) begin
@@ -416,11 +444,17 @@ module rapt_vpu_row_simd #(
         mul_wb_index_q <= '0;
         mul_wb_hi_q <= 1'b0;
         narrow_hi_q <= 1'b0;
+        gather_hi_q <= 1'b0;
         fold_q <= 2'd0;
       end else begin
         if (row_decode_start) begin
           mul_wb_index_q <= IndexBits'(vstart) & ~(IndexBits'(15) >> g_d_size);
           mul_wb_hi_q <= 1'b0;
+          gather_hi_q <= 1'b0;
+        end
+        if (in_row_gather_exec && (&bank_rsp_valid)) begin
+          if (gather_need_hi && (&bank_rd_ready)) gather_hi_q <= 1'b1;
+          else gather_hi_q <= 1'b0;
         end
         if (in_row_reduce && (&bank_rsp_valid) && !row_more) fold_q <= 2'd3;
         else if (in_row_fold && !fold_done) fold_q <= fold_q - 1'b1;
@@ -459,6 +493,8 @@ module rapt_vpu_row_simd #(
     assign mul_wb_index_q = '0;
     assign mul_wb_hi_q = 1'b0;
     assign narrow_hi_q = 1'b0;
+    assign gather_hi_q = 1'b0;
+    assign gather_result_q = '0;
     assign fold_q = 2'd0;
   end
 
@@ -469,12 +505,14 @@ module rapt_vpu_row_simd #(
           || in_row_write || in_row_mul_lo || in_row_mul_hi
           || in_row_mul_old || in_row_mul_drain
           || in_row_resize || in_row_reduce || in_row_fold
-          || in_row_slide_next || in_row_cmp_old_req || in_row_scan_rsp || in_decode);
+          || in_row_slide_next || in_row_cmp_old_req || in_row_scan_rsp
+          || in_row_gather_exec || in_row_gather_wb || in_decode);
   if (RowSimd) begin : g_row_vrf_mux
     wire one_read = !d_mac && row_single_source;
     wire row_vrf_write = in_row_fill
         || (in_row_resize && (&bank_rsp_valid) && !need_high)
         || (in_row_write && (&bank_rsp_valid))
+        || in_row_gather_wb
         || row_mul_write || fold_done;
     wire scan_read = row_scan_decode && !scan_illegal && vl != 0;
     wire row_decode_read = scan_read || row_first_read;
@@ -489,13 +527,17 @@ module rapt_vpu_row_simd #(
     wire prefetch_old = row_more && d_mac
         && ((three_reads && in_row_mul_old && (&bank_rsp_valid))
             || (!three_reads && in_row_mul_hi));
-    assign upper_source_half = row_offset[0];
+    assign upper_source_half = d_extend
+        ? (d_extend_shift == 2'd3 ? row_offset[2]
+            : d_extend_shift == 2'd2 ? row_offset[1] : row_offset[0])
+        : row_offset[0];
     wire row_prefetch_next = in_row_write || in_row_reduce
         || (in_row_resize && !need_high)
         || in_row_mul_lo || in_row_mul_hi || in_row_mul_old;
     wire [2:0] read_offset = row_offset + 3'(row_prefetch_next);
     wire [2:0] a_offset = row_one_shot ? 3'd0
         : d_narrow ? {read_offset[1:0], in_row_resize ? need_high : narrow_hi_q}
+        : d_extend ? (read_offset >> d_extend_shift)
         : d_widen && !d_wide_a ? read_offset >> 1 : read_offset;
     wire [2:0] b_offset = row_one_shot ? 3'd0 : d_widen ? read_offset >> 1 : read_offset;
     // Write a fixed pair of byte lanes in the mask register. SEW selects the
@@ -617,6 +659,7 @@ module rapt_vpu_row_simd #(
       else if (in_row_cmp_old_req) simd_rd_row = RowBits'(insn[11:7]);
       else if (in_row_a_req || in_row_reduce || in_row_slide_next) simd_rd_row = a_row;
       else if (in_row_b_req) simd_rd_row = b_row;
+      else if (in_row_gather_exec) simd_rd_row = RowBits'(insn[19:15]) | RowBits'(3'd1);
       else if (in_row_write) simd_rd_row = d_vs2 ? a_row : b_row;
       else if (in_row_resize) simd_rd_row = d_src_vector ? b_row : a_row;
       else simd_rd_row = prefetch_a ? a_row : prefetch_b ? b_row : rd_vd_row;
@@ -627,6 +670,7 @@ module rapt_vpu_row_simd #(
         || (in_row_old_req && (&bank_rsp_valid))
         || (in_row_reduce && (&bank_rsp_valid) && row_more)
         || (in_row_slide_next && (&bank_rsp_valid))
+        || (in_row_gather_exec && (&bank_rsp_valid) && gather_need_hi)
         || row_write_prefetch || resize_prefetch
         || prefetch_a || prefetch_b || prefetch_old;
     assign row_vrf_rd_valid = row_vrf_read ? 2'b11 : 2'b00;
@@ -635,14 +679,18 @@ module rapt_vpu_row_simd #(
         || (in_row_a_req && (cmp_read_old || row_resize_op || row_reduce_op))
         || in_row_scan_rsp || in_row_old_req || in_row_write
         || in_row_mul_lo || in_row_mul_hi || in_row_mul_old
-        || in_row_resize || in_row_reduce || in_row_slide_next) ? 2'b11 : 2'b00;
+        || in_row_resize || in_row_reduce || in_row_slide_next
+        || in_row_gather_exec) ? 2'b11 : 2'b00;
     assign row_vrf_rd_row = {2{simd_rd_row}};
     assign row_vrf_wr_row = {2{wr_vd_row}};
+    // Fold registered gather_result_q into the fast one-shot mux branch so
+    // the late packed ALU writeback path to u_vrf gains zero mux levels.
+    wire [127:0] fast_row_wdata = in_row_gather_wb ? gather_result_q : one_shot_wdata;
     assign row_vrf_wdata = row_mul_write ? {md_simd_result, mul_res_lo_q}
         : in_row_resize && d_narrow
         ? {narrow_result, narrow_hi_q ? mul_res_lo_q : narrow_result}
         : row_slide_op ? slide_data
-        : row_one_shot ? one_shot_wdata
+        : (row_one_shot || in_row_gather_wb) ? fast_row_wdata
         : d_mask_result ? {8{cmp_pair}} : {packed_result_hi, packed_result};
     wire [15:0] data_be = {packed_byte_enable_hi, packed_byte_enable}
         & (row_slide_op ? slide_enable : 16'hffff);
@@ -668,7 +716,7 @@ module rapt_vpu_row_simd #(
   if (RowSimd) begin : g_v0_cache
     logic [1:0] write_v0;
     for (genvar b = 0; b < 2; b++) begin : g_bank
-      assign write_v0[b] = vrf_wr_valid[b] && bank_wr_ready[b] && vrf_wr_row[b] == '0;
+      assign write_v0[b] = vrf_wr_valid[b] && vrf_wr_row[b] == '0;
     end
     wire full_write = CachePredicate && (&write_v0) && (&vrf_wr_be);
     wire read_mask = in_row_mask_rsp && (&bank_rsp_valid);
@@ -690,7 +738,8 @@ module rapt_vpu_row_simd #(
       row_single_source, three_reads, row_more, need_high, resize_b_hi_sel, mul_low_issue,
       row_scan_decode, scan_illegal, scan_read_v0, row_first_read, row_decode_zero, row_fill_done,
       row_write_done, row_mul_write_done, resize_fire, resize_done, fold_done, seed_once, row_sat,
-      v0_cache_valid_q, packed_old, row_scan_missing};
+      v0_cache_valid_q, packed_old, row_scan_missing, row_gather_vv_op, gather_need_hi,
+      row_gather_wb_done};
   assign row_data_out = {packed_count, packed_mask_data, packed_result, packed_result_hi,
       packed_byte_enable, packed_byte_enable_hi, seed_be, seed_word, next_word, next_row_index,
       mul_src_lo, mul_src_hi, row_scan_value};
