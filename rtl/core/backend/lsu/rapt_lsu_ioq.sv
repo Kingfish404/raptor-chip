@@ -78,8 +78,9 @@ module rapt_lsu_ioq #(
   if (!(IOQ_SIZE > 1 && (IOQ_SIZE & (IOQ_SIZE - 1)) == 0)) begin : g_invalid_ioq_size
     $error("IOQ_SIZE must be a power of two greater than one");
   end
-  if (StoreSetEntries != 0 && (StoreSetEntries & (StoreSetEntries - 1)) != 0) begin : g_invalid_mdp
-    $error("StoreSetEntries must be zero or a power of two");
+  if (StoreSetEntries != 0
+      && !(StoreSetEntries > 1 && (StoreSetEntries & (StoreSetEntries - 1)) == 0)) begin : g_invalid_mdp
+    $error("StoreSetEntries must be zero or a power of two greater than one");
   end
   localparam bit SpecLoadBypass = StoreSetEntries > 0;
   localparam unsigned ROBLen = $clog2(ROB_SIZE);

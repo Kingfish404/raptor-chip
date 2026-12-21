@@ -91,6 +91,7 @@ module rapt_feu #(
   // Completion arbitration and the age selector do not control allocation.
   logic [$clog2(FPQ_SIZE):0] fpq_occupancy;
   int dispatch_bypass_choice;
+  logic dispatch_bypass_cancelled;
   dpu_iq_if #(
       .RS_SIZE(FPQ_SIZE),
       .Width(NumSlots)
@@ -230,6 +231,11 @@ module rapt_feu #(
     assign fp_wake[p] = fp_wake_view(completion[p]);
     assign fp_local_wake[p] = LocalFpWake ? fp_wake_view(local_fp_wake[p]) : '0;
   end
+  // In a tag-only queue the resident local wake clears busy at this edge.
+  // Keep FP recurrence forwarding, but keep cache response, scalar execution
+  // and branch resolution out of the combinational oldest-ready selection.
+  localparam int unsigned FpuPort = rapt_pkg::completion_fpu_port(Cfg);
+  localparam logic [31:0] SelectWakePorts = TagOnly && LocalFpWake ? (32'b1 << FpuPort) : '1;
   fp_wake_t early_fp_wake[NumCompletions];
   for (genvar p = 0; p < NumCompletions; p++) begin : g_operand_early
     assign early_fp_wake[p] = fp_wake_view(early_completion[p]);
@@ -299,7 +305,9 @@ module rapt_feu #(
         dispatch_bypass_choice = s;
     end
     read_ticket_incoming = fpq_selected[0];
+    dispatch_bypass_cancelled = 1'b0;
     if (dispatch_bypass_choice >= 0) begin
+      dispatch_bypass_cancelled = cancelled_now(fp_dispatch[dispatch_bypass_choice].dest);
       read_ticket_incoming = '0;
       read_ticket_incoming.valid = 1'b1;
       read_ticket_incoming.uop = fp_dispatch[dispatch_bypass_choice].uop;
@@ -349,9 +357,10 @@ module rapt_feu #(
       end
     end
     if (reset || cmu_bcast.flush_pipe) fp_queue_source_valid <= '0;
-    if (reset || cmu_bcast.flush_pipe || (read_ticket_incoming.valid ? cancelled_now(
-            read_ticket_incoming.dest
-        ) : read_ticket.valid && cancelled_now(
+    // IQ grants already exclude cancelled residents. Only the dispatch
+    // bypass and a held ticket still need a cancel check here.
+    if (reset || cmu_bcast.flush_pipe || dispatch_bypass_cancelled
+        || (!read_ticket_incoming.valid && read_ticket.valid && cancelled_now(
             read_ticket.dest
         )))
       read_ticket.valid <= 1'b0;
@@ -396,7 +405,7 @@ module rapt_feu #(
       .ThirdOperand(1'b1),
       .ComboCdbWake(1'b1),
       .ComboThirdWake(1'b1),
-      .ComboWakePorts(32'hFFFF_FFFF),
+      .ComboWakePorts(SelectWakePorts),
       .ReadAfterSelect(1'b1),
       .ExposeEntryIndex(1'b1),
       .FilterResources(1'b1),

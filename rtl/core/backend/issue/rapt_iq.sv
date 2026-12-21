@@ -750,7 +750,7 @@ module rapt_iq #(
     end
     // Cancellation gates only this valid bit; the selected identity and
     // payload above do not depend on the recovery transaction.
-    assign issue[p].valid = |selected[p] && !cancelled[index];
+    assign issue[p].valid = |(selected[p] & ~cancelled);
     assign issue[p].op3 = TagOnly ? '0 : third_issue_value[index];
     // Resolve every entry's operand (same-cycle wake or
     // stored value) in parallel, then reduce with the one-hot selection. The

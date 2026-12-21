@@ -12,7 +12,8 @@ module rapt_tage_table #(
     output logic [DataBits-1:0] read_data[ReadPorts],
     input logic write_valid,
     input logic [IndexBits-1:0] write_index,
-    input logic [DataBits-1:0] write_data
+    input logic [DataBits-1:0] write_data,
+    output logic [DataBits-1:0] write_old_data
 );
   localparam int BankBits = $clog2(ReadPorts);
   if (Positional && BankBits > 0 && BankBits < IndexBits) begin : g_positional
@@ -22,12 +23,17 @@ module rapt_tage_table #(
     wire [RowBits-1:0] pc_row = read_pc[IndexBits-1:BankBits];
     wire [RowBits-1:0] next_row = (pc_row + 1'b1) ^ hash[IndexBits-1:BankBits];
     logic [DataBits-1:0] bank_data[Banks];
+    // Retirement reads the write address before the edge. Keep this address
+    // independent of the positional hash and the prediction bank count.
+    logic [DataBits-1:0] bank_old[Banks];
+    assign write_old_data = bank_old[write_index[BankBits-1:0]];
     for (genvar b = 0; b < Banks; b++) begin : g_bank
       logic [DataBits-1:0] words[1<<RowBits];
       wire [BankBits-1:0] pc_low = BankBits'(b) ^ hash[BankBits-1:0];
       wire wrap = pc_low < read_pc[BankBits-1:0];
       wire [RowBits-1:0] row = wrap ? next_row : read_index[0][IndexBits-1:BankBits];
       assign bank_data[b] = words[row];
+      assign bank_old[b] = words[write_index[IndexBits-1:BankBits]];
       always_ff @(posedge clock) begin
         if (write_valid && write_index[BankBits-1:0] == BankBits'(b))
           words[write_index[IndexBits-1:BankBits]] <= write_data;
@@ -42,6 +48,7 @@ module rapt_tage_table #(
       assign read_data[r] = words[read_index[r]];
     end
     always_ff @(posedge clock) if (write_valid) words[write_index] <= write_data;
+    assign write_old_data = words[write_index];
     wire unused_pc = ^read_pc;
   end
 endmodule

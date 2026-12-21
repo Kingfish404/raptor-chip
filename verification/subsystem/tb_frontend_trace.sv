@@ -21,6 +21,7 @@ module tb_frontend_trace;
   logic [63:0] snapshot_ghr;
   logic [7:0] snapshot_phr;
   rapt_frontend dut (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock,
       .reset,
       .cmu_bcast,

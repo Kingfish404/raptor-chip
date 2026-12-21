@@ -72,6 +72,139 @@ module rapt_sram_1r1w #(
           .addr1 (raddr),
           .dout1 (rdata)
       );
+    end else if (!USE_BWE && DATA_WIDTH >= 40 && DATA_WIDTH <= 42 &&
+                 (DEPTH == 512 || DEPTH == 1024 || DEPTH == 2048)) begin : g_full_word
+      // The IFU stores 40..42 bits depending on PC and fetch window widths.
+      // Use one full-word mask and pad only at the physical macro boundary.
+      logic [41:0] macro_data;
+      assign rdata = DATA_WIDTH'(macro_data);
+      if (DEPTH == 512) begin : g_512x42
+        rapt_openram_1r1w_512x42 u_sram (
+            .ctrl  (sram_ctrl_i),
+            .clk0  (clock),
+            .csb0  (~wen),
+            .web0  (~wen),
+            .wmask0(1'b1),
+            .addr0 (waddr),
+            .din0  (42'(wdata)),
+            .clk1  (clock),
+            .csb1  (~ren),
+            .addr1 (raddr),
+            .dout1 (macro_data)
+        );
+      end else if (DEPTH == 1024) begin : g_1024x42
+        rapt_openram_1r1w_1024x42 u_sram (
+            .ctrl  (sram_ctrl_i),
+            .clk0  (clock),
+            .csb0  (~wen),
+            .web0  (~wen),
+            .wmask0(1'b1),
+            .addr0 (waddr),
+            .din0  (42'(wdata)),
+            .clk1  (clock),
+            .csb1  (~ren),
+            .addr1 (raddr),
+            .dout1 (macro_data)
+        );
+      end else begin : g_2048x42
+        rapt_openram_1r1w_2048x42 u_sram (
+            .ctrl  (sram_ctrl_i),
+            .clk0  (clock),
+            .csb0  (~wen),
+            .web0  (~wen),
+            .wmask0(1'b1),
+            .addr0 (waddr),
+            .din0  (42'(wdata)),
+            .clk1  (clock),
+            .csb1  (~ren),
+            .addr1 (raddr),
+            .dout1 (macro_data)
+        );
+      end
+    end else if (DEPTH == 8 && DATA_WIDTH == 64) begin : g_8x64
+      rapt_openram_1r1w_8x64 u_sram (
+          .ctrl  (sram_ctrl_i),
+          .clk0  (clock),
+          .csb0  (~wen),
+          .web0  (~wen),
+          .wmask0(USE_BWE ? bwe : {(DATA_WIDTH / 8) {1'b1}}),
+          .addr0 (waddr),
+          .din0  (wdata),
+          .clk1  (clock),
+          .csb1  (~ren),
+          .addr1 (raddr),
+          .dout1 (rdata)
+      );
+    end else if (DEPTH == 32 && DATA_WIDTH == 80) begin : g_32x80
+      rapt_openram_1r1w_32x80 u_sram (
+          .ctrl  (sram_ctrl_i),
+          .clk0  (clock),
+          .csb0  (~wen),
+          .web0  (~wen),
+          .wmask0(USE_BWE ? bwe : {(DATA_WIDTH / 8) {1'b1}}),
+          .addr0 (waddr),
+          .din0  (wdata),
+          .clk1  (clock),
+          .csb1  (~ren),
+          .addr1 (raddr),
+          .dout1 (rdata)
+      );
+    end else if (DEPTH == 128 && DATA_WIDTH == 32) begin : g_128x32
+      rapt_openram_1r1w_128x32 u_sram (
+          .ctrl  (sram_ctrl_i),
+          .clk0  (clock),
+          .csb0  (~wen),
+          .web0  (~wen),
+          .wmask0(USE_BWE ? bwe : {(DATA_WIDTH / 8) {1'b1}}),
+          .addr0 (waddr),
+          .din0  (wdata),
+          .clk1  (clock),
+          .csb1  (~ren),
+          .addr1 (raddr),
+          .dout1 (rdata)
+      );
+    end else if (DEPTH == 128 && DATA_WIDTH == 48) begin : g_128x48
+      rapt_openram_1r1w_128x48 u_sram (
+          .ctrl  (sram_ctrl_i),
+          .clk0  (clock),
+          .csb0  (~wen),
+          .web0  (~wen),
+          .wmask0(USE_BWE ? bwe : {(DATA_WIDTH / 8) {1'b1}}),
+          .addr0 (waddr),
+          .din0  (wdata),
+          .clk1  (clock),
+          .csb1  (~ren),
+          .addr1 (raddr),
+          .dout1 (rdata)
+      );
+    end else if (DEPTH == 128 && DATA_WIDTH == 64) begin : g_128x64
+      rapt_openram_1r1w_128x64 u_sram (
+          .ctrl  (sram_ctrl_i),
+          .clk0  (clock),
+          .csb0  (~wen),
+          .web0  (~wen),
+          .wmask0(USE_BWE ? bwe : {(DATA_WIDTH / 8) {1'b1}}),
+          .addr0 (waddr),
+          .din0  (wdata),
+          .clk1  (clock),
+          .csb1  (~ren),
+          .addr1 (raddr),
+          .dout1 (rdata)
+      );
+    end else if (DEPTH == 256 && DATA_WIDTH == 64) begin : g_256x64
+      rapt_openram_1r1w_256x64 u_sram (
+          .ctrl  (sram_ctrl_i),
+          .clk0  (clock),
+          .csb0  (~wen),
+          .web0  (~wen),
+          .wmask0(USE_BWE ? bwe : {(DATA_WIDTH / 8) {1'b1}}),
+          .addr0 (waddr),
+          .din0  (wdata),
+          .clk1  (clock),
+          .csb1  (~ren),
+          .addr1 (raddr),
+          .dout1 (rdata)
+      );
     end else begin : g_unsupported
       rapt_unsupported_sram_shape #(
           .DEPTH(DEPTH),

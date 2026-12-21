@@ -19,7 +19,7 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     selection = r"^`define RAPT_BPU_DIRP_(?:TAGE|GSHARE|BIMODAL|STATIC)\b[^\n]*"
-    sources = [ROOT / "rtl/rapt_pkg.sv",
+    sources = [ROOT / "rtl/rapt_pkg.sv", ROOT / "rtl/sram/rapt_sram_1r1w.sv",
                *sorted((ROOT / "rtl/core/frontend/branch_predictor").glob("*.sv")),
                *sorted((ROOT / "rtl/common").glob("*.sv"))]
     results = {"complete": False, "cases": []}

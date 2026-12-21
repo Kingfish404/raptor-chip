@@ -224,6 +224,17 @@ module rapt_sram_1rw #(
           .din0(wdata),
           .dout0(rdata)
       );
+    end else if (DEPTH == 512 && DATA_WIDTH == 22 && !USE_BWE) begin : g_512x22
+      rapt_openram_1rw_512x22 u_sram (
+          .ctrl(sram_ctrl_i),
+          .clk0(clock),
+          .csb0(~en),
+          .web0(~wen),
+          .wmask0(1'b1),
+          .addr0(addr),
+          .din0(wdata),
+          .dout0(rdata)
+      );
     end else if (DEPTH == 1024 && DATA_WIDTH == 22) begin : g_1024x22
       if (USE_BWE) begin : g_unsupported_bwe
         rapt_unsupported_sram_shape #(
@@ -379,17 +390,19 @@ module rapt_sram_1rw #(
           .din0(wdata),
           .dout0(rdata)
       );
-    end else if (DEPTH == 16384 && DATA_WIDTH == 64) begin : g_16384x64
-      logic [1:0] read_segment;
-      logic [63:0] segment_rdata[4];
+    end else if ((DEPTH == 8192 || DEPTH == 16384) && DATA_WIDTH == 64) begin : g_segmented
+      localparam int Segments = DEPTH / 4096;
+      localparam int SegmentBits = ADDR_WIDTH - 12;
+      logic [SegmentBits-1:0] read_segment;
+      logic [63:0] segment_rdata[Segments];
       always_ff @(posedge clock) begin
-        if (en && !wen) read_segment <= addr[13:12];
+        if (en && !wen) read_segment <= addr[ADDR_WIDTH-1:12];
       end
-      for (genvar segment = 0; segment < 4; segment++) begin : g_segment
+      for (genvar segment = 0; segment < Segments; segment++) begin : g_segment
         rapt_openram_1rw_4096x64 u_sram (
             .ctrl  (sram_ctrl_i),
             .clk0(clock),
-            .csb0(~(en && addr[13:12] == 2'(segment))),
+            .csb0(~(en && addr[ADDR_WIDTH-1:12] == SegmentBits'(segment))),
             .web0(~wen),
             .wmask0(USE_BWE ? bwe : {(DATA_WIDTH/8){1'b1}}),
             .addr0(addr[11:0]),

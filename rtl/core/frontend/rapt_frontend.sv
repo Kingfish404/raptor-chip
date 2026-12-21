@@ -10,6 +10,7 @@ module rapt_frontend #(
     parameter int XLEN = `RAPT_XLEN,
     parameter bit DerivedConstants = 1'b0
 ) (
+    input rapt_pkg::sram_ctrl_t sram_ctrl_i,
     input logic clock,
     input logic reset,
     cmu_bcast_if.in cmu_bcast,
@@ -33,6 +34,7 @@ module rapt_frontend #(
   rapt_bpu #(
       .SharedDecodeTarget(1'b1)
   ) bpu (
+      .sram_ctrl_i(sram_ctrl_i),
       .clock(clock),
 
       .cmu_bcast(cmu_bcast),
@@ -58,6 +60,7 @@ module rapt_frontend #(
   rapt_ifu #(
       .WholePacket(1'b1)
   ) ifu (
+      .sram_ctrl_i(sram_ctrl_i),
       .clock(clock),
 
       .cmu_bcast(cmu_bcast),

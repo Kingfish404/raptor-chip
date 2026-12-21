@@ -10,8 +10,8 @@
 // port shared by read and write (csb0 low = selected, web0 low = write,
 // web0 high = read).
 //
-// Data macros use byte-write enables (write_size=8). The 1024x22 directory
-// macro uses a single full-word write enable (write_size=22).
+// Data macros use byte-write enables (write_size=8). The 22-bit directory
+// macros use a single full-word write enable (write_size=22).
 
 /* verilator lint_off DECLFILENAME */
 /* verilator lint_off UNUSEDSIGNAL */
@@ -104,6 +104,19 @@ module rapt_openram_1rw_512x32 (
     input wire [8:0] addr0,
     input wire [31:0] din0,
     output wire [31:0] dout0
+);
+endmodule
+
+(* blackbox *)
+module rapt_openram_1rw_512x22 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [0:0] wmask0,
+    input wire [8:0] addr0,
+    input wire [21:0] din0,
+    output wire [21:0] dout0
 );
 endmodule
 
@@ -402,6 +415,42 @@ module rapt_openram_2rw_32x64 (
 endmodule
 
 (* blackbox *)
+module rapt_openram_2rw_1024x18 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [9:0] addr0,
+    input wire [17:0] din0,
+    output wire [17:0] dout0,
+    input wire clk1,
+    csb1,
+    web1,
+    input wire [9:0] addr1,
+    input wire [17:0] din1,
+    output wire [17:0] dout1
+);
+endmodule
+
+(* blackbox *)
+module rapt_openram_2rw_512x18 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [8:0] addr0,
+    input wire [17:0] din0,
+    output wire [17:0] dout0,
+    input wire clk1,
+    csb1,
+    web1,
+    input wire [8:0] addr1,
+    input wire [17:0] din1,
+    output wire [17:0] dout1
+);
+endmodule
+
+(* blackbox *)
 module rapt_openram_1r1w_32x64 (
     input wire [15:0] ctrl,
     input wire clk0,
@@ -429,6 +478,150 @@ module rapt_openram_1r1w_64x64 (
     input wire clk1,
     csb1,
     input wire [5:0] addr1,
+    output wire [63:0] dout1
+);
+endmodule
+
+(* blackbox *)
+module rapt_openram_1r1w_512x42 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [0:0] wmask0,
+    input wire [8:0] addr0,
+    input wire [41:0] din0,
+    input wire clk1,
+    csb1,
+    input wire [8:0] addr1,
+    output wire [41:0] dout1
+);
+endmodule
+
+(* blackbox *)
+module rapt_openram_1r1w_1024x42 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [0:0] wmask0,
+    input wire [9:0] addr0,
+    input wire [41:0] din0,
+    input wire clk1,
+    csb1,
+    input wire [9:0] addr1,
+    output wire [41:0] dout1
+);
+endmodule
+
+(* blackbox *)
+module rapt_openram_1r1w_2048x42 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [0:0] wmask0,
+    input wire [10:0] addr0,
+    input wire [41:0] din0,
+    input wire clk1,
+    csb1,
+    input wire [10:0] addr1,
+    output wire [41:0] dout1
+);
+endmodule
+
+(* blackbox *)
+module rapt_openram_1r1w_8x64 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [7:0] wmask0,
+    input wire [2:0] addr0,
+    input wire [63:0] din0,
+    input wire clk1,
+    csb1,
+    input wire [2:0] addr1,
+    output wire [63:0] dout1
+);
+endmodule
+
+(* blackbox *)
+module rapt_openram_1r1w_32x80 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [9:0] wmask0,
+    input wire [4:0] addr0,
+    input wire [79:0] din0,
+    input wire clk1,
+    csb1,
+    input wire [4:0] addr1,
+    output wire [79:0] dout1
+);
+endmodule
+
+(* blackbox *)
+module rapt_openram_1r1w_128x32 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [3:0] wmask0,
+    input wire [6:0] addr0,
+    input wire [31:0] din0,
+    input wire clk1,
+    csb1,
+    input wire [6:0] addr1,
+    output wire [31:0] dout1
+);
+endmodule
+
+(* blackbox *)
+module rapt_openram_1r1w_128x48 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [5:0] wmask0,
+    input wire [6:0] addr0,
+    input wire [47:0] din0,
+    input wire clk1,
+    csb1,
+    input wire [6:0] addr1,
+    output wire [47:0] dout1
+);
+endmodule
+
+(* blackbox *)
+module rapt_openram_1r1w_128x64 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [7:0] wmask0,
+    input wire [6:0] addr0,
+    input wire [63:0] din0,
+    input wire clk1,
+    csb1,
+    input wire [6:0] addr1,
+    output wire [63:0] dout1
+);
+endmodule
+
+(* blackbox *)
+module rapt_openram_1r1w_256x64 (
+    input wire [15:0] ctrl,
+    input wire clk0,
+    csb0,
+    web0,
+    input wire [7:0] wmask0,
+    input wire [7:0] addr0,
+    input wire [63:0] din0,
+    input wire clk1,
+    csb1,
+    input wire [7:0] addr1,
     output wire [63:0] dout1
 );
 endmodule

@@ -39,6 +39,7 @@ module rapt_vpu_viq #(
     // Speculative command enqueue
     input  logic                              cmd_valid,
     output logic                              cmd_ready,
+    output logic                              cmd_space,
     input  logic [TagBits-1:0]                cmd_tag,
     input  logic [MetadataBits-1:0]           cmd_metadata,
     input  logic [31:0]                       cmd_insn,
@@ -562,11 +563,11 @@ module rapt_vpu_viq #(
       || (rewind_valid && rob_younger(cmd_tag[RobBits-1:0], rewind_owner, rewind_head))
       || (kill_valid && kill_tag == cmd_tag);
 
-  // Single-entry mode preserves strict 1-in-flight contract across VIQ + engines.
-  wire single_entry_idle = (Entries > 1)
-      || (!valu_active && !vlsu_active && !valu_rsp_valid && !vlsu_rsp_valid && !fast_rsp_valid_q);
-  assign cmd_ready = !reset && !host_block && !flush_spec_valid
-      && (occ_q < 3'(Entries)) && single_entry_idle;
+  // Each engine stays active through its response handshake, including a
+  // stalled final load. Only registered occupancy may steer scalar issue.
+  wire single_entry_idle = (Entries > 1) || (!valu_active && !vlsu_active && !fast_rsp_valid_q);
+  assign cmd_space = !host_block && (occ_q < 3'(Entries)) && single_entry_idle;
+  assign cmd_ready = cmd_space && !reset && !flush_spec_valid;
   wire cmd_fire = cmd_valid && cmd_ready;
 
   assign cancelled = !reset && (spec_kill_hit || (cmd_fire && cmd_same_cycle_kill));

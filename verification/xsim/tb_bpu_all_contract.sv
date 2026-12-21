@@ -306,6 +306,7 @@ module bpu_pipeline_isolation_case #(
       .PcIsolation(1'b1),
       .SharedDecodeTarget(1'b0)
   ) bpu (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .decode_target_q('0),
       .preserve_fetch(1'b0),
       .execute_recover(1'b0),
@@ -408,6 +409,29 @@ module bpu_pipeline_isolation_case #(
     tick(3);
     reset = 1'b0;
     tick(2);
+
+    // A simultaneous lookup and training edge sees the new BTB target
+    // but the previous ITT entry. Consecutive commits also exercise the
+    // pending write, including replacement of the tag at the same row.
+    ifu_bpu.nextpc = UserSite;
+    ifu_bpu.pc_update = 1'b1;
+    commit_indr(UserSite, UserTarget);
+    check(!bpu.itt_rd_hit && ifu_bpu.npc == UserTarget, "cold ITT with BTB forwarding");
+    commit_indr(UserSite, UserTarget + PcW'(8));
+    check(bpu.itt_rd_hit && ifu_bpu.npc == UserTarget, "ITT reads before training");
+    commit_indr(KernelSite, KernelTarget);
+    check(bpu.itt_rd_hit && ifu_bpu.npc == UserTarget + PcW'(8), "previous ITT target");
+    ifu_bpu.pc_update = 1'b0;
+    tick(2);
+    check(bpu.itt_rd_hit && ifu_bpu.npc == UserTarget + PcW'(8), "held ITT response");
+    ifu_bpu.pc_update = 1'b1;
+    tick(1);
+    check(!bpu.itt_rd_hit && bpu.btb_rd_tag_match, "replacement ITT tag hides Kernel entry");
+    ifu_bpu.pc_update = 1'b0;
+    reset = 1'b1;
+    tick(2);
+    reset = 1'b0;
+    tick(1);
 
     // 1. BTB + ITT + repeat_hit_q cross-domain non-interference (including XOR fold checks).
     commit_indr(UserSite, UserTarget);
@@ -546,6 +570,7 @@ module tb_btb_lookup_reset;
       .DEPTH(8),
       .XLEN(`RAPT_XLEN)
   ) dut (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .*
   );
 
@@ -744,6 +769,7 @@ module btb_storage_case #(
       .DEPTH(Sets),
       .XLEN(Xlen)
   ) dut (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .*
   );
 
@@ -1094,6 +1120,7 @@ module tb_ras_pipeline #(
   rapt_bpu #(
       .RSB_SIZE(RasDepth)
   ) bpu (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .decode_target_q('0),
       .preserve_fetch(1'b0),
       .execute_recover(1'b0),
@@ -1366,14 +1393,22 @@ module tb_ras_pipeline #(
     ifu_idu.slot[1].inst = CompressedCall;
     ifu_idu.slot[1].pc = 'h8004;
     ifu_idu.slot[1].pnpc = 'h8006;
-    ifu_idu.valid = '{default:1};
+    // Fill younger slots with actual calls. RV64 C.JALR does not
+    // redirect at decode, so an empty slot marked valid could pass as
+    // a non-control instruction instead of testing RAS serialization.
+    for (int s = 2; s < rapt_pkg::DecodeWidth; s++) begin
+      ifu_idu.slot[s].inst = CompressedCall;
+      ifu_idu.slot[s].pc = 'h8004 + 2 * (s - 1);
+      ifu_idu.slot[s].pnpc = 'h8004 + 2 * s;
+    end
+    ifu_idu.valid = '{default: 1};
     tick(1);
     ifu_idu.valid = '{default: 0};
     #1;
     check(idu_rnu.valid[0] && idu_rnu.valid[1] && idu_bpu.push_en && idu_bpu.push_addr == 'h8006,
           "non-first decode slot call");
     for (int s = 2; s < rapt_pkg::DecodeWidth; s++)
-    check(!idu_rnu.valid[s], "decode after first control must stop");
+    check(!idu_rnu.valid[s], "younger calls must wait after the first control");
     tick(1);
     check(idu_bpu.ras_addr == 'h8006, "non-first link accepted once");
     // A held call killed by backend flush must not update speculative state.

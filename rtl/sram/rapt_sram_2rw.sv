@@ -40,6 +40,38 @@ module rapt_sram_2rw #(
         .din1 (b_wdata),
         .dout1(b_rdata)
     );
+  end else if (Depth == 512 && DATA_WIDTH == 18) begin : g_512x18
+    rapt_openram_2rw_512x18 u_sram (
+        .ctrl (sram_ctrl_i),
+        .clk0 (clock),
+        .csb0 (~a_en),
+        .web0 (~a_wen),
+        .addr0(a_addr),
+        .din0 (a_wdata),
+        .dout0(a_rdata),
+        .clk1 (clock),
+        .csb1 (~b_en),
+        .web1 (~b_wen),
+        .addr1(b_addr),
+        .din1 (b_wdata),
+        .dout1(b_rdata)
+    );
+  end else if (Depth == 1024 && DATA_WIDTH == 18) begin : g_1024x18
+    rapt_openram_2rw_1024x18 u_sram (
+        .ctrl (sram_ctrl_i),
+        .clk0 (clock),
+        .csb0 (~a_en),
+        .web0 (~a_wen),
+        .addr0(a_addr),
+        .din0 (a_wdata),
+        .dout0(a_rdata),
+        .clk1 (clock),
+        .csb1 (~b_en),
+        .web1 (~b_wen),
+        .addr1(b_addr),
+        .din1 (b_wdata),
+        .dout1(b_rdata)
+    );
   end else begin : g_unsupported
     rapt_unsupported_sram_shape #(
         .DEPTH(Depth),

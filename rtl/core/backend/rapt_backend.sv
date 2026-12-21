@@ -191,8 +191,9 @@ module rapt_backend #(
   rapt_pkg::issue_packet_t vector_issue;
   rapt_pkg::completion_t vector_completion;
   vector_metadata_t vector_command_metadata, vector_response_metadata;
-  logic vector_command_ready, vector_response_valid, vector_kill_blocked;
+  logic vector_iq_ready, vector_response_valid, vector_kill_blocked;
   /* verilator lint_off UNUSEDSIGNAL */
+  logic vector_command_ready;
   logic vector_authorize_ready, vector_authorized, vector_cancelled;
   logic vector_busy, vector_response_dropped;
   logic [2:0] vector_viq_count;
@@ -354,8 +355,10 @@ module rapt_backend #(
   wire vector_issue_rewound = recovery.fast_rewind
       && `RAPT_ROB_YOUNGER(vector_issue.dest, recovery.owner, recovery.head);
   wire vector_cmd_valid = vector_issue.valid && !vector_issue_rewound;
-  // Direct VIQ command ready (combinational RR in rapt_ieu has no extra in-flight stage).
-  wire vector_iq_ready = vector_command_ready;
+  // Only capacity participates in ALQ selection. Reset and flush already
+  // suppress issue.valid and the actual VIQ transfer on the same edge.
+  `RAPT_SVA_IMPLY(clock, reset, VECTOR_CAPACITY, !reset && !cmu_bcast.flush_pipe,
+                  vector_iq_ready == vector_command_ready)
   `RAPT_SVA_IMPLY(clock, reset, VECTOR_ISSUE_READY, vector_cmd_valid, vector_command_ready)
   // Vector memory reaches the irrevocable owner only after older scalar stores
   // and cache/bus activity have drained. With targeted coherence and a
@@ -445,6 +448,7 @@ module rapt_backend #(
       .arch_cfg,
       .cmd_valid(vector_cmd_valid),
       .cmd_ready(vector_command_ready),
+      .cmd_space(vector_iq_ready),
       .cmd_tag({vector_issue.generation, vector_issue.dest}),
       .cmd_insn(vector_issue.uop.imm),
       .cmd_rs1(vector_issue.op1),

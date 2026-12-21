@@ -1149,6 +1149,7 @@ module rapt_rou #(
       .NumSlots(NumSlots),
       .CommitWidth(CommitWidth),
       .NumCompletions(NumCompletions),
+      .SystemPort(Cfg.integer_system_port),
       .GenerationBits(GenerationBits),
       .XLEN(XLEN)
   ) u_commit_out (

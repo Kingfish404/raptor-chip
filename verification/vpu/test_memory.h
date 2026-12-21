@@ -352,7 +352,8 @@ static void test_vector_memory() {
                     check_success(insn,base,uint64_t(stride));
                     const bool seg_coalesced = TEST_VLEN == 128 && mop == 0 && !masked
                         && fields >= 2 && fields <= 4 && size <= 2 && start == 0 && active > 0;
-                    if (seg_coalesced)
+                    // A beat-wide field still needs one probe and one transfer.
+                    if (seg_coalesced && (1u << size) < beat_bytes)
                         require(bus_requests - oldreq < active * fields * 2,
                                 "coalesced segment memory transaction count");
                     else if (mop || masked || fields > 1 || (1u << size) >= beat_bytes)
@@ -431,10 +432,11 @@ static void test_vector_memory() {
         const auto r=command(insn,data_base);
         require(r.trap && r.cause==(page ? (store?15u:13u) : (store?7u:5u)) && r.tval==bad,"memory fault metadata");
         const bool seg_fast_actual = TEST_VLEN == 128 && fields >= 2 && fields <= 4;
-        if (!seg_fast_actual || (fail * fields + ff) < 8)
-            require(bus_effects-before==fail*fields+ff,"fault prefix side effects");
-        else
-            require(bus_effects-before==fail*fields+ff+1,"fault prefix side effects");
+        // An actual fault retries this chunk element by element. Include
+        // the aligned beats that completed before falling back.
+        const unsigned prefix = fail * fields + ff;
+        const unsigned prior_beats = seg_fast_actual ? prefix / beat_bytes : 0;
+        require(bus_effects - before == prefix + prior_beats, "fault prefix side effects");
         require(read_csr(0x008)==fail,"fault vstart"); compare_data("fault prefix");
         set_memory_fault(UINT64_MAX,false,fields==1);
         for (unsigned i=fail; i<4; ++i) for (unsigned f=0; f<fields; ++f)

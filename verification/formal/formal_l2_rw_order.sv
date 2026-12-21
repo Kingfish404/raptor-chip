@@ -39,7 +39,7 @@ module formal_l2_rw_order (
     outer_bresp,
     input logic [`RAPT_XLEN-1:0] outer_rdata
 );
-  localparam int WriteSlots = 40;
+  localparam int WriteSlots = `RAPT_L2_WBUF_DEPTH;
   localparam int Xlen = `RAPT_XLEN;
   axi4_if #(.XLEN(Xlen)) axi_s ();
   axi4_if #(.XLEN(Xlen)) axi_m ();

@@ -52,6 +52,7 @@ SHAPES = [
     ("rapt_openram_1rw_256x64", 256, 64, 8),
     ("rapt_openram_1rw_512x64", 512, 64, 8),
     ("rapt_openram_1rw_512x32", 512, 32, 8),
+    ("rapt_openram_1rw_512x22", 512, 22, 22),
     ("rapt_openram_1rw_1024x22", 1024, 22, 22),
     ("rapt_openram_1rw_1024x32", 1024, 32, 8),
     ("rapt_openram_1rw_1024x64", 1024, 64, 8),
@@ -362,6 +363,33 @@ def test_cross_consistency():
                   f"{config.parent.name} ways={ways} L1D {depth}x64 has a macro")
 
 
+def test_predictor_banks():
+    section("BPU simple dual-port banks")
+    rtl = read(RTL_SRAM.with_name("rapt_sram_1r1w.sv"))
+    bb = read(BLACKBOX_V)
+    makefile = read(SRAM / "Makefile")
+    libs = subprocess.check_output(
+        ["make", "--no-print-directory", "-s", "-C", str(SRAM), "print-libs"], text=True
+    ).split()
+    # Narrow BTBs, the two ITT widths, production ways and the standalone
+    # two-way BTB all use byte-aligned macros with full-word writes.
+    shapes = [(8, 64), (32, 64), (32, 80), (128, 32), (128, 48), (128, 64), (256, 64)]
+    for depth, width in shapes:
+        name = f"rapt_openram_1r1w_{depth}x{width}"
+        check(f"{name},{depth},{width},8" in makefile, f"{name}: stub geometry")
+        check(any(Path(lib).stem == name for lib in libs), f"{name}: Liberty list")
+        guard = rf"DEPTH == {depth} && DATA_WIDTH == {width}\) begin : \w+\s+{name}\s+"
+        check(bool(re.search(guard, rtl)), f"{name}: wrapper selection")
+        decl = re.search(rf"module\s+{name}\s*\((.*?)\);", bb, re.S)
+        check(bool(decl), f"{name}: blackbox declaration")
+        if decl:
+            buses = {"ctrl": 16, "wmask0": width // 8, "addr0": addr_width(depth),
+                     "addr1": addr_width(depth), "din0": width, "dout1": width}
+            for pin, bits in buses.items():
+                check(bool(re.search(rf"\[{bits - 1}:0\]\s+{pin}\b", decl[1])),
+                      f"{name}: {pin} width {bits}")
+
+
 # ---------------------------------------------------------------------------
 # main
 # ---------------------------------------------------------------------------
@@ -372,6 +400,7 @@ def main() -> int:
     test_rtl_macro_path()
     test_stub_lib()
     test_cross_consistency()
+    test_predictor_banks()
     print()
     print(f"Results: {_passes} passed, {len(_failures)} failed")
     for f in _failures:

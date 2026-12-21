@@ -136,6 +136,7 @@ module rapt_core #(
       .XLEN(XLEN),
       .DerivedConstants(1'b1)
   ) frontend (
+      .sram_ctrl_i(sram_ctrl_i),
       .clock(clock),
       .reset(reset),
       .cmu_bcast(cmu_bcast),

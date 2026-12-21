@@ -54,6 +54,7 @@ module rapt_bpu_gshare #(
     logic [IDX_LEN-1:0] valid_idx[2];
     assign valid_idx[0] = r_idx;
     assign valid_idx[1] = up_idx_w;
+    wire unused_old_valid;
     rapt_bulk_clear_bits #(
         .Entries  (DEPTH),
         .GroupBits(5),
@@ -65,7 +66,8 @@ module rapt_bpu_gshare #(
         .read_bit   (valid_bit),
         .write_valid(update_en),
         .write_index(up_idx_w),
-        .write_bit  (1'b1)
+        .write_bit  (1'b1),
+        .write_old_bit(unused_old_valid)
     );
   end else begin : g_small_valid
     logic [DEPTH-1:0] valid_q;

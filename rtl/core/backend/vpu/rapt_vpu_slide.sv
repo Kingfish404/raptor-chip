@@ -21,18 +21,23 @@ module rapt_vpu_slide #(
     scalar_select,
     output logic [IndexBits-1:0] source_index
 );
-  logic [XLEN:0] distance, position;
+  // An offset wider than the index always misses. The extra position bit
+  // captures a borrow on slide-up or a carry on slide-down.
+  wire offset_high = !single && |offset[XLEN-1:IndexBits];
+  wire [IndexBits-1:0] distance = single ? IndexBits'(1) : offset[IndexBits-1:0];
+  // Invert the addend and supply carry-in for an upward slide.
+  wire [IndexBits:0] addend = up ? ~{1'b0, distance} : {1'b0, distance};
+  wire [IndexBits:0] position = {1'b0, index} + addend + (IndexBits+1)'(up);
+
   always_comb begin
-    distance = single ? (XLEN+1)'(1) : {1'b0,offset};
-    position = up ? (XLEN+1)'(index)-distance : (XLEN+1)'(index)+distance;
     write_element = mask_active && index >= vstart && index < vl;
     read_source = 0;
     scalar_select = 0;
     source_index = 0;
     if (write_element) begin
       if (single && ((up && index == 0) || (!up && index == vl - 1'b1))) scalar_select = 1;
-      else if (up && (XLEN + 1)'(index) < distance) write_element = 0;
-      else if (position < (XLEN + 1)'(vlmax)) begin
+      else if (offset_high || position[IndexBits]) write_element = !up;
+      else if (position[IndexBits-1:0] < vlmax) begin
         read_source = 1;
         source_index = IndexBits'(position);
       end

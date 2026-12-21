@@ -119,7 +119,7 @@ module rapt_l2 #(
                                    ? (40 + LineSize - 1) / LineSize : 3;
   localparam int BoomMshrs = BoomNormalMshrs + 2;
   localparam int SecondaryPayloadBits = XLEN + ID_W + 18;
-  localparam int WbufDepth = BoomBankedStore ? 40 : 2;
+  localparam int WbufDepth = BoomBankedStore ? `RAPT_L2_WBUF_DEPTH : 2;
   localparam int WbufPtrW = $clog2(WbufDepth);
   localparam int WbufCntW = $clog2(WbufDepth + 1);
   localparam int SArBusW = XLEN + ID_W + 19;
@@ -803,6 +803,7 @@ module rapt_l2 #(
       .BoomBankedStore(BoomBankedStore),
       .BulkSetClear(BulkSetClear)
   ) u_cbo_ctrl (
+      .sram_ctrl_i,
       .clock,
       .reset,
       .cbo_inval_i,
@@ -969,6 +970,7 @@ module rapt_l2 #(
       .Inclusive(Inclusive),
       .WbufDepth(WbufDepth)
   ) u_write_ctrl (
+      .sram_ctrl_i,
       .clock,
       .reset,
       .s_aww_bus_i(s_aww_bus),

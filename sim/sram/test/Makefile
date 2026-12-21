@@ -11,9 +11,9 @@ BUILD_DIR ?= $(HERE)/_tmp
 SRAM_PKG := $(SRAM)/../../rtl/rapt_pkg.sv
 SRAM_INCLUDES := -I$(SRAM)/../../rtl/include -I$(SRAM)/../../rtl/configs/default
 
-.PHONY: all check rtl-sync macro-fallback rtl-2rw macro-2rw sta-smoke clean help
+.PHONY: all check rtl-sync macro-fallback rtl-2rw macro-2rw macro-cbo sta-smoke clean help
 
-all: check rtl-sync macro-fallback rtl-2rw macro-2rw ## Check ports and memory timing contracts
+all: check rtl-sync macro-fallback rtl-2rw macro-2rw macro-cbo ## Check ports and memory timing contracts
 
 check: ## Static cross-file consistency (configs / blackbox / RTL / stub gen)
 	@$(PYTHON) $(HERE)/test_sram_integration.py
@@ -54,6 +54,21 @@ macro-2rw: ## Check the 2RW macro's ctrl forwarding and functional stand-in
 		$(SRAM)/../../rtl/sram/rapt_sram_2rw.sv \
 		$(HERE)/fixtures/tb_rapt_sram_2rw.sv
 	@$(BUILD_DIR)/macro-2rw/obj/Vtb_rapt_sram_2rw
+
+macro-cbo: ## Exercise concurrent enqueue and selection through each L2 tag macro
+	@set -e; for bits in 9 10; do \
+		depth=$$((1 << bits)); name=rapt_openram_2rw_$${depth}x18; \
+		out=$(BUILD_DIR)/macro-cbo-$$depth; mkdir -p "$$out"; \
+		$(PYTHON) $(SRAM)/scripts/gen_stub_lib.py $$name $$depth 18 18 "$$out"; \
+		verilator --binary --timing --assert -Wno-fatal -DRAPT_USE_SRAM_MACRO \
+			-DRAPT_RV64 -DRAPT_PADDR_BITS=34 -DRAPT_ASSERT_EN -GSetBits=$$bits \
+			--top-module tb_l2_cbo_pending $(SRAM_INCLUDES) -Mdir "$$out/obj" \
+			-I$(SRAM)/../../verification/xsim $(SRAM_PKG) "$$out/$$name.v" \
+			$(SRAM)/../../rtl/sram/rapt_sram_2rw.sv \
+			$(SRAM)/../../rtl/uncore/l2cache/rapt_l2_cbo_ctrl.sv \
+			$(SRAM)/../../verification/xsim/tb_l2_cbo_pending.sv; \
+		"$$out/obj/Vtb_l2_cbo_pending"; \
+	done
 
 sta-smoke: ## Run yosys+OpenSTA against a 1-macro wrapper (needs full toolchain)
 	@bash $(HERE)/run_sta_smoke.sh

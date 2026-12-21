@@ -94,6 +94,9 @@
 
 // Scheduler: RS / IOQ to feed both ALU pipes plus pipelined MUL.
 `define RAPT_RS_SIZE 8
+`ifndef RAPT_BRANCH_CHECKPOINTS
+`define RAPT_BRANCH_CHECKPOINTS 12
+`endif
 `define RAPT_IOQ_SIZE 8
 
 // Unified SQ: 8 entries halve the dual-port forwarding CAM and routing
@@ -108,12 +111,10 @@
 // everything else retries via the trap-owning A channel.
 `define RAPT_LSU_HUM
 
-// Store-Set Lite memory dependence predictor: 64-entry x 2-bit PC table for
-// flush-free speculative load bypass past older unresolved stores.
-// Keep Store-Set Lite disabled on the compact 2-wide (IOQ=8) default preset;
-// deeper IOQ presets (default-w3/w4/w8, large, chip64) enable 64-entry MDP.
+// Store-Set Lite memory dependence predictor: 32-entry x 2-bit PC table for
+// flush-free speculative load bypass past older unresolved stores (0 disables).
 `ifndef RAPT_LSU_MDP_ENTRIES
-`define RAPT_LSU_MDP_ENTRIES 0
+`define RAPT_LSU_MDP_ENTRIES 32
 `endif
 
 // RVFI: RISC-V Formal Interface for formal verification.
@@ -138,6 +139,9 @@
 `endif
 `ifndef RAPT_COMMIT_WIDTH
 `define RAPT_COMMIT_WIDTH 2
+`endif
+`ifndef RAPT_IFU_HINT_BITS
+`define RAPT_IFU_HINT_BITS 11
 `endif
 `define RAPT_FETCH_LOOKAHEAD
 

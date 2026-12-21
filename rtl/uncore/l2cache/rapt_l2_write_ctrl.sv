@@ -34,6 +34,7 @@ module rapt_l2_write_ctrl #(
     parameter int RelBusW = 2 * XLEN + L2_LINE_LEN + WayBits + 19,
     parameter int WStatBusW = XLEN + WayBits + ID_W + 17
 ) (
+    input rapt_pkg::sram_ctrl_t sram_ctrl_i,
     input  logic                   clock,
     input  logic                   reset,
     // Upstream AXI AW/W/B & AR address
@@ -397,6 +398,7 @@ module rapt_l2_write_ctrl #(
       .BoomBankedStore(BoomBankedStore),
       .WbufDepth(WbufDepth)
   ) u_forward_journal (
+      .sram_ctrl_i,
       .clock,
       .reset,
       .ws_is_b_i(ws == W_B),
@@ -405,7 +407,9 @@ module rapt_l2_write_ctrl #(
       .m_bvalid_i,
       .m_bready_i(m_bready_o),
       .m_bresp_i,
-      .forward_b_match_i(forward_b_match),
+      // Until the outer WLAST drains, a matching B belongs to an older
+      // forward. The journal still holds its previous slot before inner WLAST.
+      .forward_b_match_i(forward_b_match && !burst_active),
       .forward_b_slot_i(forward_b_slot),
       .b_wptr_i(b_wptr),
       .forward_scalar_head_i(forward_scalar_head),

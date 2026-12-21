@@ -47,6 +47,10 @@ module rapt_lsu_store_set #(
     output logic [IOQ_SIZE-1:0] ioq_spec_issued,
     output logic [IOQ_SIZE-1:0] ioq_spec_poison
 );
+  if (StoreSetEntries != 0
+      && !(StoreSetEntries > 1 && (StoreSetEntries & (StoreSetEntries - 1)) == 0)) begin : g_invalid_mdp
+    $error("StoreSetEntries must be zero or a power of two greater than one");
+  end
   localparam bit SpecLoadBypass = StoreSetEntries > 0;
   localparam int MdpIdxBits = StoreSetEntries > 1 ? $clog2(StoreSetEntries) : 1;
 
@@ -60,18 +64,14 @@ module rapt_lsu_store_set #(
     return winners & (~winners + IOQ_SIZE'(1));
   endfunction
 
-  function automatic logic [IOQLen-1:0] slot_index(input slot_mask_t onehot);
-    logic [IOQLen-1:0] index;
-    index = '0;
-    for (int e = 0; e < IOQ_SIZE; e++) index |= IOQLen'(e) & {IOQLen{onehot[e]}};
-    return index;
-  endfunction
-
   if (SpecLoadBypass) begin : g_mdp
     localparam int MdpDecayShift = 7;
     localparam bit MdpFoldPc = PcW > (1 + 2 * MdpIdxBits);
     localparam int MdpPcHi = MdpFoldPc ? (1 + 2 * MdpIdxBits) : (1 + MdpIdxBits);
-    logic [1:0] mdp_cnt_q[StoreSetEntries];
+    // Counts 3 and 2 predict a dependence. Counts 1 and 0 both predict
+    // independence until retraining, so only dependent rows need an age.
+    logic [StoreSetEntries-1:0] dependent_q;
+    logic fresh_q[StoreSetEntries];
     logic [MdpDecayShift-1:0] mdp_decay_cnt_q;
     logic [MdpIdxBits-1:0] mdp_decay_idx_q;
     logic [AllocationBanks-1:0] bank_mdp_wait;
@@ -85,30 +85,42 @@ module rapt_lsu_store_set #(
 
     for (genvar b = 0; b < AllocationBanks; b++) begin : g_mdp_lookup
       wire [MdpIdxBits-1:0] bank_idx = mdp_pc_index(bank_pc[b][MdpPcHi-1:1]);
-      assign bank_mdp_wait[b] = mdp_cnt_q[bank_idx][1];
+      assign bank_mdp_wait[b] = dependent_q[bank_idx];
     end
 
     wire slot_mask_t mdp_viol_vec = spec_overlap_hit & ~ioq_spec_poison;
     wire slot_mask_t mdp_viol_oh = oldest_slot(mdp_viol_vec, head_segment);
     wire mdp_viol_valid = |mdp_viol_vec;
-    wire [IOQLen-1:0] mdp_viol_slot = slot_index(mdp_viol_oh);
-    wire [MdpIdxBits-1:0] mdp_viol_idx = mdp_pc_index(ioq_pc[mdp_viol_slot][MdpPcHi-1:1]);
+    // Fold each resident PC before the late, one-hot oldest violation pick.
+    logic [MdpIdxBits-1:0] mdp_viol_idx;
+    always_comb begin
+      mdp_viol_idx = '0;
+      for (int e = 0; e < IOQ_SIZE; e++) begin
+        mdp_viol_idx |= {MdpIdxBits{mdp_viol_oh[e]}} & mdp_pc_index(ioq_pc[e][MdpPcHi-1:1]);
+      end
+    end
     wire mdp_decay_tick = &mdp_decay_cnt_q;
 
     always_ff @(posedge clock) begin
       if (reset) begin
         mdp_decay_cnt_q <= '0;
         mdp_decay_idx_q <= '0;
-        for (int m = 0; m < int'(StoreSetEntries); m++) mdp_cnt_q[m] <= 2'b00;
       end else begin
         mdp_decay_cnt_q <= mdp_decay_cnt_q + 1'b1;
         if (mdp_decay_tick) mdp_decay_idx_q <= mdp_decay_idx_q + 1'b1;
-        if (mdp_viol_valid) begin
-          mdp_cnt_q[mdp_viol_idx] <= 2'b11;
-        end else if (mdp_decay_tick && mdp_cnt_q[mdp_decay_idx_q] != 2'b00) begin
-          mdp_cnt_q[mdp_decay_idx_q] <= mdp_cnt_q[mdp_decay_idx_q] - 2'b01;
-        end
       end
+    end
+
+    // Train and decay share one write address. A collision skips decay
+    // globally but advances its cursor.
+    wire [MdpIdxBits-1:0] update_idx = mdp_viol_valid ? mdp_viol_idx : mdp_decay_idx_q;
+    // A trained row waits for two visits. Freshness is written with every
+    // training event and is irrelevant for a clear row, including at reset.
+    wire expire = mdp_decay_tick && !fresh_q[mdp_decay_idx_q];
+    always_ff @(posedge clock) begin
+      if (mdp_viol_valid || mdp_decay_tick) fresh_q[update_idx] <= mdp_viol_valid;
+      if (reset) dependent_q <= '0;
+      else if (mdp_viol_valid || expire) dependent_q[update_idx] <= mdp_viol_valid;
     end
 
     wire a_stage_free = !load_req_valid_q || lsu_rready || lsu_rretry || lsu_rmiss;

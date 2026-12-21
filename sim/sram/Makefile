@@ -41,6 +41,7 @@ CONFIGS := \
 	rapt_sram_256x64_1rw \
 	rapt_sram_512x64_1rw \
 	rapt_sram_512x32_1rw \
+	rapt_sram_512x22_1rw \
 	rapt_sram_1024x22_1rw \
 	rapt_sram_1024x32_1rw \
 	rapt_sram_1024x64_1rw \
@@ -140,6 +141,7 @@ STUB_SHAPES := \
 	rapt_openram_1rw_256x64,256,64,8 \
 	rapt_openram_1rw_512x64,512,64,8 \
 	rapt_openram_1rw_512x32,512,32,8 \
+	rapt_openram_1rw_512x22,512,22,22 \
 	rapt_openram_1rw_1024x22,1024,22,22 \
 	rapt_openram_1rw_1024x32,1024,32,8 \
 	rapt_openram_1rw_1024x64,1024,64,8 \
@@ -154,8 +156,19 @@ STUB_SHAPES := \
 	rapt_openram_1rw_2048x64,2048,64,8 \
 	rapt_openram_1rw_4096x64,4096,64,8 \
 	rapt_openram_2rw_32x64,32,64,64 \
+	rapt_openram_2rw_512x18,512,18,18 \
+	rapt_openram_2rw_1024x18,1024,18,18 \
 	rapt_openram_1r1w_32x64,32,64,8 \
-	rapt_openram_1r1w_64x64,64,64,8
+	rapt_openram_1r1w_64x64,64,64,8 \
+	rapt_openram_1r1w_512x42,512,42,42 \
+	rapt_openram_1r1w_1024x42,1024,42,42 \
+	rapt_openram_1r1w_2048x42,2048,42,42 \
+	rapt_openram_1r1w_8x64,8,64,8 \
+	rapt_openram_1r1w_32x80,32,80,8 \
+	rapt_openram_1r1w_128x32,128,32,8 \
+	rapt_openram_1r1w_128x48,128,48,8 \
+	rapt_openram_1r1w_128x64,128,64,8 \
+	rapt_openram_1r1w_256x64,256,64,8
 
 stubs: ## Generate behavioural Liberty/Verilog stubs (no OpenRAM/PDK needed)
 	@mkdir -p $(MACRO_DIR)
@@ -258,6 +271,10 @@ test-sta: ## Opt-in: yosys+OpenSTA smoke against the stub macros (needs slang)
 # Aggregate liberty / verilog lists for the STA flow to ingest.
 # ---------------------------------------------------------------------------
 STUB_ONLY_MACROS := rapt_openram_2rw_32x64 rapt_openram_1r1w_32x64 rapt_openram_1r1w_64x64
+STUB_ONLY_MACROS += rapt_openram_2rw_512x18 rapt_openram_2rw_1024x18
+STUB_ONLY_MACROS += rapt_openram_1r1w_512x42 rapt_openram_1r1w_1024x42 rapt_openram_1r1w_2048x42
+STUB_ONLY_MACROS += rapt_openram_1r1w_8x64 rapt_openram_1r1w_32x80 rapt_openram_1r1w_128x32
+STUB_ONLY_MACROS += rapt_openram_1r1w_128x48 rapt_openram_1r1w_128x64 rapt_openram_1r1w_256x64
 LIB_FILES := $(foreach m,$(MACRO_NAMES) $(STUB_ONLY_MACROS),$(MACRO_DIR)/$(m)/$(m).lib)
 V_FILES   := $(foreach m,$(MACRO_NAMES) $(STUB_ONLY_MACROS),$(MACRO_DIR)/$(m)/$(m).v)
 

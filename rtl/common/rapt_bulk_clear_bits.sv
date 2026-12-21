@@ -19,7 +19,8 @@ module rapt_bulk_clear_bits #(
     output logic read_bit[ReadPorts],
     input logic write_valid,
     input logic [IndexBits-1:0] write_index,
-    input logic write_bit
+    input logic write_bit,
+    output logic write_old_bit
 );
   localparam int GroupSize = 1 << GroupBits;
   localparam int Groups = (Entries + GroupSize - 1) / GroupSize;
@@ -35,6 +36,8 @@ module rapt_bulk_clear_bits #(
   logic [GroupSize-1:0] write_old, write_word;
   logic [GroupIndexBits-1:0] write_group;
   assign write_group = group_of(write_index);
+  // Expose the pre-write bit from the existing read-modify-write port.
+  assign write_old_bit = write_old[write_index[GroupBits-1:0]];
   always_comb begin
     write_word = write_old;
     write_word[write_index[GroupBits-1:0]] = write_bit;

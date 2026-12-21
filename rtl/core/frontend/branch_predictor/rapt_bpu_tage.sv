@@ -5,9 +5,8 @@
 // history lengths. Replaces the gshare PHT for branch direction prediction.
 //
 // The preset selects the base and tagged table depths. Positional queries
-// share banked tag/counter storage. The retiring branch supplies the row
-// observations saved at prediction. Writes by intervening older branches
-// take priority over those observations when training the same row.
+// share banked tag/counter storage. Each retiring branch trains from the
+// current contents of its write rows, including all previous updates.
 //
 // Entry per tagged table: { tag, ctr (signed 3-bit), u (1-bit) }.
 // Provider = longest-history tagged table whose tag matches; else bimodal.
@@ -98,15 +97,7 @@ module rapt_bpu_tage #(
   localparam logic signed [UseAltBits-1:0] UseAltMax = 4'sd7;
   localparam logic signed [UseAltBits-1:0] UseAltMin = -4'sd8;
 
-  // Bound older conditionals in the ROB, rename queues, fetch/decode buffers
-  // and the two held response packets. Count retirements, never elapsed cycles.
-  localparam int InFlight = rapt_pkg::ROBEntries + rapt_pkg::CoreConfig.rename_entries
-      + 3 * rapt_pkg::RenameWidth + 4 * rapt_pkg::DecodeWidth + 3;
-  localparam int SlotBits = $clog2(InFlight + 1);
-  // Slot zero is reused only after every older observation has retired. One
-  // epoch bit suffices because this window is shorter than the aging period.
-  logic [SlotBits-1:0] slot;
-  logic full, epoch;
+  logic epoch;
 
   // ---------------- Storage ----------------
   // Bimodal base (2-bit saturating counter; MSB = taken)
@@ -542,8 +533,9 @@ module rapt_bpu_tage #(
   assign up_t2_tag = t2_tag_of(update_pc, update_ghr, update_phr);
   assign up_t3_tag = t3_tag_of(update_pc, update_ghr, update_phr);
 
-  // Training uses the observation that produced this branch's prediction.
-  // The architectural PC and pre-branch histories still name the write row.
+  // The retiring PC and pre-branch histories select both the read and write
+  // rows. Prediction snapshots remain available to the frontend.
+  wire unused_update_meta = ^update_meta;
   rapt_pkg::tage_meta_t train_meta;
   assign train_meta.epoch = epoch;
   assign {up_hit3, up_hit2, up_hit1} = train_meta.hit;
@@ -599,40 +591,12 @@ module rapt_bpu_tage #(
   assign alloc_t3 = do_alloc && alloc_t3_ok && !alloc_t1 && !alloc_t2;
   wire advance = update_en && !(reset || init);
   always_ff @(posedge clock) begin
-    if (reset || init) begin
-      slot <= '0;
-      full <= 1'b0;
-      epoch <= 1'b0;
-    end else if (update_en) begin
-      slot <= slot + 1'b1;
-      if (&slot) full <= 1'b1;
-      if (u_clear_pulse) epoch <= !epoch;
-    end
+    if (reset || init) epoch <= 1'b0;
+    else if (update_en && u_clear_pulse) epoch <= !epoch;
   end
-  wire base_forward, unused_base_u_hit, unused_base_u;
-  logic [1:0] forwarded_base;
+  logic bim_valid_up;
+  assign train_meta.base = bim_valid_up ? bim_data[up_bim_idx] : 2'b01;
   wire [1:0] next_base = bim_update(train_meta.base, update_taken);
-  rapt_tage_forward #(
-      .IndexBits(BIM_LEN),
-      .DataBits(2),
-      .SlotBits(SlotBits)
-  ) u_base_forward (
-      .clock,
-      .advance,
-      .slot,
-      .full,
-      .epoch,
-      .index(up_bim_idx),
-      .write_data_valid(1'b1),
-      .write_data(next_base),
-      .data_hit(base_forward),
-      .data(forwarded_base),
-      .write_u_valid(1'b0),
-      .write_u(1'b0),
-      .u_hit(unused_base_u_hit),
-      .u(unused_base_u)
-  );
-  assign train_meta.base = base_forward ? forwarded_base : update_meta.base;
 
   always_ff @(posedge clock) begin
     if (!(reset || init) && update_en) begin
@@ -642,7 +606,7 @@ module rapt_bpu_tage #(
 
   // Resettable table metadata has fixed physical destinations. Decode a
   // single addressed update per table before the per-entry write enables.
-  // Only prediction needs externally addressed metadata reads.
+  // Training taps the existing read-modify-write word in each bit array.
   logic bim_read[ValidReads];
   logic [BIM_LEN-1:0] bim_read_index[ValidReads];
   assign bim_read_index[0] = rd_bim_idx;
@@ -660,15 +624,14 @@ module rapt_bpu_tage #(
       .read_bit(bim_read),
       .write_valid(update_en),
       .write_index(up_bim_idx),
-      .write_bit(1'b1)
+      .write_bit(1'b1),
+      .write_old_bit(bim_valid_up)
   );
   assign bim_valid_rd = bim_read[0];
   logic no_allocation;
   assign no_allocation = do_alloc && !(alloc_t1_ok || alloc_t2_ok || alloc_t3_ok);
   // A provider earns usefulness only by beating its actual alternate on a
   // disagreement. A loss makes the entry replaceable again.
-  // A branch reads one row in each bank at prediction. Retirement uses that
-  // observation, bypassing any writes from older branches to the same row.
   wire [2:0] allocate = {alloc_t3, alloc_t2, alloc_t1};
   logic [IDX_LEN-1:0] write_index[3], query_index[3][ValidReads];
   logic [TagLen3-1:0] write_tag[3];
@@ -697,33 +660,10 @@ module rapt_bpu_tage #(
     wire [TagBits-1:0] key = TagBits'(write_tag[b]);
     wire [PayloadBits-1:0] new_payload = {key, next_ctr};
     logic [PayloadBits-1:0] payload[ValidReads];
-    logic [TagBits-1:0] recent_tag;
-    logic [CtrBits-1:0] recent_ctr;
-    logic row_hit, useful_hit, recent_useful;
-    rapt_tage_forward #(
-        .IndexBits(IDX_LEN),
-        .DataBits(PayloadBits),
-        .SlotBits(SlotBits)
-    ) recent (
-        .clock,
-        .advance,
-        .slot,
-        .full,
-        .epoch,
-        .index(write_index[b]),
-        .write_data_valid(train_row),
-        .write_data(new_payload),
-        .data_hit(row_hit),
-        .data({recent_tag, recent_ctr}),
-        .write_u_valid(write_useful),
-        .write_u(new_useful),
-        .u_hit(useful_hit),
-        .u(recent_useful)
-    );
-    assign train_meta.hit[b] = row_hit ? recent_tag == key : update_meta.hit[b];
-    assign train_meta.ctr[b] = row_hit ? recent_ctr : update_meta.ctr[b];
-    assign train_meta.useful[b] = useful_hit ? recent_useful
-        : update_meta.useful[b] && update_meta.epoch == epoch;
+    logic row_valid;
+    logic [PayloadBits-1:0] old_payload;
+    assign train_meta.hit[b] = row_valid && old_payload[PayloadBits-1:CtrBits] == key;
+    assign train_meta.ctr[b] = old_payload[CtrBits-1:0];
     rapt_tage_table #(
         .IndexBits(IDX_LEN),
         .DataBits(PayloadBits),
@@ -736,7 +676,8 @@ module rapt_bpu_tage #(
         .read_data(payload),
         .write_valid(advance && train_row),
         .write_index(write_index[b]),
-        .write_data(new_payload)
+        .write_data(new_payload),
+        .write_old_data(old_payload)
     );
     for (genvar r = 0; r < ValidReads; r++) begin : g_unpack
       assign read_tag[b][r] = TagLen3'(payload[r][PayloadBits-1:CtrBits]);
@@ -752,7 +693,8 @@ module rapt_bpu_tage #(
         .read_bit(tagged_valid[b]),
         .write_valid(update_en && allocate[b]),
         .write_index(write_index[b]),
-        .write_bit(1'b1)
+        .write_bit(1'b1),
+        .write_old_bit(row_valid)
     );
     rapt_bulk_clear_bits #(
         .Entries(TabSize),
@@ -764,7 +706,8 @@ module rapt_bpu_tage #(
         .read_bit(useful[b]),
         .write_index(write_index[b]),
         .write_valid(update_en && write_useful),
-        .write_bit(new_useful)
+        .write_bit(new_useful),
+        .write_old_bit(train_meta.useful[b])
     );
   end
   always_ff @(posedge clock) begin

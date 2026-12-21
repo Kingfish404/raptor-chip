@@ -13,6 +13,7 @@ module rapt_ifu #(
     parameter bit PcIsolation = (`RAPT_BPU_PC_ISOLATION != 0),
     parameter bit WholePacket = 1'b0
 ) (
+    input rapt_pkg::sram_ctrl_t sram_ctrl_i,
     input logic clock,
     cmu_bcast_if.in cmu_bcast,
     rapt_recovery_if.sink recovery,
@@ -742,11 +743,10 @@ module rapt_ifu #(
   // registered fetch PC, predictor response, and packet-successor response.
   // Acceptance and instruction boundaries validate/select the result after
   // the edge; they never gate a predictor RAM read.
-  localparam int HintBits = 11;
+  localparam int HintBits = `RAPT_IFU_HINT_BITS;
   localparam int HintTagBits = 8;
   localparam bit HintPcIsolation = (PcW > 32);
   localparam int HintEffTagBits = HintTagBits + int'(HintPcIsolation);
-  localparam int HintEntries = 1 << HintBits;
   function automatic logic [HintEffTagBits-1:0] hint_tag_of(input logic [PcW-1:0] pc);
     if (HintPcIsolation) return HintEffTagBits'({pc[PcW-1], pc[HintBits+HintTagBits:HintBits+1]});
     return HintEffTagBits'(pc[HintBits+HintTagBits:HintBits+1]);
@@ -760,11 +760,9 @@ module rapt_ifu #(
     // use steer for a direct target. Both cases share the same signed delta.
     logic conditional, steer, ret;
   } hint_t;
-  hint_t hints[HintEntries];
   hint_t hint_q, hint_train, hint_write_q;
   logic hint_write_valid_q;
   logic [HintBits-1:0] hint_write_index_q;
-  logic hint_valid_read[1];
   logic hint_valid_q, query_valid_q, saved_valid_q;
   logic [PcW-1:0] query_pc_q;
   localparam bit RunAhead = `RAPT_FDIP_RUNAHEAD != 0 && `RAPT_L1I_PREFETCH != 0;
@@ -814,25 +812,25 @@ module rapt_ifu #(
   logic [PcW-1:0] predicted_successor;
   wire [HintBits-1:0] hint_read_index = ifu_bpu.nextpc[HintBits:1]
       ^ ifu_bpu.nextpc[2*HintBits:HintBits+1];
-  wire [HintBits-1:0] hint_valid_read_index[1];
-  assign hint_valid_read_index[0] = hint_read_index;
   wire [HintBits-1:0] hint_write_index = response.pc[HintBits:1]
       ^ response.pc[2*HintBits:HintBits+1];
   wire query_match = query_valid_q && query_pc_q == pc_ifu;
   wire request_advance = ResponseStage ? capture_response || response_redirect : recv_ready;
   // Hints may alias or truncate a distant successor. The query-PC check below
   // repairs either case before the corresponding prediction is consumed.
-  rapt_bulk_clear_bits #(
-      .Entries(HintEntries),
-      .GroupBits(5)
-  ) hint_valids (
+  rapt_ifu_hint_table #(
+      .IndexBits(HintBits),
+      .DataBits($bits(hint_t))
+  ) hints (
+      .sram_ctrl_i,
       .clock,
       .clear(reset || cmu_bcast.fence_i),
-      .read_index(hint_valid_read_index),
-      .read_bit(hint_valid_read),
+      .read_index(hint_read_index),
+      .read_valid(hint_valid_q),
+      .read_data(hint_q),
       .write_valid(hint_write_valid_q),
       .write_index(hint_write_index_q),
-      .write_bit(1'b1)
+      .write_data(hint_write_q)
   );
   assign prediction_ready = saved_valid_q || query_match;
   assign prediction_meta = saved_valid_q ? saved_meta_q : ifu_bpu.tage_meta;
@@ -952,15 +950,11 @@ module rapt_ifu #(
   always_ff @(posedge clock) begin
     query_pc_q <= ifu_bpu.nextpc;
     query_valid_q <= 1'b1;
-    hint_q <= hints[hint_read_index];
-    hint_valid_q <= hint_valid_read[0];
     // Training payload and address cross the same edge; late fetch validity
     // only sets the pending bit. Invalidation cancels both pending generations.
     hint_write_q <= hint_train;
     hint_write_index_q <= hint_write_index;
     hint_write_valid_q <= recv_ready && !response_stop && !reset && !cmu_bcast.fence_i;
-    if (hint_write_valid_q && !reset && !cmu_bcast.fence_i)
-      hints[hint_write_index_q] <= hint_write_q;
     if (packed_pair && ifu_bpu.pair_taken)
       stride_q <= recv_ready ? OffsetBits'(offset[CountBits'(pair_index)+1'b1]) : stride_q;
     else stride_q <= next_stride;

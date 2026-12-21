@@ -21,7 +21,7 @@ module formal_tage_banks #(
   localparam int BankBits = $clog2(ReadPorts);
   localparam int Banks = 1 << BankBits;
   logic [IndexBits-1:0] watched, read_index[ReadPorts];
-  logic [DataBits-1:0] reference, read_data[ReadPorts];
+  logic [DataBits-1:0] reference, read_data[ReadPorts], write_old_data;
   logic known;
   logic [ReadPorts-1:0] match;
   logic [Banks-1:0] state_ok;
@@ -54,73 +54,46 @@ module formal_tage_banks #(
       reference <= write_data;
     end
   end
-  assign correct = !known || ((&match) && (&state_ok));
+  // Even a write to the watched row must expose the previous payload
+  // combinationally. The next cycle must see the new value on every port.
+  wire write_match = write_index != watched || write_old_data == reference;
+  assign correct = !known || ((&match) && (&state_ok) && write_match);
 endmodule
 
-// A partial update can merge with an earlier counter or usefulness write. Compare
-// both fields against a reference row while the circular history wraps and ages.
-module formal_tage_forward (
+// Compare the pre-write validity/usefulness bit and an independent prediction
+// read against a flat resettable bitmap. Include clears coincident with writes.
+module formal_tage_bits (
     input logic clock,
     reset,
-    retire,
-    write_data_valid,
-    write_u_valid,
-    write_u,
-    input logic [2:0] index,
-    choose_row,
-    write_data,
+    clear,
+    write_valid,
+    write_bit,
+    input logic [3:0] query,
+    write_index,
     output logic correct
 );
-  localparam int SlotBits = 2;
-  localparam int Slots = 1 << SlotBits;
-  logic [SlotBits-1:0] slot;
-  logic full, epoch, data_hit, u_hit, u;
-  logic [2:0] data, watched, ref_data;
-  logic ref_data_valid, ref_u_valid, ref_u;
-  logic [SlotBits:0] data_age, u_age;
-  wire advance = retire && !reset;
-  wire age = &slot;
-  rapt_tage_forward #(
-      .IndexBits(3),
-      .DataBits(3),
-      .SlotBits(SlotBits)
+  logic [3:0] read_index[1];
+  logic read_bit[1], write_old_bit;
+  logic [15:0] expected;
+  logic [3:0] group_ok[2];
+  assign read_index[0] = query;
+  rapt_bulk_clear_bits #(
+      .Entries(16),
+      .GroupBits(2)
   ) dut (
+      .clear(reset || clear),
       .*
   );
   always_ff @(posedge clock) begin
-    if (reset) begin
-      watched <= choose_row;
-      slot <= 0;
-      full <= 0;
-      epoch <= 0;
-      ref_data_valid <= 0;
-      ref_u_valid <= 0;
-      ref_u <= 0;
-      data_age <= Slots;
-      u_age <= Slots;
-    end else if (advance) begin
-      slot <= slot + 1'b1;
-      if (age) begin
-        full <= 1;
-        epoch <= !epoch;
-      end
-      if (data_age < Slots) data_age <= data_age + 1'b1;
-      if (u_age < Slots) u_age <= u_age + 1'b1;
-      if (index == watched && write_data_valid) begin
-        ref_data_valid <= 1;
-        ref_data <= write_data;
-        data_age <= 0;
-      end
-      if (index == watched && write_u_valid) begin
-        ref_u_valid <= 1;
-        ref_u <= write_u;
-        u_age <= 0;
-      end
-      if (age) ref_u <= 0;
+    if (reset || clear) expected <= '0;
+    else if (write_valid) expected[write_index] <= write_bit;
+  end
+  for (genvar r = 0; r < 2; r++) begin : g_copy
+    for (genvar g = 0; g < 4; g++) begin : g_group
+      wire [3:0] word = dut.group_live[g] ? dut.g_copy[r].words[g] : '0;
+      assign group_ok[r][g] = word == expected[4*g+:4];
     end
   end
-  assign correct = index != watched ||
-      ((!data_hit || (ref_data_valid && data == ref_data)) &&
-       (!u_hit || (ref_u_valid && u == ref_u)) &&
-       (data_age >= Slots || data_hit) && (u_age >= Slots || u_hit));
+  assign correct = reset || ((&group_ok[0]) && (&group_ok[1])
+      && read_bit[0] == expected[query] && write_old_bit == expected[write_index]);
 endmodule

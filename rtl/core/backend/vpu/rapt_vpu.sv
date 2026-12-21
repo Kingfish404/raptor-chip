@@ -44,6 +44,7 @@ module rapt_vpu #(
     output logic [$clog2(VLEN)+9:0]    arch_cfg,
     input  logic                       cmd_valid,
     output logic                       cmd_ready,
+    output logic                       cmd_space,
     input  logic [TagBits-1:0]         cmd_tag,
     input  logic [MetadataBits-1:0]    cmd_metadata,
     input  logic [31:0]                cmd_insn,
@@ -225,7 +226,10 @@ module rapt_vpu #(
   // response steady if rsp_ready backpressures so VPU_VIQ_RSP_HOLD holds.
   logic vlsu_rsp_hold_q;
   result_t vlsu_rsp_pkt_q;
-  wire vlsu_csr_take = vlsu_done_valid && !vlsu_rsp_hold_q && !valu_csr_busy;
+  // A single-entry VIQ cannot have a VALU operation alongside a VLSU
+  // response. Configuration retirement still has priority on the CSR port.
+  wire csr_reserved = DualPipe ? valu_csr_busy : retire_cfg_valid;
+  wire vlsu_csr_take = vlsu_done_valid && !vlsu_rsp_hold_q && !csr_reserved;
   wire vlsu_exec_csr = vlsu_csr_take && vlsu_done_update;
   wire result_t vlsu_result_live = '{
       trap: vlsu_done_trap,
@@ -298,6 +302,7 @@ module rapt_vpu #(
       .live_fp_enabled(cmd_fp_enabled),
       .cmd_valid(cmd_valid),
       .cmd_ready(cmd_ready),
+      .cmd_space(cmd_space),
       .cmd_tag(cmd_tag),
       .cmd_metadata(cmd_metadata),
       .cmd_insn(cmd_insn),
@@ -740,6 +745,9 @@ module rapt_vpu #(
   // ---- Top-Level SVAs ----
   `RAPT_SVA_IMPLY(clock, reset, VPU_EXCLUDES_HOST, viq_busy, !host_ready && !host_rsp_valid)
   `RAPT_SVA_IMPLY(clock, reset, VPU_MEMORY_AUTHORIZED, mem_valid, vlsu_busy)
+  `RAPT_SVA_IMPLY(clock, reset, VPU_VALU_RESPONSE_OWNED, valu_rsp_valid, valu_active)
+  `RAPT_SVA_IMPLY(clock, reset, VPU_VLSU_RESPONSE_OWNED, vlsu_rsp_valid, vlsu_busy)
+  `RAPT_SVA_IMPLY(clock, reset, VPU_CSR_RESERVATION, vlsu_done_valid, csr_reserved == valu_csr_busy)
   `RAPT_SVA_IMPLY(clock, reset, VPU_FPR_COMPLETION_KIND, rsp_valid && rsp_fp_write,
                   !rsp_trap && rsp_fp_dirty && rsp_result == 0)
 endmodule

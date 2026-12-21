@@ -12,24 +12,44 @@ module rapt_debug_l1d #(
     lsu_l1d_if.slave core,
     lsu_l1d_if.master cache
 );
-  wire selected = debug.mem_valid;
-  wire writable = rapt_pkg::addr_writable(debug.mem_addr);
-  wire [7:0] mask = 8'hff >> (8 - (1 << debug.mem_size));
-  wire unsigned_load = debug.mem_size < (XLEN == 64 ? 3 : 2);
-  wire [4:0] load_alu = {2'b0, unsigned_load, debug.mem_size};
+  // Only the DM can launch a request, after it checks the physical address
+  // width and halts the hart. Capture the PMA verdict with the request so
+  // upper-address validation cannot drive L1D tag arbitration in this cycle.
+  logic selected, write_q, denied_q;
+  logic [1:0] size_q;
+  logic [`RAPT_PADDR_BITS-1:0] addr_q;
+  logic [XLEN-1:0] wdata_q;
+  wire [XLEN-1:0] addr = XLEN'(addr_q);
+  wire [7:0] mask = 8'hff >> (8 - (1 << size_q));
+  wire unsigned_load = size_q < (XLEN == 64 ? 3 : 2);
+  wire [4:0] load_alu = {2'b0, unsigned_load, size_q};
 
-  assign debug.mem_ready = debug.mem_write ? cache.wready || !writable : cache.rready;
+  // The DM keeps mem_valid asserted through completion, including while
+  // draining for ndmreset. Never recapture the retiring request on that edge.
+  always_ff @(posedge clock) begin
+    if (reset || debug.mem_ready) selected <= 1'b0;
+    else if (!selected && debug.mem_valid) begin
+      selected <= 1'b1;
+      write_q  <= debug.mem_write;
+      denied_q <= debug.mem_write && !rapt_pkg::addr_writable(debug.mem_addr);
+      size_q   <= debug.mem_size;
+      addr_q   <= debug.mem_addr[`RAPT_PADDR_BITS-1:0];
+      wdata_q  <= debug.mem_wdata;
+    end
+  end
+
+  assign debug.mem_ready = selected && (denied_q || (write_q ? cache.wready : cache.rready));
   assign debug.mem_rdata = cache.rdata;
-  assign debug.mem_error = debug.mem_write ? cache.werr || !writable : cache.trap;
+  assign debug.mem_error = selected && (denied_q || (write_q ? cache.werr : cache.trap));
   assign cache.rcontext = selected ? '{eff_priv: `RAPT_PRIV_M, default: '0} : core.rcontext;
-  assign cache.raddr = selected ? debug.mem_addr : core.raddr;
+  assign cache.raddr = selected ? addr : core.raddr;
   assign cache.ralu = selected ? load_alu : core.ralu;
-  assign cache.rvalid = selected ? !debug.mem_write : core.rvalid;
-  assign cache.rorig_size_m1 = selected ? (4'(1) << debug.mem_size) - 1'b1 : core.rorig_size_m1;
-  assign cache.waddr = selected ? debug.mem_addr : core.waddr;
+  assign cache.rvalid = selected ? !write_q : core.rvalid;
+  assign cache.rorig_size_m1 = selected ? (4'(1) << size_q) - 1'b1 : core.rorig_size_m1;
+  assign cache.waddr = selected ? addr : core.waddr;
   assign cache.walu = selected ? mask : core.walu;
-  assign cache.wdata = selected ? debug.mem_wdata : core.wdata;
-  assign cache.wvalid = selected ? debug.mem_write && writable : core.wvalid;
+  assign cache.wdata = selected ? wdata_q : core.wdata;
+  assign cache.wvalid = selected ? write_q && !denied_q : core.wvalid;
   assign cache.rprobe = !selected && core.rprobe;
   assign cache.rmisaligned = !selected && core.rmisaligned;
   assign cache.rcheck_valid = !selected && core.rcheck_valid;
@@ -73,6 +93,8 @@ module rapt_debug_l1d #(
   assign core.gptw = cache.gptw;
 `endif
 
-  `RAPT_SVA_IMPLY(clock, reset, DEBUG_CACHE_EXCLUSIVE, selected,
+  `RAPT_SVA_IMPLY(clock, reset, DEBUG_CACHE_EXCLUSIVE, debug.mem_valid,
                   !core.rvalid && !core.rvalid_b && !core.wvalid)
+  `RAPT_SVA_IMPLY(clock, reset, DEBUG_CACHE_OWNER, selected,
+                  debug.mem_valid && debug.mem_addr == addr && debug.mem_write == write_q)
 endmodule

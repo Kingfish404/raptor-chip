@@ -25,7 +25,7 @@
  * default-w4 preset: four decode, rename, dispatch and commit lanes and two
  * integer issue lanes, with the default preset's early load and
  * store-follower paths.
- * Cache geometry matches default; L1D has four MSHRs. TAGE tagged tables
+ * Cache geometry matches default. L1D has six MSHRs. TAGE tagged tables
  * have 1,024 entries each.
  *
  * ROB 32 provides eight full dispatch groups; ALQ/IOQ 8 provide two.
@@ -156,10 +156,10 @@
 // everything else retries via the trap-owning A channel.
 `define RAPT_LSU_HUM
 
-// Store-Set Lite memory dependence predictor (0 disables speculative load
-// bypass past unresolved stores; kept disabled by default pending silicon fix).
+// Store-Set Lite memory dependence predictor: 32-entry x 2-bit PC table for
+// flush-free speculative load bypass past older unresolved stores (0 disables).
 `ifndef RAPT_LSU_MDP_ENTRIES
-`define RAPT_LSU_MDP_ENTRIES 0
+`define RAPT_LSU_MDP_ENTRIES 32
 `endif
 
 // Retain early load completion and store-following retirement paths.
@@ -240,7 +240,7 @@
 `endif
 // Four physical-line refills may overlap after translation; IOQ replays on wake.
 `ifndef RAPT_L1D_MSHRS
-`define RAPT_L1D_MSHRS 8
+`define RAPT_L1D_MSHRS 6
 `endif
 
 // ITLB remains fully associative. Data WAYS=0 keeps CAM; WAYS=1/2 indexes

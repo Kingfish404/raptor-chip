@@ -35,6 +35,7 @@ module rapt_bpu #(
     parameter bit SharedDecodeTarget = 1'b0,
     parameter bit PcIsolation = (`RAPT_BPU_PC_ISOLATION != 0)
 ) (
+    input rapt_pkg::sram_ctrl_t sram_ctrl_i,
     input clock,
 
     cmu_bcast_if.in cmu_bcast,
@@ -419,6 +420,7 @@ module rapt_bpu #(
       .TAG_LEN(BtbEffTagLen),
       .XLEN(XLEN)
   ) u_btb (
+      .sram_ctrl_i(sram_ctrl_i),
       .clock(clock),
       .reset(reset),
       .ren(ifu_bpu.pc_update),
@@ -444,8 +446,6 @@ module rapt_bpu #(
   // accurately without bloating BTB. Synchronous read matches BTB timing.
   localparam int IttEffTagBits = IttTagBits + int'(PcIsolation);
   logic [IttEntries-1:0] itt_valid;
-  logic [IttEffTagBits-1:0] itt_tag[IttEntries];
-  logic [PcW-1:1] itt_target[IttEntries];
   logic itt_rd_valid_q;
   logic [IttEffTagBits-1:0] itt_rd_tag_q, itt_rtag_q;
   logic repeat_hit_q;
@@ -496,12 +496,29 @@ module rapt_bpu #(
   wire [TargetOffsetBits-1:1] target_offset = stride_repeated ? next_offset[TargetOffsetBits-2:0]
       : cpc[TargetOffsetBits-1:1];
 
+  // A lookup samples the pre-training entry, even when this edge trains
+  // the same indirect site. Keep validity resettable outside the payload.
+  wire itt_train = cmu_bcast.jren && !cmu_bcast.ret
+      && (cmu_bcast.flush_pipe || cmu_bcast.bmispredict || stride_repeated);
+  rapt_bpu_read_first #(
+      .AddrBits(IttIdxBits),
+      .DataBits(IttEffTagBits + PcW - 1)
+  ) u_itt (
+      .sram_ctrl_i,
+      .clock,
+      .ren(ifu_bpu.pc_update && !reset && !bpu_clear),
+      .raddr(itt_ridx),
+      .rdata({itt_rd_tag_q, itt_rd_target_q}),
+      .wen(itt_train && !reset && !bpu_clear),
+      .waddr(itt_widx),
+      .wdata({itt_wtag, cpc[PcW-1:TargetOffsetBits], target_offset})
+  );
+
   always_ff @(posedge clock) begin
     if (reset || bpu_clear) begin
       itt_valid <= '0;
       itt_rd_valid_q <= 1'b0;
       repeat_hit_q <= 1'b0;
-      itt_rd_target_q <= '0;
       stream_valid <= 1'b0;
       stream_repeated <= 1'b0;
       stream_expected_valid <= 1'b0;
@@ -510,15 +527,12 @@ module rapt_bpu #(
         repeat_hit_q <= stream_repeated && stream_pc == ifu_bpu.nextpc[PcW-1:1];
         repeat_target_q <= stream_last;
         itt_rd_valid_q <= itt_valid[itt_ridx];
-        itt_rd_tag_q <= itt_tag[itt_ridx];
         itt_rtag_q <= itt_rtag;
-        itt_rd_target_q <= itt_target[itt_ridx];
       end
       // A mispredicted jump is last in its commit group. On a correct
       // prediction younger instructions may retire too, so cpc is then the
       // group successor. Only advance a known stride when cpc confirms it.
-      if (cmu_bcast.jren && !cmu_bcast.ret
-          && (cmu_bcast.flush_pipe || cmu_bcast.bmispredict || stride_repeated)) begin
+      if (itt_train) begin
         stream_valid <= 1'b1;
         stream_repeated <= same_stream && stream_last == cpc[PcW-1:1];
         stream_pc <= rpc[PcW-1:1];
@@ -526,8 +540,6 @@ module rapt_bpu #(
         stream_expected <= next_offset[TargetOffsetBits-2:0];
         stream_expected_valid <= step_valid;
         itt_valid[itt_widx] <= 1'b1;
-        itt_tag[itt_widx] <= itt_wtag;
-        itt_target[itt_widx] <= {cpc[PcW-1:TargetOffsetBits], target_offset};
       end else if (cmu_bcast.jren && !cmu_bcast.ret && same_site && !stream_expected_valid)
         stream_repeated <= 1'b1;
     end

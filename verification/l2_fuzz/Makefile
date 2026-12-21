@@ -8,6 +8,7 @@ JOBS      ?= 16
 RTL_SRCS := \
 	$(REPO_ROOT)/rtl/rapt_pkg.sv \
 	$(REPO_ROOT)/rtl/sram/rapt_sram_1rw.sv \
+	$(REPO_ROOT)/rtl/sram/rapt_sram_2rw.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_burst_ctrl.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_bypass_ctrl.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_cbo_ctrl.sv \

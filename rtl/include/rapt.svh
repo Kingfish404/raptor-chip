@@ -151,6 +151,11 @@
 `define RAPT_L1I_REFILL_WORDS 8
 `endif
 
+// Log2 packet successor entries. The 1R1W macro supports 512, 1024 or 2048 rows.
+`ifndef RAPT_IFU_HINT_BITS
+`define RAPT_IFU_HINT_BITS 11
+`endif
+
 // Share the demand predictor with the target queue during a refill.
 `ifndef RAPT_FDIP_RUNAHEAD
 `define RAPT_FDIP_RUNAHEAD 1
@@ -435,6 +440,9 @@
 // selecting one. Only rapt_pkg::L2LinkConfig and the L2 subsystem read these.
 `ifndef RAPT_L2_INCLUSIVE
 `define RAPT_L2_INCLUSIVE 1
+`endif
+`ifndef RAPT_L2_WBUF_DEPTH
+`define RAPT_L2_WBUF_DEPTH 40
 `endif
 `ifndef RAPT_L2_LEN
 `define RAPT_L2_LEN 7

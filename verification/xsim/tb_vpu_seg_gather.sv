@@ -82,6 +82,7 @@ module tb_vpu_seg_gather;
       .arch_cfg(arch_cfg),
       .cmd_valid(cmd_valid),
       .cmd_ready(cmd_ready),
+      .cmd_space(),
       .cmd_tag(cmd_tag),
       .cmd_metadata(64'd0),
       .cmd_insn(cmd_insn),

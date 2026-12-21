@@ -131,18 +131,55 @@ module rapt_rob_dispatch_window #(
   assign remaining_shifted = remaining_doubled >> head;
   assign age_pending = remaining_shifted[Entries-1:0];
 
-  // The extra rank indicates that at least one owner lies beyond the window.
+  // Each bit k records whether the prefix contains at least k+1 owners.
+  // Merge adjacent prefixes using only threshold tests. There is no carry
+  // propagation or saturation comparison between levels.
+  localparam int RankLevels = $clog2(Entries);
+  typedef logic [NumRank-1:0] thresholds_t;
+  function automatic thresholds_t merge_counts(input thresholds_t left, input thresholds_t right);
+    thresholds_t merged;
+    merged = left | right;
+    for (int k = 1; k < NumRank; k++) merged |= {NumRank{left[k-1]}} & (right << k);
+    return merged;
+  endfunction
+
+  // Sklansky prefix tree. The upper half of each group includes the
+  // complete lower half, even when the final group is short.
+  for (genvar level = 0; level <= RankLevels; level++) begin : g_prefix
+    thresholds_t count[Entries];
+    if (level == 0) begin : g_leaf
+      for (genvar e = 0; e < Entries; e++) begin : g_entry
+        assign count[e] = NumRank'(age_pending[e]);
+      end
+    end else begin : g_merge
+      localparam int Half = 1 << (level - 1);
+      for (genvar e = 0; e < Entries; e++) begin : g_entry
+        wire thresholds_t partial = g_prefix[level-1].count[e];
+        if ((e & Half) == 0) begin : g_lower
+          assign count[e] = partial;
+        end else begin : g_upper
+          localparam int Mid = (e / Half) * Half;
+          assign count[e] = merge_counts(g_prefix[level-1].count[Mid-1], partial);
+        end
+      end
+    end
+  end
+
+  // The first prefix to reach each threshold identifies that rank.
   logic ranked_found[NumRank];
   logic [IndexBits-1:0] ranked_age[NumRank];
-  rapt_rank_select #(
-      .Entries(Entries),
-      .NumSelect(NumRank),
-      .IndexBits(IndexBits)
-  ) u_age_rank_select (
-      .available(age_pending),
-      .found(ranked_found),
-      .index(ranked_age)
-  );
+  for (genvar r = 0; r < NumRank; r++) begin : g_rank_hit
+    logic [Entries-1:0] reached, hit;
+    for (genvar e = 0; e < Entries; e++) begin : g_entry
+      assign reached[e] = g_prefix[RankLevels].count[e][r];
+    end
+    assign ranked_found[r] = reached[Entries-1];
+    assign hit = reached & ~(reached << 1);
+    always_comb begin
+      ranked_age[r] = '0;
+      for (int e = 0; e < Entries; e++) ranked_age[r] |= {IndexBits{hit[e]}} & IndexBits'(e);
+    end
+  end
 
   logic [IndexBits-1:0] next_index[Resident];
   logic [PayloadBits-1:0] next_payload[Resident];

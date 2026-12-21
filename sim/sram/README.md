@@ -27,12 +27,22 @@ presets retain independently addressed 32-bit word banks. L1D always uses
 lines, eight-way L1D uses eight `512 × 64` banks and sixteen-way uses sixteen.
 See [L1D geometry and replacement](../../docs/uarch.md#optional-l1d-capacities).
 
-All macros are **single-port (1RW)** since the RTL was migrated to
-[rapt_sram_1rw.sv](../../rtl/sram/rapt_sram_1rw.sv): the cache controllers
-time-multiplex reads and writes onto the shared port. The Makefile generates its
-selected 1RW config list; overriding `PORTS` alone does not change the port shape.
+The OpenRAM config list builds single-port (1RW) memories. The eight-way L2
+forwarded-write journal uses two 256 × 64 banks. A hit blocks new transactions
+until the outer response, so append and replay share one port per bank.
+Reads register on the rising edge. Outputs hold during writes and idle cycles.
 
-The RTL and OpenRAM models share the same port contract: writes occur on the rising edge, reads register `rdata` on the rising edge, and `rdata` holds during disabled and write cycles.
+The 512-set and 1,024-set L2 configurations use one full-word 22-bit directory
+macro per way. Each 64-bit data bank uses two or four 4,096-row macros. A
+registered segment selector holds the read result across writes and idle cycles.
+
+Pending L2 invalidation tags use one 512 × 18 or 1,024 × 18 dual-port memory.
+Port A writes a new set or reads a duplicate for comparison. Port B reads a
+pending set for the scan and holds that tag through completion. Both ports may
+read the same row. The 2RW models are stubs. A physical implementation needs a
+matching memory with at least one read/write port and one independent read port.
+Run `make -C sim/sram/test macro-cbo` to check both tag depths with the generated
+functional models.
 
 The standalone `rapt_fpr` leaf uses a separate
 [two-port synchronous wrapper](../../rtl/sram/rapt_sram_2rw.sv) and two 32 × 64

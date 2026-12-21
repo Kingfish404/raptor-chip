@@ -120,6 +120,7 @@ module tb_predict_history_pipeline;
   rapt_idu idu (.*);
   rapt_cmu cmu (.*);
   rapt_bpu bpu (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .decode_target_q('0),
       .preserve_fetch(1'b0),
       .execute_ras_ckpt('0),

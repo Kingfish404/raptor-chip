@@ -1455,6 +1455,58 @@ module tb_l2_forwarded_error;
     for (int cycle = 0; cycle < 128 && dut.ms_busy; cycle++) tick(1);
     check(!dut.ms_busy, "initial refill did not retire");
 
+    // Leave an older forwarded miss in the first B slot. Its response may
+    // arrive while a younger hit is still collecting W beats.
+    axi_m.awready = 1;
+    axi_m.wready = 1;
+    for (int txn = 0; txn < 2; txn++) begin
+      axi_s.awaddr = txn == 0 ? LineAddr + XLEN'(64) : LineAddr;
+      axi_s.awid = txn == 0 ? 4'hc : 4'hd;
+      axi_s.awlen = 8'd1;
+      axi_s.awcache = 4'he;
+      axi_s.awvalid = 1;
+      accepted = 0;
+      for (int cycle = 0; cycle < 128 && !accepted; cycle++) begin
+        @(posedge clock);
+        accepted = axi_s.awready;
+      end
+      check(accepted, "overlapping AW stalled");
+      #1;
+      axi_s.awvalid = 0;
+      axi_s.wlast = 0;
+      axi_s.wvalid = 1;
+      axi_s.wdata = XLEN'('h300);
+      axi_s.wstrb = '1;
+      accepted = 0;
+      for (int cycle = 0; cycle < 128 && !accepted; cycle++) begin
+        @(posedge clock);
+        accepted = axi_s.wready;
+      end
+      check(accepted, "overlapping W stalled");
+      #1;
+      axi_s.wvalid = 0;
+      if (txn == 1) begin
+        check(dut.forward_log_count == 1, "younger burst must retain a hit");
+        return_l2_downstream_b(4'hc, 2'b00);
+        check(axi_s.bvalid && axi_s.bid == 4'hc && replay_commits == 0,
+              "older B consumed the younger journal");
+        axi_s.bready = 1;
+        tick(1);
+        axi_s.bready = 0;
+      end
+      send_l2_w_full(XLEN'('h301));
+      for (int cycle = 0; cycle < 64 && dut.burst_active; cycle++) tick(1);
+      check(!dut.burst_active, "outer W did not drain");
+    end
+    axi_m.awready = 0;
+    axi_m.wready = 0;
+    return_l2_downstream_b(4'hd, 2'b10);
+    check(axi_s.bvalid && axi_s.bid == 4'hd && axi_s.bresp == 2'b10 && replay_commits == 0,
+          "younger error B lost or replayed");
+    axi_s.bready = 1;
+    tick(1);
+    axi_s.bready = 0;
+
     // Keep an older dirty word that a failed-write invalidation must preserve.
     send_l2_aw(LineAddr + XLEN'(3 * (XLEN / 8)), 4'h2);
     send_l2_w_full(XLEN'('hfeed));

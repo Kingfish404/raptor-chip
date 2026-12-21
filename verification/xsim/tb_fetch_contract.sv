@@ -133,6 +133,7 @@ module tb_fetch_prediction;
   ifu_bpu_if ifu_bpu ();
   ifu_idu_if ifu_idu ();
   rapt_ifu ifu (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock,
       .reset,
       .cmu_bcast,
@@ -376,6 +377,53 @@ module tb_fetch_tage_query;
     check(aux_meta.hit[0] && aux_meta.ctr[0] == 2 && aux_meta.base == 3,
           "wrapped positional row carries the tagged metadata for A");
   endtask
+  task automatic check_delayed_update;
+    // Snapshot several cold, predicted-not-taken branches. Eight distinct
+    // intervening retirements separate two observations of the same PC.
+    init = 1;
+    tick(1);
+    init = 0;
+    raddr = A;
+    r_ghr = 0;
+    tick(1);
+    held_meta = rd_meta;
+    retire_held = 1;
+    update_en = 1;
+    update_mispred = 0;
+    update_taken = 0;
+    for (int i = 0; i <= 8; i++) begin
+      update_pc = A + XLEN'(2 * i);
+      tick(1);
+    end
+    // A went from weakly to strongly not taken. Resolve the younger A
+    // taken, bringing it back to weakly not taken and allocating T1.
+    update_pc = A;
+    update_taken = 1;
+    update_mispred = 1;
+    tick(1);
+    check(rd_meta.base == 1 && rd_meta.hit[0] && rd_meta.ctr[0] == 0,
+          "delayed update lost the older bimodal decrement");
+    held_meta = rd_meta;
+
+    // Replace T1 at the same index with a different tag. The saved A hit
+    // must not overwrite the replacement when A next trains.
+    retire_held = 0;
+    update_en = 0;
+    raddr = A ^ (XLEN'(1) << (dut.IDX_LEN + 1));
+    tick(1);
+    check(!rd_meta.hit[0], "alias must initially miss");
+    update_pc = raddr;
+    update_en = 1;
+    tick(1);
+    check(rd_meta.hit[0], "alias did not replace T1");
+    retire_held = 1;
+    update_pc = A;
+    update_mispred = 0;
+    tick(1);
+    check(rd_meta.hit[0] && rd_meta.ctr[0] == 0, "stale hit rewrote the replacement");
+    update_en = 0;
+    retire_held = 0;
+  endtask
   initial begin
     tick(4);
     reset = 0;
@@ -419,6 +467,7 @@ module tb_fetch_tage_query;
     check_matching_providers(0);
     check_matching_providers(1);
     check_overlapping_predictions();
+    check_delayed_update();
     $display("PASS: WFE TAGE query RV%0d, positional address stage and stalled packet ownership",
              XLEN);
     $finish;
@@ -454,6 +503,7 @@ ifu_l1i.pc
   assign ifu_bpu.npc = !chain ? single_target : query_q == Base ? TargetA
       : query_q == TargetA ? TargetB : TargetC;
   rapt_ifu ifu (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock,
       .reset,
       .cmu_bcast,
@@ -1273,6 +1323,7 @@ module tb_ifu_l1i_stream;
   ifu_idu_if ifu_idu ();
   rapt_recovery_if #(.XLEN(XLEN)) recovery ();
   rapt_ifu dut (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock,
       .reset,
       .cmu_bcast,
@@ -1457,6 +1508,7 @@ module tb_ifu_response_stage;
   rapt_recovery_if recovery ();
   logic hazard, response_pending, io_authorized;
   rapt_ifu dut (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock,
       .reset,
       .cmu_bcast,
@@ -1983,6 +2035,7 @@ module tb_frontend_delayed_correction;
   rapt_ifu #(
       .WholePacket(1'b1)
   ) ifu (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock,
       .reset,
       .cmu_bcast,
@@ -1996,6 +2049,7 @@ module tb_frontend_delayed_correction;
   rapt_bpu #(
       .SharedDecodeTarget(1'b1)
   ) bpu (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock,
       .reset,
       .cmu_bcast,
@@ -2158,6 +2212,7 @@ module tb_frontend_recovery;
       .WholePacket(1'b1),
       .XLEN(XLEN)
   ) ifu (
+      .sram_ctrl_i(rapt_pkg::SramCtrlReset),
       .clock,
       .reset,
       .cmu_bcast,

@@ -23,7 +23,7 @@
 
 /**
  * default-w4-l2 preset: 4-wide decode/rename/dispatch/commit core (3 integer
- * issue ports, ROB 64, PHY 96, 8 L1D MSHRs, write-back L1D) paired with a
+ * issue ports, ROB 64, PHY 96, 6 L1D MSHRs, write-back L1D) paired with a
  * 512 KiB 8-way non-inclusive write-back unified L2 cache (1024 sets x 8 ways x
  * 64 B lines, RAPT_L2_LEN 10). Intended as the flagship KU15P Linux/application
  * configuration.
@@ -150,10 +150,10 @@
 // everything else retries via the trap-owning A channel.
 `define RAPT_LSU_HUM
 
-// Store-Set Lite memory dependence predictor (0 disables speculative load
-// bypass past unresolved stores; kept disabled by default pending silicon fix).
+// Store-Set Lite memory dependence predictor: 32-entry x 2-bit PC table for
+// flush-free speculative load bypass past older unresolved stores (0 disables).
 `ifndef RAPT_LSU_MDP_ENTRIES
-`define RAPT_LSU_MDP_ENTRIES 0
+`define RAPT_LSU_MDP_ENTRIES 32
 `endif
 
 // Retain early load completion and store-following retirement paths.
@@ -190,6 +190,9 @@
 `endif
 `ifndef RAPT_COMMIT_WIDTH
 `define RAPT_COMMIT_WIDTH 4
+`endif
+`ifndef RAPT_IFU_HINT_BITS
+`define RAPT_IFU_HINT_BITS 11
 `endif
 `ifndef RAPT_FETCH_LOOKAHEAD
 `define RAPT_FETCH_LOOKAHEAD
@@ -234,7 +237,7 @@
 `endif
 // Eight physical-line refills may overlap after translation; IOQ replays on wake.
 `ifndef RAPT_L1D_MSHRS
-`define RAPT_L1D_MSHRS 8
+`define RAPT_L1D_MSHRS 6
 `endif
 
 // ITLB remains fully associative. Data WAYS=0 keeps CAM; WAYS=1/2 indexes
@@ -258,6 +261,9 @@
 // L1D publishes dirty data for walkers, FENCE.I and block maintenance.
 `ifndef RAPT_L2_INCLUSIVE
 `define RAPT_L2_INCLUSIVE 0
+`endif
+`ifndef RAPT_L2_WBUF_DEPTH
+`define RAPT_L2_WBUF_DEPTH 32
 `endif
 `ifndef RAPT_L2_LEN
 `define RAPT_L2_LEN 10           // 1024 sets (512 KiB)

@@ -106,7 +106,7 @@ $(eval $(call DIRECTED_TEST,vm-bridge-pointer-mask-rv64,vm_pmm_rv64,tb_vm_bridge
 $(eval $(call XLEN_TEST,ioq-mshr-alias,tb_ioq_mshr_alias,,\
   -d RAPT_ASSERT_EN -d RAPT_L1D_MSHRS=4 -d RAPT_LSU_MDP_ENTRIES=64))
 $(eval $(call XLEN_TEST,ioq-memory-dependence,tb_ioq_memory_dependence,,\
-  -d RAPT_ASSERT_EN -d RAPT_IOQ_LATE_TEST))
+  -d RAPT_ASSERT_EN -d RAPT_IOQ_LATE_TEST -d RAPT_LSU_MDP_ENTRIES=0))
 $(eval $(call XLEN_TEST,ioq-speculative-loads,tb_ioq_memory_dependence,,\
   -d RAPT_ASSERT_EN -d RAPT_IOQ_LATE_TEST -d RAPT_LSU_MDP_ENTRIES=64))
 $(eval $(call XLEN_TEST,ioq-store-snapshot,tb_ioq_store_translation_snapshot,,-d RAPT_ASSERT_EN))
@@ -228,6 +228,8 @@ $(eval $(call DIRECTED_TEST,l2,l2,tb_l2_ordered_mmio,,-d RAPT_L2_EN))
 $(eval $(call DIRECTED_TEST,l2-pmem2g,l2_pmem2g,tb_l2_ordered_mmio,,-d RAPT_L2_EN -d RAPT_PMEM_BYTES=2147483648))
 $(eval $(call DIRECTED_PRESET,verilator-l2-hit-stream-rv32 \
     verilator-l2-hit-stream-rv64,default-w4-l2))
+$(eval $(call XLEN_TEST,l2-cbo-pending,tb_l2_cbo_pending,,-d RAPT_ASSERT_EN))
+$(eval $(call XLEN_TEST,l2-cbo-pending-512,tb_l2_cbo_pending,,-d RAPT_ASSERT_EN -GSetBits=9))
 $(eval $(call XLEN_TEST,l2-hit-stream,tb_l2_hit_stream,,-d RAPT_ASSERT_EN))
 $(eval $(call DIRECTED_TEST,l2-line-local-put-rv32 l2-line-local-put-rv64,$$(subst \
   -,_,$$@),tb_l2_line_local_put,,$$(if $$(findstring rv64,$$@),-d RAPT_RV64) -d RAPT_L2_EN))
@@ -669,6 +671,7 @@ $(eval $(call XLEN_TEST,fetch-branch-pair,tb_fetch_branch_pair,,-d RAPT_ASSERT_E
 $(eval $(call DIRECTED_PRESET,verilator-fetch-branch-pair-rv32 verilator-fetch-branch-pair-rv64,default-w4))
 $(eval $(call XLEN_TEST,l1i-fdip-translation,tb_l1i_fdip_translation,,-d RAPT_ASSERT_EN))
 $(eval $(call DIRECTED_PRESET,verilator-l1i-fdip-translation-rv32 verilator-l1i-fdip-translation-rv64,default-w4))
+$(eval $(call XLEN_TEST,ifu-hint-table,tb_ifu_hint_table))
 $(eval $(call XLEN_TEST,fetch-refill,tb_fetch_refill,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,fetch-prediction,tb_fetch_prediction,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,fetch-tage-query,tb_fetch_tage_query,,-d RAPT_ASSERT_EN))

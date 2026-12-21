@@ -13,6 +13,7 @@ module rapt_rou_commit_out #(
     parameter int unsigned CommitWidth = rapt_pkg::CoreConfig.commit_width,
     parameter int unsigned CommitSlotBits = rapt_pkg::index_bits(CommitWidth),
     parameter int unsigned NumCompletions = rapt_pkg::CoreConfig.completion_ports,
+    parameter int unsigned SystemPort = rapt_pkg::IntegerSystemPort,
     parameter int unsigned GenerationBits = rapt_pkg::CoreConfig.rob_generation_bits,
     parameter int unsigned XLEN = rapt_pkg::CoreConfig.xlen,
     parameter int unsigned PcW = `RAPT_PC_BITS_OF(XLEN)
@@ -257,17 +258,20 @@ module rapt_rou_commit_out #(
     always_ff @(posedge clock) begin
       if (reset || flush_pipe || (commit_fire[0] && head_sfence)) begin
         valid_q <= 1'b0;
-      end else begin
-        for (int p = 0; p < NumCompletions; p++) begin
-          if (completion_valid[p] && completion[p].dest == rob_head && head_sfence
-              && !completion[p].trap) begin
-            valid_q <= 1'b1;
-            payload_q <= completion[p].result[VpnBits+9:0];
-            owner_q <= completion[p].dest;
-            generation_q <= completion[p].generation;
-          end
-        end
+      end else if (completion_valid[SystemPort] && completion[SystemPort].dest == rob_head
+          && head_sfence && !completion[SystemPort].trap) begin
+        // Only the ALU/CSR pipe can produce a resolved translation descriptor.
+        valid_q <= 1'b1;
+        payload_q <= completion[SystemPort].result[VpnBits+9:0];
+        owner_q <= completion[SystemPort].dest;
+        generation_q <= completion[SystemPort].generation;
       end
+    end
+    for (genvar p = 0; p < NumCompletions; p++) begin : g_descriptor_source
+      `RAPT_SVA_IMPLY(clock, reset || flush_pipe, SFENCE_SYSTEM_PORT,
+                      completion_valid[p] && completion[p].dest == rob_head && head_sfence
+                      && !completion[p].trap,
+                      p == SystemPort)
     end
     assign cmu_sfence_all_vpn = serial_imm[0];
     assign cmu_sfence_all_asid = serial_imm[1];

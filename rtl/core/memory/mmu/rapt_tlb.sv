@@ -517,6 +517,20 @@ module rapt_data_tlb #(
   wire [26:0] fill_offset = sfence_valid ? '0
       : rapt_pkg::tlb_offset_mask(fill_match_level, XLEN == 64);
 
+  // Leaf offsets always cover whole low VPN fields. Share the tag
+  // equality checks with the subpage verdict check, then qualify one
+  // comparison per field for the relevant page size.
+  /* verilator lint_off UNUSEDSIGNAL */
+  function automatic logic leaf_overlap(input logic [35:0] vpn, query,
+                                        input logic [26:0] offset_mask);
+    if (XLEN == 32) return vpn[19:10] == query[19:10] && (offset_mask[9] || vpn[9:0] == query[9:0]);
+    return vpn[35:27] == query[35:27]
+        && (offset_mask[26] || vpn[26:18] == query[26:18])
+        && (offset_mask[17] || vpn[17:9] == query[17:9])
+        && (offset_mask[8] || vpn[8:4] == query[8:4])
+        && (offset_mask[3] || vpn[3:0] == query[3:0]);
+  endfunction
+  /* verilator lint_on UNUSEDSIGNAL */
   logic [ENTRIES-1:0] fill_match_vec;
   for (genvar i = 0; i < ENTRIES; i++) begin : g_fill_match
 `ifdef RAPT_H_EXTENSION
@@ -529,9 +543,7 @@ module rapt_data_tlb #(
     wire [2:0] probe_level = sfence_valid ? levels[i] : match_level[i];
     wire [26:0] merged_offset = fill_offset
         | rapt_pkg::tlb_offset_mask(probe_level, XLEN == 64);
-    wire [35:0] ignore_bits = XLEN == 64
-        ? {9'b0, merged_offset} : {16'hffff, 10'b0, merged_offset[9:0]};
-    wire overlap = ((entry_vpn ^ probe_vpn) & ~ignore_bits) == '0;
+    wire overlap = leaf_overlap(entry_vpn, probe_vpn, merged_offset);
     wire same_asid = asids[i] == probe_asid;
     assign sfence_clear_mask[i] = (sfence_all_vpn || overlap)
         && (sfence_all_asid || (!global_mask[i] && same_asid));
@@ -670,7 +682,8 @@ module rapt_data_tlb #(
         assign exact_vpn[i] = vtags[i][12+:SubpageBits] == lookup_tags[p][12+:SubpageBits];
         assign entry_match[i] = valid[i] && mode_ok
             && (global_mask[i] || asids[i] == lookup_asids[p])
-            && rapt_pkg::tlb_vpn_match(36'(vtags[i]), vpn, match_level[i], XLEN == 64);
+            && leaf_overlap(36'(vtags[i]), vpn,
+                rapt_pkg::tlb_offset_mask(match_level[i], XLEN == 64));
       end
       for (genvar l = 0; l < LeafKinds; l++) begin : g_leaf
         for (genvar w = 0; w < WAYS; w++) begin : g_way

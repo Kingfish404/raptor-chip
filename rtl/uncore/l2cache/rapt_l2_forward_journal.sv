@@ -19,6 +19,7 @@ module rapt_l2_forward_journal #(
     parameter int OffsetBits = L2_LINE_LEN + $clog2(WordBytes),
     parameter int ForwardLogAddrBits = OffsetBits + L2_LEN + TagBits
 ) (
+    input rapt_pkg::sram_ctrl_t sram_ctrl_i,
     input  logic                          clock,
     input  logic                          reset,
     input  logic                          ws_is_b_i,
@@ -107,7 +108,6 @@ module rapt_l2_forward_journal #(
   } error_lookup_state_t;
 
   forward_replay_state_t forward_replay_state;
-  forward_log_entry_t forward_log_mem[ForwardLogDepth];
   forward_log_entry_t forward_log_wdata, forward_log_rdata;
   logic forward_cache_pending;
   logic [8:0] forward_log_count;
@@ -146,9 +146,36 @@ module rapt_l2_forward_journal #(
   assign forward_log_wdata.data = s_wdata_i;
   assign forward_log_wdata.mask = s_wstrb_i;
 
-  always_ff @(posedge clock) begin
-    if (forward_log_push_i) forward_log_mem[forward_log_count[7:0]] <= forward_log_wdata;
-    if (forward_replay_state == F_FETCH) forward_log_rdata <= forward_log_mem[forward_replay_index];
+  // A forwarded hit blocks the next AW. Replay starts only after the last W
+  // reaches the outer port and the matching B arrives. F_FETCH is the SRAM
+  // read cycle. The output holds through probe, release and bank stalls.
+  if (BoomBankedStore) begin : g_journal
+    localparam int Banks = ($bits(forward_log_entry_t) + 63) / 64;
+    logic [Banks*64-1:0] write_data, read_data;
+    wire fetch = forward_replay_state == F_FETCH;
+    wire [7:0] addr = fetch ? forward_replay_index : forward_log_count[7:0];
+    assign write_data = (Banks * 64)'(forward_log_wdata);
+    assign forward_log_rdata = forward_log_entry_t'(read_data);
+
+    for (genvar bank = 0; bank < Banks; bank++) begin : g_bank
+      rapt_sram_1rw #(
+          .ADDR_WIDTH($clog2(ForwardLogDepth)),
+          .DATA_WIDTH(64)
+      ) u_log (
+          .sram_ctrl_i,
+          .clock,
+          .en(fetch || forward_log_push_i),
+          .wen(forward_log_push_i),
+          .addr,
+          .rdata(read_data[bank*64+:64]),
+          .wdata(write_data[bank*64+:64]),
+          .bwe('1)
+      );
+    end
+    `RAPT_SVA_IMPLY(clock, reset, L2_REPLAY_EXCLUDES_PUSH, fetch, !forward_log_push_i)
+  end else begin : g_no_journal
+    // Legacy bursts never perform the BOOM forwarded-hit lookup.
+    assign forward_log_rdata = '0;
   end
 
   always_ff @(posedge clock) begin

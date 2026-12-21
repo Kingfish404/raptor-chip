@@ -150,6 +150,17 @@ $(SBA_UNIT_TESTS): ## Check DM SBA size/lane/error/busy/reset protocol
 		--Mdir $(UNIT_MODEL) -o test > $(BUILD_DIR)/$@/build.log 2>&1
 	$(UNIT_MODEL)/test
 
+DEBUG_L1D_TESTS := debug-l1d-rv32 debug-l1d-rv64 debug-l1d-pa36
+.PHONY: $(DEBUG_L1D_TESTS)
+$(DEBUG_L1D_TESTS): ## Check registered Access Memory requests and cache backpressure
+	@mkdir -p $(UNIT_MODEL)
+	$(VERILATOR) $(UNIT_FLAGS) $(if $(filter-out debug-l1d-rv32,$@),-DRAPT_RV64) \
+		$(if $(filter debug-l1d-pa36,$@),-DRAPT_PADDR_BITS=36) \
+		--top-module tb_debug_l1d $(RAPTOR_HOME)/rtl/rapt_pkg.sv \
+		$(RAPTOR_HOME)/rtl/core/memory/rapt_debug_l1d.sv tb_debug_l1d.sv \
+		--Mdir $(UNIT_MODEL) -o test > $(BUILD_DIR)/$@/build.log 2>&1
+	$(UNIT_MODEL)/test
+
 .PHONY: arbiter-unit-rv32 arbiter-unit-rv64
 arbiter-unit-rv32 arbiter-unit-rv64: ## Check fair AXI arbitration, IDs, bursts and reset drain
 	@mkdir -p $(UNIT_MODEL)

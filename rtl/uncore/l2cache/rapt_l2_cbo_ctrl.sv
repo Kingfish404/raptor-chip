@@ -2,6 +2,7 @@
 // Tracks pending invalidation sets (grouped XOR bitmaps for BOOM, flat bitmap
 // + balanced priority tree for legacy) and drives the BOOM CBO scan/probe/
 // writeback/clear FSM.
+`include "rapt.svh"
 /* verilator lint_off UNUSEDPARAM */
 /* verilator lint_off UNUSEDSIGNAL */
 module rapt_l2_cbo_ctrl #(
@@ -15,6 +16,7 @@ module rapt_l2_cbo_ctrl #(
     parameter int RelBusW = 2 * XLEN + L2_LINE_LEN + WayBits + 19,
     parameter int CboBusW = 2 * L2_LEN + WayBits + L2_LINE_LEN + 50
 ) (
+    input rapt_pkg::sram_ctrl_t sram_ctrl_i,
     input  logic                     clock,
     input  logic                     reset,
     input  logic                     cbo_inval_i,
@@ -86,9 +88,8 @@ module rapt_l2_cbo_ctrl #(
   } cbo_entry_t;
 
   logic [NSets-1:0] cbo_pending, cbo_mask;
-  logic cbo_broad[NSets];
+  logic cbo_select_broad;
   logic cbo_pending_any, cbo_request_pending;
-  logic [17:0] cbo_pending_tag[NSets];
   logic [XLEN-1:0] cbo_address;
   logic [IndexBits-1:0] cbo_request_set;
   logic [17:0] cbo_request_tag, cbo_active_tag;
@@ -146,6 +147,61 @@ module rapt_l2_cbo_ctrl #(
     assign cbo_request_pending = req_arrivals[req_member] ^ req_services[req_member];
     assign cbo_pending_any = |nonempty;
 
+    // The first arrival owns the tag until retirement. A later arrival
+    // reads that tag on A while C_SELECT can read any pending set on B.
+    // A new set cannot be selected on the edge that enqueues it.
+    `RAPT_SVA_IMPLY(clock, reset, L2_CBO_TAG_PORTS, cbo_state == C_SELECT && enqueue,
+                    cbo_request_set != cbo_clear_set)
+    logic [17:0] pending_tag, selected_tag;
+    logic selected_valid;
+    rapt_sram_2rw #(
+        .ADDR_WIDTH(IndexBits),
+        .DATA_WIDTH(18)
+    ) u_pending_tags (
+        .sram_ctrl_i,
+        .clock,
+        .a_en(cbo_inval_i),
+        .a_wen(enqueue),
+        .a_addr(cbo_request_set),
+        .a_wdata(cbo_request_tag),
+        .a_rdata(pending_tag),
+        .b_en(cbo_state == C_SELECT),
+        .b_wen(1'b0),
+        .b_addr(cbo_clear_set),
+        .b_wdata('0),
+        .b_rdata(selected_tag)
+    );
+    assign cbo_active_tag = selected_valid ? selected_tag : '0;
+
+    // Delay both clear and set of the broad bit by one cycle so there is
+    // only one write per arrival. Forward the retiring comparison to SELECT.
+    // A simultaneous arrival belongs to the next scan, never the current one.
+    logic broad[NSets];
+    logic valid_q, first_q, force_broad_q;
+    logic [IndexBits-1:0] set_q;
+    logic [17:0] tag_q;
+    wire broaden = force_broad_q || pending_tag != tag_q;
+    wire update = valid_q && (first_q || broaden);
+    assign cbo_select_broad = update && set_q == cbo_clear_set ? !first_q : broad[cbo_clear_set];
+
+    always_ff @(posedge clock) begin
+      if (reset) begin
+        valid_q <= 1'b0;
+        selected_valid <= 1'b0;
+      end else begin
+        if (cbo_state == C_SELECT) selected_valid <= 1'b1;
+        if (update) broad[set_q] <= !first_q;
+        valid_q <= cbo_inval_i;
+        if (cbo_inval_i) begin
+          first_q <= !cbo_request_pending;
+          set_q <= cbo_request_set;
+          tag_q <= cbo_request_tag;
+          force_broad_q <= cbo_state == C_SELECT ? cbo_request_set == cbo_clear_set
+              : cbo_state != C_IDLE && cbo_request_set == cbo_active_set;
+        end
+      end
+    end
+
     always_comb begin
       pick_group = '0;
       for (int g = Groups - 1; g >= 0; g--) if (nonempty[g]) pick_group = GroupBits'(g);
@@ -186,6 +242,8 @@ module rapt_l2_cbo_ctrl #(
   end else begin : g_legacy_cbo
     assign cbo_pending_any = |cbo_pending;
     assign cbo_request_pending = 1'b0;
+    assign cbo_select_broad = 1'b0;
+    assign cbo_active_tag = '0;
 
     always_ff @(posedge clock) begin
       if (reset) cbo_pending <= '0;
@@ -227,7 +285,6 @@ module rapt_l2_cbo_ctrl #(
     if (reset) begin
       cbo_state <= C_IDLE;
       cbo_active_set <= '0;
-      cbo_active_tag <= '0;
       cbo_active_broad <= 1'b0;
       cbo_active_requeue <= 1'b0;
       cbo_match <= 1'b0;
@@ -236,28 +293,16 @@ module rapt_l2_cbo_ctrl #(
       cbo_word <= '0;
       cbo_entries_q <= '0;
     end else if (BoomBankedStore) begin
-      // The first pending request retains its exact physical tag. A second
-      // request for the same set coalesces conservatively into a set scan;
-      // a request arriving during the active scan is replayed afterward.
-      if (cbo_inval_i) begin
-        if (!cbo_request_pending) begin
-          cbo_pending_tag[cbo_request_set] <= cbo_request_tag;
-          cbo_broad[cbo_request_set] <= 1'b0;
-        end else if (cbo_pending_tag[cbo_request_set] != cbo_request_tag
-                     || (cbo_state == C_SELECT && cbo_request_set == cbo_clear_set)
-                     || (cbo_state != C_IDLE && cbo_state != C_SELECT
-                         && cbo_request_set == cbo_active_set))
-          cbo_broad[cbo_request_set] <= 1'b1;
-        if (cbo_state != C_IDLE && cbo_state != C_SELECT && cbo_request_set == cbo_active_set)
-          cbo_active_requeue <= 1'b1;
-      end
+      // A request arriving during selection or the scan requires another pass.
+      if (cbo_inval_i && cbo_state != C_IDLE && cbo_state != C_SELECT
+          && cbo_request_set == cbo_active_set)
+        cbo_active_requeue <= 1'b1;
       if (cbo_apply) cbo_active_requeue <= 1'b0;
       unique case (cbo_state)
         C_IDLE: if (cbo_candidate) cbo_state <= C_SELECT;
         C_SELECT: begin
           cbo_active_set   <= cbo_clear_set;
-          cbo_active_tag   <= cbo_pending_tag[cbo_clear_set];
-          cbo_active_broad <= cbo_broad[cbo_clear_set];
+          cbo_active_broad <= cbo_select_broad;
           if (cbo_inval_i && cbo_request_set == cbo_clear_set) cbo_active_requeue <= 1'b1;
           cbo_match <= 1'b0;
           cbo_state <= C_SCAN;

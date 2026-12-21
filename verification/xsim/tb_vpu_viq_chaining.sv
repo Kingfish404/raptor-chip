@@ -136,6 +136,7 @@ module tb_vpu_viq_chaining;
         .arch_cfg(dut_arch_cfg[d]),
         .cmd_valid(dut_cmd_valid[d]),
         .cmd_ready(dut_cmd_ready[d]),
+        .cmd_space(),
         .cmd_tag(dut_cmd_tag[d]),
         .cmd_metadata(dut_cmd_meta[d]),
         .cmd_insn(dut_cmd_insn[d]),

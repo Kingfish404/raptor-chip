@@ -12,6 +12,7 @@ module rapt_bpu_btb #(
     parameter int XLEN     = `RAPT_XLEN,
     parameter int ADDR_LEN = $clog2(DEPTH)
 ) (
+    input rapt_pkg::sram_ctrl_t sram_ctrl_i,
     input logic clock,
     input logic reset,
 
@@ -121,7 +122,6 @@ module rapt_bpu_btb #(
   // explicit forwarding register makes that behavior independent of the RAM's
   // read-during-write mode and keeps its read port on a simple clocked template.
   for (genvar w = 0; w < WAYS; w++) begin : g_way_storage
-    logic [PcW-1:1] target[DEPTH];
     logic [PcW-1:1] target_q;
     logic [PcW-1:1] target_forward_q;
     logic target_forward_valid_q;
@@ -137,12 +137,21 @@ module rapt_bpu_btb #(
     assign way_hit[w] = lookup_valid_q && valid[w][held_raddr]
         && (rtag_q == tag[held_raddr]);
     assign w_way_match[w] = valid[w][waddr] && (wd_tag == tag[waddr]);
-    always_ff @(posedge clock) begin
-      // Forward collisions after the edge; keep the address comparison off
-      // the RAM read enable, including reads whose result will be discarded.
-      if (ren) target_q <= target[raddr];
-      if (target_write) target[waddr] <= wd_target;
-    end
+    // Keep the raw read-first result as well as the forwarded value.
+    // A bulk clear can drop forwarding without requesting another read.
+    rapt_bpu_read_first #(
+        .AddrBits(ADDR_LEN),
+        .DataBits(PcW - 1)
+    ) u_target (
+        .sram_ctrl_i,
+        .clock,
+        .ren,
+        .raddr,
+        .rdata(target_q),
+        .wen(target_write),
+        .waddr,
+        .wdata(wd_target)
+    );
     // During an enabled lookup, capture any target write speculatively.
     // The unchanged valid bit exposes this value only on an address match.
     // When the lookup is held, writes to other sets must preserve the value

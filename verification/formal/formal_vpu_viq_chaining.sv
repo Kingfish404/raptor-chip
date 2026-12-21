@@ -173,6 +173,7 @@ module formal_vpu_viq_chaining #(
       .live_fp_enabled(1'b1),
       .cmd_valid(cmd_valid),
       .cmd_ready(cmd_ready),
+      .cmd_space(),
       .cmd_tag(cmd_tag_in),
       .cmd_metadata(cmd_tag_in[MetaBits-1:0]),
       .cmd_insn(enc_insn),

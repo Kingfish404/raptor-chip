@@ -366,12 +366,13 @@ module rapt_ioq_forward_req #(
         .overlap(forward_overlap)
     );
 
+    wire selected_mdp_wait = |(selected & ioq_mdp_wait);
     for (genvar o = 0; o < IOQ_SIZE; o++) begin : g_blocker
       wire byte_alias = forward_overlap[0][o] && |(forward_lanes & byte_lanes[o]);
       wire store_cbo = ioq_alu[o][4:0] == `RAPT_CBO_MGMT_WALU
           || ioq_alu[o][4:0] == `RAPT_CBO_ZERO_WALU;
       wire store_unres_blk = !ioq_addr_ready[o]
-          && (!SpecLoadBypass || !wake_next_fold_valid || ioq_mdp_wait[request_idx]);
+          && (!SpecLoadBypass || !wake_next_fold_valid || selected_mdp_wait);
       wire store_res_alias = ioq_addr_ready[o] && byte_alias;
       wire store_blocks = store_cbo || store_unres_blk || store_res_alias;
       assign older_blocked[o] = ioq_valid[o] && older_slots[request_idx][o]
