@@ -29,7 +29,7 @@ make qemu-pristine  # Boots the 100% unmodified upstream .raw image (-snapshot)
 To clone the upstream image into `build/fpga/freebsd-riscv64.raw` and pre-install
 your `~/.ssh/*.pub` keys, fast `sshd` ciphers (`curve25519-sha256` /
 `chacha20-poly1305`), `autoboot_delay="0"`, and natively compiled Raptor `app/`
-microbenchmarks (`coremark.elf`, `memprobe.elf`, `cache-timing.elf`,
+microbenchmarks (`coremark.elf`, `memprobe.elf`, `sca-cache-timing.elf`,
 `bpu-collision.elf`, `spectre-v1.elf`, `rv_zicsr.elf`, etc.):
 
 ```sh
@@ -61,5 +61,5 @@ Once `vtnet0` acquires its DHCP address, connect via SSH and run microbenchmarks
 directly from `/usr/local/bin` or `/opt/raptor/bin`:
 
 ```sh
-ssh root@<fpga-dhcp-ip> 'uname -a && coremark-quick.elf && cache-timing.elf'
+ssh root@<fpga-dhcp-ip> 'uname -a && coremark-quick.elf && sca-cache-timing.elf'
 ```

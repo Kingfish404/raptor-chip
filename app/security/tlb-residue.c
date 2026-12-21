@@ -2,18 +2,30 @@
  * tlb-residue: speculative page-table-walk fill survives flush.
  *
  * Verified window: a speculative load that misses the DTLB enters PTWAIT and
- * the hardware walker fills both DTLB and L2TLB (dtlb_fill, rapt_l1d.sv:1194).
- * Neither TLB observes flush_pipe (rapt_l1d.sv:1231, rapt_memory.sv:116), so
- * a walk that completes before the flush leaves a cached translation.
+ * the hardware walker fills both DTLB and L2TLB (dtlb_fill in rapt_l1d.sv).
+ * The TLB arrays are not invalidated by flush_pipe (TLB flush is SFENCE/PMP
+ * only, rapt_memory.sv), so a walk that COMPLETES before the flush leaves a
+ * cached translation.  An IN-FLIGHT walk, however, is cancelled on flush:
+ * cancel_walk = flush_pipe || fence_time and ptw_kill assert in
+ * rapt_l1d_ptw_perm.sv, killing the walker before it fills.  A transient load
+ * whose walk is still in progress at the flush therefore leaves no residue;
+ * only a walk fast enough to finish inside the transient window can fill the
+ * TLB.  A negative result reflects the walk being killed before completion
+ * (or the window being too short for a full walk), not a TLB fill that survives
+ * flush.
  *
  * The PoC evicts the translation of a mapped-but-cold page P from BOTH TLB
- * levels (DTLB 64x2-way indexed by va[16:12], so 3 pages at 128 KiB stride
- * evict its set; L2TLB 1024x4-way indexed by vtag[19:12], so 5 pages at 1 MiB
- * stride evict its set), drives a transient load of P through the widened
- * bounds-check window, then times an architectural access to a DIFFERENT line
- * of P.  If the transient walk filled the DTLB the access skips the walk and is
- * fast; the null arm runs the same window without touching P.  Only mapped
- * pages are used, never unmapped ones, so there is no fault.
+ * levels using the nominal eviction strides (SC_DTLB_STRIDE / SC_L2TLB_STRIDE
+ * in sc_probe.h, sized for the current 2-way set-associative DTLB and 4-way
+ * set-associative L2TLB), drives a transient load of P through the widened
+ * bounds-check window, then times an
+ * architectural access to a DIFFERENT line of P.  If the transient walk filled
+ * the DTLB the access skips the walk and is fast; the null arm runs the same
+ * window without touching P.  Only mapped pages are used, never unmapped ones,
+ * so there is no fault.  The strides are assumptions, not measurements: the
+ * positive control below validates them (an architectural fill is fast only
+ * when eviction really cold-ed the translation) and reports INCONCLUSIVE if a
+ * future TLB geometry breaks them.
  *
  * The branch is trained taken with the transient pointer aimed at other_page,
  * NOT P: training that read P would architecturally fill its translation and

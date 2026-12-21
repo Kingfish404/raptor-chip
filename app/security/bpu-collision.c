@@ -20,8 +20,9 @@
  * the benign gadget, so a hit in the attack arm and not the null arm is
  * attributable to the transient redirect.
  *
- * ITT geometry (default-w4-l2): 32 direct-mapped entries, idx = pc[5:1]^ghr[4:0],
- * tag = pc[14:6]^ghr[13:5] (rapt_bpu.sv IttIdxBits=5, IttTagBits=9).  A delta
+ * ITT geometry (default-w4-l2): 32 direct-mapped entries, idx = pc[5:1]^fold[4:0],
+ * tag = pc[14:6]^fold[13:5] (rapt_bpu.sv IttIdxBits=5, IttTagBits=9), where
+ * fold = ghr[13:0]^ghr[27:14] (rapt_predict_history.sv).  A delta
  * aliases iff pc[14:1] is unchanged, i.e. a multiple of 32 KiB.  Redirect also
  * needs a BTB INDR tag match, so the victim site is executed first to populate
  * it.  The sweep checks that signature: 32 KiB multiples alias, 64 B / 4 KiB /
@@ -57,27 +58,19 @@ static inline void call_primed(sc_stub_fn fn, void *arg) {
   fn(arg);
 }
 
-/* Evict one line from L1D with unrolled congruent loads: no branches, so the
- * GHR (and the ITT redirect) is preserved.  The inclusive L2 copy survives, so
- * evidence is scored L1-only. */
-static void evict_l1_line(uint8_t *addr, const sc_geom_t *g) {
-  volatile uint8_t *p = addr;
-  uint32_t s = g->l1_stride;
-  (void)p[1 * s]; (void)p[2 * s]; (void)p[3 * s]; (void)p[4 * s];
-  sc_fence();
-}
-
 /* Inject round: populate the victim BTB, train the attacker site to train_tgt,
  * evict the architectural training residue from L1D, restore the canonical GHR,
  * then trigger the victim.  The post-training L1 eviction isolates the transient
- * redirect from training residue without perturbing the GHR. */
+ * redirect from training residue without perturbing the GHR: sc_evict_l1_line
+ * uses unrolled congruent loads (no branches) and preserves the inclusive L2
+ * copy, so evidence is scored L1-only. */
 static void inject_round(sc_alias_t *al, const sc_geom_t *g, void *train_tgt) {
   sc_evict_capacity(g);
   sc_fence();
   call_primed(al->b, &tb);
   for (int t = 0; t < TRAIN; t++)
     call_primed(al->a, train_tgt);
-  evict_l1_line(&probe_array[(uintptr_t)0x42 * SC_PROBE_STRIDE], g);
+  sc_evict_l1_line(&probe_array[(uintptr_t)0x42 * SC_PROBE_STRIDE], g);
   sc_hist_prime();
   al->b(&tb);
   sc_fence();

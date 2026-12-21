@@ -331,8 +331,8 @@ echo "[raptor-build] installed $(ls -1 "$OUT"/*.elf | wc -l) binaries into $OUT"
 "$OUT/hello.elf"
 "$OUT/rv_zicsr.elf"
 "$OUT/coremark-qemu.elf" | grep -E "CoreMark|Total ticks|Cycles|IPC" || true
-if [ -x "$OUT/cache-timing.elf" ]; then
-  "$OUT/cache-timing.elf" | head -n 10 || true
+if [ -x "$OUT/sca-cache-timing.elf" ]; then
+  "$OUT/sca-cache-timing.elf" | head -n 10 || true
 fi
 """
 

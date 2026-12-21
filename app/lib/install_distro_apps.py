@@ -196,7 +196,7 @@ def build_readme(
         "spectre-v1.elf            # Bounds-check bypass microarch test",
         "spectre-v2.elf            # Branch-target injection microarch test",
         "spec-store-bypass.elf     # Speculative store-bypass test",
-        "cache-timing.elf          # L1D reload hit vs miss latency",
+        "sca-cache-timing.elf      # L1D reload hit vs miss latency",
         "bpu-collision.elf         # BPU alias / mispredict penalty",
         "fence-timing.elf          # fence / fence.i latency",
         "sysinfo.elf               # CPU / CSR / memory overview",

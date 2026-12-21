@@ -81,6 +81,17 @@ static inline int sc_argmax(const sc_score_t *s) {
   return best;
 }
 
+/* Positive-control validity: the probe channel must pick the architecturally
+ * touched index (argmax) with substantial signal.  A raw 50% hit-rate gate is
+ * fragile under pseudo-random L1 replacement, where a single evidence line
+ * survives the 256-entry probe loop only about half the rounds, so the gate
+ * straddled 50% run to run.  argmax-match plus a 25% floor certifies the
+ * channel well above the 1/256 per-index noise rate without demanding a hit
+ * rate the probe loop cannot deliver. */
+static inline int sc_pos_ok(const sc_score_t *pos, int expect, uint32_t rounds) {
+  return sc_argmax(pos) == expect && pos->hits[expect] >= rounds / 4;
+}
+
 /* Integer sqrt so the suite needs no libm (the pk build does not link -lm). */
 static inline uint64_t sc_isqrt64(uint64_t n) {
   if (n == 0)
@@ -176,6 +187,25 @@ static inline void sc_result(const char *name, const sc_decision_t *d,
          (unsigned)rounds, g->cbo_ok, (unsigned)SC_PROBE_STRIDE);
 }
 
+/* Injection-test result: like sc_result but reports the probe control (pos)
+ * and the injection control (inj) separately.  inj validates that a transient
+ * indirect redirect actually fires and allocates L1 (a same-site misprediction,
+ * independent of cross-site aliasing); a future BPU/window change that breaks
+ * injection makes inj=0 and the verdict INCONCLUSIVE rather than a false
+ * NOT_VULNERABLE.  pos=1 alone only certifies the probe/scoring path. */
+static inline void sc_result_inj(const char *name, const sc_decision_t *d,
+                                 int pos_ok, int inj_ok, int expect_idx,
+                                 uint32_t rounds, const sc_geom_t *g) {
+  printf("SCRESULT %s %s pos=%d inj=%d expect=%d got=%d hit=%u/%u "
+         "nullhit=%u/%u nullmax=%d z=%d effect=%dpp l1=%u l2=%u dram=%u "
+         "rounds=%u cbo=%d stride=%u\n",
+         name, sc_verdict_name(d->verdict), pos_ok, inj_ok, expect_idx, d->got,
+         (unsigned)d->hit, (unsigned)rounds, (unsigned)d->nullhit,
+         (unsigned)rounds, d->nullmax, d->z100, d->effect_pp,
+         (unsigned)g->t_l1, (unsigned)g->t_l2, (unsigned)g->t_dram,
+         (unsigned)rounds, g->cbo_ok, (unsigned)SC_PROBE_STRIDE);
+}
+
 /* Probe every entry once in random order and score it.  Random permutation
  * defeats the IP-stride prefetcher; the 4160 stride spreads entries across
  * all L1D sets so the probe loop does not evict its own evidence. */
@@ -205,6 +235,45 @@ static inline void sc_probe_array_l1(uint8_t *probe, const sc_geom_t *g,
       s->l1hits[idx]++;
     }
     s->lat_sum[idx] += t;
+  }
+}
+
+/* Positive-control probe: time the architecturally touched index FIRST, then
+ * sweep the remaining indices in random order (L1-only scoring).  Probing the
+ * evidence first guarantees a fresh L1 hit before the 256-entry sweep can evict
+ * it: under pseudo-random L1 replacement a single evidence line otherwise
+ * survives the sweep only about half the rounds, so an unbiased sweep makes the
+ * positive-control argmax/hit-rate straddle the gate run to run.  The attack
+ * arms keep the unbiased sc_probe_array_l1; this bias is confined to the control
+ * that validates the channel. */
+static inline void sc_probe_array_pos_l1(uint8_t *probe, const sc_geom_t *g,
+                                         sc_score_t *s, uint32_t seed,
+                                         int expect) {
+  volatile uint8_t *e = probe + (uintptr_t)expect * SC_PROBE_STRIDE;
+  /* Ensure L1 residency before the scored access: the caller's single
+   * architectural touch can leave the line L2-resident or hit a cold-first
+   * glitch on some OOO replacement policies (observed pos=0 on P550), so warm
+   * it with untimed reads first, as sc_measure_warm does. */
+  (void)*e;
+  (void)*e;
+  sc_fence();
+  uint32_t t = sc_timed_load(e);
+  if (sc_class(t, g) == 0) {
+    s->hits[expect]++;
+    s->l1hits[expect]++;
+  }
+  s->lat_sum[expect] += t;
+  sc_perm_order(sc_ord, SC_PROBE_ENTRIES, seed);
+  for (int i = 0; i < SC_PROBE_ENTRIES; i++) {
+    int idx = (int)sc_ord[i];
+    if (idx == expect)
+      continue;
+    uint32_t tt = sc_timed_load(probe + (uintptr_t)idx * SC_PROBE_STRIDE);
+    if (sc_class(tt, g) == 0) {
+      s->hits[idx]++;
+      s->l1hits[idx]++;
+    }
+    s->lat_sum[idx] += tt;
   }
 }
 

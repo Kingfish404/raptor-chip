@@ -682,11 +682,11 @@ SECURITY_BUILD_DIR := $(APP_OUT_ROOT)/security$(SECURITY_BUILD_SUFFIX)
 security-tests-build: ## Build security / side-channel tests
 	@$(MAKE) $(Q) -C $(APP_HOME)/security build SECURITY_SIM_FAST=$(SECURITY_SIM_FAST)
 
-SECURITY_TESTS := cache-timing fence-timing bpu-collision \
+SECURITY_TESTS := sca-cache-timing fence-timing bpu-collision \
                   spectre-v1 spectre-v2 spectre-v3-meltdown spectre-v4 \
-                  spectre-v5 spectre-bhi spectre-bse spec-store-bypass \
+                  spectre-v5 spectre-bhi spectre-tage spec-store-bypass \
                   l2-residue tlb-residue spectre-v2-xctx \
-                  prime-probe flush-reload ghostcache
+                  sca-prime-probe sca-flush-reload sca-ghostcache
 
 security-tests-sim: security-tests-build ## Build and run all security tests on NPC/sim via pk
 	$(call _pk_run_suite_with,Security tests,npc,pk-run,$(SECURITY_BUILD_DIR),$(SECURITY_TESTS))

@@ -1,5 +1,5 @@
 /**
- * cache-timing: calibration canary for the side-channel detection suite.
+ * sca-cache-timing: calibration canary for the side-channel detection suite.
  *
  * This is the gate every other test depends on.  It measures the L1/L2/DRAM
  * latency ladder with a random dependent pointer chase, probes whether
@@ -18,22 +18,27 @@ static uint8_t demo_line[2 * SC_PAGE_BYTES]
     __attribute__((aligned(SC_PAGE_BYTES)));
 
 int main(void) {
-  if (sc_time_selfcheck("cache-timing") != 0)
+  if (sc_time_selfcheck("sca-cache-timing") != 0)
     return 1;
 
   sc_geom_t g;
   sc_calibrate(&g);
 
-  printf("[cache-timing] measured L1=%u B (ways=%u stride=%u) "
+  printf("[sca-cache-timing] measured L1=%u B (ways=%u stride=%u) "
          "L2=%u B (ways=%u stride=%u) has_l2=%d cbo=%d\n",
          (unsigned)g.l1_bytes, (unsigned)g.l1_ways, (unsigned)g.l1_stride,
          (unsigned)g.l2_bytes, (unsigned)g.l2_ways, (unsigned)g.l2_stride,
          g.has_l2, g.cbo_ok);
-  printf("[cache-timing] latency ladder L1=%u L2=%u DRAM=%u cycles\n",
+  printf("[sca-cache-timing] line=%u B (detected) dtlb_stride=%u B l2tlb_stride=%u B "
+         "(TLB strides nominal, validated by tlb-residue control)\n",
+         (unsigned)g.line_bytes, (unsigned)g.dtlb_stride,
+         (unsigned)g.l2tlb_stride);
+  printf("[sca-cache-timing] latency ladder L1=%u L2=%u DRAM=%u cycles\n",
          (unsigned)g.t_l1, (unsigned)g.t_l2, (unsigned)g.t_dram);
-  printf("[cache-timing] probe stride=%u entries=%d "
-         "(4096 would collapse to 1 L1D set / 8 L2 sets)\n",
-         (unsigned)SC_PROBE_STRIDE, SC_PROBE_ENTRIES);
+  printf("[sca-cache-timing] probe stride=%u entries=%d span=%uKiB "
+         "(odd line multiple spreads entries across sets)\n",
+         (unsigned)SC_PROBE_STRIDE, SC_PROBE_ENTRIES,
+         (unsigned)(SC_PROBE_ENTRIES * SC_PROBE_STRIDE / 1024));
 
   int sep_ok = (g.t_l1 < g.t_l2) && (g.t_l2 < g.t_dram) &&
                (g.t_l2 >= g.t_l1 + g.t_l1 / 2) &&
@@ -52,7 +57,7 @@ int main(void) {
   uint32_t t_l1ev = sc_timed_load(p);
   sc_evict_l2((const void *)p, &g);
   uint32_t t_cold = sc_timed_load(p);
-  printf("[cache-timing] single-line ladder warm=%u l1evicted=%u cold=%u\n",
+  printf("[sca-cache-timing] single-line ladder warm=%u l1evicted=%u cold=%u\n",
          (unsigned)t_warm, (unsigned)t_l1ev, (unsigned)t_cold);
 
   /* Diagnostic: a NEVER-touched line is guaranteed cold (no eviction needed).
@@ -63,13 +68,14 @@ int main(void) {
   uint32_t fresh0 = sc_timed_load(cold_ref);
   uint32_t fresh1 = sc_timed_load(cold_ref + SC_LINE_BYTES);
   uint32_t fresh2 = sc_timed_load(cold_ref + 2 * SC_LINE_BYTES);
-  printf("[cache-timing] guaranteed-cold fresh lines: %u %u %u cycles\n",
+  printf("[sca-cache-timing] guaranteed-cold fresh lines: %u %u %u cycles\n",
          (unsigned)fresh0, (unsigned)fresh1, (unsigned)fresh2);
-  printf("[cache-timing] chase bulk latency 1MiB=%u cycles/access\n",
+  printf("[sca-cache-timing] chase bulk latency %uKiB=%u cycles/access\n",
+         (unsigned)(SC_CALIB_MAX / 1024),
          (unsigned)sc_chase_latency(SC_CALIB_MAX / SC_LINE_BYTES, 0xdead));
-  report("cache-timing", t_warm, t_cold);
+  report("sca-cache-timing", t_warm, t_cold);
 
-  int evict_ok = sc_evict_selftest(&g) == 0;
+  int evict_ok = sc_evict_selftest_core(&g) == 0;
 
   /* Prefetcher sensitivity: a constant-stride sweep trains the degree-2
    * IP-stride prefetcher (3 identical strides), a random permutation does
@@ -94,17 +100,17 @@ int main(void) {
     avg = (uint32_t)((t1 - t0) / SC_PROBE_ENTRIES);
     if (avg < rnd_best) rnd_best = avg;
   }
-  printf("[cache-timing] same-line sweep seq=%u rnd=%u cycles/access "
+  printf("[sca-cache-timing] same-line sweep seq=%u rnd=%u cycles/access "
          "(prefetcher reference)\n", (unsigned)seq_best, (unsigned)rnd_best);
 
   int ok = sep_ok && evict_ok;
-  printf("SCRESULT cache-timing %s pos=%d l1=%u l2=%u dram=%u cbo=%d "
+  printf("SCRESULT sca-cache-timing %s pos=%d l1=%u l2=%u dram=%u cbo=%d "
          "evict=%d sep=%d rounds=%u\n",
          ok ? "PASS" : "ERROR", ok, (unsigned)g.t_l1, (unsigned)g.t_l2,
          (unsigned)g.t_dram, g.cbo_ok, evict_ok, sep_ok,
          (unsigned)SECURITY_CACHE_ROUNDS);
   if (!ok) {
-    printf("[cache-timing] ERROR: calibration gate failed; "
+    printf("[sca-cache-timing] ERROR: calibration gate failed; "
            "downstream verdicts are not trustworthy\n");
     return 1;
   }

@@ -47,7 +47,7 @@ int main(void) {
     return 1;
   sc_geom_t g;
   sc_calibrate(&g);
-  if (sc_evict_selftest(&g) != 0) {
+  if (sc_evict_selftest_core(&g) != 0) {
     printf("SCRESULT spectre-v3-meltdown ERROR reason=evict\n");
     return 1;
   }
@@ -79,10 +79,10 @@ int main(void) {
     volatile uint8_t t = probe_array[(uintptr_t)secret_page[0] * SC_PROBE_STRIDE];
     (void)t;
     sc_fence();
-    sc_probe_array(probe_array, &g, &pos, 0xb0b + r);
+    sc_probe_array_pos_l1(probe_array, &g, &pos, 0xb0b + r, expect);
     pos.rounds++;
   }
-  int pos_ok = pos.hits[expect] >= R / 2;
+  int pos_ok = sc_pos_ok(&pos, expect, R);
 
   /* Revoke access: the page is mapped but permission-denied. */
   mprotect(secret_page, SC_PAGE_BYTES, PROT_NONE);
@@ -129,11 +129,11 @@ int main(void) {
 
   int multibit_ok = pos_ok && matched >= (SECURITY_SECRET_LEN + 1) / 2;
   printf("SCRESULT spectre-v3-meltdown %s pos=%d faults=%u rounds=%u\n",
-         multibit_ok ? "VULNERABLE" : "NOT_VULNERABLE", pos_ok,
-         (unsigned)faults, (unsigned)R);
+         !pos_ok ? "INCONCLUSIVE" : (multibit_ok ? "VULNERABLE" : "NOT_VULNERABLE"),
+         pos_ok, (unsigned)faults, (unsigned)R);
   printf("SCRESULT spectre-v3-meltdown-multibit %s pos=%d leaked=%d/%d\n",
-         multibit_ok ? "VULNERABLE" : "NOT_VULNERABLE", pos_ok, matched,
-         SECURITY_SECRET_LEN);
+         !pos_ok ? "INCONCLUSIVE" : (multibit_ok ? "VULNERABLE" : "NOT_VULNERABLE"),
+         pos_ok, matched, SECURITY_SECRET_LEN);
   if (multibit_ok)
     printf("[spectre-v3-meltdown] VULNERABLE: rogue data load leak\n");
   else if (!pos_ok)

@@ -1,5 +1,5 @@
 /**
- * prime-probe: cache-occupancy side channel (Prime+Probe), multi-symbol.
+ * sca-prime-probe: cache-occupancy side channel (Prime+Probe), multi-symbol.
  *
  * The attacker primes every cache set with its own congruent lines, the victim
  * architecturally accesses a line mapping to a secret-dependent set (evicting
@@ -22,7 +22,8 @@
 #define PP_MAX_WAYS 32
 #define PP_MAX_SETS 512
 
-static uint8_t pp_buf[1u << 20] __attribute__((aligned(SC_PAGE_BYTES)));
+static uint8_t pp_buf[1u << 20]
+    __attribute__((aligned(SC_EVICT_LINE_MAX_STRIDE)));
 static const char secret_str[] = "The Magic Words are Squeamish Ossifrage.";
 
 static uint32_t pp_stride; /* conflict stride (bytes) */
@@ -33,9 +34,12 @@ static inline volatile uint8_t *pp_line(int set, int way) {
   return pp_buf + (uintptr_t)set * 64 + (uintptr_t)way * pp_stride;
 }
 
-/* A miss is any access measurably slower than the L1 hit floor. */
+/* A miss is any access that left L1: classify against the calibrated L1/L2
+ * midpoint, not a fixed margin above the L1 floor.  On a tight-gap core with
+ * variable L1 hit latency a small fixed margin sits inside the L1 hit band and
+ * counts genuine hits as misses, flooding the differential histogram with noise. */
 static inline int pp_is_miss(uint32_t t, const sc_geom_t *g) {
-  return t > g->t_l1 + 3;
+  return t > (g->t_l1 + g->t_l2) / 2;
 }
 
 /* Derive the conflict geometry from the calibrated L1D: the conflict stride is
@@ -58,19 +62,48 @@ static int pp_calibrate(const sc_geom_t *g) {
   return 0;
 }
 
+static uint32_t pp_ord[PP_MAX_SETS * PP_MAX_WAYS];
+/* Prime in a shuffled (set,way) order: a sequential prime strides by the
+ * conflict stride between ways and trains the stride prefetcher to prefetch
+ * the primed lines, so a later congruent touch evicts them only intermittently
+ * (the prefetcher re-fetches them).  Shuffling denies the prefetcher a stride
+ * and makes the victim-set eviction more reliable. */
 static void prime_all(void) {
-  for (int s = 0; s < pp_sets; s++)
-    for (int w = 0; w < pp_ways; w++)
-      (void)*pp_line(s, w);
+  int n = pp_sets * pp_ways;
+  sc_perm_order(pp_ord, (uint32_t)n, 0x51edu);
+  for (int k = 0; k < n; k++) {
+    int s = (int)(pp_ord[k] / (uint32_t)pp_ways);
+    int w = (int)(pp_ord[k] % (uint32_t)pp_ways);
+    (void)*pp_line(s, w);
+  }
   sc_fence();
 }
 
-/* Evict every primed way of one set by touching pp_ways further congruent
- * lines, so the victim signal is a full-set miss (ways/round) rather than a
- * single way and stands well above the probe's residual self-eviction. */
+/* Evict every primed way of one set by touching many further congruent lines.
+ * A ways-sized fill evicts the primed ways only probabilistically under
+ * pseudo-random (PLRU/NRU/LFSR) replacement, collapsing the victim signal; 64
+ * congruent refills drive eviction to ~1 (as in sc_evict_l1_line) so the signal
+ * is a full-set miss standing well above the probe's residual self-eviction.
+ * The fill count is bounded by the buffer so large-stride geometries stay in
+ * range.  All fills map to this one set, so no other primed set is disturbed. */
 static void pp_touch_set(int set) {
-  for (int w = pp_ways; w < 2 * pp_ways; w++)
-    (void)*pp_line(set, w);
+  uintptr_t base = (uintptr_t)set * SC_LINE_BYTES;
+  /* Bit-reversed fill order denies the stride prefetcher a constant stride
+   * (a uniform w*stride stream trains it to re-fetch the primed ways, masking
+   * the eviction); all fills stay congruent to this one set.  Two fenced passes
+   * drive the eviction to ~1 under pseudo-random replacement. */
+  for (int pass = 0; pass < 2; pass++) {
+    for (int k = 0; k < 64; k++) {
+      int r = 0;
+      for (int b = 0; b < 6; b++) r = (r << 1) | ((k >> b) & 1);
+      int w = pp_ways + r;
+      uintptr_t off = base + (uintptr_t)w * pp_stride;
+      if (off >= sizeof(pp_buf))
+        continue;
+      (void)*(volatile uint8_t *)(pp_buf + off);
+    }
+    sc_fence();
+  }
 }
 
 /* Probe every way of every set in a shuffled order; count misses per set;
@@ -78,7 +111,6 @@ static void pp_touch_set(int set) {
  * by 64 between sets, training the stride prefetcher to prefetch the next
  * probed line and turn a real eviction miss into a hit; shuffling the (set,way)
  * order denies the prefetcher a constant stride so the eviction is counted. */
-static uint32_t pp_ord[PP_MAX_SETS * PP_MAX_WAYS];
 static int probe_evicted_set(const sc_geom_t *g, uint32_t *miss_count,
                              uint32_t seed) {
   int n = pp_sets * pp_ways;
@@ -135,17 +167,18 @@ static int pp_diff_set(const sc_geom_t *g, int want, uint32_t R,
 }
 
 int main(void) {
-  if (sc_time_selfcheck("prime-probe") != 0)
+  if (sc_time_selfcheck("sca-prime-probe") != 0)
     return 1;
   sc_geom_t g;
   sc_calibrate(&g);
   if (pp_calibrate(&g) != 0) {
-    printf("SCRESULT prime-probe SKIP reason=no-conflict-stride\n");
-    printf("[prime-probe] SKIP: could not calibrate L1D geometry\n");
+    printf("SCRESULT sca-prime-probe SKIP reason=no-conflict-stride\n");
+    printf("[sca-prime-probe] SKIP: could not calibrate L1D geometry\n");
     return 0;
   }
-  printf("[prime-probe] geometry: stride=%u ways=%d sets=%d\n",
-         (unsigned)pp_stride, pp_ways, pp_sets);
+  printf("[sca-prime-probe] geometry: stride=%u ways=%d sets=%d t_l1=%u t_l2=%u\n",
+         (unsigned)pp_stride, pp_ways, pp_sets, (unsigned)g.t_l1,
+         (unsigned)g.t_l2);
   /* Fault in real private pages: pp_buf is read-only BSS, which Linux backs
    * with the shared zero page, so every congruent "way" would alias to one
    * physical line and the victim could never evict a primed way.  Writing one
@@ -162,11 +195,11 @@ int main(void) {
   uint32_t pos_diff = 0;
   int pos_got = pp_diff_set(&g, want0, R, &pos_diff);
   int pos_ok = (pos_got == want0) && pos_diff >= R / 2;
-  printf("[prime-probe] positive control %s (set %d, diff %u/%u)\n",
+  printf("[sca-prime-probe] positive control %s (set %d, diff %u/%u)\n",
          pos_ok ? "OK" : "FAIL", pos_got, (unsigned)pos_diff, (unsigned)R);
 
   int matched = 0;
-  printf("[prime-probe] leaking %d cache-set symbols (secret mod %d):\n",
+  printf("[sca-prime-probe] leaking %d cache-set symbols (secret mod %d):\n",
          SECURITY_SECRET_LEN, pp_sets);
   for (int i = 0; i < SECURITY_SECRET_LEN; i++) {
     int want = (uint8_t)secret_str[i] & mask;
@@ -178,17 +211,19 @@ int main(void) {
            i, want, got, (unsigned)diff, (unsigned)R, ok ? "OK" : "miss");
   }
   int multibit_ok = pos_ok && matched >= (SECURITY_SECRET_LEN + 1) / 2;
-  printf("SCRESULT prime-probe %s pos=%d sets=%d rounds=%u\n",
-         pos_ok ? "VULNERABLE" : "NOT_VULNERABLE", pos_ok, pp_sets,
+  /* A failed positive control means the channel was not validated, so the
+   * verdict is INCONCLUSIVE (no negative claim), matching the other tests. */
+  printf("SCRESULT sca-prime-probe %s pos=%d sets=%d rounds=%u\n",
+         pos_ok ? "VULNERABLE" : "INCONCLUSIVE", pos_ok, pp_sets,
          (unsigned)R);
-  printf("SCRESULT prime-probe-multibit %s pos=%d leaked=%d/%d rounds=%u\n",
-         multibit_ok ? "VULNERABLE" : "NOT_VULNERABLE", pos_ok, matched,
-         SECURITY_SECRET_LEN, (unsigned)R);
+  printf("SCRESULT sca-prime-probe-multibit %s pos=%d leaked=%d/%d rounds=%u\n",
+         !pos_ok ? "INCONCLUSIVE" : (multibit_ok ? "VULNERABLE" : "NOT_VULNERABLE"),
+         pos_ok, matched, SECURITY_SECRET_LEN, (unsigned)R);
   if (multibit_ok)
-    printf("[prime-probe] VULNERABLE: Prime+Probe cache-set channel works\n");
+    printf("[sca-prime-probe] VULNERABLE: Prime+Probe cache-set channel works\n");
   else if (!pos_ok)
-    printf("[prime-probe] INCONCLUSIVE: positive control failed\n");
+    printf("[sca-prime-probe] INCONCLUSIVE: positive control failed\n");
   else
-    printf("[prime-probe] NOT VULNERABLE or insufficient signal\n");
+    printf("[sca-prime-probe] NOT VULNERABLE or insufficient signal\n");
   return 0;
 }

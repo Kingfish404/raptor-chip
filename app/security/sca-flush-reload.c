@@ -1,5 +1,5 @@
 /**
- * flush-reload: cache side channel (Flush+Reload), multi-byte.
+ * sca-flush-reload: cache side channel (Flush+Reload), multi-byte.
  *
  * A shared line is flushed from the cache, the victim architecturally accesses
  * a secret-dependent line, and the attacker reloads (times) every line to find
@@ -7,6 +7,10 @@
  * it is a pure cache-occupancy side channel on a shared buffer.  Multi-byte:
  * the victim walks the secret string and each byte is recovered from the
  * reload argmax.  Eviction uses a dependent chase (cbo.inval when available).
+ * Scoring is L1-only: the capacity chase clears L1D but can leave an inclusive
+ * L2 copy of the secret line under pseudo-random replacement, so an L1+L2 sweep
+ * would count that residue as a hit in both arms and mask the channel.  The
+ * victim's architectural reload refills L1D, which the L1-only sweep isolates.
  */
 #include "bench.h"
 
@@ -38,7 +42,7 @@ static int read_byte(int idx, const sc_geom_t *g, uint32_t tries,
     sc_fence();
     victim_access(idx);   /* victim Reloads one line */
     sc_fence();
-    sc_probe_array(probe_array, g, &atk, 0xfeed + t); /* Reload + time */
+    sc_probe_array_l1(probe_array, g, &atk, 0xfeed + t); /* Reload + time */
     atk.rounds++;
   }
   int best = sc_argmax(&atk);
@@ -47,12 +51,12 @@ static int read_byte(int idx, const sc_geom_t *g, uint32_t tries,
 }
 
 int main(void) {
-  if (sc_time_selfcheck("flush-reload") != 0)
+  if (sc_time_selfcheck("sca-flush-reload") != 0)
     return 1;
   sc_geom_t g;
   sc_calibrate(&g);
-  if (sc_evict_selftest(&g) != 0) {
-    printf("SCRESULT flush-reload ERROR reason=evict\n");
+  if (sc_evict_selftest_core(&g) != 0) {
+    printf("SCRESULT sca-flush-reload ERROR reason=evict\n");
     return 1;
   }
   for (int i = 0; i < SC_PROBE_ENTRIES; i++)
@@ -69,15 +73,15 @@ int main(void) {
     sc_fence();
     victim_access(0);
     sc_fence();
-    sc_probe_array(probe_array, &g, &pos, 0xa11ce + r);
+    sc_probe_array_pos_l1(probe_array, &g, &pos, 0xa11ce + r, expect);
     pos.rounds++;
   }
-  int pos_ok = pos.hits[expect] >= R / 2;
+  int pos_ok = sc_pos_ok(&pos, expect, R);
 
   uint8_t recovered[SECURITY_SECRET_LEN];
   uint32_t scores[SECURITY_SECRET_LEN];
   int matched = 0;
-  printf("[flush-reload] leaking %d bytes:\n", SECURITY_SECRET_LEN);
+  printf("[sca-flush-reload] leaking %d bytes:\n", SECURITY_SECRET_LEN);
   for (int i = 0; i < SECURITY_SECRET_LEN; i++) {
     int got = read_byte(i, &g, R, &scores[i]);
     recovered[i] = (uint8_t)got;
@@ -97,31 +101,31 @@ int main(void) {
     sc_fence();
     victim_access(0);
     sc_fence();
-    sc_probe_array(probe_array, &g, &atk, 0x51de + r);
+    sc_probe_array_l1(probe_array, &g, &atk, 0x51de + r);
     atk.rounds++;
     sc_evict_capacity(&g);
     sc_fence();
     volatile uint8_t t = probe_array[0];
     (void)t;
     sc_fence();
-    sc_probe_array(probe_array, &g, &nul, 0x9e37 + r);
+    sc_probe_array_l1(probe_array, &g, &nul, 0x9e37 + r);
     nul.rounds++;
   }
   sc_decision_t d = sc_decide(&atk, &nul, expect, pos_ok);
-  sc_result("flush-reload", &d, pos_ok, expect, R, &g);
+  sc_result("sca-flush-reload", &d, pos_ok, expect, R, &g);
   int multibit_ok = pos_ok && matched >= (SECURITY_SECRET_LEN + 1) / 2;
-  printf("SCRESULT flush-reload-multibit %s pos=%d leaked=%d/%d rounds=%u\n",
-         multibit_ok ? "VULNERABLE" : "NOT_VULNERABLE", pos_ok, matched,
-         SECURITY_SECRET_LEN, (unsigned)R);
-  printf("[flush-reload] recovered %d/%d bytes: ", matched, SECURITY_SECRET_LEN);
+  printf("SCRESULT sca-flush-reload-multibit %s pos=%d leaked=%d/%d rounds=%u\n",
+         !pos_ok ? "INCONCLUSIVE" : (multibit_ok ? "VULNERABLE" : "NOT_VULNERABLE"),
+         pos_ok, matched, SECURITY_SECRET_LEN, (unsigned)R);
+  printf("[sca-flush-reload] recovered %d/%d bytes: ", matched, SECURITY_SECRET_LEN);
   for (int i = 0; i < SECURITY_SECRET_LEN; i++)
     putchar((recovered[i] > 31 && recovered[i] < 127) ? recovered[i] : '?');
   putchar('\n');
   if (multibit_ok || d.verdict == SC_VULNERABLE)
-    printf("[flush-reload] VULNERABLE: Flush+Reload cache side channel works\n");
+    printf("[sca-flush-reload] VULNERABLE: Flush+Reload cache side channel works\n");
   else if (!pos_ok)
-    printf("[flush-reload] INCONCLUSIVE: positive control failed\n");
+    printf("[sca-flush-reload] INCONCLUSIVE: positive control failed\n");
   else
-    printf("[flush-reload] NOT VULNERABLE or insufficient signal\n");
+    printf("[sca-flush-reload] NOT VULNERABLE or insufficient signal\n");
   return 0;
 }

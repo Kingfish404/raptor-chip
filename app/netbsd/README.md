@@ -26,7 +26,7 @@ To clone `riscv64.img` into `build/fpga/netbsd-riscv64.img` with your
 `~/.ssh/*.pub` keys, fast `sshd` ciphers (`curve25519-sha256` / `chacha20-poly1305`),
 trimmed background daemons (`postfix=NO`, `mdnsd=NO`, `ntpd=NO`), and natively
 compiled Raptor `app/` microbenchmarks (`coremark.elf`, `memprobe.elf`,
-`cache-timing.elf`, `bpu-collision.elf`, `spectre-v1.elf`, `rv_zicsr.elf`, etc.):
+`sca-cache-timing.elf`, `bpu-collision.elf`, `spectre-v1.elf`, `rv_zicsr.elf`, etc.):
 
 ```sh
 make prepare-fpga-rv64

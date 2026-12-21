@@ -28,7 +28,7 @@ KV = re.compile(r"(\w+)=([^\s]+)")
 
 # Order matters: the canary must run first; it gates the rest.
 ORDER = [
-    "cache-timing",
+    "sca-cache-timing",
     # transient-execution attacks
     "spectre-v1",
     "spectre-v2",
@@ -36,17 +36,17 @@ ORDER = [
     "spectre-v4",
     "spectre-v5",
     "spectre-bhi",
-    "spectre-bse",
+    "spectre-tage",
     "spec-store-bypass",
     "spectre-v2-xctx",
     "bpu-collision",
     "l2-residue",
     "tlb-residue",
     "fence-timing",
-    # cache side channels
-    "prime-probe",
-    "flush-reload",
-    "ghostcache",
+    # cache side channels (sca- prefix)
+    "sca-prime-probe",
+    "sca-flush-reload",
+    "sca-ghostcache",
 ]
 
 

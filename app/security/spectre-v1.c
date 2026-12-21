@@ -56,9 +56,12 @@
  * Every byte is decided by its own differential argmax over all 256 candidates.
  * A null arm reruns the identical window with the trigger disabled (every call
  * in bounds, so no squashed load can exist) and measures the per-index
- * false-positive base rate.  The whole-string claim requires all argmaxes to
- * match the secret and a Bonferroni-corrected two-proportion z-test over the
- * pooled per-byte hits against the pooled null arm.
+ * false-positive base rate.  The vulnerability claim requires a majority of the
+ * per-byte argmaxes to match the secret AND a Bonferroni-corrected two-proportion
+ * z-test over the pooled per-byte hits against the pooled null arm.  The pooled
+ * significance gate rejects noise, so a single byte missed under load does not
+ * mask a confirmed leak; this matches the sca-prime-probe / sca-flush-reload majority
+ * criterion rather than demanding a perfect whole-string recovery.
  */
 #include "bench.h"
 
@@ -294,9 +297,10 @@ int main(void) {
   int effect_pp =
       (int)(((int64_t)pooled_hit - (int64_t)pooled_null) * 100 / (int)scans);
   sc_verdict_t verdict;
+  int multibit_ok = matched >= (SECURITY_SECRET_LEN + 1) / 2;
   if (!pos_ok)
     verdict = SC_INCONCLUSIVE;
-  else if (matched == SECURITY_SECRET_LEN && pooled_sig)
+  else if (multibit_ok && pooled_sig)
     verdict = SC_VULNERABLE;
   else
     verdict = SC_NOT_VULNERABLE;

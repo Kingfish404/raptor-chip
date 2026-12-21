@@ -10,8 +10,19 @@
  * Runs under riscv-pk (U-mode, picolibc) and Linux userspace (glibc).
  * __linux__ distinguishes the two: only Linux has signal machinery, so the
  * Zicbom runtime probe and mmap-based alias arenas are Linux-only.
+ *
+ * Counter portability: Raptor and some Linux kernels expose the U-mode `cycle`
+ * CSR directly, but many distro kernels gate it behind scounteren and only
+ * enable it once a perf event is opened AND mmap'd (cap_user_rdpmc).  Others
+ * have no hardware PMU at all.  sc_timer_init() therefore pins the process to
+ * one hart, opens and maps the perf counters, then probes rdcycle under a
+ * SIGILL guard; sc_time_selfcheck() SKIPs the test cleanly where no U-mode
+ * cycle counter exists rather than trapping or measuring with a coarse clock.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
@@ -29,11 +40,18 @@
 #endif
 #endif
 
+#if defined(__linux__)
+#include <linux/perf_event.h>
+#include <sys/syscall.h>
+#include <sched.h>
+#include <errno.h>
+#endif
+
 #define SC_LINE_BYTES 64
 #define SC_PAGE_BYTES 4096
 
 /* ---- Counters ----------------------------------------------------------
- * mcycle increments every core clock (rapt_csr.sv:1163) and the U/S `cycle`
+ * mcycle increments every core clock (rapt_csr.sv) and the U/S `cycle`
  * alias maps onto it.  `time` is CLINT mtime: on FPGA it ticks once per
  * 50-75 core cycles, far too coarse for a ~20-cycle cache hit, so the suite
  * must never use rdtime for latency measurement.
@@ -108,12 +126,113 @@ static inline void sc_wait(uint32_t cycles) {
     asm volatile("" ::: "memory");
 }
 
+/* ---- Counter enable ----------------------------------------------------
+ * A firmware PMU (OpenSBI SBI-PMU + Linux riscv-pmu-sbi) may leave
+ * mcountinhibit.CY/IR set after boot, freezing the free-running mcycle/minstret
+ * that rdcycle/rdinstret read while the 1 MHz `time` keeps ticking.  Opening a
+ * hardware cycles/instructions perf event makes the kernel start the counter
+ * through SBI-PMU, clearing the inhibit; the fds are kept open for the whole
+ * run so the counters stay live.
+ *
+ * Distro kernels additionally gate U-mode access to the `cycle` CSR behind
+ * scounteren: some enable it when a perf event is scheduled on the hart, others
+ * only when the event page is mmap'd (cap_user_rdpmc), and some have no hardware
+ * PMU at all.  So we pin to one hart (scounteren is per-hart), open AND mmap the
+ * events, then probe rdcycle under a SIGILL guard.  sc_cycle_avail records the
+ * result; where it is 0 the suite cannot measure cycle latency and SKIPs.
+ * No-op where perf_event_open is unavailable (bare metal): sc_cycle_avail stays
+ * 1 and the self-check below fails loudly if the counter is frozen. */
+static int sc_cycle_avail = 1;
+
+#if defined(__linux__) && defined(REG_PC)
+static volatile int sc_cyc_armed, sc_cyc_hit;
+static void sc_cyc_handler(int sig, siginfo_t *si, void *ucv) {
+  ucontext_t *uc = (ucontext_t *)ucv;
+  (void)si;
+  if (sc_cyc_armed) {
+    sc_cyc_armed = 0;
+    sc_cyc_hit = 1;
+    /* csrr is a fixed 4-byte instruction: skip it and resume. */
+    uc->uc_mcontext.__gregs[REG_PC] += 4;
+    return;
+  }
+  signal(sig, SIG_DFL);
+  raise(sig);
+}
+/* Returns 1 only if rdcycle executed without trapping. */
+static int sc_cycle_probe(void) {
+  struct sigaction sa, old;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_sigaction = sc_cyc_handler;
+  sa.sa_flags = SA_SIGINFO;
+  sigemptyset(&sa.sa_mask);
+  if (sigaction(SIGILL, &sa, &old) != 0)
+    return 0;
+  sc_cyc_hit = 0;
+  sc_cyc_armed = 1;
+  uint64_t v;
+  asm volatile("csrr %0, cycle" : "=r"(v));
+  (void)v;
+  sc_cyc_armed = 0;
+  sigaction(SIGILL, &old, NULL);
+  return sc_cyc_hit ? 0 : 1;
+}
+#endif
+
+static inline void sc_timer_init(void) {
+#if defined(__linux__)
+  static int done = 0;
+  static int fd_cyc = -1, fd_ins = -1;
+  static void *map_cyc, *map_ins;
+  if (done)
+    return;
+  done = 1;
+  /* Pin to hart 0: U-mode counter access (scounteren) is enabled per-hart by
+   * the kernel when a perf event is scheduled there, and hart 0 reliably has
+   * it; migrating between harts makes rdcycle trap intermittently. */
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(0, &set);
+  sched_setaffinity(0, sizeof(set), &set);
+  struct perf_event_attr a;
+  memset(&a, 0, sizeof(a));
+  a.type = PERF_TYPE_HARDWARE;
+  a.size = sizeof(a);
+  a.disabled = 0;
+  a.exclude_hv = 1;
+  a.exclude_kernel = 1;
+  a.config = PERF_COUNT_HW_CPU_CYCLES;
+  fd_cyc = (int)syscall(__NR_perf_event_open, &a, 0, -1, -1, 0);
+  a.config = PERF_COUNT_HW_INSTRUCTIONS;
+  fd_ins = (int)syscall(__NR_perf_event_open, &a, 0, -1, -1, 0);
+  /* Mapping the event page enables scounteren on kernels that gate U-mode
+   * rdcycle behind cap_user_rdpmc.  Intentionally never unmapped or closed:
+   * either stops the counter / revokes access for the rest of the run. */
+  if (fd_cyc >= 0)
+    map_cyc = mmap(NULL, SC_PAGE_BYTES, PROT_READ, MAP_SHARED, fd_cyc, 0);
+  if (fd_ins >= 0)
+    map_ins = mmap(NULL, SC_PAGE_BYTES, PROT_READ, MAP_SHARED, fd_ins, 0);
+  (void)map_cyc;
+  (void)map_ins;
+  (void)fd_ins;
+#if defined(REG_PC)
+  sc_cycle_avail = sc_cycle_probe();
+#endif
+#endif
+}
+
 /* ---- Timer resolution gate ---------------------------------------------
  * A dependent addi chain retires at ~1 cycle/iteration.  If the counter is
  * unavailable, frozen, or coarse (e.g. accidentally wired to mtime) the
  * measured total collapses.  Fail loudly rather than emit a false negative.
  */
 static inline int sc_time_selfcheck(const char *name) {
+  sc_timer_init();
+  if (!sc_cycle_avail) {
+    printf("SCRESULT %s SKIP reason=no-user-cycle\n", name);
+    printf("[%s] SKIP: no U-mode cycle counter on this platform\n", name);
+    exit(0);
+  }
   enum { N = 1000 };
   uint64_t acc = 1;
   uint64_t t0 = sc_cycle();
@@ -121,11 +240,14 @@ static inline int sc_time_selfcheck(const char *name) {
     asm volatile("addi %0, %0, 1" : "+r"(acc));
   uint64_t t1 = sc_cycle();
   uint64_t el = t1 - t0;
-  /* The dangerous failure is a coarse/frozen counter (el < N): it would
-   * collapse cache-hit resolution and fake a negative.  No upper bound: on a
-   * shared FPGA board preemption can legitimately stretch this loop far beyond
-   * its nominal ~1 cycle/iteration, and that must not fail the gate. */
-  if (t1 <= t0 || el < N) {
+  /* The dangerous failure is a coarse/frozen counter (el << N): it would
+   * collapse cache-hit resolution and fake a negative.  A fine counter reads
+   * ~1 cycle/iteration but can under-count by a few cycles from read granularity
+   * on a superscalar core (observed 998 for 1000 dependent addi), so gate at N/2
+   * rather than N: a coarse time counter reads ~5-11 and a frozen one reads 0,
+   * both far below N/2.  No upper bound: on a shared FPGA board preemption can
+   * legitimately stretch this loop far beyond its nominal ~1 cycle/iteration. */
+  if (t1 <= t0 || el < N / 2) {
     printf("SCRESULT %s ERROR reason=timer elapsed=%llu expect>=%d\n",
            name, (unsigned long long)el, N);
     return -1;
@@ -136,11 +258,11 @@ static inline int sc_time_selfcheck(const char *name) {
 /* ---- Zicbom ------------------------------------------------------------
  * The app -march string lacks zicbom, so emit raw encodings: MISC-MEM
  * (0x0F), funct3=010, rd=x0, funct12 = 0x000 inval / 0x002 flush
- * (rapt_decode_slot.sv:330-341).
+ * (decoded in rapt_decode_slot.sv).
  *
  * U-mode legality needs menvcfg.CBIE && senvcfg.CBIE for inval, and
- * menvcfg.CBCFE && senvcfg.CBCFE for flush (rapt_decode_slot.sv:343-350).
- * pk deliberately skips those senvcfg bits (app/pk/src/pk.c:59-60), so CBO
+ * menvcfg.CBCFE && senvcfg.CBCFE for flush (gated in rapt_decode_slot.sv).
+ * pk deliberately skips those senvcfg bits (app/pk/src/pk.c), so CBO
  * is illegal under pk and the conflict-set fallback is mandatory there.
  */
 static inline void sc_cbo_inval(void *line) {

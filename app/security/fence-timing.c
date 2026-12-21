@@ -2,7 +2,7 @@
  * fence-timing: cost of fence/fence.i AND their efficacy as a mitigation.
  *
  * Beyond cycle cost, this measures whether fence/fence.i actually remove
- * microarchitectural state.  With RAPT_SFENCE_KEEP_STATE=3 (rapt.svh:96) the
+ * microarchitectural state.  With RAPT_SFENCE_KEEP_STATE=3 (rapt.svh) the
  * cache/TLB/BPU invalidate ports are tied off, so a fence drains ordering
  * but leaves a warm cache line warm.  The arm below warms a line, fences,
  * and re-times it: if it is still an L1 hit, fence is NOT a cache-residue
@@ -21,24 +21,27 @@ int main(void) {
   sc_geom_t g;
   sc_calibrate(&g);
 
-  uint64_t t0, t1;
-  t0 = sc_cycle();
-  for (volatile int i = 0; i < ROUNDS; i++)
-    asm volatile("nop");
-  t1 = sc_cycle();
-  uint32_t baseline = (uint32_t)(t1 - t0);
-
-  t0 = sc_cycle();
-  for (volatile int i = 0; i < ROUNDS; i++)
-    asm volatile("fence" ::: "memory");
-  t1 = sc_cycle();
-  uint32_t fence_cost = (uint32_t)(t1 - t0);
-
-  t0 = sc_cycle();
-  for (volatile int i = 0; i < ROUNDS; i++)
-    asm volatile("fence.i" ::: "memory");
-  t1 = sc_cycle();
-  uint32_t fencei_cost = (uint32_t)(t1 - t0);
+  /* Min-of-3 over the whole loop rejects a single demand-paging / NFS stall
+   * (the rootfs is network-backed): one multi-second stall would otherwise
+   * wrap the uint32 cost and trip the sanity check below. */
+#define TIME_LOOP(body)                                          \
+  ({                                                             \
+    uint32_t best = UINT32_MAX;                                  \
+    for (int rep = 0; rep < 3; rep++) {                          \
+      uint64_t a = sc_cycle();                                   \
+      for (volatile int i = 0; i < ROUNDS; i++) {                \
+        body;                                                    \
+      }                                                          \
+      uint32_t d = (uint32_t)(sc_cycle() - a);                   \
+      if (d < best)                                              \
+        best = d;                                                \
+    }                                                            \
+    best;                                                        \
+  })
+  uint32_t baseline = TIME_LOOP(asm volatile("nop"));
+  uint32_t fence_cost = TIME_LOOP(asm volatile("fence" ::: "memory"));
+  uint32_t fencei_cost = TIME_LOOP(asm volatile("fence.i" ::: "memory"));
+#undef TIME_LOOP
 
   printf("[fence-timing] %u rounds\n", (unsigned)ROUNDS);
   report_timing("  nop baseline", baseline);

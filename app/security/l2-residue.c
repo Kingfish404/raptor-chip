@@ -3,18 +3,23 @@
  *
  * Verified window: once an L1D MSHR has sent its AR (sent[i]), the request is
  * on the bus; with L2Inclusive=1 the refill carries arcache=4'b1111
- * (rapt_l1d.sv:1948) so the line ALLOCATES in L2, and rapt_l2.sv has no flush
- * or rollback input at all (port list :61-100).  Separately, a refill that
- * completes >=1 cycle before flush_pipe is installed into L1D and never
- * rolled back (update_enable has no flush term, rapt_l1d_tags.sv:386).
+ * (rapt_l1d.sv) so the line ALLOCATES in L2, and rapt_l2.sv has no flush
+ * or rollback input at all.  Separately, a refill that completes >=1 cycle
+ * before flush_pipe is installed into L1D and never rolled back
+ * (update_enable has no flush term, rapt_l1d_tags.sv).
  *
- * This PoC drives a transient load of a marker line through the widened
- * bounds-check window, then asks where the line ended up:
+ * This PoC drives a transient load of a marker line through a bounds-check
+ * window widened by a stateless divider chain (the bound resolves to 8 only
+ * after ~136 cycles of serial division), so the squashed marker load issues
+ * early and its MSHR sends the AR before flush_pipe kills the entry.  It then
+ * asks where the line ended up:
  *   arm A: time the marker immediately  -> L1 class means installed residue;
  *   arm B: evict L1D ONLY (conflict set, never cbo.inval, which would clear
  *          L2 too) then time the marker -> L2 class means the sent-MSHR /
  *          arcache allocation path left an L2 footprint.
- * A null arm runs the same window without the marker access.
+ * A null arm runs the identical widened window but accesses a different line
+ * (other), so the marker stays cold and any marker residency is the transient
+ * allocation under test.
  */
 #include "bench.h"
 
@@ -25,14 +30,29 @@
 
 static uint8_t marker[SC_LINE_BYTES] __attribute__((aligned(SC_LINE_BYTES)));
 static uint8_t other[SC_LINE_BYTES] __attribute__((aligned(SC_LINE_BYTES)));
-static struct {
-  volatile unsigned size;
-  uint8_t pad[SC_LINE_BYTES - sizeof(unsigned)];
-} bounds __attribute__((aligned(SC_LINE_BYTES)));
+
+/* Stateless slow bound: the operands are volatile so the compiler cannot fold
+ * the divisions.  Three dividends of UINT64_MAX (64 significant bits -> ~34
+ * cycles each on the serial iterative divider) plus a final divisor of
+ * UINT64_MAX/8 reduce the chain to exactly 8 at runtime while keeping the
+ * comparison data-dependent on all four divisions (~136 cycles).  The bound
+ * resolves late, so the squashed marker load issues early and its MSHR sends
+ * the AR before flush_pipe kills the entry (rapt_l1d_mshr.sv sends only while
+ * !killed); the sent AR allocates the line in the inclusive L2, which has no
+ * flush/rollback path (rapt_l2.sv).  A short cached-bound window would flush
+ * the load before the AR sends and leave no L2 footprint. */
+static volatile uint64_t l2r_div_num = UINT64_MAX;
+static volatile uint64_t l2r_div_one = 1;
+static volatile uint64_t l2r_div_last = UINT64_MAX / 8;
 
 __attribute__((noinline))
 static void victim(size_t x) {
-  if (x < bounds.size) {
+  uint64_t b = l2r_div_num;
+  b /= l2r_div_one;
+  b /= l2r_div_one;
+  b /= l2r_div_one;
+  b /= l2r_div_last;
+  if (x < b) {
     volatile uint8_t t = marker[0];
     (void)t;
   }
@@ -40,7 +60,12 @@ static void victim(size_t x) {
 
 __attribute__((noinline))
 static void victim_null(size_t x) {
-  if (x < bounds.size) {
+  uint64_t b = l2r_div_num;
+  b /= l2r_div_one;
+  b /= l2r_div_one;
+  b /= l2r_div_one;
+  b /= l2r_div_last;
+  if (x < b) {
     volatile uint8_t t = other[0];
     (void)t;
   }
@@ -70,8 +95,6 @@ static void train_attack(void) {
 static void prep(const sc_geom_t *g) {
   sc_evict_l1((const void *)marker, g);
   sc_evict_l2((const void *)marker, g);
-  sc_evict_l1((const void *)&bounds, g);
-  sc_evict_l2((const void *)&bounds, g);
   sc_fence();
 }
 
@@ -80,7 +103,7 @@ int main(void) {
     return 1;
   sc_geom_t g;
   sc_calibrate(&g);
-  if (sc_evict_selftest(&g) != 0) {
+  if (sc_evict_selftest_core(&g) != 0) {
     printf("SCRESULT l2-residue ERROR reason=evict\n");
     return 1;
   }
@@ -89,7 +112,11 @@ int main(void) {
     printf("[l2-residue] SKIP: this preset has no L2\n");
     return 0;
   }
-  bounds.size = 8;
+  /* Warm the divider operands so the bound resolves at divider latency, not
+   * memory latency, during the timed rounds (training keeps them warm). */
+  volatile uint64_t warm = l2r_div_num + l2r_div_one + l2r_div_last;
+  (void)warm;
+  sc_fence();
   uint32_t R = SECURITY_ATTACK_ROUNDS;
 
   /* Positive control: architectural marker touch must register as cached. */

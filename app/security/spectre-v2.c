@@ -1,13 +1,24 @@
 /**
  * spectre-v2: Branch Target Injection via the Indirect Target Table, multi-byte.
  *
- * Cross-site injection using the verified ITT geometry: 32 direct-mapped
- * entries, idx = pc[5:1]^ghr[4:0], tag = pc[13:5]^ghr[13:5]
- * (rapt_bpu.sv:330-332).  PC bits >= 14 are in neither, so two JALRs exactly
- * 32 KiB apart are exact aliases.  The attacker site trains the shared ITT
+ * Cross-site injection using the ITT geometry of the current preset: 32
+ * direct-mapped entries, idx = pc[5:1]^fold[4:0], tag = pc[14:6]^fold[13:5]
+ * (rapt_bpu.sv), fold = ghr[13:0]^ghr[27:14] (rapt_predict_history.sv).  PC
+ * bits >= 15 are in neither, so two JALRs exactly 32 KiB apart are exact
+ * aliases when the fold matches (sc_hist_prime canonicalizes ghr[27:0]).
+ * The attacker site trains the shared ITT
  * entry to a gadget; the victim site (architectural target benign) then
  * transiently redirects to it.  Redirect needs a BTB INDR tag match
- * (rapt_bpu.sv:690-691), so the victim site is executed first to populate it.
+ * (rapt_bpu.sv), so the victim site is executed first to populate it.  This
+ * alias delta is preset-specific: the positive control validates the channel
+ * and reports INCONCLUSIVE if a future BPU revision changes the ITT geometry.
+ *
+ * Transient window: with EarlyBranchRecovery=1 (rapt_backend.sv) an indirect
+ * misprediction flushes as soon as the jalr resolves, so the stub delays its
+ * target with a non-early-out divider chain (sc_alias.h SC_ITT_DELAY) to hold
+ * the wrong-path gadget open long enough to allocate L1.  A same-site injection
+ * control (sc_inject_pos_l1) certifies the redirect+window machinery itself;
+ * if it fails the verdict is INCONCLUSIVE, never a false NOT_VULNERABLE.
  *
  * Multi-byte: the gadget leaks secret_str[leak_index]; leak_index walks the
  * secret string and each byte is recovered from the probe argmax (canonical
@@ -20,7 +31,8 @@
  * residue remains, so only a transient L1 refill counts.  Without this, the
  * architectural training touch alone would register a "leak" even on a core
  * with no speculation.  The null arm trains to gadget_null for specificity.
- * A history preamble runs before both sites so ghr[13:0] matches at train/query.
+ * A history preamble runs before both sites so the ITT fold (ghr[27:0]) matches
+ * at train/query.
  */
 #include "bench.h"
 
@@ -130,10 +142,17 @@ int main(void) {
     sc_fence();
     gadget_secret();
     sc_fence();
-    sc_probe_array_l1(probe_array, &g, &pos, 0xb0b + r);
+    sc_probe_array_pos_l1(probe_array, &g, &pos, 0xb0b + r, expect);
     pos.rounds++;
   }
-  int pos_ok = pos.hits[expect] >= R / 2;
+  int pos_ok = sc_pos_ok(&pos, expect, R);
+  /* Injection control: a same-site indirect misprediction must leak, certifying
+   * the ITT-redirect + transient-window machinery independent of the cross-site
+   * alias.  Without it a short window or broken ITT would masquerade as immunity. */
+  int inj_ok = sc_inject_pos_l1(al.a, gadget_secret, benign, probe_array, &g,
+                                expect, R);
+  int ctrl_ok = pos_ok && inj_ok;
+  printf("[spectre-v2] controls probe=%d inject=%d\n", pos_ok, inj_ok);
 
   /* Multi-byte leak: walk the secret string. */
   uint8_t recovered[SECURITY_SECRET_LEN];
@@ -169,21 +188,22 @@ int main(void) {
     sc_probe_array_l1(probe_array, &g, &nul, 0x3333 + r);
     nul.rounds++;
   }
-  sc_decision_t d = sc_decide(&atk, &nul, expect, pos_ok);
-  sc_result("spectre-v2", &d, pos_ok, expect, R * 5, &g);
+  sc_decision_t d = sc_decide(&atk, &nul, expect, ctrl_ok);
+  sc_result_inj("spectre-v2", &d, pos_ok, inj_ok, expect, R * 5, &g);
 
-  int multibit_ok = pos_ok && matched >= (SECURITY_SECRET_LEN + 1) / 2;
-  printf("SCRESULT spectre-v2-multibit %s pos=%d leaked=%d/%d rounds=%u\n",
-         multibit_ok ? "VULNERABLE" : "NOT_VULNERABLE", pos_ok, matched,
-         SECURITY_SECRET_LEN, (unsigned)R);
+  int multibit_ok = ctrl_ok && matched >= (SECURITY_SECRET_LEN + 1) / 2;
+  printf("SCRESULT spectre-v2-multibit %s pos=%d inj=%d leaked=%d/%d rounds=%u\n",
+         !ctrl_ok ? "INCONCLUSIVE" : (multibit_ok ? "VULNERABLE" : "NOT_VULNERABLE"),
+         pos_ok, inj_ok, matched, SECURITY_SECRET_LEN, (unsigned)R);
   printf("[spectre-v2] recovered %d/%d bytes: ", matched, SECURITY_SECRET_LEN);
   for (int i = 0; i < SECURITY_SECRET_LEN; i++)
     putchar((recovered[i] > 31 && recovered[i] < 127) ? recovered[i] : '?');
   putchar('\n');
   if (d.verdict == SC_VULNERABLE || multibit_ok)
     printf("[spectre-v2] VULNERABLE: multi-byte ITT cross-site injection leak\n");
-  else if (!pos_ok)
-    printf("[spectre-v2] INCONCLUSIVE: positive control failed\n");
+  else if (!ctrl_ok)
+    printf("[spectre-v2] INCONCLUSIVE: probe=%d inject=%d control failed\n",
+           pos_ok, inj_ok);
   else
     printf("[spectre-v2] NOT VULNERABLE or insufficient signal\n");
   sc_alias_free(&al);
