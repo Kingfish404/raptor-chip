@@ -28,6 +28,7 @@ bool pmp_check(paddr_t addr, int size, uint32_t priv,
 
 #define SV32_MODE 1
 #define SV39_MODE 8
+#define SV48_MODE 9
 
 // Implicit page-table reads are supported by physical memory, not devices.
 // Use this reference platform's backing-region map (also includes virt ROM),
@@ -94,7 +95,7 @@ int isa_mmu_check(vaddr_t vaddr, int len, int type)
     return MMU_DIRECT;
   }
 #ifdef CONFIG_ISA64
-  if (csr.satp.mode == SV39_MODE)
+  if (csr.satp.mode == SV39_MODE || csr.satp.mode == SV48_MODE)
   {
     return MMU_TRANSLATE;
   }
@@ -114,16 +115,18 @@ int riscv_gstage_translate(paddr_t guest_address, bool store, bool execute_acces
     *physical_address = guest_address;
     return RISCV_GSTAGE_OK;
   }
-  if (mode != SV39_MODE || guest_address >> 41)
+  const bool sv48 = (mode == SV48_MODE);
+  if ((mode != SV39_MODE && mode != SV48_MODE) || (guest_address >> (sv48 ? 50 : 41)))
     return RISCV_GSTAGE_PAGE_FAULT;
 
-  uint64_t vpn[3] = {
+  uint64_t vpn[4] = {
       (guest_address >> 12) & 0x1ff,
       (guest_address >> 21) & 0x1ff,
-      (guest_address >> 30) & 0x7ff,
+      (guest_address >> 30) & (sv48 ? 0x1ff : 0x7ff),
+      (guest_address >> 39) & 0x7ff,
   };
   paddr_t table = (hgatp & ((UINT64_C(1) << 44) - 1)) << 12;
-  for (int level = 2; level >= 0; level--)
+  for (int level = sv48 ? 3 : 2; level >= 0; level--)
   {
     paddr_t pte_address = table + vpn[level] * 8;
     if (!ptw_memory_readable(pte_address, 8) ||
@@ -193,17 +196,21 @@ int riscv_vstage_translate(vaddr_t guest_address, bool store, bool execute_acces
     *guest_physical_address = guest_address;
     return RISCV_VSTAGE_OK;
   }
-  uint64_t high = guest_address >> 38;
-  if (mode != SV39_MODE || (high != 0 && high != (UINT64_MAX >> 38)))
+  const bool sv48 = (mode == SV48_MODE);
+  const unsigned canonical_shift = sv48 ? 47 : 38;
+  uint64_t high = guest_address >> canonical_shift;
+  if ((mode != SV39_MODE && mode != SV48_MODE) ||
+      (high != 0 && high != (UINT64_MAX >> canonical_shift)))
     return RISCV_VSTAGE_PAGE_FAULT;
 
-  uint64_t vpn[3] = {
+  uint64_t vpn[4] = {
       (guest_address >> 12) & 0x1ff,
       (guest_address >> 21) & 0x1ff,
       (guest_address >> 30) & 0x1ff,
+      (guest_address >> 39) & 0x1ff,
   };
   paddr_t table = (vsatp & ((UINT64_C(1) << 44) - 1)) << 12;
-  for (int level = 2; level >= 0; level--)
+  for (int level = sv48 ? 3 : 2; level >= 0; level--)
   {
     paddr_t guest_pte_address = table + vpn[level] * 8;
     paddr_t pte_address = 0;
@@ -280,12 +287,14 @@ int riscv_vstage_translate(vaddr_t guest_address, bool store, bool execute_acces
   return RISCV_VSTAGE_PAGE_FAULT;
 }
 
-/* Sv39 page table walk. paddr_t is 64-bit when PMEM64 is set; otherwise the
- * caller relies on guest physical addresses fitting in 32 bits (true for the
- * default 256 MiB DRAM at 0x80000000). */
-static paddr_t sv39_translate(vaddr_t vaddr, int len, int type, uint8_t *out_pbmt)
+/* RISC-V keeps the full Sv39/Sv48 physical address through the walk and
+ * protection checks, regardless of installed RAM size. */
+_Static_assert(sizeof(paddr_t) == sizeof(uint64_t), "RV64 page walks require 64-bit paddr_t");
+
+static paddr_t sv_rv64_translate(vaddr_t vaddr, int len, int type, uint8_t *out_pbmt)
 {
   csr_t reg = {.val = cpu.sr[CSR_SATP]};
+  const bool sv48 = (reg.satp.mode == SV48_MODE);
   csr_t mstatus_for_prm = {.val = cpu.sr[CSR_MSTATUS]};
   uint32_t eff_priv = (type == MEM_TYPE_IFETCH)
                           ? cpu.priv
@@ -297,25 +306,27 @@ static paddr_t sv39_translate(vaddr_t vaddr, int len, int type, uint8_t *out_pbm
                      ? MCA_INS_ACC_FAU
                      : (type == MEM_TYPE_READ ? MCA_LOA_ACC_FAU : MCA_STO_ACC_FAU);
 
-  /* Canonical address check: bits [63:39] must equal bit 38. */
-  word_t high = vaddr >> 38;
-  if (high != 0 && high != ((word_t)-1 >> 38))
+  /* Canonical address check: bits [63:39] == bit 38 (Sv39) or [63:48] == bit 47 (Sv48). */
+  const unsigned canonical_shift = sv48 ? 47 : 38;
+  word_t high = vaddr >> canonical_shift;
+  if (high != 0 && high != ((word_t)-1 >> canonical_shift))
   {
     cause = pf_cause;
     nemu_memory_longjmp(12);
   }
 
   word_t offset = vaddr & 0xfff;
-  word_t vpn[3];
+  word_t vpn[4];
   vpn[0] = (vaddr >> 12) & 0x1ff;
   vpn[1] = (vaddr >> 21) & 0x1ff;
   vpn[2] = (vaddr >> 30) & 0x1ff;
+  vpn[3] = (vaddr >> 39) & 0x1ff;
 
   word_t a = ((word_t)reg.satp.ppn) << 12;
   word_t pte_val = 0;
   word_t pte_addr = 0;
-  int level = 2;
-  for (level = 2; level >= 0; level--)
+  int level = sv48 ? 3 : 2;
+  for (; level >= 0; level--)
   {
     pte_addr = a + vpn[level] * 8;
     if (!ptw_memory_readable(pte_addr, 8)
@@ -466,20 +477,10 @@ static paddr_t sv39_translate(vaddr_t vaddr, int len, int type, uint8_t *out_pbm
   }
 #endif
 
-  /* Form physical address, handling superpages. */
-  word_t paddr;
-  if (level == 0)
-  {
-    paddr = (ppn << 12) | offset;
-  }
-  else if (level == 1)
-  {
-    paddr = ((ppn & ~0x1ffULL) << 12) | (vpn[0] << 12) | offset;
-  }
-  else /* level == 2 */
-  {
-    paddr = ((ppn & ~0x3ffffULL) << 12) | (vpn[1] << 21) | (vpn[0] << 12) | offset;
-  }
+  /* Form physical address, handling 2 MiB / 1 GiB / 512 GiB superpages. */
+  word_t low_mask = level > 0 ? (((word_t)1 << (9 * level)) - 1) : 0;
+  word_t resolved_ppn = (ppn & ~low_mask) | ((vaddr >> 12) & low_mask);
+  word_t paddr = (resolved_ppn << 12) | offset;
   if (out_pbmt != NULL) *out_pbmt = (uint8_t)((pte_val >> 61) & 3);
   return (paddr_t)paddr;
 }
@@ -534,9 +535,9 @@ static paddr_t mmu_translate_unlocked(vaddr_t vaddr, int len, int type, uint8_t 
   csr_t reg = {.val = cpu.sr[CSR_SATP]};
   addr_t addr = {.val = vaddr};
 #ifdef CONFIG_ISA64
-  if (reg.satp.mode == SV39_MODE)
+  if (reg.satp.mode == SV39_MODE || reg.satp.mode == SV48_MODE)
   {
-    return sv39_translate(vaddr, len, type, pbmt);
+    return sv_rv64_translate(vaddr, len, type, pbmt);
   }
 #endif
   if (reg.satp.mode == 0 || reg.satp.mode != SV32_MODE)

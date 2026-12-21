@@ -778,6 +778,7 @@ module tb_ifetch_translate;
       if (response_valid) responses <= responses + 1;
     end
   rapt_ifetch_translate dut (
+      .sv48(1'b0),
       .pmp_addr_o(),
       .pmp_size_m1_o(),
       .pmp_priv_o(),
@@ -788,8 +789,10 @@ module tb_ifetch_translate;
       .guest_en(1'b0),
       .vs_en(1'b0),
       .vsatp_ppn('0),
+      .vs_sv48(1'b0),
       .g_en(1'b0),
       .hgatp_ppn('0),
+      .g_sv48(1'b0),
       .vs_pbmte(1'b0),
       .g_mxr(1'b0),
       .response_gpa(),

@@ -43,8 +43,7 @@ package rapt_pkg;
     logic [7:0] version;
   } mem_context_t;
 
-  // Ignore only the configured tag bits. The resulting address still passes
-  // the ordinary canonicality, translation, and protection checks.
+  // Strip only the configured tag bits before canonicality, translation and protection checks.
   function automatic logic [63:0] mask_pointer(input logic [63:0] address, input logic [1:0] pmm,
                                                input logic translated);
     case (pmm)
@@ -54,17 +53,16 @@ package rapt_pkg;
     endcase
   endfunction
 
-  // Walk results omit the architectural V bit. Keep the cached D..R layout
-  // common to PTW responses, TLB rows and permission checks.
+  // PTW responses, TLB rows and permission checks share D..R flags. V is implicit.
   typedef struct packed {
     logic dirty, accessed, global_mapping, user_page, execute, writable, readable;
   } tlb_flags_t;
 
-  // One arbitrated L2 translation-cache port per walker. Requests remain
-  // stable until ready; only lookups receive a registered response.
+  // Hold L2 TLB requests until ready. Only lookups receive a registered response.
   typedef struct packed {
     logic valid;
     logic fill;
+    logic sv48;
     logic [`RAPT_XLEN-1:12] vtag;
     logic [8:0] asid;
     logic [`RAPT_CSR_SATP_PPN_W-1:0] root;
@@ -73,7 +71,7 @@ package rapt_pkg;
     logic [`RAPT_XLEN-1:10] ptag;
     tlb_flags_t pte;
     logic [1:0] pbmt;
-    logic [1:0] level;
+    logic [2:0] level;
   } l2tlb_req_t;
 
   typedef struct packed {
@@ -82,40 +80,42 @@ package rapt_pkg;
     logic [`RAPT_XLEN-1:10] ptag;
     tlb_flags_t pte;
     logic [1:0] pbmt;
-    logic [1:0] level;
+    logic [2:0] level;
   } l2tlb_rsp_t;
 
   // Low VPN bits supplied by the lookup address for each PTW leaf encoding.
-  // RV64 level 3 is the 64 KiB Svnapot leaf.
-  function automatic logic [17:0] tlb_offset_mask(input logic [1:0] level, input logic rv64);
-    if (!rv64) return level == 1 ? 18'h003ff : '0;
+  // RV64 level 3 is the 64 KiB Svnapot leaf; level 4 is the 512 GiB Sv48 terapage.
+  function automatic logic [26:0] tlb_offset_mask(input logic [2:0] level, input logic rv64);
+    if (!rv64) return level == 3'd1 ? 27'h000_03ff : '0;
     case (level)
-      2'd1: return 18'h001ff;
-      2'd2: return '1;
-      2'd3: return 18'h0000f;
+      3'd1: return 27'h000_01ff;
+      3'd2: return 27'h003_ffff;
+      3'd3: return 27'h000_000f;
+      3'd4: return 27'h7ff_ffff;
       default: return '0;
     endcase
   endfunction
 
-  function automatic logic tlb_vpn_match(input logic [26:0] entry_vpn, query_vpn,
-                                         input logic [1:0] level, input logic rv64);
-    logic [26:0] mask;
-    mask = {rv64 ? 7'b0 : 7'h7f, 2'b0, tlb_offset_mask(level, rv64)};
+  function automatic logic tlb_vpn_match(input logic [35:0] entry_vpn, query_vpn,
+                                         input logic [2:0] level, input logic rv64);
+    logic [35:0] mask;
+    mask = rv64 ?
+        {9'b0, tlb_offset_mask(level, 1'b1)} : {16'hffff, 10'b0, (level == 3'd1 ? 10'h3ff : 10'd0)};
     return ((entry_vpn ^ query_vpn) & ~mask) == '0;
   endfunction
 
   typedef logic [`RAPT_PADDR_BITS-13:0] tlb_ppn_t;
-  function automatic tlb_ppn_t tlb_resolve_ppn(input tlb_ppn_t ppn, input logic [17:0] vpn_low,
-                                               input logic [1:0] level, input logic rv64);
-    tlb_ppn_t mask;
-    mask = tlb_ppn_t'(tlb_offset_mask(level, rv64));
-    return (ppn & ~mask) | (tlb_ppn_t'(vpn_low) & mask);
+  function automatic logic [43:0] tlb_resolve_ppn(input tlb_ppn_t ppn, input logic [26:0] vpn_low,
+                                                  input logic [2:0] level, input logic rv64);
+    logic [43:0] mask;
+    mask = 44'(tlb_offset_mask(level, rv64));
+    return (44'(ppn) & ~mask) | (44'(vpn_low) & mask);
   endfunction
 
   // A fence naming any address in a leaf invalidates all its cached fragments.
   function automatic logic tlb_sfence_match(
-      input logic [26:0] entry_vpn, input logic [1:0] entry_level, input logic [8:0] entry_asid,
-      input logic entry_global, input logic [26:0] fence_vpn, input logic [8:0] fence_asid,
+      input logic [35:0] entry_vpn, input logic [2:0] entry_level, input logic [8:0] entry_asid,
+      input logic entry_global, input logic [35:0] fence_vpn, input logic [8:0] fence_asid,
       input logic all_vpn, input logic all_asid, input logic rv64);
     return (all_vpn || tlb_vpn_match(entry_vpn, fence_vpn, entry_level, rv64)) &&
         (all_asid || (!entry_global && entry_asid == fence_asid));

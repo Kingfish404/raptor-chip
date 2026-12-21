@@ -111,6 +111,7 @@ module rapt_l1i #(
   logic [L1I_LINE_LEN-1:0] addr_offset, addr_offset_next, offset_fetch;
   logic hit, hit_next;
   logic mmu_en, tlb_hit, l1_tlb_hit, itlb_fill_valid, itlb_flush, ptw_cancel;
+  logic l1_pte_ok;
   logic [XLEN-1:10] itlb_ptag, l1_itlb_ptag;
   logic [6:0] itlb_pte;
   logic [1:0] itlb_pbmt;
@@ -122,7 +123,8 @@ module rapt_l1i #(
   logic [XLEN-1:10] ptw_result_ptag;
   logic [XLEN-1:12] ptw_result_vtag;
   logic [6:0] ptw_result_pte;
-  logic [1:0] ptw_result_pbmt, ptw_result_level;
+  logic [1:0] ptw_result_pbmt;
+  logic [2:0] ptw_result_level;
   logic pf_fetch_tlb, pf_fetch_ptw;
   logic pmp_iptw_fault, pmp_fetch_fault_lo, pmp_fetch_pmp_fault, pmp_fetch_fault;
   logic l1i_fill_en, l1i_tag_valid_set, l1i_tag_inv, cache_ar_accept;
@@ -281,15 +283,19 @@ module rapt_l1i #(
   wire [2:0] unused_iptw_g_perm;
   wire vs_bare_fetch = csr_bcast.virt && !csr_bcast.vsatp_en;
   wire [1:0] itlb_mode = !csr_bcast.virt ? 2'b00 : (csr_bcast.vsatp_en ? 2'b01 : 2'b10);
+  wire itlb_sv48 = csr_bcast.virt
+      ? (csr_bcast.vsatp_en ? csr_bcast.vsatp_sv48 : csr_bcast.hgatp_sv48)
+      : csr_bcast.satp_sv48;
   wire [8:0] itlb_asid = csr_bcast.virt
       ? (csr_bcast.vsatp_en ? csr_bcast.vsatp_asid : 9'd0)
       : csr_bcast.satp_asid;
-  wire hgatp_itlb_flush = csr_bcast.hgatp_flush;
+  wire hgatp_itlb_flush = csr_bcast.hgatp_flush || csr_bcast.mmu_mode_flush;
 `else
   wire vs_bare_fetch = 1'b0;
   wire [1:0] itlb_mode = 2'b00;
+  wire itlb_sv48 = csr_bcast.satp_sv48;
   wire [8:0] itlb_asid = csr_bcast.satp_asid;
-  wire hgatp_itlb_flush = 1'b0;
+  wire hgatp_itlb_flush = csr_bcast.mmu_mode_flush;
 `endif
   logic slow_read, slow_ptw;
   logic [XLEN-1:0] slow_read_addr, slow_ptw_addr;
@@ -390,12 +396,15 @@ module rapt_l1i #(
       .sbe(csr_bcast.sbe),
       .priv(csr_bcast.priv),
       .satp_ppn(csr_bcast.satp_ppn),
+      .sv48(csr_bcast.satp_sv48),
 `ifdef RAPT_H_EXTENSION
       .guest_en(csr_bcast.virt),
       .vs_en(csr_bcast.vsatp_en),
       .vsatp_ppn(csr_bcast.vsatp_ppn),
+      .vs_sv48(csr_bcast.vsatp_sv48),
       .g_en(csr_bcast.hgatp_en),
       .hgatp_ppn(csr_bcast.hgatp_ppn),
+      .g_sv48(csr_bcast.hgatp_sv48),
       .vs_pbmte(csr_bcast.henvcfg_pbmte),
       .g_mxr(1'b0),
 `endif
@@ -646,6 +655,7 @@ module rapt_l1i #(
       .mmu_en(mmu_en),
       .vs_bare_fetch(vs_bare_fetch),
       .itlb_mode(itlb_mode),
+      .itlb_sv48(itlb_sv48),
       .itlb_asid(itlb_asid),
       .hgatp_itlb_flush(hgatp_itlb_flush),
       .pmp_flush(pmp_flush),
@@ -668,6 +678,7 @@ module rapt_l1i #(
       .itlb_pte(itlb_pte),
       .itlb_pbmt(itlb_pbmt),
       .l1_tlb_hit(l1_tlb_hit),
+      .l1_pte_ok(l1_pte_ok),
       .l1_itlb_ptag(l1_itlb_ptag),
       .itlb_fill_valid(itlb_fill_valid),
       .itlb_flush(itlb_flush),
@@ -698,6 +709,7 @@ module rapt_l1i #(
       .kill(ptw_cancel || (!slow_active && l1i_bus.ptw_rerr)),
       .vaddr(fetch_pc),
       .satp_ppn(csr_bcast.satp_ppn),
+      .sv48(csr_bcast.satp_sv48),
       .mmu_en(mmu_en),
       .pbmte(csr_bcast.menvcfg_pbmte),
       .sbe(csr_bcast.sbe),
@@ -706,8 +718,10 @@ module rapt_l1i #(
       .guest_en(csr_bcast.virt),
       .vs_en(csr_bcast.vsatp_en),
       .vsatp_ppn(csr_bcast.vsatp_ppn),
+      .vs_sv48(csr_bcast.vsatp_sv48),
       .g_en(csr_bcast.hgatp_en),
       .hgatp_ppn(csr_bcast.hgatp_ppn),
+      .g_sv48(csr_bcast.hgatp_sv48),
       .vs_priv_s(csr_bcast.priv == `RAPT_PRIV_S),
       .vs_sum(1'b0),
       .vs_mxr(1'b0),
@@ -1072,6 +1086,8 @@ module rapt_l1i #(
       .vs_bare_fetch(vs_bare_fetch),
       .tlb_hit(tlb_hit),
       .l1_tlb_hit(l1_tlb_hit),
+      .l1_pte_ok(l1_pte_ok),
+      .l1_ppn_overflow(!rapt_pkg::tlb_ppn_fits(l1_itlb_ptag)),
       .pf_fetch_tlb(pf_fetch_tlb),
       .pf_fetch_ptw(pf_fetch_ptw),
       .pmp_fetch_pmp_fault(pmp_fetch_pmp_fault),

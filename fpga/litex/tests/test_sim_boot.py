@@ -17,7 +17,7 @@ class SimBootTest(unittest.TestCase):
     def test_build_id_cannot_displace_reset_entry(self):
         with tempfile.TemporaryDirectory(prefix="raptor-chip-rom-test-", dir="/tmp") as tmp:
             root = Path(tmp)
-            for xlen, abi, mmu in ((32, "ilp32", "sv32"), (64, "lp64", "sv39")):
+            for xlen, abi, mmu in ((32, "ilp32", "sv32"), (64, "lp64", "sv48")):
                 with self.subTest(xlen=xlen):
                     output = root / f"linux{xlen}"
                     dtb = output / "litex-soc.dtb"

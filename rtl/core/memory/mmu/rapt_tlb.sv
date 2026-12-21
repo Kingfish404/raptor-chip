@@ -1,6 +1,6 @@
 `include "rapt.svh"
 
-// Fully-associative TLB for Sv32/Sv39 page translation with ASID support.
+// Fully-associative TLB for Sv32/Sv39/Sv48 page translation with ASID support.
 // Both configurations implement ASIDLEN=9; the RV64 satp WARL logic clears
 // the seven unimplemented high ASID bits on write.
 // Combinational lookup, sequential fill, invalid-first round-robin replacement.
@@ -20,7 +20,7 @@ module rapt_tlb #(
     input flush,
     // Flush remains unconditional (for example PMP changes); SFENCE is selective.
     input logic sfence_valid,
-    input logic [26:0] sfence_vpn,
+    input logic [35:0] sfence_vpn,
     input logic [8:0] sfence_asid,
     input logic sfence_all_vpn,
     input logic sfence_all_asid,
@@ -29,6 +29,7 @@ module rapt_tlb #(
     // Unused when access-based replacement is disabled.
     /* verilator lint_off UNUSEDSIGNAL */
     input logic lookup_valid,
+    input logic lookup_sv48,
     /* verilator lint_on UNUSEDSIGNAL */
     input  logic [ReadPorts-1:0][XLEN-1:12] lookup_vtag,
     input  logic [      8:0] lookup_asid,
@@ -42,10 +43,13 @@ module rapt_tlb #(
 
     output logic [EntryIdxW-1:0] lookup_hit_idx,
     output logic [EntryIdxW-1:0] fill_idx,
-    output logic [1:0] lookup_level,
+    output logic [2:0] lookup_level,
 
     // Fill (sequential, latched on posedge clock)
     input logic             fill_valid,
+    /* verilator lint_off UNUSEDSIGNAL */
+    input logic             fill_sv48,
+    /* verilator lint_on UNUSEDSIGNAL */
     input logic [XLEN-1:10] fill_ptag,
     input logic [XLEN-1:12] fill_vtag,
     input logic [      8:0] fill_asid,
@@ -54,16 +58,16 @@ module rapt_tlb #(
 `endif
     input rapt_pkg::tlb_flags_t fill_pte,
     input logic [      1:0] fill_pbmt,
-    input logic [      1:0] fill_level
+    input logic [      2:0] fill_level
 );
 
   // Cache only the implemented PA bits. The full walk result is checked
   // before installation, so an unsupported PPN cannot alias low memory.
-  localparam int VAddrBits  = XLEN == 64 ? 39 : 32;
+  localparam int VAddrBits  = XLEN == 64 ? 48 : 32;
   localparam int PtePpnBits = `RAPT_PADDR_BITS - 12;
   logic [   ENTRIES-1:0] valid;
   logic [   ENTRIES-1:0] sfence_matches;
-  logic [           1:0] levels         [ENTRIES];
+  logic [           2:0] levels         [ENTRIES];
   logic [VAddrBits-1:12] vtags          [ENTRIES];
   logic [PtePpnBits-1:0] ptags          [ENTRIES];
   logic [           8:0] asids          [ENTRIES];
@@ -73,6 +77,7 @@ module rapt_tlb #(
   logic [           1:0] modes          [ENTRIES];
   logic [           1:0] gpa_hi         [ENTRIES];
   logic [           1:0] fill_gpa_hi;
+  logic [           1:0] lookup_gpa_hi  [ReadPorts];
 `endif
 
   logic [ENTRIES-1:0] fill_conflict;
@@ -89,38 +94,66 @@ module rapt_tlb #(
   logic [EntryIdxW-1:0] first_invalid_idx;
   logic has_invalid;
   logic fill_canonical, fill_encodable;
+  logic [ReadPorts-1:0] lookup_canonical;
 
   // A non-canonical lookup must miss so the PTW reports the original VA's
   // page fault. Comparing only the compact VPN would otherwise create aliases.
-  function automatic logic canonical(input logic [XLEN-1:12] vpn, input logic guest_physical);
-    if (XLEN == 64 && guest_physical) return (vpn >> (41 - 12)) == '0;
-    return vpn == (XLEN - 12)'($signed(vpn[VAddrBits-1:12]));
-  endfunction
 `ifdef RAPT_H_EXTENSION
-  assign fill_gpa_hi = 2'(fill_vtag >> (39 - 12));
   wire fill_guest = fill_mode == 2'b10;
   wire lookup_guest = lookup_mode == 2'b10;
 `else
   wire fill_guest = 1'b0;
   wire lookup_guest = 1'b0;
 `endif
-  assign fill_canonical = canonical(fill_vtag, fill_guest);
+  if (XLEN == 64) begin : g_canon64
+    wire fill_va_ok = fill_sv48
+        ? (fill_vtag == (XLEN - 12)'($signed(fill_vtag[47:12])))
+        : (fill_vtag == (XLEN - 12)'($signed(fill_vtag[38:12])));
+    wire fill_gpa_ok = fill_sv48
+        ? (fill_vtag[XLEN-1:50] == '0) : (fill_vtag[XLEN-1:41] == '0);
+    assign fill_canonical = fill_guest ? fill_gpa_ok : fill_va_ok;
+`ifdef RAPT_H_EXTENSION
+    assign fill_gpa_hi = fill_vtag[49:48];
+`endif
+    for (genvar r = 0; r < ReadPorts; r++) begin : g_read_canon
+      wire r_va_ok = lookup_sv48
+          ? (lookup_vtag[r] == (XLEN - 12)'($signed(lookup_vtag[r][47:12])))
+          : (lookup_vtag[r] == (XLEN - 12)'($signed(lookup_vtag[r][38:12])));
+      wire r_gpa_ok = lookup_sv48
+          ? (lookup_vtag[r][XLEN-1:50] == '0) : (lookup_vtag[r][XLEN-1:41] == '0);
+      assign lookup_canonical[r] = lookup_guest ? r_gpa_ok : r_va_ok;
+`ifdef RAPT_H_EXTENSION
+      assign lookup_gpa_hi[r] = lookup_vtag[r][49:48];
+`endif
+    end
+  end else begin : g_canon32
+    assign fill_canonical = 1'b1;
+`ifdef RAPT_H_EXTENSION
+    assign fill_gpa_hi = 2'b00;
+`endif
+    for (genvar r = 0; r < ReadPorts; r++) begin : g_read_canon
+      assign lookup_canonical[r] = 1'b1;
+`ifdef RAPT_H_EXTENSION
+      assign lookup_gpa_hi[r] = 2'b00;
+`endif
+    end
+  end
   // The PTW reports the VS leaf for a composed VS/G translation. A finer G
   // leaf can restrict its coverage. Keep those entries exact for lookup and
   // retain the original leaf level for selective fences.
-  logic [1:0] match_level[ENTRIES];
+  logic [2:0] match_level[ENTRIES];
 `ifdef RAPT_H_EXTENSION
-  wire [1:0] fill_match_level = fill_mode == 2'b01 ? 2'd0 : fill_level;
+  wire [2:0] fill_match_level = fill_mode == 2'b01 ? 3'd0 : fill_level;
   for (genvar i = 0; i < ENTRIES; i++) begin : g_match_level
-    assign match_level[i] = modes[i] == 2'b01 ? 2'd0 : levels[i];
+    assign match_level[i] = modes[i] == 2'b01 ? 3'd0 : levels[i];
   end
 `else
-  wire [1:0] fill_match_level = fill_level;
+  wire [2:0] fill_match_level = fill_level;
   assign match_level = levels;
 `endif
   assign fill_encodable = fill_canonical && fill_ptag == (XLEN - 10)'(PtePpnBits'(fill_ptag));
 
-  wire [17:0] fill_offset = rapt_pkg::tlb_offset_mask(fill_match_level, XLEN == 64);
+  wire [26:0] fill_offset = rapt_pkg::tlb_offset_mask(fill_match_level, XLEN == 64);
   generate
     for (genvar i = 0; i < ENTRIES; i++) begin : gen_tlb_match
 `ifdef RAPT_H_EXTENSION
@@ -129,18 +162,20 @@ module rapt_tlb #(
 `else
       wire fill_mode_match = 1'b1;
 `endif
-      wire [26:0] entry_vpn = 27'(vtags[i]);
-      wire [26:0] fill_vpn = 27'(fill_vtag[VAddrBits-1:12]);
+      wire [35:0] entry_vpn = 36'(vtags[i]);
+      wire [35:0] fill_vpn = 36'(fill_vtag[VAddrBits-1:12]);
       // RISC-V leaf offsets are nested, so the union of their masks covers both leaves.
-      wire [26:0] ignore_bits = {XLEN == 64 ? 7'b0 : 7'h7f, 2'b0,
-          fill_offset | rapt_pkg::tlb_offset_mask(match_level[i], XLEN == 64)};
+      wire [26:0] merged_offset = fill_offset
+          | rapt_pkg::tlb_offset_mask(match_level[i], XLEN == 64);
+      wire [35:0] ignore_bits = XLEN == 64
+          ? {9'b0, merged_offset} : {16'hffff, 10'b0, merged_offset[9:0]};
       wire overlap = ((entry_vpn ^ fill_vpn) & ~ignore_bits) == '0;
       // With an inclusive micro-TLB, a global and a local mapping for
       // the same page must agree on a unique backing slot for every ASID.
       assign fill_conflict[i] = ExclusiveGlobal && fill_mode_match
           && overlap && ptes[i].global_mapping != fill_pte.global_mapping;
       assign sfence_matches[i] = rapt_pkg::tlb_sfence_match(
-          27'(vtags[i]),
+          36'(vtags[i]),
           levels[i],
           asids[i],
           ptes[i].global_mapping,
@@ -164,19 +199,18 @@ module rapt_tlb #(
   // read-only prefetch port compares its VPN against the same resident rows.
   for (genvar r = 0; r < ReadPorts; r++) begin : g_read
     wire [XLEN-1:12] vpn = lookup_vtag[r];
-    wire valid_vpn = canonical(vpn, lookup_guest);
+    wire valid_vpn = lookup_canonical[r];
     wire [ENTRIES-1:0] winner;
     for (genvar i = 0; i < ENTRIES; i++) begin : g_match
 `ifdef RAPT_H_EXTENSION
-      wire mode_match = modes[i] == lookup_mode
-          && (!lookup_guest || gpa_hi[i] == 2'(vpn >> (39 - 12)));
+      wire mode_match = modes[i] == lookup_mode && (!lookup_guest || gpa_hi[i] == lookup_gpa_hi[r]);
 `else
       wire mode_match = 1'b1;
 `endif
       assign port_match[r][i] = valid[i] && valid_vpn && mode_match
           && (ptes[i].global_mapping || asids[i] == lookup_asid)
           && rapt_pkg::tlb_vpn_match(
-          27'(vtags[i]), 27'(vpn[VAddrBits-1:12]), match_level[i], XLEN == 64
+          36'(vtags[i]), 36'(vpn[VAddrBits-1:12]), match_level[i], XLEN == 64
       );
       if (i == ENTRIES - 1) begin : g_highest
         assign winner[i] = port_match[r][i];
@@ -194,14 +228,14 @@ module rapt_tlb #(
     assign hit[r] = |port_match[r];
     wire [PtePpnBits-1:0] ppn = ptags[index];
 `ifdef RAPT_H_EXTENSION
-    wire [1:0] level = lookup_mode == 2'b01 ? 2'd0 : levels[index];
+    wire [2:0] level = lookup_mode == 2'b01 ? 3'd0 : levels[index];
 `else
-    wire [1:0] level = levels[index];
+    wire [2:0] level = levels[index];
 `endif
     assign pte_flags[r] = hit[r] ? ptes[index] : '0;
     assign pbmt[r] = hit[r] ? pbmts[index] : '0;
     assign ptag[r] = hit[r] ? (XLEN-10)'(rapt_pkg::tlb_resolve_ppn(
-        ppn, vpn[29:12], level, XLEN == 64)) : '0;
+        ppn, 27'(vpn), level, XLEN == 64)) : '0;
     if (r == 0) begin : g_demand
       assign lookup_hit_idx = index;
       assign lookup_level = hit[r] ? levels[index] : '0;
@@ -298,13 +332,16 @@ module rapt_data_tlb #(
     input flush,
     input logic sfence_valid,
     /* verilator lint_off UNUSEDSIGNAL */
-    input logic [26:0] sfence_vpn,
+    input logic [35:0] sfence_vpn,
     input logic [8:0] sfence_asid,
     /* verilator lint_on UNUSEDSIGNAL */
     input logic sfence_all_vpn,
     input logic sfence_all_asid,
 
     input logic lookup_valid,
+    /* verilator lint_off UNUSEDSIGNAL */
+    input logic lookup_sv48,
+    /* verilator lint_on UNUSEDSIGNAL */
     input logic [XLEN-1:12] lookup_vtag,
     input logic [8:0] lookup_asid,
 `ifdef RAPT_H_EXTENSION
@@ -319,6 +356,9 @@ module rapt_data_tlb #(
     output logic [9:0] verdict,
 
     input logic lookup_b_valid,
+    /* verilator lint_off UNUSEDSIGNAL */
+    input logic lookup_b_sv48,
+    /* verilator lint_on UNUSEDSIGNAL */
     input logic [XLEN-1:12] lookup_b_vtag,
     input logic [8:0] lookup_b_asid,
 `ifdef RAPT_H_EXTENSION
@@ -332,6 +372,9 @@ module rapt_data_tlb #(
     output logic [9:0] verdict_b,
 
     input logic fill_valid,
+    /* verilator lint_off UNUSEDSIGNAL */
+    input logic fill_sv48,
+    /* verilator lint_on UNUSEDSIGNAL */
     input logic [XLEN-1:10] fill_ptag,
     input logic [XLEN-1:12] fill_vtag,
     input logic [8:0] fill_asid,
@@ -342,14 +385,14 @@ module rapt_data_tlb #(
     input rapt_pkg::tlb_flags_t fill_pte,
     input logic [9:0] fill_verdict,
     input logic [1:0] fill_pbmt,
-    input logic [1:0] fill_level
+    input logic [2:0] fill_level
 );
-  localparam int VAddrBits  = XLEN == 64 ? 39 : 32;
+  localparam int VAddrBits  = XLEN == 64 ? 48 : 32;
   localparam int PtePpnBits = `RAPT_PADDR_BITS - 12;
   localparam int EntryIdxW  = ENTRIES <= 1 ? 1 : $clog2(ENTRIES);
   logic [ENTRIES-1:0] valid;
   logic [ENTRIES-1:0] global_mask;
-  logic [1:0] levels[ENTRIES];
+  logic [2:0] levels[ENTRIES];
   logic [ENTRIES-1:0] sfence_clear_mask;
   logic [VAddrBits-1:12] vtags[ENTRIES];
   logic [PtePpnBits-1:0] ptags[ENTRIES];
@@ -371,6 +414,9 @@ module rapt_data_tlb #(
   logic [EntryIdxW-1:0] rr_ptr, fill_idx;
   logic fill_hit, has_invalid, fill_canonical, fill_encodable;
   logic [1:0] lookup_canonical;
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [1:0] lookup_sv48s;
+  /* verilator lint_on UNUSEDSIGNAL */
   logic [XLEN-1:12] lookup_tags[2];
   logic [8:0] lookup_asids[2];
   logic [1:0] port_hit;
@@ -383,6 +429,8 @@ module rapt_data_tlb #(
   assign lookup_tags[1] = lookup_b_vtag;
   assign lookup_asids[0] = lookup_asid;
   assign lookup_asids[1] = lookup_b_asid;
+  assign lookup_sv48s[0] = lookup_sv48;
+  assign lookup_sv48s[1] = lookup_b_sv48;
   assign hit = port_hit[0];
   assign ptag = port_ptag[0];
   assign pte_flags = port_pte[0];
@@ -403,53 +451,70 @@ module rapt_data_tlb #(
   assign touch_valid[1] = SecondPort && lookup_b_valid && (TlbLruB || TlbPlruB);
 `ifdef RAPT_H_EXTENSION
   if (XLEN == 64) begin : g_data_canon_h64
-    wire fill_sv39_ok = fill_vtag == (XLEN - 12)'($signed(fill_vtag[VAddrBits-1:12]));
+    wire fill_va_ok = fill_sv48
+        ? (fill_vtag == (XLEN - 12)'($signed(fill_vtag[47:12])))
+        : (fill_vtag == (XLEN - 12)'($signed(fill_vtag[38:12])));
+    wire fill_gpa_ok = fill_sv48
+        ? (fill_vtag[XLEN-1:50] == '0) : (fill_vtag[XLEN-1:41] == '0);
     for (genvar p = 0; p < 2; p++) begin : g_canonical
-      wire lookup_sv39_ok = lookup_tags[p] == (XLEN - 12)'($signed(lookup_tags[p][VAddrBits-1:12]));
-      assign lookup_gpa_hi[p] = lookup_tags[p][40:39];
-      assign lookup_canonical[p] = (lookup_modes[p] == 2'b10)
-          ? (lookup_tags[p][XLEN-1:41] == '0) : lookup_sv39_ok;
+      wire lookup_va_ok = lookup_sv48s[p]
+          ? (lookup_tags[p] == (XLEN - 12)'($signed(lookup_tags[p][47:12])))
+          : (lookup_tags[p] == (XLEN - 12)'($signed(lookup_tags[p][38:12])));
+      wire lookup_gpa_ok = lookup_sv48s[p]
+          ? (lookup_tags[p][XLEN-1:50] == '0) : (lookup_tags[p][XLEN-1:41] == '0);
+      assign lookup_gpa_hi[p] = lookup_tags[p][49:48];
+      assign lookup_canonical[p] = (lookup_modes[p] == 2'b10) ? lookup_gpa_ok : lookup_va_ok;
     end
-    assign fill_gpa_hi = fill_vtag[40:39];
-    assign fill_canonical = (fill_mode == 2'b10) ? (fill_vtag[XLEN-1:41] == '0)
-        : fill_sv39_ok;
+    assign fill_gpa_hi = fill_vtag[49:48];
+    assign fill_canonical = (fill_mode == 2'b10) ? fill_gpa_ok : fill_va_ok;
   end else begin : g_data_canon_h32
     for (genvar p = 0; p < 2; p++) begin : g_canonical
       assign lookup_gpa_hi[p] = 2'b00;
-      assign lookup_canonical[p] = lookup_tags[p] == (XLEN - 12)'($signed(
-          lookup_tags[p][VAddrBits-1:12]
-      ));
+      assign lookup_canonical[p] = 1'b1;
     end
     assign fill_gpa_hi = 2'b00;
-    assign fill_canonical = fill_vtag == (XLEN-12)'($signed(fill_vtag[VAddrBits-1:12]));
+    assign fill_canonical = 1'b1;
   end
 `else
-  for (genvar p = 0; p < 2; p++) begin : g_canonical
-    assign lookup_canonical[p] = lookup_tags[p] == (XLEN - 12)'($signed(
-        lookup_tags[p][VAddrBits-1:12]
-    ));
+  if (XLEN == 64) begin : g_data_canon64
+    for (genvar p = 0; p < 2; p++) begin : g_canonical
+      assign lookup_canonical[p] = lookup_sv48s[p] ? (lookup_tags[p] == (XLEN - 12)'($signed(
+          lookup_tags[p][47:12]
+      ))) : (lookup_tags[p] == (XLEN - 12)'($signed(
+          lookup_tags[p][38:12]
+      )));
+    end
+    assign fill_canonical = fill_sv48 ? (fill_vtag == (XLEN - 12)'($signed(
+        fill_vtag[47:12]
+    ))) : (fill_vtag == (XLEN - 12)'($signed(
+        fill_vtag[38:12]
+    )));
+  end else begin : g_data_canon32
+    for (genvar p = 0; p < 2; p++) begin : g_canonical
+      assign lookup_canonical[p] = 1'b1;
+    end
+    assign fill_canonical = 1'b1;
   end
-  assign fill_canonical = fill_vtag == (XLEN - 12)'($signed(fill_vtag[VAddrBits-1:12]));
 `endif
   // The PTW reports the VS leaf for a composed VS/G translation. A finer G
   // leaf can restrict its coverage. Keep those entries exact for lookup and
   // retain the original leaf level for selective fences.
-  logic [1:0] match_level[ENTRIES];
+  logic [2:0] match_level[ENTRIES];
 `ifdef RAPT_H_EXTENSION
-  wire [1:0] fill_match_level = fill_mode == 2'b01 ? 2'd0 : fill_level;
+  wire [2:0] fill_match_level = fill_mode == 2'b01 ? 3'd0 : fill_level;
   for (genvar i = 0; i < ENTRIES; i++) begin : g_match_level
-    assign match_level[i] = modes[i] == 2'b01 ? 2'd0 : levels[i];
+    assign match_level[i] = modes[i] == 2'b01 ? 3'd0 : levels[i];
   end
 `else
-  wire [1:0] fill_match_level = fill_level;
+  wire [2:0] fill_match_level = fill_level;
   assign match_level = levels;
 `endif
   assign fill_encodable = fill_canonical && fill_ptag == (XLEN - 10)'(PtePpnBits'(fill_ptag));
   // A fence takes precedence over a refill. Both maintenance operations probe
   // the resident tag arrays on that edge.
-  wire [26:0] probe_vpn = sfence_valid ? sfence_vpn : 27'(fill_vtag[VAddrBits-1:12]);
+  wire [35:0] probe_vpn = sfence_valid ? sfence_vpn : 36'(fill_vtag[VAddrBits-1:12]);
   wire [8:0] probe_asid = sfence_valid ? sfence_asid : fill_asid;
-  wire [17:0] fill_offset = sfence_valid ? '0
+  wire [26:0] fill_offset = sfence_valid ? '0
       : rapt_pkg::tlb_offset_mask(fill_match_level, XLEN == 64);
 
   logic [ENTRIES-1:0] fill_match_vec;
@@ -460,10 +525,12 @@ module rapt_data_tlb #(
 `else
     wire fill_mode_match = 1'b1;
 `endif
-    wire [26:0] entry_vpn = 27'(vtags[i]);
-    wire [1:0] probe_level = sfence_valid ? levels[i] : match_level[i];
-    wire [26:0] ignore_bits = {XLEN == 64 ? 7'b0 : 7'h7f, 2'b0,
-        fill_offset | rapt_pkg::tlb_offset_mask(probe_level, XLEN == 64)};
+    wire [35:0] entry_vpn = 36'(vtags[i]);
+    wire [2:0] probe_level = sfence_valid ? levels[i] : match_level[i];
+    wire [26:0] merged_offset = fill_offset
+        | rapt_pkg::tlb_offset_mask(probe_level, XLEN == 64);
+    wire [35:0] ignore_bits = XLEN == 64
+        ? {9'b0, merged_offset} : {16'hffff, 10'b0, merged_offset[9:0]};
     wire overlap = ((entry_vpn ^ probe_vpn) & ~ignore_bits) == '0;
     wire same_asid = asids[i] == probe_asid;
     assign sfence_clear_mask[i] = (sfence_all_vpn || overlap)
@@ -479,7 +546,7 @@ module rapt_data_tlb #(
     always_comb begin
       superpage = 1'b0;
       for (int i = 0; i < ENTRIES; i++)
-      if (match_vec[0][i]) superpage = match_level[i] inside {2'd1, 2'd2};
+      if (match_vec[0][i]) superpage = match_level[i] inside {3'd1, 3'd2, 3'd4};
     end
     logic [ENTRIES-1:0] policy_match;
     logic [EntryIdxW-1:0] fill_match_idx, first_invalid_idx, victim_idx;
@@ -494,7 +561,7 @@ module rapt_data_tlb #(
         assign match_vec[p][i] = (p == 0 || SecondPort) && valid[i] && lookup_canonical[p]
             && cam_mode_match
             && rapt_pkg::tlb_vpn_match(
-            27'(vtags[i]), 27'(lookup_tags[p][VAddrBits-1:12]), match_level[i], XLEN == 64
+            36'(vtags[i]), 36'(lookup_tags[p][VAddrBits-1:12]), match_level[i], XLEN == 64
         ) && (global_mask[i] || asids[i] == lookup_asids[p]);
       end
       always_comb begin
@@ -509,7 +576,7 @@ module rapt_data_tlb #(
         for (int i = 0; i < ENTRIES; i++) begin
           if (match_vec[p][i]) begin
             port_ptag[p] = (XLEN-10)'(rapt_pkg::tlb_resolve_ppn(
-                ptags[i], lookup_tags[p][29:12], match_level[i], XLEN == 64));
+                ptags[i], 27'(lookup_tags[p]), match_level[i], XLEN == 64));
             port_pte[p] = ptes[i];
             port_pbmt[p] = pbmts[i];
             port_verdict[p] = vtags[i] == lookup_tags[p][VAddrBits-1:12] ? verdicts[i] : '0;
@@ -568,29 +635,30 @@ module rapt_data_tlb #(
     end
     // Use VPN bits above the offset of each leaf as its set index. Read one
     // candidate set per supported page size, then select a single payload.
-    localparam int LeafKinds = XLEN == 64 ? 4 : 2;
-    function automatic logic [SetBits-1:0] leaf_set(input logic [26:0] vpn,
-                                                    input logic [1:0] level);
+    localparam int LeafKinds = XLEN == 64 ? 5 : 2;
+    function automatic logic [SetBits-1:0] leaf_set(input logic [35:0] vpn,
+                                                    input logic [2:0] level);
       if (Sets == 1) return '0;
-      if (XLEN == 32) return level == 1 ? SetBits'(vpn >> 10) : SetBits'(vpn);
+      if (XLEN == 32) return level == 3'd1 ? SetBits'(vpn >> 10) : SetBits'(vpn);
       case (level)
-        2'd1: return SetBits'(vpn >> 9);
-        2'd2: return SetBits'(vpn >> 18);
-        2'd3: return SetBits'(vpn >> 4);
+        3'd1: return SetBits'(vpn >> 9);
+        3'd2: return SetBits'(vpn >> 18);
+        3'd3: return SetBits'(vpn >> 4);
+        3'd4: return SetBits'(vpn >> 27);
         default: return SetBits'(vpn);
       endcase
     endfunction
-    assign fill_set = leaf_set(27'(fill_vtag[VAddrBits-1:12]), fill_match_level);
+    assign fill_set = leaf_set(36'(fill_vtag[VAddrBits-1:12]), fill_match_level);
     for (genvar p = 0; p < 2; p++) begin : g_port
-      wire [26:0] vpn = 27'(lookup_tags[p][VAddrBits-1:12]);
+      wire [35:0] vpn = 36'(lookup_tags[p][VAddrBits-1:12]);
       logic [EntryIdxW-1:0] idx;
-      logic [1:0] selected_level;
+      logic [2:0] selected_level;
       logic selected_way;
       logic [WAYS-1:0] leaf_hits[LeafKinds];
       // Compare resident tags once per port. Each page size selects a match bit from
       // its candidate set, and only the winning entry drives the payload mux.
       // A hit already matched every VPN bit above the largest leaf offset.
-      localparam int SubpageBits = XLEN == 64 ? 18 : 10;
+      localparam int SubpageBits = XLEN == 64 ? 27 : 10;
       logic [ENTRIES-1:0] entry_match, exact_vpn;
       for (genvar i = 0; i < ENTRIES; i++) begin : g_tag
 `ifdef RAPT_H_EXTENSION
@@ -602,12 +670,13 @@ module rapt_data_tlb #(
         assign exact_vpn[i] = vtags[i][12+:SubpageBits] == lookup_tags[p][12+:SubpageBits];
         assign entry_match[i] = valid[i] && mode_ok
             && (global_mask[i] || asids[i] == lookup_asids[p])
-            && rapt_pkg::tlb_vpn_match(27'(vtags[i]), vpn, match_level[i], XLEN == 64);
+            && rapt_pkg::tlb_vpn_match(36'(vtags[i]), vpn, match_level[i], XLEN == 64);
       end
       for (genvar l = 0; l < LeafKinds; l++) begin : g_leaf
         for (genvar w = 0; w < WAYS; w++) begin : g_way
-          wire [EntryIdxW-1:0] row = EntryIdxW'(w * Sets) | EntryIdxW'(leaf_set(vpn, 2'(l)));
-          wire level_ok = XLEN == 32 && l == 0 ? match_level[row] != 1 : match_level[row] == 2'(l);
+          wire [EntryIdxW-1:0] row = EntryIdxW'(w * Sets) | EntryIdxW'(leaf_set(vpn, 3'(l)));
+          wire level_ok = XLEN == 32 && l == 0 ? match_level[row] != 3'd1
+              : match_level[row] == 3'(l);
           assign leaf_hits[l][w] = level_ok && entry_match[row];
         end
       end
@@ -619,21 +688,21 @@ module rapt_data_tlb #(
         port_hit[p] = 1'b0;
         for (int l = 0; l < LeafKinds; l++) begin
           if ((|leaf_hits[l]) && lookup_canonical[p] && (p == 0 || SecondPort)) begin
-            selected_level = 2'(l);
+            selected_level = 3'(l);
             selected_way = WAYS == 2 && leaf_hits[l][WAYS-1];
             port_hit[p] = 1'b1;
           end
         end
       end
       if (p == 0) begin : g_load_superpage
-        assign superpage = selected_level inside {2'd1, 2'd2};
+        assign superpage = selected_level inside {3'd1, 3'd2, 3'd4};
       end
       assign idx = port_hit[p] ? (selected_way ? EntryIdxW'(Sets) : '0)
           | EntryIdxW'(leaf_set(vpn, selected_level)) : '0;
       assign lookup_set[p] = Sets == 1 ? '0 : SetBits'(idx);
       assign lookup_way[p] = selected_way;
       assign port_ptag[p] = port_hit[p] ? (XLEN-10)'(rapt_pkg::tlb_resolve_ppn(
-          ptags[idx], lookup_tags[p][29:12], selected_level, XLEN == 64)) : '0;
+          ptags[idx], 27'(lookup_tags[p]), selected_level, XLEN == 64)) : '0;
       assign port_pte[p] = port_hit[p] ? ptes[idx] : '0;
       assign port_pbmt[p] = port_hit[p] ? pbmts[idx] : '0;
       assign port_verdict[p] = port_hit[p] && exact_vpn[idx]
@@ -684,7 +753,7 @@ module rapt_data_tlb #(
   for (genvar i = 0; i < ENTRIES; i++) begin : g_sfence_mask
     assign keep_asid[i] = valid[i] && !sfence_all_asid && asids[i] != sfence_asid;
     assign keep_leaf[i] = valid[i] && !rapt_pkg::tlb_sfence_match(
-        27'(vtags[i]), levels[i], '0, 1'b0, sfence_vpn, '0, sfence_all_vpn, 1'b1, XLEN == 64
+        36'(vtags[i]), levels[i], '0, 1'b0, sfence_vpn, '0, sfence_all_vpn, 1'b1, XLEN == 64
     );
   end
 `endif

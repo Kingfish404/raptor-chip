@@ -20,12 +20,15 @@ module rapt_ifetch_translate #(
     sbe,
     input logic [1:0] priv,
     input logic [`RAPT_CSR_SATP_PPN_W-1:0] satp_ppn,
+    input logic sv48,
 `ifdef RAPT_H_EXTENSION
     input logic guest_en,
     input logic vs_en,
     input logic [`RAPT_CSR_SATP_PPN_W-1:0] vsatp_ppn,
+    input logic vs_sv48,
     input logic g_en,
     input logic [`RAPT_CSR_SATP_PPN_W-1:0] hgatp_ppn,
+    input logic g_sv48,
     input logic vs_pbmte,
     input logic g_mxr,
 `endif
@@ -64,14 +67,14 @@ module rapt_ifetch_translate #(
   state_t state;
   logic [XLEN-1:0] va_q;
   logic [1:0] priv_q;
-  logic pbmte_q, sbe_q;
+  logic pbmte_q, sbe_q, sv48_q;
   logic [`RAPT_CSR_SATP_PPN_W-1:0] root_q;
   logic ptw_arvalid, ptw_busy, ptw_done, ptw_fault, ptw_access_fault, ptw_kill;
   logic [XLEN-1:10] ptag;
   rapt_pkg::tlb_flags_t pte;
   logic [1:0] pbmt;
 `ifdef RAPT_H_EXTENSION
-  logic guest_en_q, vs_en_q, g_en_q, vs_pbmte_q, g_mxr_q;
+  logic guest_en_q, vs_en_q, g_en_q, vs_sv48_q, g_sv48_q, vs_pbmte_q, g_mxr_q;
   logic [`RAPT_CSR_SATP_PPN_W-1:0] vsatp_ppn_q, hgatp_ppn_q;
   logic ptw_guest_fault, ptw_fault_ptw;
   logic [XLEN-1:2] ptw_fault_gpa;
@@ -82,7 +85,7 @@ module rapt_ifetch_translate #(
 `endif
   wire pmp_fault, pmp_read_fault;
   wire [XLEN-1:12] unused_result_vtag;
-  wire [1:0] unused_result_level;
+  wire [2:0] unused_result_level;
   wire check_target = state == CHECK;
   logic pte_access_fault, target_access_fault;
 
@@ -144,6 +147,7 @@ module rapt_ifetch_translate #(
       .kill(ptw_kill),
       .vaddr(va_q),
       .satp_ppn(root_q),
+      .sv48(sv48_q),
       .mmu_en(1'b1),
       .pbmte(pbmte_q),
       .sbe(sbe_q),
@@ -152,8 +156,10 @@ module rapt_ifetch_translate #(
       .guest_en(guest_en_q),
       .vs_en(vs_en_q),
       .vsatp_ppn(vsatp_ppn_q),
+      .vs_sv48(vs_sv48_q),
       .g_en(g_en_q),
       .hgatp_ppn(hgatp_ppn_q),
+      .g_sv48(g_sv48_q),
       .vs_priv_s(priv_q == `RAPT_PRIV_S),
       .vs_sum(1'b0),
       .vs_mxr(1'b0),
@@ -197,6 +203,7 @@ module rapt_ifetch_translate #(
       root_q <= '0;
       pbmte_q <= 0;
       sbe_q <= 0;
+      sv48_q <= 0;
       response_paddr <= '0;
       response_pbmt <= 0;
       response_fault <= 0;
@@ -205,6 +212,8 @@ module rapt_ifetch_translate #(
       guest_en_q <= 0;
       vs_en_q <= 0;
       g_en_q <= 0;
+      vs_sv48_q <= 0;
+      g_sv48_q <= 0;
       vs_pbmte_q <= 0;
       g_mxr_q <= 0;
       vsatp_ppn_q <= '0;
@@ -221,12 +230,15 @@ module rapt_ifetch_translate #(
           root_q <= satp_ppn;
           pbmte_q <= pbmte;
           sbe_q <= sbe;
+          sv48_q <= sv48;
 `ifdef RAPT_H_EXTENSION
           guest_en_q <= guest_en;
           vs_en_q <= vs_en;
           vsatp_ppn_q <= vsatp_ppn;
+          vs_sv48_q <= vs_sv48;
           g_en_q <= g_en;
           hgatp_ppn_q <= hgatp_ppn;
+          g_sv48_q <= g_sv48;
           vs_pbmte_q <= vs_pbmte;
           g_mxr_q <= g_mxr;
           response_gpa <= '0;

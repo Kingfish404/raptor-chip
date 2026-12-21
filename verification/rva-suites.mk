@@ -242,9 +242,16 @@ RVA23S64_CASES := \
 	h-gstage-irq h-gstage-irq-clock h-gstage-irq-delta \
 	svnapot sscofpmf-irq pointer-mask
 RVA23S64_CASE_TARGETS := $(RVA23S64_CASES:%=rva23s64-%-run)
-.PHONY: $(RVA23S64_CASE_TARGETS) rva23s64-directed
+.PHONY: $(RVA23S64_CASE_TARGETS) rva23s64-directed rva23s64-sv48-dual-mode-run
 rva23s64-directed: ## Run every directed RVA23S64 case on RV64 default with NEMU difftest
-	@$(MAKE) --no-print-directory -k $(RVA23S64_CASE_TARGETS)
+	@$(MAKE) --no-print-directory -k $(RVA23S64_CASE_TARGETS) rva23s64-sv48-dual-mode-run
+
+# Reuse the exact image checked by the standalone reference.
+rva23s64-sv48-dual-mode-run: nemu-sv48-dual-mode-check $(RVA23S64_MROM)
+	$(PYTHON) "$(VERIFY_HOME)/scripts/rva22s64_privileged.py" --name sv48-dual-mode \
+		--npc "$(RVA23S64_NPC)" --reference "$(NEMU_SO_64)" --mrom "$(RVA23S64_MROM)" \
+		--image "$(SV48_DIR)/test.bin" --output "$(SV48_DIR)/runs"
+
 rva23s64-rva23s64-profile-run: RVA23S64_TEST_SOURCE = rva23s64_profile
 rva23s64-rva23-hypervisor-run: RVA23S64_TEST_SOURCE = nemu_rva23_hypervisor
 rva23s64-rva23-sstc-run: RVA23S64_TEST_SOURCE = nemu_rva23_sstc

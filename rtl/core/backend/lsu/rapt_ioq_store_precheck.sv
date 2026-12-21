@@ -185,7 +185,7 @@ module rapt_ioq_store_precheck #(
       && ioq_base_ready_head;
   assign head_store_vaddr = address_at(ioq_head);
   assign head_store_size = head_store_size_sel;
-  assign head_store_last_vaddr = head_store_vaddr + XLEN'(head_store_size - 1'b1);
+  assign head_store_last_vaddr = data_address(head_store_vaddr + XLEN'(head_store_size - 1'b1));
   // Stores are at most eight bytes: only the page-offset carry decides
   // whether a second translation is needed, including virtual-address wrap.
   assign head_store_page_end = {1'b0, head_store_vaddr[11:0]} + 13'(head_store_size) - 13'd1;
@@ -326,7 +326,7 @@ module rapt_ioq_store_precheck #(
     wire guest_flush = 1'b0;
 `endif
     assign utlb_invalidate = reset || mem_context_invalidate || sfence_valid
-        || csr_bcast.satp_ppn != utlb_satp_ppn_q || guest_flush;
+        || csr_bcast.satp_ppn != utlb_satp_ppn_q || csr_bcast.mmu_mode_flush || guest_flush;
     wire store_ppn_t refill_ppn = exu_l1d_paddr[PaddrW-1:PageOffBits];
     wire [XLEN-1:0] page_base = XLEN'({refill_ppn, 12'b0});
     wire refill = exu_l1d_ready && exu_l1d_mmu_en && ioq_valid[ioq_head]

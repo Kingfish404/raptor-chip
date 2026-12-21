@@ -45,6 +45,8 @@ $(eval $(call XLEN_TEST,xspi-link,tb_xspi_link,$$(RAPTOR_HOME)/fpga/common/rtl/r
 $(eval $(call XLEN_TEST,xspi-target-release,tb_xspi_target_release,\
   $$(RAPTOR_HOME)/fpga/common/rtl/rapt_xspi_target.sv))
 $(eval $(call XLEN_TEST,ptw-global,tb_ptw_global,,-d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_TEST,ptw-sv48-fetch-rv64,ptw_sv48_fetch_rv64,tb_ptw_sv48_fetch,,\
+  -d RAPT_RV64 -d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,zfhmin-decode-slot,tb_zfhmin_decode_slot))
 # optional rapt_idu_decoder_ref source enables legacy RTL comparison.
 DECODE_REFERENCE_SOURCES ?=
@@ -99,6 +101,8 @@ $(eval $(call DIRECTED_PRESET,verilator-rapt-smp-coherence-atomics-l2-rv32 \
     verilator-rapt-smp4-stress-l2-rv64,default-w4-l2))
 $(eval $(call XLEN_TEST,router-clint-strobe,tb_router_clint_strobe,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,lsu-split-fault,tb_lsu_split_fault,,-d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_TEST,vm-bridge-pointer-mask-rv64,vm_pmm_rv64,tb_vm_bridge_pointer_mask,,\
+  -d RAPT_RV64 -d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,ioq-mshr-alias,tb_ioq_mshr_alias,,\
   -d RAPT_ASSERT_EN -d RAPT_L1D_MSHRS=4 -d RAPT_LSU_MDP_ENTRIES=64))
 $(eval $(call XLEN_TEST,ioq-memory-dependence,tb_ioq_memory_dependence,,\

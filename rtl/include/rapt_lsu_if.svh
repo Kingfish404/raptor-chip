@@ -11,6 +11,8 @@ interface lsu_pipe_if #(
 );
   logic rvalid;
   logic [XLEN-1:0] raddr;
+  logic [1:0] rpmm;
+  logic rpmm_sext;
   rapt_pkg::mem_context_t rcontext;
   logic [4:0] ralu;
   logic atomic_lock;
@@ -46,7 +48,7 @@ interface lsu_pipe_if #(
 `ifdef RAPT_H_EXTENSION
   modport master(
       output rvalid, raddr, rcontext, ralu, atomic_lock, atomic_release, ordered, pc,
-      output fp_rdata64_req,
+      output rpmm, rpmm_sext, fp_rdata64_req,
       input gpaddr, gptw, rdata, fp_rdata64, fp_rdata64_valid, trap, cause, tval,
       input difftest_skip, rready, rretry, rmiss, miss_wake, stq_ready, sq_busy, sq_drain,
       output rvalid_b, raddr_b, rcontext_b, ralu_b,
@@ -56,14 +58,14 @@ interface lsu_pipe_if #(
       input rvalid, raddr, rcontext, ralu, atomic_lock, atomic_release, ordered, pc,
       output gpaddr, gptw, rdata, fp_rdata64, fp_rdata64_valid, trap, cause, tval,
       output difftest_skip, rready, rretry, rmiss, miss_wake, stq_ready, sq_busy, sq_drain,
-      input fp_rdata64_req,
+      input rpmm, rpmm_sext, fp_rdata64_req,
       input rvalid_b, raddr_b, rcontext_b, ralu_b,
       output rdata_b, rready_b, rretry_b
   );
 `else
   modport master(
       output rvalid, raddr, rcontext, ralu, atomic_lock, atomic_release, ordered, pc,
-      output fp_rdata64_req,
+      output rpmm, rpmm_sext, fp_rdata64_req,
       input rdata, fp_rdata64, fp_rdata64_valid, trap, cause, tval,
       input difftest_skip, rready, rretry, rmiss, miss_wake, stq_ready, sq_busy, sq_drain,
       output rvalid_b, raddr_b, rcontext_b, ralu_b,
@@ -73,7 +75,7 @@ interface lsu_pipe_if #(
       input rvalid, raddr, rcontext, ralu, atomic_lock, atomic_release, ordered, pc,
       output rdata, fp_rdata64, fp_rdata64_valid, trap, cause, tval,
       output difftest_skip, rready, rretry, rmiss, miss_wake, stq_ready, sq_busy, sq_drain,
-      input fp_rdata64_req,
+      input rpmm, rpmm_sext, fp_rdata64_req,
       input rvalid_b, raddr_b, rcontext_b, ralu_b,
       output rdata_b, rready_b, rretry_b
   );

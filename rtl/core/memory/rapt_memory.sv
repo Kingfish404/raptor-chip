@@ -102,9 +102,9 @@ module rapt_memory #(
   rapt_pkg::l2tlb_rsp_t l2tlb_rsp [2];
   logic [1:0] l2tlb_ready;
 `ifdef RAPT_H_EXTENSION
-  wire hgatp_tlb_flush = csr_bcast.hgatp_flush;
+  wire hgatp_tlb_flush = csr_bcast.hgatp_flush || csr_bcast.mmu_mode_flush;
 `else
-  wire hgatp_tlb_flush = 1'b0;
+  wire hgatp_tlb_flush = csr_bcast.mmu_mode_flush;
 `endif
   wire pmp_flush = pmp_update.addr_we || (|pmp_update.cfg_we);
   if (`RAPT_L2TLB_ENTRIES > 0) begin : g_l2tlb

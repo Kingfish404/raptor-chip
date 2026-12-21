@@ -32,6 +32,7 @@ module rapt_l1d_load_fsm #(
     input logic external_write_pending_i,
     input logic [XLEN-1:0] external_write_first_i,
     input logic [XLEN-1:0] external_write_last_i,
+    input logic ptw_req_sv48,
 `ifdef RAPT_H_EXTENSION
     input logic load_guest,
     input logic ptw_req_exec,
@@ -112,6 +113,7 @@ module rapt_l1d_load_fsm #(
   logic [L1dWayW-1:0] ld_fill_way_r;
   logic vector_probe, tag_hit, data_hit, reservation_valid;
   logic [L1D_N_WAYS-1:0] load_way_data_ready;
+  logic ptw_sv48_q;
 `ifdef RAPT_H_EXTENSION
   logic l1d_exec, load_guest_q, ptw_exec_q, ptw_vs_bare_q, rec_gptw;
   logic [1:0] ptw_mode_q;
@@ -267,6 +269,7 @@ module rapt_l1d_load_fsm #(
       refill_line <= 1'b0;
       refill_word <= '0;
       demand_done <= 1'b0;
+      ptw_sv48_q <= 1'b0;
 `ifdef RAPT_V_EXTENSION
       l1d_rprobe_q <= 1'b0;
 `endif
@@ -282,6 +285,7 @@ module rapt_l1d_load_fsm #(
     end else begin
       if (pm_i.ptw_req) begin
         ptw_context_q <= pm_i.ptw_request_context;
+        ptw_sv48_q <= ptw_req_sv48;
 `ifdef RAPT_H_EXTENSION
         ptw_exec_q <= ptw_req_exec;
         ptw_vs_bare_q <= ptw_req_guest && !csr_bcast.vsatp_en;
@@ -586,6 +590,7 @@ module rapt_l1d_load_fsm #(
   assign ld_o.data_hit = data_hit;
   assign ld_o.l1d_data = l1d_data;
   assign ld_o.reservation_valid = reservation_valid;
+  assign ld_o.ptw_sv48_q = ptw_sv48_q;
 `ifdef RAPT_H_EXTENSION
   assign ld_o.l1d_exec = l1d_exec;
   assign ld_o.load_guest_q = load_guest_q;

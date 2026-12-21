@@ -325,8 +325,8 @@ module rapt_csr #(
     logic [1:0] henvcfg_pmm, henvcfg_pmm_write, hupmm_write;
     logic [1:0] eff_data_priv;
     logic eff_data_mxr;
-    assign vsatp_en = HypEn64 && (vsatp_q[63:60] == 4'd8);
-    assign hgatp_en = HypEn64 && (hgatp_q[63:60] == 4'd8);
+    assign vsatp_en = HypEn64 && (vsatp_q[63:60] == 4'd8 || vsatp_q[63:60] == 4'd9);
+    assign hgatp_en = HypEn64 && (hgatp_q[63:60] == 4'd8 || hgatp_q[63:60] == 4'd9);
     assign henvcfg_eff = HypEn64 ? (henvcfg_q & (csr[MENVCFG] | ~(64'd3 << 62))) : '0;
     assign senvcfg_pmm = csr[SENVCFG][33:32];
     assign menvcfg_pmm = csr[MENVCFG][33:32];
@@ -638,11 +638,14 @@ module rapt_csr #(
   assign csr_bcast.satp_ppn = csr[SATP___][`RAPT_CSR_SATP_PPN_W-1:0];
   assign csr_bcast.satp_asid = csr[SATP___][`RAPT_CSR_SATP_ASID_LSB +: 9];
   // Retire the fetch enables on the same edge as translation CSR and privilege changes.
-  wire legal_satp_mode = wdata64[63:60] == 4'd0 || wdata64[63:60] == 4'd8;
+  wire legal_satp_mode = wdata64[63:60] == 4'd0 || wdata64[63:60] == 4'd8
+      || wdata64[63:60] == 4'd9;
   wire write_vsatp = write_csr && HypEn64 && eff_waddr == `RAPT_CSR_VSATP____ && legal_satp_mode;
   wire write_hgatp = write_csr && HypEn64 && eff_waddr == `RAPT_CSR_HGATP;
-  wire vsatp_en_next = write_vsatp ? wdata64[63:60] == 4'd8 : vsatp_en;
-  wire hgatp_en_next = write_hgatp ? wdata64[63:60] == 4'd8 : hgatp_en;
+  wire vsatp_en_next = write_vsatp
+      ? (wdata64[63:60] == 4'd8 || wdata64[63:60] == 4'd9) : vsatp_en;
+  wire hgatp_en_next = write_hgatp
+      ? (wdata64[63:60] == 4'd8 || wdata64[63:60] == 4'd9) : hgatp_en;
   wire write_satp = write_csr && waddr_reg == SATP___ && (XLEN == 32 || legal_satp_mode);
   wire satp_en_next = write_satp ? |rou_csr.csr_wdata[`RAPT_CSR_SATP_MODE_]
       : |csr[SATP___][`RAPT_CSR_SATP_MODE_];
@@ -710,6 +713,7 @@ module rapt_csr #(
   /* verilator lint_off UNUSEDSIGNAL */
   wire [63:0] hstatus64 = 64'(hstatus_q);
   wire [63:0] henvcfg64 = 64'(henvcfg_eff);
+  wire [63:0] satp64 = 64'(csr[SATP___]);
   wire [63:0] vsatp64 = 64'(vsatp_q);
   wire [63:0] hgatp64 = 64'(hgatp_q);
   /* verilator lint_on UNUSEDSIGNAL */
@@ -734,15 +738,21 @@ module rapt_csr #(
       ? (hstateen_se0_q & mstateen_se0_q) : 4'hf;
   assign csr_bcast.hstateen0_envcfg = (HypEn64 && rapt_pkg::SmstateenEnable)
       ? (hstateen0_envcfg_q & mstateen0_envcfg_q) : 1'b1;
+  assign csr_bcast.satp_sv48 = (XLEN == 64) && (satp64[63:60] == 4'd9);
   assign csr_bcast.vsatp_ppn = HypEn64 ? vsatp64[`RAPT_CSR_SATP_PPN_W-1:0] : '0;
   assign csr_bcast.vsatp_asid = HypEn64 ? vsatp64[`RAPT_CSR_SATP_ASID_LSB +: 9] : '0;
   assign csr_bcast.vsatp_en = vsatp_en_q;
+  assign csr_bcast.vsatp_sv48 = HypEn64 && (vsatp64[63:60] == 4'd9);
   assign csr_bcast.hgatp_ppn = HypEn64 ? hgatp64[`RAPT_CSR_SATP_PPN_W-1:0] : '0;
   assign csr_bcast.hgatp_en = hgatp_en_q;
+  assign csr_bcast.hgatp_sv48 = HypEn64 && (hgatp64[63:60] == 4'd9);
   assign csr_bcast.eff_data_guest = eff_data_guest;
   assign csr_bcast.hgatp_flush = HypEn64 && !reset && write_csr
       && (eff_waddr == `RAPT_CSR_HGATP || eff_waddr == `RAPT_CSR_MENVCFG
           || eff_waddr == `RAPT_CSR_HENVCFG);
+  assign csr_bcast.mmu_mode_flush = (XLEN == 64) && !reset
+      && ((write_satp && wdata64[63:60] != satp64[63:60])
+          || (write_vsatp && wdata64[63:60] != vsatp64[63:60]));
 
   wire retired_fp_dirty = rapt_pkg::FpuEnable && rou_csr.valid && (rou_csr.fp_dirty
       || (rou_csr.csr_wen && waddr_reg inside {FFLAGS, FRM, FCSR}));
@@ -891,8 +901,8 @@ module rapt_csr #(
               `RAPT_CSR_HVIP___:    hvip_q <= rou_csr.csr_wdata & VirtIrqMask;
               `RAPT_CSR_HTINST:     htinst_q <= rou_csr.csr_wdata;
               `RAPT_CSR_HGATP:
-                hgatp_q <= wdata64[63:60] == 4'd8
-                    ? XLEN'((64'd8 << 60) | (wdata64 & 64'h0000_0fff_ffff_fffc)) : '0;
+                hgatp_q <= (wdata64[63:60] == 4'd8 || wdata64[63:60] == 4'd9)
+                    ? XLEN'({wdata64[63:60], 16'b0, wdata64[43:2], 2'b00}) : '0;
               default: begin
               end
             endcase
@@ -968,8 +978,8 @@ module rapt_csr #(
             // MODE has no effect. Linux probes Sv57/Sv48 by writing satp and
             // reading back MODE, so rejecting unsupported modes is required.
 `ifdef RAPT_RV64
-            // RV64 accepts Bare(0) or Sv39(8). ASID[15:9] are WARL-zero, so the
-            // write/read probe reports ASIDLEN=9, matching the TLB interface.
+            // RV64 accepts Bare(0), Sv39(8), or Sv48(9). ASID[15:9] are
+            // WARL-zero, so the write/read probe reports ASIDLEN=9.
             if (legal_satp_mode) begin
               csr_state[SATP___] <= XLEN'({wdata64[63:60], 7'b0, wdata64[52:0]});
             end

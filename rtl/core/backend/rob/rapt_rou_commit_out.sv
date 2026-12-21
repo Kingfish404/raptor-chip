@@ -121,7 +121,7 @@ module rapt_rou_commit_out #(
     output logic cmu_sfence_valid,
     output logic cmu_sfence_all_vpn,
     output logic cmu_sfence_all_asid,
-    output logic [26:0] cmu_sfence_vpn,
+    output logic [35:0] cmu_sfence_vpn,
     output logic [8:0] cmu_sfence_asid,
     output logic cmu_cbo_inval,
     output logic [XLEN-1:6] cmu_cbo_block,
@@ -246,7 +246,7 @@ module rapt_rou_commit_out #(
   // A serializing fence owns the head while its resolved completion arrives.
   // Use the accepted completion, not dispatch operands that may still have tags.
   if (`RAPT_SFENCE_SELECTIVE != 0) begin : g_sfence_descriptor
-    localparam int VpnBits = XLEN == 64 ? 27 : 20;
+    localparam int VpnBits = XLEN == 64 ? 36 : 20;
     logic valid_q;
     logic [VpnBits+9:0] payload_q;
     logic [RBits-1:0] owner_q;
@@ -271,7 +271,7 @@ module rapt_rou_commit_out #(
     end
     assign cmu_sfence_all_vpn = serial_imm[0];
     assign cmu_sfence_all_asid = serial_imm[1];
-    assign cmu_sfence_vpn = 27'(payload_q[VpnBits-1:0]);
+    assign cmu_sfence_vpn = 36'(payload_q[VpnBits-1:0]);
     assign cmu_sfence_asid = payload_q[VpnBits+:9];
     assign cmu_sfence_valid = cmu_fence_time && head_sfence && owner_matches
         && (cmu_sfence_all_vpn || !payload_q[VpnBits+9]);

@@ -339,14 +339,21 @@ module tb_dm_sba;
       write_dmi(7'h17, 32'h0032_07b1);
       check_reg(7'h04, 32'hffff_f122);
       check_reg(7'h05, 32'hffff_ffff);
-      // A nonrepresentable address must remain invalid after PC legalization,
-      // rather than aliasing the valid low 32-bit RAM address.
+      // This Sv48 address must survive even though it is noncanonical for Sv39.
       write_dmi(7'h04, 32'h8000_0000);
       write_dmi(7'h05, 32'h0000_0100);
       write_dmi(7'h17, 32'h0033_07b1);
       write_dmi(7'h17, 32'h0032_07b1);
       check_reg(7'h04, 32'h8000_0000);
-      check_reg(7'h05, `RAPT_PC_BITS_OF(Xlen) == 40 ? 32'h40 : 32'h100);
+      check_reg(7'h05, 32'h0000_0100);
+      // Bit 49 cannot be represented by PC49. Legalization sets bit 47 so
+      // the target stays invalid in Sv48. Full-width PCs retain the input.
+      write_dmi(7'h04, 32'h8000_0000);
+      write_dmi(7'h05, 32'h0002_0000);
+      write_dmi(7'h17, 32'h0033_07b1);
+      write_dmi(7'h17, 32'h0032_07b1);
+      check_reg(7'h04, 32'h8000_0000);
+      check_reg(7'h05, `RAPT_PC_BITS_OF(Xlen) == 49 ? 32'h0000_8000 : 32'h0002_0000);
     end
     $display("PASS: DM SBA, reset, DPC, WARL DCSR and stalled resume handshake RV%0d", Xlen);
     $finish;

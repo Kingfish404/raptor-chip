@@ -132,7 +132,7 @@ interface rou_cmu_if #(
   logic btaken, ben, jen, jren, atomic_sc;
   logic fence_time, fence_i, flush_pipe, flush_redirect, time_trap;
   logic sfence_valid, sfence_all_vpn, sfence_all_asid;
-  logic [26:0] sfence_vpn;
+  logic [35:0] sfence_vpn;
   logic [8:0] sfence_asid;
   logic data_context_change, fetch_context_stable;
   logic cbo_inval;

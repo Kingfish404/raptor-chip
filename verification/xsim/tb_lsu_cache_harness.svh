@@ -21,6 +21,8 @@
       sum: csr_bcast.sum, mxr: csr_bcast.mxr, pbmte: csr_bcast.menvcfg_pbmte,
       asid: csr_bcast.satp_asid, version: 8'd0};
   assign exu_lsu.rcontext = test_context;
+  assign exu_lsu.rpmm = csr_bcast.data_pmm;
+  assign exu_lsu.rpmm_sext = csr_bcast.data_pmm_sext;
   assign exu_lsu.rcontext_b = test_context;
 
   rapt_lsu_sq #(

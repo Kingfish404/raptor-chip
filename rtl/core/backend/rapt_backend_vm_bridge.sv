@@ -153,7 +153,7 @@ module rapt_backend_vm_bridge #(
   logic [1:0] vm_idle_size;
   logic [2:0] vm_idle_size_m1;
   logic [XLEN-1:0] vm_idle_raw_addr, vm_idle_addr;
-  logic [XLEN-1:0] vm_access_addr, vm_beat_addr, vm_piece_tval;
+  logic [XLEN-1:0] vm_byte_addr, vm_access_addr, vm_beat_addr, vm_piece_tval;
   /* verilator lint_off UNUSEDSIGNAL */
   logic [63:0] vm_load_data, vm_store_data;
   /* verilator lint_on UNUSEDSIGNAL */
@@ -166,7 +166,7 @@ module rapt_backend_vm_bridge #(
   assign vm_wide_split = !vm_unaligned && XLEN == 32 && vm_size == 3;
   assign vm_last_byte = vm_byte == vm_size_m1[2:0];
   assign vm_access_size_m1 = vm_unaligned ? 4'd0 : vm_size_m1;
-  assign vm_access_addr = vm_addr + XLEN'(vm_unaligned ? vm_byte : 3'd0);
+  assign vm_byte_addr = vm_addr + XLEN'(vm_byte);
   assign vm_beat_addr = vm_access_addr + XLEN'(vm_wide_split && vm_high_word ? 4 : 0);
   assign vm_piece_tval = !vm_hmem_q ? vm_access_addr
       : (vm_access_addr[XLEN-1:12] == vm_addr[XLEN-1:12]
@@ -232,8 +232,8 @@ module rapt_backend_vm_bridge #(
   localparam bit VectorPointerMasking = 1'b0;
 `endif
   if (VectorPointerMasking) begin : g_vm_pmm
-    logic [1:0] vm_pmm_live;
-    logic vm_pmm_sext_live;
+    logic [1:0] vm_pmm_live, vm_pmm_q;
+    logic vm_pmm_sext_live, vm_pmm_sext_q;
 `ifdef RAPT_H_EXTENSION
     assign vm_pmm_live = hmem_req_valid ? hmem_pmm_eff : csr_bcast.data_pmm;
     assign vm_pmm_sext_live = hmem_req_valid ? csr_bcast.vsatp_en : csr_bcast.data_pmm_sext;
@@ -244,8 +244,20 @@ module rapt_backend_vm_bridge #(
     assign vm_idle_addr = XLEN'(rapt_pkg::mask_pointer(
         64'(vm_idle_raw_addr), vm_pmm_live, vm_pmm_sext_live
     ));
+    // HMEM drops req_valid after acceptance. Keep its effective PMM (zero
+    // for HLVX) through both preflight and the actual byte transfers.
+    always_ff @(posedge clock) begin
+      if (vm_state == VM_IDLE && vm_req_valid) begin
+        vm_pmm_q <= vm_pmm_live;
+        vm_pmm_sext_q <= vm_pmm_sext_live;
+      end
+    end
+    assign vm_access_addr = vm_unaligned ? XLEN'(rapt_pkg::mask_pointer(
+        64'(vm_byte_addr), vm_pmm_q, vm_pmm_sext_q
+    )) : vm_addr;
   end else begin : g_no_vm_pmm
     assign vm_idle_addr = vm_idle_raw_addr;
+    assign vm_access_addr = vm_unaligned ? vm_byte_addr : vm_addr;
   end
 
   logic vm_page_hit, vm_read_physical_q;

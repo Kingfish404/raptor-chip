@@ -452,6 +452,8 @@ rapt_cmu dut_cmu (
     sum: csr_bcast.sum, mxr: csr_bcast.mxr, pbmte: csr_bcast.menvcfg_pbmte,
     asid: csr_bcast.satp_asid, version: 8'd0};
   assign replay_pipe.rcontext = replay_context;
+  assign replay_pipe.rpmm = csr_bcast.data_pmm;
+  assign replay_pipe.rpmm_sext = csr_bcast.data_pmm_sext;
   assign replay_pipe.rcontext_b = replay_context;
   `include "tb_pmp_state_defaults.svh"
 rapt_lsu_sq #(
@@ -3023,17 +3025,17 @@ rapt_lsu_sq #(
         for (int r1 = 0; r1 < 2; r1++) begin
           for (int r2 = 0; r2 < 2; r2++) begin
             for (int value_case = 0; value_case < 3; value_case++) begin
-              automatic int vpn_bits = XLEN == 64 ? 27 : 20;
+              automatic int vpn_bits = XLEN == 64 ? 36 : 20;
               rapt_pkg::uop_t u;
               logic [XLEN-1:0] packed_result;
-              logic [26:0] vpn;
+              logic [35:0] vpn;
               logic [8:0] asid;
               bit noncanonical;
               reset_dut();
               u = make_fence_uop(kind);
               u.inst |= (r1 == 0 ? 0 : 32'(5 << 15)) | (r2 == 0 ? 0 : 32'(6 << 20));
               u.imm[1:0] = {1'(r2 == 0), 1'(r1 == 0)};
-              vpn = value_case == 0 ? 0 : 27'h12345;
+              vpn = value_case == 0 ? 0 : (XLEN == 64 ? 36'h1_2345_6789 : 36'h12345);
               asid = value_case == 0 ? 0 : 9'd7;
               noncanonical = XLEN == 64 && value_case == 2;
               packed_result = XLEN'(vpn) | (XLEN'(asid) << vpn_bits)

@@ -631,6 +631,7 @@ typedef struct
 // PC representation of the reference target (see RV_PC_BITS).
 static inline word_t riscv_legalize_pc(word_t pc) {
 #if defined(CONFIG_RV64) && defined(CONFIG_RV_PC_BITS) && CONFIG_RV_PC_BITS < 64
+  if (riscv_h_gstage_preview_enabled()) return pc;
   const int bits = CONFIG_RV_PC_BITS;
   const int64_t upper = (int64_t)pc >> (bits - 1);
   if (upper == 0 || upper == -1) return pc;

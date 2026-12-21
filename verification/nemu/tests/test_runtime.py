@@ -82,6 +82,15 @@ class StandaloneBuildTest(unittest.TestCase):
             self.assertIn('CONFIG_RV64=y', (output / '.config').read_text())
             self.assertTrue((output / 'include/generated/autoconf.h').is_file())
             self.assertTrue((output / 'tools/fixdep/build/fixdep').is_file())
+            # Reconfigure a pre-Sv48 checkout without changing the active build.
+            config = (output / '.config').read_text()
+            self.assertIn('CONFIG_RV_PC_BITS=49', config)
+            legacy = directory / 'legacy.config'
+            legacy.write_text(config.replace('CONFIG_RV_PC_BITS=49', 'CONFIG_RV_PC_BITS=40'))
+            subprocess.run([output / 'tools/kconfig/build/conf', '--olddefconfig', 'Kconfig'],
+                           cwd=source, env=dict(environment, KCONFIG_CONFIG=str(legacy)),
+                           check=True, capture_output=True, timeout=30)
+            self.assertIn('CONFIG_RV_PC_BITS=64', legacy.read_text())
             result = run('-n', 'app')
             self.assertNotIn('-lSDL', result.stdout)
             self.assertFalse(sentinel.exists())
@@ -307,10 +316,20 @@ class VmLauncherTest(unittest.TestCase):
         self.assertEqual(prop('/chosen', 'bootargs'), append)
         self.assertEqual(prop('/memory@80000000', 'reg', 'x'), '0 80000000 0 40000000')
         self.assertEqual(prop('/cpus/cpu@3', 'reg', 'i'), '3')
+        self.assertEqual(prop('/cpus/cpu@3', 'mmu-type'), 'riscv,sv48')
         self.assertEqual(len(prop('/soc/clint@2000000', 'interrupts-extended', 'i').split()), 16)
         self.assertIn('zvbb', prop('/cpus/cpu@3', 'riscv,isa-extensions'))
         self.assertEqual(prop('/soc/virtio@10001000', 'interrupts', 'i'), '1')
         self.assertEqual(prop('/poweroff', 'compatible'), 'syscon-poweroff')
+
+    @unittest.skipUnless(shutil.which('dtc') and shutil.which('fdtget'), 'requires device-tree-compiler')
+    def test_rv32_generated_tree_uses_sv32(self):
+        self.machine['xlen'] = 32
+        self.write_binary()
+        self.invoke('--dry-run', '--xlen', '32', '--emulator', str(self.binary))
+        mmu = subprocess.check_output(['fdtget', str(self.state / 'machine.dtb'),
+                                       '/cpus/cpu@0', 'mmu-type'], text=True)
+        self.assertEqual(mmu.strip(), 'riscv,sv32')
 
     @unittest.skipUnless(shutil.which('dtc'), 'requires device-tree-compiler')
     def test_child_return_code_private_cwd_and_no_overwrite(self):

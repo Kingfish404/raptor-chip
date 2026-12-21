@@ -14,7 +14,7 @@
 			riscv,isa = "rv64imafdc_zicsr_zifencei_zicntr";
 			riscv,isa-base = "rv64i";
 			riscv,isa-extensions = "i", "m", "a", "f", "d", "c", "zicsr", "zifencei", "zicntr";
-			mmu-type = "riscv,sv39";
+			mmu-type = "riscv,sv48";
 			riscv,pmpregions = <0x10>;
 			riscv,pmpgranularity = <0x04>;
 			clock-frequency = <0x3b9aca00>;

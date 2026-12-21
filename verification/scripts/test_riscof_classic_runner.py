@@ -82,6 +82,23 @@ class RunnerTest(unittest.TestCase):
                                         capture_output=True)
                 self.assertNotEqual(result.returncode, 0)
 
+    def test_nemu_vm_modes_by_directory_and_filename(self):
+        script = ROOT / "verification/scripts/filter_riscof_testlist.py"
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "input.yaml"
+            output = Path(directory) / "output.json"
+            source.write_text("".join(
+                f"dir{mode}:\n  test_path: /suite/rv64i_m/vm_sv{mode}/src/leaf.S\n"
+                f"file{mode}:\n  test_path: /suite/rv64i_m/privilege/src/sv{mode}_leaf.S\n"
+                for mode in (39, 48, 57)))
+            subprocess.run([sys.executable, str(script), "--input", str(source),
+                            "--output", str(output), "--target", "nemu"],
+                           check=True, capture_output=True)
+            self.assertEqual(set(json.loads(output.read_text())),
+                             {"dir39", "file39", "dir48", "file48"})
+            report = json.loads(output.with_suffix(".selection.json").read_text())
+            self.assertCountEqual(report["excluded_64_pmp_or_sv57"], ["dir57", "file57"])
+
     def test_pmp_boundary_cases_keep_their_original_layout_for_both_duts(self):
         script = ROOT / "verification/scripts/filter_riscof_testlist.py"
         modes = ("na4", "napot", "tor", "off")

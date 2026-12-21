@@ -16,13 +16,13 @@ module rapt_ieu_pipe_alu_csr #(
 );
 
   logic [XLEN-1:0] alu_result, crypto_result, exec_result;
-  localparam int SfenceVpnBits = XLEN == 64 ? 27 : 20;
+  localparam int SfenceVpnBits = XLEN == 64 ? 36 : 20;
   logic sfence_operands, sfence_noncanonical;
   logic [XLEN-1:0] sfence_result;
   assign sfence_operands = `RAPT_SFENCE_SELECTIVE != 0
       && iss.uop.execute.sys.kind == rapt_pkg::SYS_TRANSLATION;
-  if (XLEN == 64) begin : g_sfence_sv39
-    assign sfence_noncanonical = iss.op1[63:39] != {25{iss.op1[38]}};
+  if (XLEN == 64) begin : g_sfence_sv48
+    assign sfence_noncanonical = iss.op1[63:48] != {16{iss.op1[47]}};
   end else begin : g_sfence_sv32
     assign sfence_noncanonical = 1'b0;
   end

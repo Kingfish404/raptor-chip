@@ -34,6 +34,8 @@ module rapt_l1i_ctrl #(
     input logic vs_bare_fetch,
     input logic tlb_hit,
     input logic l1_tlb_hit,
+    input logic l1_pte_ok,
+    input logic l1_ppn_overflow,
     input logic pf_fetch_tlb,
     input logic pf_fetch_ptw,
     input logic pmp_fetch_pmp_fault,
@@ -197,6 +199,14 @@ module rapt_l1i_ctrl #(
                     end
                   end
                 end
+              end else if (l1_tlb_hit && l1_ppn_overflow) begin
+                // A terapage sibling can exceed PA width even when the original
+                // fill fit. It cannot enter the micro-TLB or request a new walk.
+                rec_addr <= ifu_pc;
+                rec_tval <= ifu_pc;
+                cause <= (!vs_bare_fetch && !l1_pte_ok)
+                    ? `RAPT_CAUSE_INSTR_PAGE_FAULT : `RAPT_CAUSE_INSTR_ACC_FAULT;
+                l1i_state <= TRAP;
               end else if (ptw_req) begin
                 l1i_addr  <= fetch_pc;
                 rec_addr  <= ifu_pc;

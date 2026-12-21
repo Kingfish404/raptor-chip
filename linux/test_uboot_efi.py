@@ -645,7 +645,7 @@ class NetbootAndSmpTest(unittest.TestCase):
             for cpu in ('/cpus/cpu@0', '/cpus/cpu@1'):
                 res = subprocess.run(['fdtget', str(dtb), cpu, 'mmu-type'],
                                      capture_output=True, text=True, check=True)
-                self.assertEqual(res.stdout.strip(), 'riscv,sv39')
+                self.assertEqual(res.stdout.strip(), 'riscv,sv48')
 
     @unittest.skipUnless(shutil.which('qemu-system-riscv64'), 'QEMU virt is required')
     def test_qemu_smp_handoff(self):

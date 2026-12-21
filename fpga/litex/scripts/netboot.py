@@ -108,7 +108,7 @@ def prepare(firmware, package, xlen, cross):
             return run('fdtget', '-t', kind, root / 'soc.dtb', node, name).decode().strip()
 
         require(prop('/cpus/cpu@0', 'riscv,isa-base') == f'rv{xlen}i', 'DTB XLEN mismatch')
-        require(prop('/cpus/cpu@0', 'mmu-type') == f'riscv,sv{39 if xlen == 64 else 32}',
+        require(prop('/cpus/cpu@0', 'mmu-type') == f'riscv,sv{48 if xlen == 64 else 32}',
                 'DTB MMU mismatch')
         require(prop('/', '#address-cells', 'x') == '1' and prop('/', '#size-cells', 'x') == '1',
                 'only current single-cell Raptor DT memory format is supported')

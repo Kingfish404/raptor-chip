@@ -466,7 +466,7 @@ def device_tree(args, out, ram_bytes):
             riscv,isa = "{isa}";
             riscv,isa-base = "rv{args.xlen}i";
             riscv,isa-extensions = {extensions};
-{cache_block_sizes}            mmu-type = "riscv,sv{'32' if args.xlen == 32 else '39'}";
+{cache_block_sizes}            mmu-type = "riscv,sv{'32' if args.xlen == 32 else '48'}";
             clock-frequency = <{args.clock_mhz * 1_000_000}>;
             cpu_intc: interrupt-controller {{
                 #address-cells = <0>; #interrupt-cells = <1>;
@@ -486,7 +486,7 @@ def device_tree(args, out, ram_bytes):
             riscv,isa = "{isa}";
             riscv,isa-base = "rv{args.xlen}i";
             riscv,isa-extensions = {extensions};
-{cache_block_sizes}            mmu-type = "riscv,sv{'32' if args.xlen == 32 else '39'}";
+{cache_block_sizes}            mmu-type = "riscv,sv{'32' if args.xlen == 32 else '48'}";
             clock-frequency = <{args.clock_mhz * 1_000_000}>;
             {lbl}: interrupt-controller {{
                 #address-cells = <0>; #interrupt-cells = <1>;

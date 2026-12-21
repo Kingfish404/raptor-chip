@@ -357,9 +357,9 @@ int pmp_csr_write(uint16_t csr, word_t val);
 static inline bool csrw_satp_accept(word_t v)
 {
 #ifdef CONFIG_RV64
-  /* RV64: MODE is bits [63:60].  Accept Bare(0) or Sv39(8) only. */
+  /* RV64: MODE is bits [63:60].  Accept Bare(0), Sv39(8), or Sv48(9). */
   uint32_t mode = (uint32_t)((v >> 60) & 0xf);
-  return (mode == 0) || (mode == 8);
+  return (mode == 0) || (mode == 8) || (mode == 9);
 #else
   /* RV32: MODE is bit [31].  Both 0 (Bare) and 1 (Sv32) are valid. */
   (void)v;
@@ -429,7 +429,7 @@ static inline word_t csrw_warl(uint16_t c, word_t v)
   if (c == CSR_HGATP)
   {
     word_t mode = v >> 60;
-    return mode == 8 ? ((word_t)8 << 60) | (v & (((word_t)1 << 44) - 4)) : 0;
+    return (mode == 8 || mode == 9) ? (mode << 60) | (v & (((word_t)1 << 44) - 4)) : 0;
   }
 #endif
   if (c == CSR_MCOUNTEREN || c == CSR_SCOUNTEREN)
@@ -746,9 +746,12 @@ static bool hypervisor_memory_access(Decode *s, bool store, bool execute_access,
   paddr_t second_address = 0;
   if (!hypervisor_memory_piece(s, store, execute_access, first_length, misaligned,
                                length, address, &first_address)) return false;
-  if (second_length &&
-      !hypervisor_memory_piece(s, store, execute_access, second_length, misaligned,
-                               length, address + first_length, &second_address)) return false;
+  if (second_length)
+  {
+    word_t second_vaddr = hypervisor_pointer_mask(address + first_length, execute_access);
+    if (!hypervisor_memory_piece(s, store, execute_access, second_length, misaligned,
+                                 length, second_vaddr, &second_address)) return false;
+  }
   if (store)
   {
     if (second_length)

@@ -48,6 +48,6 @@ hart0:
           warl:
             dependency_fields: []
             legal:
-              - mode[3:0] in [0, 8]
+              - mode[3:0] in [0, 8, 9]
             wr_illegal:
               - unchanged

@@ -19,8 +19,18 @@ module tb_ptw_global;
   logic [XLEN-1:10] result_ptag;
   logic [XLEN-1:12] result_vtag;
   logic [6:0] result_pte;
-  logic pbmte = 0;
-  logic [1:0] result_pbmt, result_level;
+  logic pbmte = 0, sv48 = 0;
+  logic [1:0] result_pbmt;
+  logic [2:0] result_level;
+  logic access_fault;
+`ifdef RAPT_H_EXTENSION
+  logic guest_en = 0, vs_en = 0, vs_sv48 = 0, g_sv48 = 0;
+  logic [43:0] vsatp_ppn = 0;
+  logic guest_fault, fault_ptw;
+  logic [63:2] fault_gpa;
+  logic [2:0] result_g_perm;
+  localparam logic [63:0] GRoot = 64'h0040_0000;
+`endif
   rapt_ptw #(
       .XLEN(XLEN)
   ) dut (
@@ -30,23 +40,25 @@ module tb_ptw_global;
       .sfence_asid('0),
       .sfence_all_vpn(1'b1),
       .sfence_all_asid(1'b1),
-      .access_fault(),
+      .access_fault,
 `ifdef RAPT_H_EXTENSION
-      .guest_en(1'b0),
-      .vs_en(1'b0),
-      .vsatp_ppn('0),
-      .g_en(1'b0),
-      .hgatp_ppn('0),
-      .vs_priv_s(1'b0),
+      .guest_en,
+      .vs_en,
+      .vsatp_ppn,
+      .vs_sv48,
+      .g_en(guest_en),
+      .hgatp_ppn(GRoot[55:12]),
+      .g_sv48,
+      .vs_priv_s(1'b1),
       .vs_sum(1'b0),
       .vs_mxr(1'b0),
       .vs_pbmte(1'b0),
       .g_mxr(1'b0),
       .req_exec(1'b0),
-      .guest_fault(),
-      .fault_gpa(),
-      .fault_ptw(),
-      .result_g_perm(),
+      .guest_fault,
+      .fault_gpa,
+      .fault_ptw,
+      .result_g_perm,
 `endif
       .clock,
       .reset,
@@ -55,6 +67,7 @@ module tb_ptw_global;
       .kill,
       .vaddr,
       .satp_ppn,
+      .sv48,
       .mmu_en,
       .pbmte,
       .sbe,
@@ -96,6 +109,72 @@ module tb_ptw_global;
     bus_rvalid = 0;
   endtask
 
+`ifdef RAPT_H_EXTENSION
+  // Check each implicit G-stage walk independently. The x4 root consumes
+  // eleven bits, while all subsequent levels consume nine.
+  task automatic g_walk(input logic [63:0] gpa, input logic [63:0] host_page,
+                        input bit implicit_read);
+    logic [63:0] base, slot;
+    int top;
+    top = g_sv48 ? 3 : 2;
+    base = GRoot;
+    for (int level = top; level >= 0; level--) begin
+      slot = (gpa >> (12 + 9 * level)) & (level == top ? 64'h7ff : 64'h1ff);
+      check(bus_araddr == base + 8 * slot, $sformatf(
+            "G PTE address level=%0d GPA=%h got=%h expected=%h",
+            level,
+            gpa,
+            bus_araddr,
+            base + 8 * slot
+            ));
+      base = GRoot + ((64'(top) - 64'(level) + 1) << 16);
+      if (level != 0) respond((base >> 2) | 1);
+      else respond((host_page >> 2) | (implicit_read ? 64'h53 : 64'hd7));
+    end
+  endtask
+
+  task automatic check_g_fault(input logic [63:0] gpa, input bit implicit_read);
+    check(fault && guest_fault && !access_fault && !done && !busy && !bus_arvalid,
+          "GPA overflow issued a read or raised the wrong fault");
+    check(fault_ptw == implicit_read && fault_gpa == gpa[63:2], "wrong guest trap payload");
+    tick(1);
+    check(!fault && !guest_fault, "guest fault was not a pulse");
+  endtask
+
+  task automatic two_stage(input bit vs48, input bit g48, input bit overflow);
+    logic [63:0] prefix, vs_page, host_page, offset, target;
+    vs_sv48 = vs48;
+    g_sv48 = g48;
+    vs_en = 1;
+    req_store = 1;
+    vaddr = vs48 ? 64'hffff_c2aa_abcd_53ac : 64'h0000_002a_abcd_53ac;
+    prefix = 64'h603 << (g48 ? 39 : 30);
+    vs_page = prefix | 64'h0240_1000;
+    vsatp_ppn = vs_page[55:12];
+    host_page = 64'h8100_0000;
+    target = (overflow ? (64'd1 << 50) : prefix) | 64'h0356_7000;
+    start_walk();
+    for (int level = vs48 ? 3 : 2; level >= 0; level--) begin
+      offset = ((vaddr >> (12 + 9 * level)) & 64'h1ff) * 8;
+      g_walk(vs_page + offset, host_page, 1);
+      check(bus_araddr == host_page + offset, "wrong translated VS PTE address");
+      vs_page += 64'h1000;
+      host_page += 64'h1000;
+      if (level != 0) respond((vs_page >> 2) | 1);
+      else respond((target >> 2) | 64'hcf);
+    end
+    target |= 64'(vaddr[11:0]);
+    if (overflow) check_g_fault(target, 0);
+    else begin
+      g_walk(target, 64'h8234_5000, 0);
+      check(done && !busy && !fault && !guest_fault && !access_fault, "two-stage walk failed");
+      check(result_ptag == 'h82345 && result_vtag == vaddr[63:12] && result_level == 0,
+            "wrong VS/G translation");
+      check(result_pte == 7'h67 && result_g_perm == 3'b101, "VS/G permissions confused");
+    end
+  endtask
+`endif
+
   initial begin
     tick(4);
     reset = 0;
@@ -115,7 +194,7 @@ module tb_ptw_global;
         end
         check(done && !fault && !busy, "legal global/local walk failed");
         check(result_pte[4] == expected_g, "ancestor/leaf G was lost or leaked");
-        check(result_ptag == ((XLEN'('h80000000) | (vaddr & page_mask)) >> 12),
+        check(XLEN'(result_ptag) == ((XLEN'('h80000000) | (vaddr & page_mask)) >> 12),
               "superpage physical translation changed");
         check(result_vtag == vaddr[XLEN-1:12], "walk returned the wrong virtual tag");
         flush_pwc = 1;
@@ -183,13 +262,172 @@ module tb_ptw_global;
       check(bus_araddr == XLEN'('h100000), "flush_pwc did not invalidate cached LVL1 PDE");
       respond((XLEN'('h80000000) >> 2) | XLEN'('hcf));
       check(done && !fault && !result_pte[4], "post-flush walk retained stale PWC state");
+
+      // Sv48 dual-mode walks: 4-level 4 KiB, 2 MiB, 1 GiB, 512 GiB terapage,
+      // misaligned terapage fault, non-canonical bit-47 fault, and 3-level PWC skip.
+      sv48 = 1'b1;
+      flush_pwc = 1;
+      tick(1);
+      flush_pwc = 0;
+      // 48-bit user VA outside Sv39 range (VPN[3] = 0x55 -> bit 45 set).
+      vaddr = XLEN'(64'h0000_2a80_1234_5000);
+      start_walk();
+      check(bus_araddr == XLEN'('h100000 + 8 * 'h55), "Sv48 LVL3 root PTE address mismatch");
+      respond((XLEN'('h200000) >> 2) | XLEN'('h21));  // LVL3 non-leaf with G=1
+      check(bus_araddr == XLEN'('h200000 + 8 * 'h00), "Sv48 LVL2 PTE address mismatch");
+      respond((XLEN'('h300000) >> 2) | XLEN'('h01));  // LVL2 non-leaf
+      check(bus_araddr == XLEN'('h300000 + 8 * 'h91), "Sv48 LVL1 PTE address mismatch");
+      respond((XLEN'('h400000) >> 2) | XLEN'('h01));  // LVL1 non-leaf (populates PWC)
+      check(bus_araddr == XLEN'('h400000 + 8 * 'h145), "Sv48 LVL0 PTE address mismatch");
+      respond((XLEN'('h80005000) >> 2) | XLEN'('hcf));
+      check(
+          done && !fault && result_pte[4] && result_level == 3'd0
+          && XLEN'(result_ptag) == (XLEN'('h80005000) >> 12) && result_vtag == vaddr[XLEN-1:12],
+          "Sv48 4-level 4 KiB walk failed");
+      tick(1);
+      // Neighboring 4 KiB page in same 2 MiB region hits Sv48 PWC (skips 3 levels!).
+      vaddr = XLEN'(64'h0000_2a80_1234_6000);
+      start_walk();
+      check(bus_araddr == XLEN'('h400000 + 8 * 'h146), "Sv48 PWC hit did not jump to LVL0");
+      respond((XLEN'('h80006000) >> 2) | XLEN'('hcf));
+      check(done && !fault && result_pte[4] && XLEN'(result_ptag) == (XLEN'('h80006000) >> 12),
+            "Sv48 PWC hit failed");
+      tick(1);
+      // Same VPN[2:0] in Sv39 must fail canonical check (not alias Sv48 PWC).
+      sv48 = 1'b0;
+      req_valid = 1;
+      tick(1);
+      req_valid = 0;
+      check(fault && !done && !busy, "Sv48-only VA did not fault in Sv39 mode");
+      tick(1);
+      // Non-canonical Sv48 VA (bit 47 != bit 48) must fault immediately.
+      sv48 = 1'b1;
+      vaddr = XLEN'(64'h0000_8000_1234_5000);
+      req_valid = 1;
+      tick(1);
+      req_valid = 0;
+      check(fault && !done && !busy, "non-canonical Sv48 VA did not fault");
+      tick(1);
+      // High canonical Sv48 VA (kernel half) + 512 GiB terapage leaf at LVL3.
+      vaddr = XLEN'(64'hffff_8000_0001_2000);
+      start_walk();
+      check(bus_araddr == XLEN'('h100000 + 8 * 'h100), "Sv48 upper-half LVL3 address mismatch");
+      respond((XLEN'('h8000_0000_00) >> 2) | XLEN'('hcf));  // PPN[26:0] == 0 -> aligned 512 GiB
+      check(
+          done && !fault && result_level == 3'd4
+          && XLEN'(result_ptag) == ((XLEN'('h8000_0000_00) | (vaddr & XLEN'('h7f_ffff_ffff))) >> 12)
+          && result_vtag == vaddr[XLEN-1:12],
+          "Sv48 512 GiB terapage walk failed");
+      tick(1);
+      // Misaligned 512 GiB terapage (PPN[26:0] != 0) must fault.
+      start_walk();
+      respond((XLEN'('h8000_0000_00) >> 2) | (XLEN'(1) << 28) | XLEN'('hcf));
+      check(fault && !done && !busy, "misaligned Sv48 512 GiB terapage did not fault");
+      sv48 = 1'b0;
+`ifdef RAPT_H_EXTENSION
+      guest_en = 1;
+      two_stage(1, 1, 0);
+      two_stage(0, 1, 0);
+      two_stage(1, 0, 0);
+      two_stage(0, 0, 0);
+      two_stage(1, 1, 1);
+
+      // An unrepresentable VS root faults on the implicit access itself.
+      vsatp_ppn = 44'd1 << 38;
+      req_valid = 1;
+      tick(1);
+      req_valid = 0;
+      check_g_fault((64'd1 << 50) | (64'(vaddr[47:39]) << 3), 1);
+      vs_en = 0;
+      vaddr = 64'h0004_0000_0000_1234;
+      req_valid = 1;
+      tick(1);
+      req_valid = 0;
+      check_g_fault(vaddr, 0);
+      // Last x4 root slot, with both extra GPA bits set, maps a terapage.
+      vaddr = 64'h0003_ff80_8123_4568;
+      start_walk();
+      check(bus_araddr == GRoot + 64'h3ff8, "Sv48x4 root lost upper GPA bits");
+      respond(64'hdf);
+      check(
+          done && !fault && result_level == 4 && result_ptag == 'h81234
+            && result_vtag == vaddr[63:12],
+          "Sv48x4 root leaf failed");
+      $display("PASS: Sv39/Sv48 VS x Sv39x4/Sv48x4 G walks and GPA overflow");
+`endif
     end
-    $display("PASS: Sv%0d global inheritance, non-leaf reserved bits and kill isolation",
-             XLEN == 64 ? 39 : 32);
+    $display("PASS: Sv%0d%s global inheritance, non-leaf reserved bits and kill isolation",
+             XLEN == 64 ? 39 : 32, XLEN == 64 ? "/Sv48" : "");
     $finish;
   end
 endmodule
 
+
+// ---- tb_ptw_sv48_fetch ----
+`ifdef RAPT_RV64
+module tb_ptw_sv48_fetch;
+  localparam bit L2Tlb = 1;
+  localparam int PcW = `RAPT_PC_BITS_OF(64);
+  localparam logic [63:0] Base = 64'hffff_c000_8000_1000;
+  localparam logic [63:0] Overflow = Base | (64'd1 << `RAPT_PADDR_BITS);
+  `include "tb_l1i_epoch_tasks.svh"
+
+  task automatic expect_overflow(input bit from_l2, input logic [XLEN-1:0] expected_cause);
+    bit saw_l2;
+    saw_l2 = 0;
+    ifu_l1i.pc = PcW'(Overflow);
+    cmu_bcast.flush_pipe = 0;
+    #1;
+    check(dut.l1_tlb_hit != from_l2, "unexpected ITLB residency");
+    for (int n = 0; n < 40 && !ifu_l1i.trap; n++) begin
+      check(!l1i_bus.arvalid && !ifu_l1i.valid, "overflow escaped to the bus or fetch queue");
+      if (l2_rsp[0].valid && l2_rsp[0].hit) begin
+        saw_l2 = 1;
+        check(l2_rsp[0].level == 4 && l2_rsp[0].ptag == 54'(Overflow[38:12]),
+              "shared TLB truncated the overflowing subpage");
+      end
+      tick(1);
+    end
+    check(saw_l2 == from_l2, "wrong TLB supplied the overflowing subpage");
+    check(ifu_l1i.trap && ifu_l1i.cause == expected_cause && ifu_l1i.tval == Overflow,
+          "wrong terapage fault cause or VA");
+    cmu_bcast.flush_pipe = 1;
+    tick(1);
+  endtask
+
+  initial begin
+    init_inputs();
+    csr_bcast.satp_sv48 = 1;
+    ifu_l1i.pc = PcW'(Base);
+    tick(3);
+    reset = 0;
+    wait_for_ptw_request("Sv48 fetch failed to walk");
+    check(l1i_bus.araddr == 64'h8000_0c00, "wrong upper-half root PTE");
+    accept_ptw_request();
+    return_ptw_pte(64'h4b);
+    for (int n = 0; n < 32 && !dut.itlb_fill_valid; n++) tick(1);
+    check(dut.itlb_fill_valid, "terapage did not fill the ITLB");
+    tick(1);
+    cmu_bcast.flush_pipe = 1;
+    tick(1);
+    ifu_l1i.pc = PcW'(Base + 64'h234000);
+    #1;
+    check(dut.l1_tlb_hit && dut.l1_itlb_ptag == 'h80235, "ITLB reused the fill PPN");
+    expect_overflow(0, 1);
+    // U-mode may not execute this S-mode leaf, even on an overflowing subpage.
+    csr_bcast.priv = `RAPT_PRIV_U;
+    expect_overflow(0, 12);
+    csr_bcast.priv = `RAPT_PRIV_S;
+    // Drop the private TLB only. The same VA must also fault on L2 replay.
+    csr_bcast.mmu_mode_flush = 1;
+    tick(1);
+    csr_bcast.mmu_mode_flush = 0;
+    expect_overflow(1, 1);
+    $display("PASS: Sv48 ITLB and shared TLB terapage subpage and access faults");
+    $finish;
+  end
+endmodule
+`endif
 
 // ---- tb_ptw_kill_drain ----
 `include "rapt.svh"
@@ -221,7 +459,8 @@ module tb_ptw_kill_drain;
   logic busy;
 
   logic pbmte = 0;
-  logic [1:0] result_pbmt, result_level;
+  logic [1:0] result_pbmt;
+  logic [2:0] result_level;
   rapt_ptw #(
       .XLEN(XLEN)
   ) dut (
@@ -236,8 +475,10 @@ module tb_ptw_kill_drain;
       .guest_en(1'b0),
       .vs_en(1'b0),
       .vsatp_ppn('0),
+      .vs_sv48(1'b0),
       .g_en(1'b0),
       .hgatp_ppn('0),
+      .g_sv48(1'b0),
       .vs_priv_s(1'b0),
       .vs_sum(1'b0),
       .vs_mxr(1'b0),
@@ -256,6 +497,7 @@ module tb_ptw_kill_drain;
       .kill,
       .vaddr,
       .satp_ppn,
+      .sv48(1'b0),
       .mmu_en,
       .pbmte,
       .sbe,
@@ -462,8 +704,9 @@ module tb_ptw_pbmt;
   logic [XLEN-1:10] result_ptag;
   logic [XLEN-1:12] result_vtag;
   logic [6:0] result_pte;
-  logic pbmte = 0;
-  logic [1:0] result_pbmt, result_level;
+  logic pbmte = 0, sv48 = 0;
+  logic [1:0] result_pbmt;
+  logic [2:0] result_level;
   rapt_ptw #(
       .XLEN(XLEN)
   ) dut (
@@ -478,8 +721,10 @@ module tb_ptw_pbmt;
       .guest_en(1'b0),
       .vs_en(1'b0),
       .vsatp_ppn('0),
+      .vs_sv48(1'b0),
       .g_en(1'b0),
       .hgatp_ppn('0),
+      .g_sv48(1'b0),
       .vs_priv_s(1'b0),
       .vs_sum(1'b0),
       .vs_mxr(1'b0),
@@ -498,6 +743,7 @@ module tb_ptw_pbmt;
       .kill,
       .vaddr,
       .satp_ppn,
+      .sv48,
       .mmu_en,
       .pbmte,
       .sbe,
@@ -684,8 +930,9 @@ module tb_ptw_pmp_span;
       .pmp_n1_fetch_fault(),
       .pmp_n2_fetch_fault(),
       .pmp_n3_fetch_fault(),
-      .pmp_n4_fetch_fault()
-  ,
+      .pmp_n4_fetch_fault(),
+      .shared_check_fault(),
+      .shared_check_read_fault(),
       .shared_check_active(1'b0),
       .shared_check_addr('0),
       .shared_check_size_m1('0),
@@ -830,7 +1077,8 @@ module tb_ptw_profile_negative;
   int matrix_cases = 0;
 
   logic pbmte = 0;
-  logic [1:0] result_pbmt, result_level;
+  logic [1:0] result_pbmt;
+  logic [2:0] result_level;
   rapt_ptw #(
       .XLEN(XLEN)
   ) dut (
@@ -845,8 +1093,10 @@ module tb_ptw_profile_negative;
       .guest_en(1'b0),
       .vs_en(1'b0),
       .vsatp_ppn('0),
+      .vs_sv48(1'b0),
       .g_en(1'b0),
       .hgatp_ppn('0),
+      .g_sv48(1'b0),
       .vs_priv_s(1'b0),
       .vs_sum(1'b0),
       .vs_mxr(1'b0),
@@ -865,6 +1115,7 @@ module tb_ptw_profile_negative;
       .kill,
       .vaddr,
       .satp_ppn,
+      .sv48(1'b0),
       .mmu_en,
       .pbmte,
       .sbe,
@@ -1062,6 +1313,7 @@ module tb_cached_ptw;
         .kill(kill[p] || flush || sfence_valid),
         .vaddr(va[p]),
         .satp_ppn(root[p]),
+        .sv48(1'b0),
         .asid(asid[p]),
         .mmu_en(1'b1),
         .pbmte(pbmte[p]),
@@ -1071,8 +1323,10 @@ module tb_cached_ptw;
         .guest_en(1'b0),
         .vs_en(1'b0),
         .vsatp_ppn('0),
+        .vs_sv48(1'b0),
         .g_en(1'b0),
         .hgatp_ppn('0),
+        .g_sv48(1'b0),
         .vs_priv_s(1'b0),
         .vs_sum(1'b0),
         .vs_mxr(1'b0),
@@ -1642,9 +1896,11 @@ module tb_tlb_flush_asid #(
   logic [XLEN-1:12] fill_vtag;
   logic [8:0] fill_asid;
   logic [6:0] fill_pte;
-  logic [1:0] pbmt, fill_pbmt = 0, fill_level = 0;
+  logic [1:0] pbmt, fill_pbmt = 0;
+  logic [2:0] fill_level = 0;
+  logic sv48 = 0;
   logic sfence_valid = 0;
-  logic [26:0] sfence_vpn = 0;
+  logic [35:0] sfence_vpn = 0;
 `ifdef RAPT_H_EXTENSION
   logic [1:0] mode = 0;
 `endif
@@ -1660,6 +1916,8 @@ module tb_tlb_flush_asid #(
       .lookup_hit_idx(),
       .fill_idx(),
       .lookup_level(),
+      .lookup_sv48(sv48),
+      .fill_sv48(sv48),
       .sfence_valid,
       .sfence_vpn,
       .sfence_asid('0),
@@ -1692,9 +1950,10 @@ module tb_tlb_flush_asid #(
 
   `include "tb_common.svh"
 
-  task automatic check_leaf(input logic [1:0] level, input int vpn_bits);
-    int span;
-    span = 1 << vpn_bits;
+  task automatic check_leaf(input logic [2:0] level, input int vpn_bits);
+    logic [XLEN-1:10] span, base_ppn, offset;
+    span = (XLEN - 10)'(1) << vpn_bits;
+    base_ppn = level == 4 ? '0 : (XLEN - 10)'('h80000);
     flush = 1;
     tick(1);
     flush = 0;
@@ -1711,12 +1970,12 @@ module tb_tlb_flush_asid #(
     end
     fill_level = level;
     fill_vtag = (XLEN-12)'(3);
-    fill_ptag = (XLEN-10)'('h80003);
+    fill_ptag = base_ppn + 3;
     tick(1);
     fill_valid = 0;
     lookup_vtag = (XLEN-12)'(span-1);
     #1;
-    check(hit && ptag == (XLEN - 10)'('h80000 + span - 1) && $countones(dut.valid) == 1,
+    check(hit && ptag == base_ppn + span - 1 && $countones(dut.valid) == 1,
           "superpage coverage, PPN splice or overlapping fill");
     lookup_vtag = (XLEN - 12)'(span);
     #1;
@@ -1726,13 +1985,18 @@ module tb_tlb_flush_asid #(
     #1;
     check(!hit, "superpage matched a foreign ASID");
     lookup_asid = 7;
-    fill_vtag = (XLEN-12)'(span-2);
-    fill_ptag = (XLEN-10)'('h40000 + span-2);
+    // Only the zero-based terapage fits this PA width. Refill it from a
+    // representable sibling and change PBMT to detect a stale entry.
+    base_ppn = level == 4 ? '0 : (XLEN - 10)'('h40000);
+    offset = level == 4 ? (XLEN - 10)'('h80000) : span - 2;
+    fill_vtag = (XLEN - 12)'(offset);
+    fill_ptag = base_ppn + offset;
+    fill_pbmt = fill_pbmt == 1 ? 2 : 1;
     fill_valid = 1;
     tick(1);
     fill_valid = 0;
-    check(hit && ptag == (XLEN - 10)'('h40000) && $countones(dut.valid) == 1,
-          "cross-subpage refill left a duplicate or stale PPN");
+    check(hit && ptag == base_ppn && pbmt == fill_pbmt && $countones(dut.valid) == 1,
+          "cross-subpage refill left a duplicate or stale translation");
     sfence_vpn = 1;
     sfence_valid = 1;
     tick(1);
@@ -1742,8 +2006,8 @@ module tb_tlb_flush_asid #(
   endtask
 
   initial begin
-    check($bits(dut.vtags[0]) == (XLEN == 64 ? 27 : 20),
-          "TLB stores redundant virtual-address bits");
+    check($bits(dut.vtags[0]) == (XLEN == 64 ? 36 : 20),
+          "TLB tag width does not match the largest supported VPN");
     check($bits(dut.ptags[0]) == (`RAPT_PADDR_BITS - 12),
           "TLB PPN width does not match implemented PA width");
     flush = 1'b0;
@@ -1898,7 +2162,7 @@ module tb_tlb_flush_asid #(
       lookup_asid = fill_asid;
       #1;
       check(hit && ptag == fill_ptag && pbmt == 1, "compact TLB lost canonical high VA");
-      // Same stored VPN, different upper bits: must not alias a legal entry.
+      // A noncanonical Sv39 address cannot hit, even if it is valid in Sv48.
       for (int bit_idx = 39; bit_idx < XLEN; bit_idx++) begin
         lookup_vtag = fill_vtag ^ ((XLEN - 12)'(1) << (bit_idx - 12));
         #1;
@@ -1918,12 +2182,34 @@ module tb_tlb_flush_asid #(
       tick(1);
       fill_valid = 0;
       check(hit && ptag == (XLEN - 10)'(64'h12345), "unsupported PA bits were silently truncated");
+
+      sv48 = 1;
+      fill_vtag = (XLEN - 12)'(64'hffff_a000_1234_5000 >> 12);
+      fill_ptag = 1;
+      fill_valid = 1;
+      tick(1);
+      fill_valid = 0;
+      lookup_vtag = fill_vtag;
+      #1;
+      check(hit && ptag == 1, "Sv48 high VA missed");
+      for (int b = 47; b < XLEN; b++) begin
+        lookup_vtag = fill_vtag ^ ((XLEN - 12)'(1) << (b - 12));
+        #1;
+        check(!hit, "noncanonical Sv48 VA hit");
+      end
+      lookup_vtag = fill_vtag;
+      sv48 = 0;
+      #1;
+      check(!hit, "Sv48-only address hit in Sv39 mode");
     end
 
     check_leaf(1, XLEN == 64 ? 9 : 10);
     if (XLEN == 64) begin
       check_leaf(2, 18);
       check_leaf(3, 4);
+      sv48 = 1;
+      check_leaf(4, 27);
+      sv48 = 0;
     end
 `ifdef RAPT_H_EXTENSION
     // A large VS leaf may compose with unrelated 4 KiB G-stage mappings.
@@ -1960,7 +2246,7 @@ module tb_tlb_ppn_fault;
   localparam int XLEN = `RAPT_XLEN;
   localparam int PpnBits = XLEN == 64 ? 44 : 22;
   localparam logic [XLEN-1:0] VA = 'h40001000;
-  localparam logic [XLEN-1:0] PA = 'h80001000;
+  localparam logic [XLEN-1:0] PA = XLEN'('h80001000);
   logic clock = 0, reset = 1;
   always #5 clock = ~clock;
   `include "tb_l1d_harness.svh"
@@ -1971,6 +2257,7 @@ module tb_tlb_ppn_fault;
   logic [XLEN-1:0] leaf;
   bit bare = 0;
   int cases = 0;
+  int ptw_reads = 0;
   assign l1d_bus.rready = 1;
   assign l1d_bus.idle = 1;
   assign l1d_bus.rerr = 0;
@@ -1989,6 +2276,7 @@ module tb_tlb_ppn_fault;
     l1d_bus.ptw_rvalid <= 0;
     if (!reset && l1d_bus.arvalid && l1d_bus.rready) begin
       if (l1d_bus.ar_ptw) begin
+        ptw_reads <= ptw_reads + 1;
         l1d_bus.rdata <= leaf;
         l1d_bus.ptw_rvalid <= 1;
       end else begin
@@ -2010,7 +2298,7 @@ module tb_tlb_ppn_fault;
     cmu_bcast.sfence_valid = 0;
   endtask
   task automatic target(input bit store, input int high_bit, input logic [7:0] flags,
-                        input int expected_cause, input int kind = 0);
+                        input int expected_cause, input int kind);
     fence();
     csr_bcast.satp_ppn = `RAPT_CSR_SATP_PPN_W'('h80000)
         | (kind == 1 ? (`RAPT_CSR_SATP_PPN_W'(1) << high_bit) : '0);
@@ -2056,6 +2344,62 @@ module tb_tlb_ppn_fault;
     tick(3);
     cases++;
   endtask
+`ifdef RAPT_RV64
+  // The store translation port warms the DTLB without requiring a cache fill.
+  task automatic terapage_store(input logic [63:0] va, input bit hit, input bit denied);
+    @(negedge clock);
+    exu_l1d.mmu_en = 1;
+    exu_l1d.vaddr = va;
+    exu_l1d.walu = `RAPT_SW_WSTRB;
+    exu_l1d.valid = 1;
+    #1;
+    check(dut.raw_stlb_hit == hit, "wrong store TLB residency");
+    if (hit) check(dut.dstlb_ptag == 54'(va[38:12]), "wrong store subpage PPN");
+    tick(1);
+    for (int n = 0; n < 100 && !exu_l1d.ready; n++) tick(1);
+    check(exu_l1d.ready && exu_l1d.trap == denied, "wrong terapage store outcome");
+    if (denied) check(exu_l1d.cause == 7, "wrong terapage store cause");
+    else check(exu_l1d.paddr == 64'(va[38:0]), "wrong terapage store PA");
+    @(negedge clock);
+    exu_l1d.valid = 0;
+    exu_l1d.mmu_en = 0;
+    tick(3);
+    cases++;
+  endtask
+
+  task automatic terapage_access;
+    localparam logic [63:0] Base = 64'h0000_2000_8000_1000;
+    logic [63:0] va;
+    int prior_reads;
+    fence();
+    csr_bcast.satp_sv48 = 1;
+    csr_bcast.satp_ppn = 'h80000;
+    leaf = 64'hcf;
+    prior_reads = ptw_reads;
+    terapage_store(Base, 0, 0);
+    terapage_store(Base + 64'h246000, 1, 0);
+    for (int b = `RAPT_PADDR_BITS; b < 39; b++) begin
+      va = Base | (64'd1 << b);
+      terapage_store(va, 1, 1);
+      @(negedge clock);
+      lsu_l1d.raddr = va;
+      lsu_l1d.ralu = `RAPT_ALU_LW__;
+      lsu_l1d.rvalid = 1;
+      #1;
+      check(dut.raw_tlb_hit && dut.dtlb_ptag == 54'(va[38:12]), "wrong load subpage PPN");
+      tick(1);
+      for (int n = 0; n < 100 && !lsu_l1d.rready; n++) tick(1);
+      check(lsu_l1d.rready && lsu_l1d.trap && lsu_l1d.cause == 5 && dut.rec_addr == va,
+            "wrong terapage load cause or VA");
+      @(negedge clock);
+      lsu_l1d.rvalid = 0;
+      tick(3);
+      cases++;
+    end
+    check(ptw_reads == prior_reads + 1, "terapage subpages triggered another walk");
+    csr_bcast.satp_sv48 = 0;
+  endtask
+`endif
   initial begin
     init_l1d_inputs();
     lsu_l1d.rvalid_b = 0;
@@ -2081,16 +2425,19 @@ module tb_tlb_ppn_fault;
     csr_bcast.satp_ppn = 'h80000;
     check($bits(dut.u_dtlb.ptags[0]) == `RAPT_PADDR_BITS - 12, "data TLB stores excess PPN bits");
     for (int bit_idx = `RAPT_PADDR_BITS - 12; bit_idx < PpnBits; bit_idx++) begin
-      target(0, bit_idx, 8'hcf, 5);
-      target(1, bit_idx, 8'hcf, 7);
-      target(0, bit_idx, 8'hc9, 13);  // X-only, MXR=0: page fault wins over high PA.
-      target(1, bit_idx, 8'hc3, 15);  // Read-only leaf: store page fault wins.
-      target(0, bit_idx, 8'h8f, 13);  // Svade: A=0 remains a page fault.
+      target(0, bit_idx, 8'hcf, 5, 0);
+      target(1, bit_idx, 8'hcf, 7, 0);
+      target(0, bit_idx, 8'hc9, 13, 0);  // X-only, MXR=0: page fault wins over high PA.
+      target(1, bit_idx, 8'hc3, 15, 0);  // Read-only leaf: store page fault wins.
+      target(0, bit_idx, 8'h8f, 13, 0);  // Svade: A=0 remains a page fault.
       target(0, bit_idx, 8'hcf, 5, 1);  // Unsupported SATP root.
       target(1, bit_idx, 8'hcf, 7, 1);
       target(0, bit_idx, 8'h01, 5, 2);  // Unsupported non-leaf PPN.
       target(1, bit_idx, 8'h01, 7, 2);
     end
+`ifdef RAPT_RV64
+    terapage_access();
+`endif
     bare = 1;
     csr_bcast.dmmu_en = 0;
     csr_bcast.priv = `RAPT_PRIV_M;
@@ -2260,7 +2607,7 @@ module data_tlb_ports_case #(
   logic [XLEN-1:12] lookup_vtag = 1, lookup_b_vtag = 2, fill_vtag = 0;
   logic [8:0] lookup_asid = 7, lookup_b_asid = 8, fill_asid = 0;
   logic hit, hit_b, superpage, fill_valid = 0;
-  logic [1:0] fill_level = 0;
+  logic [2:0] fill_level = 0;
   logic [XLEN-1:10] ptag, ptag_b, fill_ptag = 0;
   logic [6:0] pte_flags, pte_flags_b, fill_pte = 0;
   logic [1:0] pbmt, pbmt_b, fill_pbmt = 0;
@@ -2274,6 +2621,9 @@ module data_tlb_ports_case #(
       .sfence_asid('0),
       .sfence_all_vpn(1'b1),
       .sfence_all_asid(1'b1),
+      .lookup_sv48(1'b0),
+      .lookup_b_sv48(1'b0),
+      .fill_sv48(1'b0),
 `ifdef RAPT_H_EXTENSION
       .lookup_mode(2'b00),
       .g_perm(),

@@ -75,6 +75,7 @@ implemented_extensions:
   - { name: Ssnpm, version: "= 1.0.0" }
   - { name: Supm, version: "= 1.0.0" }
   - { name: Sv39, version: "= 1.0.0" }
+  - { name: Sv48, version: "= 1.0.0" }
   - { name: Svade, version: "= 1.0.0" }
   - { name: Svbare, version: "= 1.0.0" }
   - { name: Svinval, version: "= 1.0.0" }
@@ -312,8 +313,8 @@ params:
   REPORT_VA_IN_VSTVAL_ON_STORE_AMO_PAGE_FAULT: true
   SV39_VSMODE_TRANSLATION: true
   SV39X4_TRANSLATION: true
-  SV48_VSMODE_TRANSLATION: false
-  SV48X4_TRANSLATION: false
+  SV48_VSMODE_TRANSLATION: true
+  SV48X4_TRANSLATION: true
   SV57_VSMODE_TRANSLATION: false
   SV57X4_TRANSLATION: false
   TINST_VALUE_ON_BREAKPOINT: "always zero"

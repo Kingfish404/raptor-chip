@@ -135,10 +135,15 @@ UNIT_FLAGS = --binary --timing --assert -j $(JOBS) -Wno-fatal -Wno-PINMISSING \
 	-I$(RAPTOR_HOME)/rtl/configs/$(UNIT_CONFIG) -I$(RAPTOR_HOME)/rtl/include \
 	-I$(RAPTOR_HOME)/rtl/include/npc -I$(RAPTOR_HOME)/rtl/include/dpic_mock
 
-.PHONY: sba-unit-rv32 sba-unit-rv64 sba-unit-pa36
-sba-unit-rv32 sba-unit-rv64 sba-unit-pa36: ## Check DM SBA size/lane/error/busy/reset protocol
+# The default RV64 H configuration keeps full-width PCs. Also exercise DPC
+# legalization on the same preset with the compact PC49 representation.
+SBA_UNIT_TESTS := sba-unit-rv32 sba-unit-rv64 sba-unit-pc49 sba-unit-pa36
+.PHONY: $(SBA_UNIT_TESTS)
+sba-unit-rv64: sba-unit-pc49
+$(SBA_UNIT_TESTS): ## Check DM SBA size/lane/error/busy/reset protocol
 	@mkdir -p $(UNIT_MODEL)
-	$(VERILATOR) $(UNIT_FLAGS) $(if $(filter %-rv64 sba-unit-pa36,$@),-DRAPT_RV64) \
+	$(VERILATOR) $(UNIT_FLAGS) $(if $(filter-out sba-unit-rv32,$@),-DRAPT_RV64) \
+		$(if $(filter sba-unit-pc49,$@),-DRAPT_NO_H_EXTENSION) \
 		$(if $(filter sba-unit-pa36,$@),-DRAPT_PADDR_BITS=36) \
 		--top-module tb_dm_sba $(RAPTOR_HOME)/rtl/rapt_pkg.sv \
 		$(RAPTOR_HOME)/rtl/uncore/debug/rapt_dm.sv tb_dm_sba.sv \

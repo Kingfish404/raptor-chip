@@ -203,6 +203,7 @@ module rapt_lsu_ioq #(
   logic [IOQ_SIZE-1:0] ioq_overlap[IOQ_SIZE];
 
   logic [XLEN-1:0] head_store_data, load_req_addr_q, load_req_sel_addr, dispatch_load_addr;
+  logic [2:0] load_req_pmm_q;
   logic [XLEN-1:0] wake_next_addr, wake_next_raw_addr, head_store_vaddr, head_store_hi_vaddr;
   logic [XLEN-1:0] head_paddr, head_paddr_hi, head_store_check_tval_q, store_check_vaddr;
   logic [XLEN-1:12] head_store_hi_page_q;
@@ -361,6 +362,7 @@ module rapt_lsu_ioq #(
   assign active_idx = load_req_idx_q;
   assign exu_lsu.rvalid = load_req_valid_q;
   assign exu_lsu.raddr = load_req_addr_q;
+  assign {exu_lsu.rpmm, exu_lsu.rpmm_sext} = load_req_pmm_q;
   assign exu_lsu.rcontext = load_req_context_q;
   assign exu_lsu.ralu = load_req_alu_q;
   assign exu_lsu.fp_rdata64_req = load_req_fp64_q;
@@ -964,6 +966,8 @@ module rapt_lsu_ioq #(
 
     if (!load_req_valid_q || exu_lsu.rready || exu_lsu.rretry || exu_lsu.rmiss) begin
       load_req_valid_q <= dispatch_load_found || load_req_sel_valid;
+      // The SQ generates later beats while this request is held.
+      load_req_pmm_q <= pma_mode;
       if (!(|ioq_valid)) begin
         load_req_idx_q <= ioq_tail_a;
         load_req_addr_q <= dispatch_load_addr;

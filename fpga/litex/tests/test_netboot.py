@@ -96,7 +96,7 @@ chosen {{ bootargs = "rdinit=/init"; rng-seed = [{"01 " * 32}]; }};
 memory@80000000 {{ device_type = "memory"; reg = <0x80000000 0x40000000>; }};
 cpus {{ timebase-frequency = <50000000>;
 cpu@0 {{ riscv,isa = "rv{bits}imac"; riscv,isa-base = "rv{bits}i";
-mmu-type = "riscv,sv{39 if bits == 64 else 32}"; }}; }}; }};
+mmu-type = "riscv,sv{48 if bits == 64 else 32}"; }}; }}; }};
 '''
                 (root / 'soc.dts').write_text(dts)
                 netboot.run('dtc', '-I', 'dts', '-O', 'dtb', '-o', root / 'litex-soc-seeded.dtb', root / 'soc.dts')

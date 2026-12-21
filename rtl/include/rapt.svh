@@ -373,11 +373,10 @@
 // Cache tags omit bits above this width as well as their index/line offset.
 // Keep full request VAs until translation/PMA checks have rejected invalid
 // addresses; narrowing a tag must never turn an unmapped address into a hit.
-// Sv39 retains its architectural PPN encoding, while the platform rejects
-// addresses outside this implemented physical-address range. Every platform
-// map (rtl/configs/memory_map.json) lies below 4 GiB. RV64 permits 32..38
-// bits (default 32); Bare aliases are canonicalized before physical use.
-// A wider PA does not extend the platform PMA map. PC40 requires PA <= 39.
+// Sv39 and Sv48 retain their architectural PPN encoding. The platform rejects
+// addresses outside the implemented physical range. RV64 permits 32..38 bits
+// (default 32), all representable by PC49. The PMA map stays below 4 GiB
+// (rtl/configs/memory_map.json). Bare aliases are canonicalized before use.
 `ifndef RAPT_PADDR_BITS
 `ifdef RAPT_RV64
 `define RAPT_PADDR_BITS 32
@@ -397,16 +396,16 @@
 `endif
 
 // Implemented PC width. RV64 PCs, fetch targets and their predictions are held
-// as 40-bit two's-complement values whose sign extension is the architectural
-// address: this covers every Sv39 virtual address, every implemented physical
-// address (PADDR_BITS <= 39) and the all-ones upper-half aliases. Any other
-// address is invalid in every translation mode and may be replaced by another
-// invalid address before it reaches xepc/xtval (privileged spec WARL rule).
-// Define RAPT_PC_FULL_WIDTH to keep XLEN-wide PCs. The H extension also keeps
-// XLEN-wide PCs: guest physical addresses (Sv39x4, 41 bits, zero-extended) are
-// not sign-extended 40-bit values.
+// as 49-bit two's-complement values whose sign extension is the architectural
+// address: this covers every Sv39/Sv48 virtual address, every implemented
+// physical address (PADDR_BITS <= 48) and the all-ones upper-half aliases. Any
+// other address is invalid in every translation mode and may be replaced by
+// another invalid address before it reaches xepc/xtval (privileged spec WARL
+// rule). Define RAPT_PC_FULL_WIDTH to keep XLEN-wide PCs. The H extension also
+// keeps XLEN-wide PCs: guest physical addresses (Sv39x4/Sv48x4, up to 50 bits,
+// zero-extended) are not sign-extended 49-bit values.
 `define RAPT_PC_BITS_OF(xlen) \
-  (((xlen) == 64 && `RAPT_PADDR_BITS <= 39 && !`RAPT_PC_FULL_WIDTH_ON) ? 40 : (xlen))
+  (((xlen) == 64 && `RAPT_PADDR_BITS <= 48 && !`RAPT_PC_FULL_WIDTH_ON) ? 49 : (xlen))
 `ifdef RAPT_PC_FULL_WIDTH
 `define RAPT_PC_FULL_WIDTH_ON 1
 `elsif RAPT_H_EXTENSION
@@ -416,8 +415,8 @@
 `endif
 // Convert an XLEN-wide address to a PcW-bit PC. Representable addresses are
 // kept exactly. Others keep their low bits and get differing bits PcW-1 and
-// PcW-2, so the result stays non-canonical for Sv39 and above every
-// implemented physical address; the same fault is raised.
+// PcW-2, so the result stays noncanonical for both Sv39 and Sv48 and
+// outside the implemented physical address range.
 `define RAPT_PC_LEGALIZE(XW, PW, A) \
   (((PW) == (XW) || &(A[(XW)-1:(PW)-1]) || !(|(A[(XW)-1:(PW)-1]))) ? (PW)'(A) \
       : (PW)'({A[(XW)-1], ~A[(XW)-1], A[(PW)-3:0]}))

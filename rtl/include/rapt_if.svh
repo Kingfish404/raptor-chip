@@ -392,14 +392,18 @@ interface csr_bcast_if #(
   logic [`RAPT_CSR_SATP_PPN_W-1:0] vsatp_ppn;
   logic [8:0] vsatp_asid;
   logic vsatp_en;
+  logic vsatp_sv48;
   logic [`RAPT_CSR_SATP_PPN_W-1:0] hgatp_ppn;
   logic hgatp_en;
+  logic hgatp_sv48;
+  logic satp_sv48;
   logic [1:0] senvcfg_pmm;
   logic eff_data_guest;
   logic hgatp_flush;
+  logic mmu_mode_flush;
 
   modport in(
-      input trigger_enable, trigger_pc, priv, satp_ppn, satp_asid,
+      input trigger_enable, trigger_pc, priv, satp_ppn, satp_asid, satp_sv48,
       input immu_en, dmmu_en, mtvec, tvec, timer_int_en, sw_int_en, ext_int_en, bus_error_int,
       input wrs_irq_pending,
       input mprv, mpp,
@@ -412,11 +416,11 @@ interface csr_bcast_if #(
       input hstatus_hupmm, vs_sum, vs_mxr, henvcfg_stce, henvcfg_pbmte,
       input henvcfg_cbie, henvcfg_cbcfe, henvcfg_cbze, henvcfg_pmm,
       input hcounteren, hstateen_se0, hstateen0_envcfg,
-      input vsatp_ppn, vsatp_asid, vsatp_en, hgatp_ppn, hgatp_en,
-      input senvcfg_pmm, eff_data_guest, hgatp_flush
+      input vsatp_ppn, vsatp_asid, vsatp_en, vsatp_sv48, hgatp_ppn, hgatp_en, hgatp_sv48,
+      input senvcfg_pmm, eff_data_guest, hgatp_flush, mmu_mode_flush
   );
   modport out(
-      output trigger_enable, trigger_pc, priv, satp_ppn, satp_asid,
+      output trigger_enable, trigger_pc, priv, satp_ppn, satp_asid, satp_sv48,
       output immu_en, dmmu_en, mtvec, tvec, timer_int_en, sw_int_en, ext_int_en, bus_error_int,
       output wrs_irq_pending,
       output mprv, mpp,
@@ -429,8 +433,8 @@ interface csr_bcast_if #(
       output hstatus_hupmm, vs_sum, vs_mxr, henvcfg_stce, henvcfg_pbmte,
       output henvcfg_cbie, henvcfg_cbcfe, henvcfg_cbze, henvcfg_pmm,
       output hcounteren, hstateen_se0, hstateen0_envcfg,
-      output vsatp_ppn, vsatp_asid, vsatp_en, hgatp_ppn, hgatp_en,
-      output senvcfg_pmm, eff_data_guest, hgatp_flush
+      output vsatp_ppn, vsatp_asid, vsatp_en, vsatp_sv48, hgatp_ppn, hgatp_en, hgatp_sv48,
+      output senvcfg_pmm, eff_data_guest, hgatp_flush, mmu_mode_flush
   );
 endinterface
 
@@ -466,7 +470,7 @@ interface cmu_bcast_if #(
 
   logic fence_time;
   logic sfence_valid, sfence_all_vpn, sfence_all_asid;
-  logic [26:0] sfence_vpn;
+  logic [35:0] sfence_vpn;
   logic [8:0] sfence_asid;
   logic fence_i;
   // Physical cache-block address after translation and permission checks.

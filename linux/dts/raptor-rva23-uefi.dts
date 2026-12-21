@@ -17,7 +17,7 @@
 			device_type = "cpu";
 			compatible = "riscv";
 			reg = <0>;
-			mmu-type = "riscv,sv39";
+			mmu-type = "riscv,sv48";
 			clock-frequency = <50000000>;
 			/* Join the ASCII rows without their line feeds for the legacy scalar. */
 			riscv,isa = /incbin/("raptor-rva23.isa", 0, 80),

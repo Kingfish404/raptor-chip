@@ -1,8 +1,5 @@
 {
   "extensions": {
-    "Sv48": {
-      "supported": false
-    },
     "Sv57": {
       "supported": false
     },
@@ -19,6 +16,9 @@
       "supported": false
     },
     "Sha": {
+      "supported": false
+    },
+    "Shlcofideleg": {
       "supported": false
     },
     "Shcounterenw": {

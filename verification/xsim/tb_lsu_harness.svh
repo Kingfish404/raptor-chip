@@ -26,6 +26,8 @@ assign sq_forward_pending = exu_ioq_bcast.valid && exu_ioq_bcast.wen
 rou_lsu_if rou_lsu();
 csr_bcast_if csr_bcast();
 pmp_state_if pmp_state();
+assign exu_lsu.rpmm = csr_bcast.data_pmm;
+assign exu_lsu.rpmm_sext = csr_bcast.data_pmm_sext;
 `ifndef TB_LSU_MANUAL_CONTEXT
 assign exu_lsu.rcontext = '{mmu_en: csr_bcast.dmmu_en,
     eff_priv: (csr_bcast.priv == `RAPT_PRIV_M && csr_bcast.mprv) ? csr_bcast.mpp : csr_bcast.priv,

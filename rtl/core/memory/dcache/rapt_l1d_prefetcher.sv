@@ -35,7 +35,7 @@ module rapt_l1d_prefetcher #(
     input logic dtlb_superpage,
     input logic dtlb_pte_readable,
     input logic ptw_done,
-    input logic [1:0] ptw_result_level,
+    input logic [2:0] ptw_result_level,
     input logic ptw_result_pte_readable,
     input logic raw_stlb_hit,
     input logic [6:0] dstlb_pte,
@@ -113,7 +113,7 @@ module rapt_l1d_prefetcher #(
           ? (dtlb_superpage && pm_i.tlb_hit && dtlb_pte_readable)
           : 1'b1) && !load_req_exec && !load_guest;
     end else if (dtlb_fill) begin
-      load_superpage_q <= ptw_result_level inside {2'd1, 2'd2} && ptw_result_pte_readable
+      load_superpage_q <= ptw_result_level inside {3'd1, 3'd2, 3'd4} && ptw_result_pte_readable
           && ptw_native_read;
     end
   end

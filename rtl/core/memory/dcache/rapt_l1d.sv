@@ -280,16 +280,26 @@ module rapt_l1d #(
   wire load_guest = lsu_l1d.rguest;
   wire load_vs_bare = load_guest && !csr_bcast.vsatp_en;
   wire [1:0] load_tlb_mode = !load_guest ? 2'b00 : (csr_bcast.vsatp_en ? 2'b01 : 2'b10);
+  wire load_tlb_sv48 = load_guest
+      ? (csr_bcast.vsatp_en ? csr_bcast.vsatp_sv48 : csr_bcast.hgatp_sv48)
+      : csr_bcast.satp_sv48;
   wire store_guest = exu_l1d.guest;
   wire store_vs_bare = store_guest && !csr_bcast.vsatp_en;
   wire [1:0] store_tlb_mode = !store_guest ? 2'b00 : (csr_bcast.vsatp_en ? 2'b01 : 2'b10);
-  wire hgatp_dtlb_flush = csr_bcast.hgatp_flush;
+  wire store_tlb_sv48 = store_guest
+      ? (csr_bcast.vsatp_en ? csr_bcast.vsatp_sv48 : csr_bcast.hgatp_sv48)
+      : csr_bcast.satp_sv48;
+  wire hgatp_dtlb_flush = csr_bcast.hgatp_flush || csr_bcast.mmu_mode_flush;
   wire ptw_req_guest = pm_if.store_tlb_miss ? store_guest : load_guest;
   wire ptw_req_exec = !pm_if.store_tlb_miss && lsu_l1d.rexec;
   wire [1:0] ptw_req_mode = pm_if.store_tlb_miss ? store_tlb_mode : load_tlb_mode;
+  wire ptw_req_sv48 = pm_if.store_tlb_miss ? store_tlb_sv48 : load_tlb_sv48;
   wire ptw_req_pbmte = ptw_req_guest ? csr_bcast.menvcfg_pbmte : pm_if.ptw_request_context.pbmte;
 `else
-  wire hgatp_dtlb_flush = 1'b0;
+  wire load_tlb_sv48 = csr_bcast.satp_sv48;
+  wire store_tlb_sv48 = csr_bcast.satp_sv48;
+  wire hgatp_dtlb_flush = csr_bcast.mmu_mode_flush;
+  wire ptw_req_sv48 = csr_bcast.satp_sv48;
   wire ptw_req_pbmte = pm_if.ptw_request_context.pbmte;
 `endif
 
@@ -337,7 +347,8 @@ module rapt_l1d #(
   logic [XLEN-1:12] ptw_result_vtag;
   rapt_pkg::tlb_flags_t dtlb_pte, ptw_result_pte;
   logic [6:0] dstlb_pte;
-  logic [1:0] dtlb_pbmt, dstlb_pbmt, ptw_result_pbmt, ptw_result_level;
+  logic [1:0] dtlb_pbmt, dstlb_pbmt, ptw_result_pbmt;
+  logic [2:0] ptw_result_level;
   logic [9:0] dtlb_verdict, dstlb_verdict;
   logic [XLEN-1:0] ptw_araddr;
 
@@ -618,6 +629,7 @@ module rapt_l1d #(
       .lookup_valid(l1d_is_idle && load_admit && lsu_l1d.rcontext.mmu_en
           && !(exu_l1d.mmu_en && exu_l1d.valid) && idle_can_admit),
       .lookup_asid(lookup_asid),
+      .lookup_sv48(b_lookup ? csr_bcast.satp_sv48 : load_tlb_sv48),
 `ifdef RAPT_H_EXTENSION
       .lookup_mode(b_lookup ? 2'b00 : load_tlb_mode),
       .g_perm(dtlb_g_perm),
@@ -631,6 +643,7 @@ module rapt_l1d #(
       .lookup_b_vtag(pf_tlb_lookup ? pf_va_vpn : exu_l1d.vaddr[XLEN-1:12]),
       .lookup_b_valid(pm_if.store_check_capture && !cmu_bcast.flush_pipe),
       .lookup_b_asid(pf_tlb_lookup ? pf_va_asid : exu_l1d.mem_context.asid),
+      .lookup_b_sv48(pf_tlb_lookup ? csr_bcast.satp_sv48 : store_tlb_sv48),
 `ifdef RAPT_H_EXTENSION
       .lookup_b_mode(pf_tlb_lookup ? 2'b00 : store_tlb_mode),
       .g_perm_b(dstlb_g_perm),
@@ -645,6 +658,7 @@ module rapt_l1d #(
       .fill_ptag(ptw_result_ptag),
       .fill_vtag(ptw_result_vtag),
       .fill_asid(ld_if.ptw_context_q.asid),
+      .fill_sv48(ld_if.ptw_sv48_q),
 `ifdef RAPT_H_EXTENSION
       .fill_mode(ld_if.ptw_mode_q),
       .fill_g_perm(ptw_result_g_perm),
@@ -677,6 +691,7 @@ module rapt_l1d #(
       .kill(pm_if.ptw_kill),
       .vaddr(pm_if.ptw_vaddr),
       .satp_ppn(csr_bcast.satp_ppn),
+      .sv48(csr_bcast.satp_sv48),
       .mmu_en(pm_if.ptw_request_context.mmu_en),
       .pbmte(ptw_req_pbmte),
       .sbe(csr_bcast.sbe),
@@ -685,8 +700,10 @@ module rapt_l1d #(
       .guest_en(ptw_req_guest),
       .vs_en(csr_bcast.vsatp_en),
       .vsatp_ppn(csr_bcast.vsatp_ppn),
+      .vs_sv48(csr_bcast.vsatp_sv48),
       .g_en(csr_bcast.hgatp_en),
       .hgatp_ppn(csr_bcast.hgatp_ppn),
+      .g_sv48(csr_bcast.hgatp_sv48),
       .vs_priv_s(pm_if.ptw_request_context.eff_priv == `RAPT_PRIV_S),
       .vs_sum(pm_if.ptw_request_context.sum),
       .vs_mxr(pm_if.ptw_request_context.mxr),
@@ -1253,6 +1270,7 @@ module rapt_l1d #(
       .external_write_pending_i,
       .external_write_first_i,
       .external_write_last_i,
+      .ptw_req_sv48,
 `ifdef RAPT_H_EXTENSION
       .load_guest,
       .ptw_req_exec,

@@ -11,7 +11,7 @@ module rapt_cached_ptw #(
     input reset,
     input logic flush_pwc,
     input logic sfence_valid,
-    input logic [26:0] sfence_vpn,
+    input logic [35:0] sfence_vpn,
     input logic [8:0] sfence_asid,
     input logic sfence_all_vpn,
     input logic sfence_all_asid,
@@ -27,14 +27,17 @@ module rapt_cached_ptw #(
     /* verilator lint_on UNUSEDSIGNAL */
     input logic [`RAPT_CSR_SATP_PPN_W-1:0] satp_ppn,
     input logic mmu_en,
+    input logic sv48,
     input logic pbmte,
     input logic sbe,
     input logic req_store,
 `ifdef RAPT_H_EXTENSION
     input logic guest_en,
     input logic vs_en,
+    input logic vs_sv48,
     input logic [`RAPT_CSR_SATP_PPN_W-1:0] vsatp_ppn,
     input logic g_en,
+    input logic g_sv48,
     input logic [`RAPT_CSR_SATP_PPN_W-1:0] hgatp_ppn,
     input logic vs_priv_s,
     input logic vs_sum,
@@ -65,7 +68,7 @@ module rapt_cached_ptw #(
     output logic [6:0] result_pte,
     // Leaf PBMT; valid together with result_pte on done. Sv32 always uses PMA.
     output logic [1:0] result_pbmt,
-    output logic [1:0] result_level,
+    output logic [2:0] result_level,
 
     output logic busy
 );
@@ -94,11 +97,11 @@ module rapt_cached_ptw #(
     logic [XLEN-1:12] walk_vtag;
     logic [6:0] walk_pte;
     logic [1:0] walk_pbmt;
-    logic [1:0] walk_level;
+    logic [2:0] walk_level;
     logic done_q, fault_q, access_fault_q;
     logic cacheable_ppn;
 `ifdef RAPT_H_EXTENSION
-    logic guest_en_q, vs_en_q, g_en_q;
+    logic guest_en_q, vs_en_q, vs_sv48_q, g_en_q, g_sv48_q;
     logic [`RAPT_CSR_SATP_PPN_W-1:0] vsatp_ppn_q, hgatp_ppn_q;
     logic vs_priv_s_q, vs_sum_q, vs_mxr_q, vs_pbmte_q, g_mxr_q, req_exec_q;
     logic [11:2] va_low_q;
@@ -155,14 +158,17 @@ module rapt_cached_ptw #(
         .vaddr({request_q.vtag, walker_va_low, 2'b00}),
         .satp_ppn(request_q.root),
         .mmu_en(1'b1),
+        .sv48(request_q.sv48),
         .pbmte(request_q.pbmte),
         .sbe(request_q.sbe),
         .req_store(store_q),
 `ifdef RAPT_H_EXTENSION
         .guest_en(guest_en_q),
         .vs_en(vs_en_q),
+        .vs_sv48(vs_sv48_q),
         .vsatp_ppn(vsatp_ppn_q),
         .g_en(g_en_q),
+        .g_sv48(g_sv48_q),
         .hgatp_ppn(hgatp_ppn_q),
         .vs_priv_s(vs_priv_s_q),
         .vs_sum(vs_sum_q),
@@ -204,6 +210,8 @@ module rapt_cached_ptw #(
         access_fault_q <= 1'b0;
 `ifdef RAPT_H_EXTENSION
         guest_en_q <= 1'b0;
+        vs_sv48_q <= 1'b0;
+        g_sv48_q <= 1'b0;
         guest_fault_q <= 1'b0;
         fault_gpa_q <= '0;
         fault_ptw_q <= 1'b0;
@@ -226,6 +234,7 @@ module rapt_cached_ptw #(
               cancelled <= 1'b0;
               if (req_valid && mmu_en) begin
                 request_q <= '0;
+                request_q.sv48 <= sv48;
                 request_q.vtag <= vaddr[XLEN-1:12];
                 request_q.asid <= asid;
                 request_q.root <= satp_ppn;
@@ -235,8 +244,10 @@ module rapt_cached_ptw #(
 `ifdef RAPT_H_EXTENSION
                 guest_en_q <= guest_en;
                 vs_en_q <= vs_en;
+                vs_sv48_q <= vs_sv48;
                 vsatp_ppn_q <= vsatp_ppn;
                 g_en_q <= g_en;
+                g_sv48_q <= g_sv48;
                 hgatp_ppn_q <= hgatp_ppn;
                 vs_priv_s_q <= vs_priv_s;
                 vs_sum_q <= vs_sum;

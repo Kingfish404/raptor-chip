@@ -801,7 +801,10 @@ module rapt_lsu_sq #(
   logic [XLEN-1:0] ma_raddr_lo, ma_raddr_hi, ma_raddr_x;
   logic ma_load_third;
   assign ma_raddr_lo = {raddr[XLEN-1:OFFW], {OFFW{1'b0}}};
-  assign ma_raddr_hi = ma_raddr_lo + XLEN'(XLEN/8);
+  // Adding a beat can change the retained sign bit or wrap a masked GPA.
+  assign ma_raddr_hi = XLEN'(rapt_pkg::mask_pointer(
+      64'(ma_raddr_lo + XLEN'(XLEN/8)), exu_lsu.rpmm, exu_lsu.rpmm_sext
+  ));
   assign ma_raddr_x  = ma_raddr_hi + XLEN'(XLEN/8);
   assign ma_load_third = (XLEN == 32) && exu_lsu.fp_rdata64_req
                        && (raddr[OFFW-1:0] != '0);

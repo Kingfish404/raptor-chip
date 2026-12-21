@@ -67,7 +67,7 @@ nemu-distro-check: nemu-unit-check
 NEMU_ISA_CHECKS := memory-map compressed trap-delegation rva23-profile rva23-scalar \
 	rva23-diel rva23-runtime zicond mop zcb zicbop svpbmt svpbmt-access svpbmt-decode \
 	pmp-priority pmp-granularity pmp-capacity satp-warl sv39-superpage sv39-permissions \
-	svnapot svinval h-gstage zawrs zfa zvbb zvfhmin pointer-mask sscofpmf smstateen \
+	sv48-dual-mode svnapot svinval h-gstage zawrs zfa zvbb zvfhmin pointer-mask sscofpmf smstateen \
 	vector-control vector-data vector-misaligned vector-opcodes physical-address \
 	counter-trap rva22s64
 .PHONY: nemu-isa-check nemu-vector-fp-rtl-check nemu-vector-estimate-spike-check $(NEMU_ISA_CHECKS:%=nemu-%-check)
@@ -147,6 +147,17 @@ nemu-sv39-superpage-check:
 
 nemu-sv39-permissions-check:
 	$(PYTHON) "$(NEMU_VERIFY)/check.py" sv39-permissions --reference "$(NEMU_SO_64)" --output "$(BUILD_DIR)/nemu-sv39-permissions"
+
+SV48_DIR := $(BUILD_DIR)/sv48-dual-mode
+nemu-sv48-dual-mode-check:
+	@mkdir -p "$(SV48_DIR)"
+	$(CC) $(GUEST_CPPFLAGS) -march=rv64gcvh_zicsr_zifencei -mabi=lp64 \
+		-fno-pic -fno-pie -no-pie -nostdlib -nostartfiles -static \
+		-Wl,--no-relax -Wl,--build-id=none -T "$(FUZZ_LINKER)" \
+		"$(RAPTOR_HOME)/app/tests/baremetal/sv48_dual_mode.S" -o "$(SV48_DIR)/test.elf"
+	$(OBJCOPY) -O binary "$(SV48_DIR)/test.elf" "$(SV48_DIR)/test.bin"
+	$(PYTHON) "$(NEMU_VERIFY)/check.py" sv48-dual-mode --reference "$(NEMU_SO_64)" \
+		--image "$(SV48_DIR)/test.bin" --output "$(SV48_DIR)/nemu.json"
 
 nemu-svnapot-check:
 	$(PYTHON) "$(NEMU_VERIFY)/check.py" svnapot --reference "$(NEMU_SO_64)" --output "$(BUILD_DIR)/nemu-svnapot/disabled.json"

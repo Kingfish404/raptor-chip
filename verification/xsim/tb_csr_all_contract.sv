@@ -866,12 +866,13 @@ module tb_csr_contract;
             expect_csr(`RAPT_CSR_SATP___, baseline);
             write_csr(`RAPT_CSR_SATP___, requested);
             if (mode == 0) expected = '0;
-            else if (mode == (XLEN == 64 ? 8 : 1))
+            else if (XLEN == 64 ? (mode == 8 || mode == 9) : mode == 1)
               expected = requested & XLEN'(64'hf01fffffffffffff);
             else expected = baseline;
             expect_csr(`RAPT_CSR_SATP___, expected);
-            if (csr_bcast.satp_asid != 9'(expected>>PpnBits)
-            || csr_bcast.satp_ppn != expected[PpnBits-1:0])
+            if (csr_bcast.satp_asid != 9'(expected >> PpnBits)
+                || csr_bcast.satp_ppn != expected[PpnBits-1:0]
+                || csr_bcast.satp_sv48 != (XLEN == 64 && mode == 9))
               $fatal(1, "SATP broadcast differs from readback mode=%0d sample=%0d", mode, sample);
             count++;
           end

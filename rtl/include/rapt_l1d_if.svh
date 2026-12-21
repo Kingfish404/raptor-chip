@@ -113,6 +113,7 @@ interface l1d_load_if #(
   logic data_hit;
   logic [XLEN-1:0] l1d_data;
   logic reservation_valid;
+  logic ptw_sv48_q;
 `ifdef RAPT_H_EXTENSION
   logic l1d_exec;
   logic load_guest_q;
@@ -130,7 +131,7 @@ interface l1d_load_if #(
       output stlb_mmu, load_context_q, ptw_context_q, load_perm_denied_q, load_killed,
       output refill_safe, refill_line, refill_word, refill_base, line_read_request,
       output rstrb, ld_fill_way_r, ld_refill_poison_q, mshr_rsp_data_q, vector_probe,
-      output load_way_data_ready, tag_hit, data_hit, l1d_data, reservation_valid,
+      output load_way_data_ready, tag_hit, data_hit, l1d_data, reservation_valid, ptw_sv48_q,
       output l1d_exec, load_guest_q, ptw_exec_q, ptw_vs_bare_q, ptw_mode_q, rec_gpa, rec_gptw
   );
   modport in(
@@ -139,7 +140,7 @@ interface l1d_load_if #(
       input stlb_mmu, load_context_q, ptw_context_q, load_perm_denied_q, load_killed,
       input refill_safe, refill_line, refill_word, refill_base, line_read_request,
       input rstrb, ld_fill_way_r, ld_refill_poison_q, mshr_rsp_data_q, vector_probe,
-      input load_way_data_ready, tag_hit, data_hit, l1d_data, reservation_valid,
+      input load_way_data_ready, tag_hit, data_hit, l1d_data, reservation_valid, ptw_sv48_q,
       input l1d_exec, load_guest_q, ptw_exec_q, ptw_vs_bare_q, ptw_mode_q, rec_gpa, rec_gptw
   );
 `else
@@ -149,7 +150,7 @@ interface l1d_load_if #(
       output stlb_mmu, load_context_q, ptw_context_q, load_perm_denied_q, load_killed,
       output refill_safe, refill_line, refill_word, refill_base, line_read_request,
       output rstrb, ld_fill_way_r, ld_refill_poison_q, mshr_rsp_data_q, vector_probe,
-      output load_way_data_ready, tag_hit, data_hit, l1d_data, reservation_valid
+      output load_way_data_ready, tag_hit, data_hit, l1d_data, reservation_valid, ptw_sv48_q
   );
   modport in(
       input state, addr, pbmt, ralu, orig_misaligned, check_valid, check_offset,
@@ -157,7 +158,7 @@ interface l1d_load_if #(
       input stlb_mmu, load_context_q, ptw_context_q, load_perm_denied_q, load_killed,
       input refill_safe, refill_line, refill_word, refill_base, line_read_request,
       input rstrb, ld_fill_way_r, ld_refill_poison_q, mshr_rsp_data_q, vector_probe,
-      input load_way_data_ready, tag_hit, data_hit, l1d_data, reservation_valid
+      input load_way_data_ready, tag_hit, data_hit, l1d_data, reservation_valid, ptw_sv48_q
   );
 `endif
 endinterface

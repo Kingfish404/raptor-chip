@@ -22,13 +22,14 @@ def main():
     randomizer = random.Random(220064)
     values = [0, 0xffff, *(1 << i for i in range(16)),
               *(randomizer.randrange(65536) for _ in range(256))]
-    for asid in values:
-        ref.reset()
-        value = (8 << 60) | (asid << 44) | 0xabcde
-        state.gpr[1] = value
-        ref.run([0x18009073, 0x18002173])  # csrw satp,x1; csrr x2,satp
-        expected = (8 << 60) | ((asid & asid_mask) << 44) | 0xabcde
-        rows.append(dict(asid=asid, actual=state.gpr[2], expected=expected))
+    for mode in (8, 9):
+        for asid in values:
+            ref.reset()
+            value = (mode << 60) | (asid << 44) | 0xabcde
+            state.gpr[1] = value
+            ref.run([0x18009073, 0x18002173])  # csrw satp,x1; csrr x2,satp
+            expected = (mode << 60) | ((asid & asid_mask) << 44) | 0xabcde
+            rows.append(dict(mode=mode, asid=asid, actual=state.gpr[2], expected=expected))
     for mode in range(16):
         ref.reset()
         old = (8 << 60) | ((0x123 & asid_mask) << 44) | 0xabcde
@@ -37,7 +38,7 @@ def main():
         value = (mode << 60) | ((0x77 & asid_mask) << 44) | 0x12345 if mode else 0
         state.gpr[1] = value
         ref.run([0x18009073, 0x18002173])
-        rows.append(dict(mode=mode, actual=state.gpr[2], expected=value if mode in (0, 8) else old))
+        rows.append(dict(mode=mode, actual=state.gpr[2], expected=value if mode in (0, 8, 9) else old))
     passed = all(row["actual"] == row["expected"] for row in rows)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(dict(passed=passed, asid_bits=args.asid_bits, cases=rows), indent=2) + "\n")

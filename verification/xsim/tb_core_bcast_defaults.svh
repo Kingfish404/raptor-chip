@@ -45,6 +45,7 @@ task automatic init_csr_bcast_defaults(input logic [1:0] priv_value,
     csr_bcast.priv = priv_value;
     csr_bcast.satp_ppn = '0;
     csr_bcast.satp_asid = '0;
+    csr_bcast.satp_sv48 = 1'b0;
     csr_bcast.immu_en = 1'b0;
     csr_bcast.dmmu_en = 1'b0;
     csr_bcast.mtvec = vector_base;
@@ -101,11 +102,14 @@ task automatic init_csr_bcast_defaults(input logic [1:0] priv_value,
     csr_bcast.vsatp_ppn = '0;
     csr_bcast.vsatp_asid = '0;
     csr_bcast.vsatp_en = 1'b0;
+    csr_bcast.vsatp_sv48 = 1'b0;
     csr_bcast.hgatp_ppn = '0;
     csr_bcast.hgatp_en = 1'b0;
+    csr_bcast.hgatp_sv48 = 1'b0;
     csr_bcast.senvcfg_pmm = '0;
     csr_bcast.eff_data_guest = 1'b0;
     csr_bcast.hgatp_flush = 1'b0;
+    csr_bcast.mmu_mode_flush = 1'b0;
   end
 endtask
 

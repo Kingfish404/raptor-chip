@@ -101,7 +101,7 @@ class DDRPMATest(unittest.TestCase):
     def test_linux_device_tree_ram_caps(self):
         template = (LITEX / "firmware/linux-fpga/litex-soc.dts.in").read_text()
         for xlen, mmu, memory_size in ((32, "sv32", "0x40000000"),
-                                       (64, "sv39", "0x80000000")):
+                                       (64, "sv48", "0x80000000")):
             with self.subTest(xlen=xlen):
                 values = {
                     "MODEL": "KU15P DDR test", "TIMEBASE": "50000000",

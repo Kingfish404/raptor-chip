@@ -256,11 +256,9 @@ def main() -> None:
             continue
 
         # The classic VM tests select on XLEN/S alone, without consulting
-        # satp.MODE. NEMU implements Sv32/Sv39, not optional Sv48/Sv57.
+        # satp.MODE. NEMU supports Sv32, Sv39 and Sv48.
         unsupported_vm = args.target == "nemu" and (
-            "/vm_sv48/" in Path(test_path).as_posix()
-            or "/vm_sv57/" in Path(test_path).as_posix()
-            or Path(test_path).name.startswith(("sv48_", "sv57_"))
+            "vm_sv57" in Path(test_path).parts or Path(test_path).name.startswith("sv57_")
         )
         if Path(test_path).name in UNSUPPORTED_PROFILE_TESTS or unsupported_vm:
             dropped_profile.append(test_name)
@@ -295,7 +293,7 @@ def main() -> None:
             "target": args.target, "ad_policy": ad_policy,
             "input_count": len(tests), "selected_count": len(kept),
             "excluded_big_endian": dropped_incompat,
-            "excluded_64_pmp_or_sv48_sv57": dropped_profile,
+            "excluded_64_pmp_or_sv57": dropped_profile,
             "excluded_ad": dropped_ad,
             "excluded_sail_asid_width": dropped_reference,
         }

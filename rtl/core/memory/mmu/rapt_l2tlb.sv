@@ -16,7 +16,7 @@ module rapt_l2tlb #(
     input logic cancel,
     input logic sfence_valid,
     /* verilator lint_off UNUSEDSIGNAL */
-    input logic [26:0] sfence_vpn,
+    input logic [35:0] sfence_vpn,
     input logic [8:0] sfence_asid,
     /* verilator lint_on UNUSEDSIGNAL */
     input logic sfence_all_vpn,
@@ -29,7 +29,7 @@ module rapt_l2tlb #(
   localparam int IndexBits = $clog2(Sets);
   localparam int WayBits = Ways > 1 ? $clog2(Ways) : 1;
   localparam int PlruBits = Ways > 1 ? (Ways - 1) : 1;
-  localparam int VAddrBits = XLEN == 64 ? 39 : 32;
+  localparam int VAddrBits = XLEN == 64 ? 48 : 32;
   localparam int PpnBits = `RAPT_PADDR_BITS - 12;
   if (Ways != 1 && Ways != 2 && Ways != 4) begin : g_bad_ways
     $error("L2 TLB ways must be 1, 2, or 4");
@@ -42,11 +42,11 @@ module rapt_l2tlb #(
     logic [VAddrBits-1:12+IndexBits] tag;
     logic [8:0] asid;
     logic [PpnBits-1:0] root;
-    logic pbmte, sbe;
+    logic sv48, pbmte, sbe;
     logic [PpnBits-1:0] ptag;
     rapt_pkg::tlb_flags_t pte;
     logic [1:0] pbmt;
-    logic [1:0] level;
+    logic [2:0] level;
   } row_t;
   localparam int RowBits = $bits(row_t);
   logic [RowBits-1:0] row_bits_q[Ways];
@@ -99,7 +99,15 @@ module rapt_l2tlb #(
   assign owner = req_i[1].valid && (!req_i[0].valid || prefer_d);
   assign selected = req_i[owner];
   assign index = selected.vtag[12+:IndexBits];
-  assign canonical = selected.vtag == (XLEN-12)'($signed(selected.vtag[VAddrBits-1:12]));
+  if (XLEN == 64) begin : g_canon64
+    assign canonical = selected.sv48 ? (selected.vtag == (XLEN - 12)'($signed(
+        selected.vtag[47:12]
+    ))) : (selected.vtag == (XLEN - 12)'($signed(
+        selected.vtag[38:12]
+    )));
+  end else begin : g_canon32
+    assign canonical = 1'b1;
+  end
   assign root_encodable = selected.root == `RAPT_CSR_SATP_PPN_W'(PpnBits'(selected.root));
   assign encodable = canonical && root_encodable
       && selected.ptag == (XLEN-10)'(PpnBits'(selected.ptag));
@@ -138,6 +146,7 @@ module rapt_l2tlb #(
           tag: selected.vtag[VAddrBits-1:12+IndexBits],
           asid: selected.asid,
           root: PpnBits'(selected.root),
+          sv48: XLEN == 64 && selected.sv48,
           pbmte: selected.pbmte,
           sbe: selected.sbe,
           ptag: PpnBits'(selected.ptag),
@@ -246,7 +255,8 @@ module rapt_l2tlb #(
     wire asid_match = row_q[way].asid == key_q.asid;
     wire epoch_match = row_q[way].asid_epoch == read_epoch_q;
     wire context_match = row_q[way].tag == key_q.tag && row_q[way].root == key_q.root
-        && row_q[way].pbmte == key_q.pbmte && row_q[way].sbe == key_q.sbe;
+        && row_q[way].sv48 == key_q.sv48 && row_q[way].pbmte == key_q.pbmte
+        && row_q[way].sbe == key_q.sbe;
     assign live_way[way] = hint_q[way] && class_live
         && (is_global || row_q[way].asid_epoch == resident_epoch[way]);
     assign way_hit[way] = hint_q[way] && class_live && context_match
@@ -314,6 +324,7 @@ module rapt_l2tlb #(
 
   logic cam_hit_q;
   row_t cam_row_q;
+  logic [XLEN-1:10] cam_ptag_q;
   if (1'b1) begin : g_superpage_cam
     import rapt_pkg::tlb_vpn_match;
     import rapt_pkg::tlb_resolve_ppn;
@@ -321,31 +332,36 @@ module rapt_l2tlb #(
     logic [Fragments-1:0] valid, match_vec, duplicates, clear_mask;
     logic [VAddrBits-1:12] vpn[Fragments];
     row_t rows[Fragments], result;
+    logic [XLEN-1:10] result_ptag;
     logic [3:0] rr, slot, slot_q;
     logic [Fragments-1:0] duplicates_q;
-    wire [26:0] query_vpn = 27'(selected.vtag[VAddrBits-1:12]);
+    wire [35:0] query_vpn = 36'(selected.vtag[VAddrBits-1:12]);
     for (genvar i = 0; i < Fragments; i++) begin : g_fragment
       wire global_mapping = rows[i].pte.global_mapping;
       wire ctx_match = valid[i]
-          && rows[i].root == incoming.root && rows[i].pbmte == selected.pbmte
+          && rows[i].root == incoming.root && rows[i].sv48 == incoming.sv48
+          && rows[i].pbmte == selected.pbmte
           && rows[i].sbe == selected.sbe && (global_mapping || rows[i].asid == selected.asid);
-      wire vpn_hit = tlb_vpn_match(27'(vpn[i]), query_vpn, rows[i].level, XLEN == 64);
-      wire fill_overlap = tlb_vpn_match(27'(vpn[i]), query_vpn, selected.level, XLEN == 64);
+      wire vpn_hit = tlb_vpn_match(36'(vpn[i]), query_vpn, rows[i].level, XLEN == 64);
+      wire fill_overlap = tlb_vpn_match(36'(vpn[i]), query_vpn, selected.level, XLEN == 64);
       assign match_vec[i] = ctx_match && vpn_hit;
       assign duplicates[i] = ctx_match && (vpn_hit || fill_overlap)
           && global_mapping == selected.pte.global_mapping;
       assign clear_mask[i] = rapt_pkg::tlb_sfence_match(
-          27'(vpn[i]), rows[i].level, rows[i].asid, global_mapping, sfence_vpn, sfence_asid,
+          36'(vpn[i]), rows[i].level, rows[i].asid, global_mapping, sfence_vpn, sfence_asid,
           sfence_all_vpn, sfence_all_asid, XLEN == 64
       );
     end
     always_comb begin
       result = '0;
+      result_ptag = '0;
       slot = rr;
       for (int i = Fragments - 1; i >= 0; i--) begin
         if (match_vec[i]) begin
           result = rows[i];
-          result.ptag = tlb_resolve_ppn(rows[i].ptag, query_vpn[17:0], rows[i].level, XLEN == 64);
+          result_ptag = (XLEN - 10)'(tlb_resolve_ppn(
+              rows[i].ptag, query_vpn[26:0], rows[i].level, XLEN == 64
+          ));
         end
         if (!valid[i]) slot = 4'(i);
       end
@@ -361,6 +377,7 @@ module rapt_l2tlb #(
       if (accept && !selected.fill) begin
         cam_hit_q <= |match_vec;
         cam_row_q <= result;
+        cam_ptag_q <= result_ptag;
       end
       if (reset || clearing || flush || wrap) begin
         rr <= '0;
@@ -395,7 +412,7 @@ module rapt_l2tlb #(
       rsp_o[p] = '0;
       rsp_o[p].valid = response_q && owner_q == 1'(p) && port_available;
       rsp_o[p].hit = valid_q && (cam_live || (|way_hit));
-      rsp_o[p].ptag = (XLEN-10)'(hit_row.ptag);
+      rsp_o[p].ptag = cam_live ? cam_ptag_q : (XLEN - 10)'(hit_row.ptag);
       rsp_o[p].pte = hit_row.pte;
       rsp_o[p].pbmt = hit_row.pbmt;
       rsp_o[p].level = hit_row.level;

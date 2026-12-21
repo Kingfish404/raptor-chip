@@ -21,6 +21,7 @@ module rapt_l1i_itlb #(
     input logic mmu_en,
     input logic vs_bare_fetch,
     input logic [1:0] itlb_mode,
+    input logic itlb_sv48,
     input logic [8:0] itlb_asid,
     input logic hgatp_itlb_flush,
     input logic pmp_flush,
@@ -39,13 +40,14 @@ module rapt_l1i_itlb #(
     input logic [XLEN-1:12] ptw_result_vtag,
     input logic [6:0] ptw_result_pte,
     input logic [1:0] ptw_result_pbmt,
-    input logic [1:0] ptw_result_level,
+    input logic [2:0] ptw_result_level,
 
     output logic tlb_hit,
     output logic [XLEN-1:10] itlb_ptag,
     output logic [6:0] itlb_pte,
     output logic [1:0] itlb_pbmt,
     output logic l1_tlb_hit,
+    output logic l1_pte_ok,
     output logic [XLEN-1:10] l1_itlb_ptag,
     output logic itlb_fill_valid,
     output logic itlb_flush,
@@ -63,14 +65,15 @@ module rapt_l1i_itlb #(
 
   logic [8:0] ptw_asid_q;
   logic [1:0] ptw_mode_q;
+  logic ptw_sv48_q;
   localparam int ItlbIdxW = `RAPT_ITLB_ENTRIES <= 1 ? 1 : $clog2(`RAPT_ITLB_ENTRIES);
   /* verilator lint_off UNUSEDSIGNAL */
   logic [ItlbIdxW-1:0] itlb_hit_idx, itlb_fill_idx;
-  logic [1:0] itlb_lookup_level;
+  logic [2:0] itlb_lookup_level;
   /* verilator lint_on UNUSEDSIGNAL */
 
   wire ptw_context_changed = in_ptwait
-      && (itlb_asid != ptw_asid_q || itlb_mode != ptw_mode_q || !mmu_en);
+      && (itlb_asid != ptw_asid_q || itlb_mode != ptw_mode_q || itlb_sv48 != ptw_sv48_q || !mmu_en);
   assign ptw_cancel = cmu_bcast.flush_pipe || cmu_bcast.fence_time || cmu_bcast.sfence_valid
       || hgatp_itlb_flush || pmp_flush || ptw_context_changed;
   assign itlb_fill_valid = in_ptwait && ptw_done && !ptw_cancel
@@ -80,6 +83,7 @@ module rapt_l1i_itlb #(
     if (ptw_req) begin
       ptw_asid_q <= itlb_asid;
       ptw_mode_q <= itlb_mode;
+      ptw_sv48_q <= itlb_sv48;
     end
   end
 
@@ -94,6 +98,14 @@ module rapt_l1i_itlb #(
   logic [ItlbReadPorts-1:0][6:0] lookup_pte;
   logic [ItlbReadPorts-1:0][1:0] lookup_pbmt;
 
+  /* verilator lint_off UNUSEDSIGNAL */
+  function automatic logic fetch_allowed(input logic [6:0] pte, input logic [1:0] priv);
+    /* verilator lint_on UNUSEDSIGNAL */
+    return pte[2] && pte[5] && (priv != `RAPT_PRIV_U || pte[3])
+        && (priv != `RAPT_PRIV_S || !pte[3]);
+  endfunction
+
+  assign l1_pte_ok = fetch_allowed(l1_itlb_pte, csr_bcast.priv);
   assign lookup_vpn[0] = fetch_vpn;
   assign l1_tlb_hit = lookup_hit[0];
   assign l1_itlb_ptag = lookup_ppn[0];
@@ -109,12 +121,17 @@ module rapt_l1i_itlb #(
     logic [6:0] utlb_pte[UtlbEntries];
     logic [1:0] utlb_pbmt[UtlbEntries];
     logic [8:0] utlb_asid[UtlbEntries];
-    logic [1:0] utlb_mode[UtlbEntries], utlb_level[UtlbEntries];
+    logic [1:0] utlb_mode[UtlbEntries];
+    logic [2:0] utlb_level[UtlbEntries];
+    logic [UtlbEntries-1:0] utlb_sv48;
     logic [ItlbIdxW-1:0] utlb_backing_idx[UtlbEntries];
     logic [UtlbEntries-1:0] fence_clear, fill_clear;
     logic [UtlbIdxW-1:0] utlb_rr_q, fill_slot;
     wire utlb_refill_en = !reset && !itlb_flush && !cmu_bcast.sfence_valid
-        && in_idle && mmu_en && !(|utlb_match) && l1_tlb_hit;
+        && in_idle && mmu_en && !(|utlb_match) && l1_tlb_hit
+        && rapt_pkg::tlb_ppn_fits(
+        l1_itlb_ptag
+    );
 
     for (genvar i = 0; i < UtlbEntries; i++) begin : g_match
       wire entry_global = utlb_pte[i][4];
@@ -127,15 +144,16 @@ module rapt_l1i_itlb #(
       wire local_match = utlb_asid[i] == itlb_asid;
 `endif
       assign utlb_match[i] = utlb_valid[i] && utlb_mode[i] == itlb_mode
+          && utlb_sv48[i] == itlb_sv48
           && (entry_global || local_match) && utlb_vtag[i] == fetch_vpn;
       assign fence_clear[i] = rapt_pkg::tlb_sfence_match(
-          27'(utlb_vtag[i]), utlb_level[i], utlb_asid[i], entry_global, cmu_bcast.sfence_vpn,
+          36'(utlb_vtag[i]), utlb_level[i], utlb_asid[i], entry_global, cmu_bcast.sfence_vpn,
           cmu_bcast.sfence_asid, cmu_bcast.sfence_all_vpn, cmu_bcast.sfence_all_asid, XLEN == 64
       );
       // A larger refill can replace several backing rows. Drop every
       // overlapping cached fragment, even if its backing index was not reused.
-      wire [26:0] cached_vpn = 27'(utlb_vtag[i]);
-      wire [26:0] fill_vpn = 27'(ptw_result_vtag);
+      wire [35:0] cached_vpn = 36'(utlb_vtag[i]);
+      wire [35:0] fill_vpn = 36'(ptw_result_vtag);
       wire fill_overlaps = rapt_pkg::tlb_vpn_match(cached_vpn, fill_vpn, utlb_level[i], XLEN == 64)
           || rapt_pkg::tlb_vpn_match(cached_vpn, fill_vpn, ptw_result_level, XLEN == 64);
       assign fill_clear[i] = utlb_backing_idx[i] == itlb_fill_idx
@@ -146,11 +164,10 @@ module rapt_l1i_itlb #(
     // FDIP reads its own VPN while demand checks the micro-TLB. Only a
     // demand miss can refill the micro-TLB, update replacement or start a walk.
     assign lookup_vpn[1] = fdip_head_vpn;
-    assign fdip_xlate_hit = fdip_same_page || lookup_hit[1];
+    assign fdip_xlate_hit = fdip_same_page
+        || (lookup_hit[1] && rapt_pkg::tlb_ppn_fits(lookup_ppn[1]));
     assign fdip_ppn = (PADDR_BITS - 12)'(fdip_same_page ? itlb_ptag : lookup_ppn[1]);
-    wire target_pte_ok = lookup_pte[1][2] && lookup_pte[1][5]
-        && (csr_bcast.priv != `RAPT_PRIV_U || lookup_pte[1][3])
-        && (csr_bcast.priv != `RAPT_PRIV_S || !lookup_pte[1][3]);
+    wire target_pte_ok = fetch_allowed(lookup_pte[1], csr_bcast.priv);
     assign fdip_xlate_allowed = fdip_same_page ? itlb_pbmt == 0 && (vs_bare_fetch || !pf_fetch_tlb)
         : lookup_pbmt[1] == 0 && (vs_bare_fetch || target_pte_ok);
     assign l1_lookup_valid = utlb_refill_en;
@@ -179,6 +196,7 @@ module rapt_l1i_itlb #(
         utlb_rr_q <= fill_slot + 1'b1;
         utlb_asid[fill_slot] <= itlb_fill_valid ? ptw_asid_q : itlb_asid;
         utlb_mode[fill_slot] <= itlb_fill_valid ? ptw_mode_q : itlb_mode;
+        utlb_sv48[fill_slot] <= itlb_fill_valid ? ptw_sv48_q : itlb_sv48;
         utlb_level[fill_slot] <= itlb_fill_valid ? ptw_result_level : itlb_lookup_level;
         utlb_backing_idx[fill_slot] <= itlb_fill_valid ? itlb_fill_idx : itlb_hit_idx;
         utlb_vtag[fill_slot] <= itlb_fill_valid ? ptw_result_vtag : fetch_vpn;
@@ -197,14 +215,16 @@ module rapt_l1i_itlb #(
   end else begin : g_direct_itlb
     // A single-port leaf supplies another 4 KiB fragment only within its
     // guaranteed coverage. A composed VS/G entry has exact-page coverage.
-    wire [1:0] level = itlb_mode == 2'b01 ? 2'd0 : itlb_lookup_level;
+    wire [2:0] level = itlb_mode == 2'b01 ? 3'd0 : itlb_lookup_level;
     wire leaf_match = rapt_pkg::tlb_vpn_match(
-        27'(fetch_vpn), 27'(fdip_head_vpn), level, XLEN == 64
-    ) && (fetch_vpn >> 27) == (fdip_head_vpn >> 27);
-    assign fdip_xlate_hit = tlb_hit && leaf_match;
-    assign fdip_ppn = rapt_pkg::tlb_resolve_ppn(
-        rapt_pkg::tlb_ppn_t'(itlb_ptag), fdip_head_vpn[29:12], level, XLEN == 64
+        36'(fetch_vpn), 36'(fdip_head_vpn), level, XLEN == 64
+    ) && (fetch_vpn >> 36) == (fdip_head_vpn >> 36);
+    wire [43:0] fdip_full_ppn = rapt_pkg::tlb_resolve_ppn(
+        rapt_pkg::tlb_ppn_t'(itlb_ptag), 27'(fdip_head_vpn), level, XLEN == 64
     );
+    assign fdip_xlate_hit = tlb_hit && leaf_match
+        && rapt_pkg::tlb_ppn_fits((XLEN - 10)'(fdip_full_ppn));
+    assign fdip_ppn = (PADDR_BITS - 12)'(fdip_full_ppn);
     assign fdip_xlate_allowed = itlb_pbmt == 0 && (vs_bare_fetch || !pf_fetch_tlb);
     assign tlb_hit = l1_tlb_hit;
     assign itlb_ptag = l1_itlb_ptag;
@@ -232,6 +252,7 @@ module rapt_l1i_itlb #(
       .lookup_vtag(lookup_vpn),
       .lookup_valid(l1_lookup_valid),
       .lookup_asid(itlb_asid),
+      .lookup_sv48(itlb_sv48),
 `ifdef RAPT_H_EXTENSION
       .lookup_mode(itlb_mode),
 `endif
@@ -246,6 +267,7 @@ module rapt_l1i_itlb #(
       .fill_ptag(ptw_result_ptag),
       .fill_vtag(ptw_result_vtag),
       .fill_asid(ptw_asid_q),
+      .fill_sv48(ptw_sv48_q),
 `ifdef RAPT_H_EXTENSION
       .fill_mode(ptw_mode_q),
 `endif

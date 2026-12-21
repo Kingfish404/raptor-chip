@@ -58,7 +58,7 @@ def main() -> int:
     if actual_base != expected_base:
         raise ValueError(f"riscv,isa-base is {actual_base}, expected {expected_base}")
 
-    expected_mmu = f"riscv,{'sv39' if xlen == '64' else 'sv32'}"
+    expected_mmu = f"riscv,{'sv48' if xlen == '64' else 'sv32'}"
     actual_mmu = property_value(text, "mmu-type")
     if actual_mmu != expected_mmu:
         raise ValueError(f"mmu-type is {actual_mmu}, expected {expected_mmu}")

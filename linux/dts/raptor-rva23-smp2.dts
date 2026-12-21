@@ -26,7 +26,7 @@
 			riscv,cbom-block-size = <64>;
 			riscv,cbop-block-size = <64>;
 			riscv,cboz-block-size = <64>;
-			mmu-type = "riscv,sv39";
+			mmu-type = "riscv,sv48";
 			riscv,pmpregions = <0x10>;
 			riscv,pmpgranularity = <0x04>;
 			clock-frequency = <0x3b9aca00>;

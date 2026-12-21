@@ -165,7 +165,7 @@ class RVA23PlatformTest(unittest.TestCase):
             for operation in ('cbom', 'cbop', 'cboz'):
                 self.assertEqual(self.property(profile, cpu, f'riscv,{operation}-block-size', 'u'), ['64'])
             self.assertEqual(self.property(profile, cpu, 'riscv,pmpregions', 'u'), ['8'])
-            self.assertEqual(self.property(profile, cpu, 'mmu-type'), ['riscv,sv39'])
+            self.assertEqual(self.property(profile, cpu, 'mmu-type'), ['riscv,sv48'])
             self.assertEqual(self.property(profile, '/memory@80000000', 'reg', 'x'),
                              self.property(legacy, '/memory@80000000', 'reg', 'x'))
             self.assertEqual(subprocess.check_output(['fdtget', '-l', str(profile), '/cpus'], text=True).split(),

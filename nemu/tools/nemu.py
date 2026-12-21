@@ -128,7 +128,7 @@ def device_tree(machine, args):
             f'cpu@{hart:x} {{ device_type = "cpu"; reg = <{hart}>; status = "okay"; compatible = "riscv";',
             f'riscv,isa = "{isa}"; riscv,isa-base = "rv{xlen}i";',
             'riscv,isa-extensions = ' + ', '.join(json.dumps(extension) for extension in extensions) + ';',
-            f'mmu-type = "riscv,sv{39 if xlen == 64 else 32}"; riscv,pmpregions = <8>;',
+            f'mmu-type = "riscv,sv{48 if xlen == 64 else 32}"; riscv,pmpregions = <8>;',
             'riscv,pmpgranularity = <4>; clock-frequency = <1000000000>;',
         ])
         if args.isa_profile == 'rva23':
