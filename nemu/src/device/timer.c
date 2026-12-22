@@ -276,15 +276,11 @@ void init_timer()
   /* Initialize mtimecmp to max so timer doesn't fire until software programs it */
   uint8_t *p = (uint8_t *)clint_base;
   memset(p + MTIMECMP_BASE, 0xff, 8 * nemu_nr_harts);
-#ifdef CONFIG_HAS_PORT_IO
-  add_pio_map("rtc", CONFIG_RTC_PORT, rtc_port_base, 8, rtc_io_handler);
-#else
   add_mmio_map("rtc", CONFIG_RTC_MMIO, rtc_port_base, 8, rtc_io_handler);
   add_mmio_map("goldfish-rtc", GOLDFISH_RTC_BASE, goldfish_rtc_base,
                GOLDFISH_RTC_SIZE, goldfish_rtc_io_handler);
   // https://github.com/riscv-software-src/riscv-isa-sim/blob/master/riscv/platform.h
   // https://github.com/riscv-software-src/riscv-isa-sim/blob/master/riscv/clint.cc
   add_mmio_map("clint", CONFIG_RTC_MMIO_CLINT, clint_base, 0x000c0000, clint_io_handler);
-#endif
   IFNDEF(CONFIG_TARGET_AM, add_alarm_handle(timer_intr));
 }

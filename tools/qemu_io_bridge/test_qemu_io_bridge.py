@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Unit and integration tests for Raptor RQIO FPGA-to-QEMU I/O + DMA bridge."""
+"""Unit and integration tests for the Raptor RQIO host bridge."""
 
 from __future__ import annotations
 
 from pathlib import Path
-import shutil
 import socket
 import struct
 import subprocess
@@ -28,7 +27,6 @@ from raptor_qemu_bridge import (
     MSG_MMIO_REQ,
     MSG_MMIO_RESP,
     PROTO_VER,
-    QemuQtestBackend,
     RAM_BASE,
     UdpTransport,
     UnixStreamTransport,
@@ -456,112 +454,7 @@ class TestQemuIoBridge(unittest.TestCase):
         self.assertFalse(rtc.irq_active())
         self.assertIsNotNone(VirtioRngMmio())
 
-    @unittest.skipUnless(shutil.which("qemu-system-riscv64"), "qemu-system-riscv64 not installed")
-    def test_live_qemu_system_riscv64_qtest_backend(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            disk = Path(tmp) / "disk.img"
-            nvme = Path(tmp) / "nvme.img"
-            disk.write_bytes(b"\x5A" * (64 * 1024))
-            nvme.write_bytes(b"\xA5" * (1024 * 1024))
-            backend = QemuQtestBackend(disk_path=disk, nvme_path=nvme, ram_mb=64)
-            s_host, s_fpga = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-            t = threading.Thread(
-                target=serve_session, args=(UnixStreamTransport(s_host), backend), daemon=True
-            )
-            t.start()
-            fpga = SimulatedFpgaClient(s_fpga)
-            try:
-                # 1. Verify QEMU virtio-blk-device is transparently mapped to 0x1000_1000
-                self.assertEqual(fpga.mmio(0x1000_1000, 2, False), 0x74726976)
-                self.assertEqual(fpga.mmio(0x1000_1008, 2, False), 2)
-
-                # Execute real VirtIO-Blk DMA write + readback through live QEMU!
-                desc, avail, used = RAM_BASE + 0x20000, RAM_BASE + 0x21000, RAM_BASE + 0x22000
-                req_pa, wbuf, rbuf, st_pa = (
-                    RAM_BASE + 0x30000, RAM_BASE + 0x31000, RAM_BASE + 0x32000, RAM_BASE + 0x33000
-                )
-                fpga.mmio(0x1000_1070, 2, True, 0)
-                fpga.mmio(0x1000_1070, 2, True, 0x03)
-                fpga.mmio(0x1000_1024, 2, True, 1)
-                fpga.mmio(0x1000_1020, 2, True, 1)  # VIRTIO_F_VERSION_1
-                fpga.mmio(0x1000_1070, 2, True, 0x0B)
-                fpga.mmio(0x1000_1030, 2, True, 0)
-                fpga.mmio(0x1000_1038, 2, True, 8)
-                fpga.mmio(0x1000_1080, 2, True, desc & 0xFFFF_FFFF)
-                fpga.mmio(0x1000_1084, 2, True, desc >> 32)
-                fpga.mmio(0x1000_1090, 2, True, avail & 0xFFFF_FFFF)
-                fpga.mmio(0x1000_1094, 2, True, avail >> 32)
-                fpga.mmio(0x1000_10A0, 2, True, used & 0xFFFF_FFFF)
-                fpga.mmio(0x1000_10A4, 2, True, used >> 32)
-                fpga.mmio(0x1000_1044, 2, True, 1)
-                fpga.mmio(0x1000_1070, 2, True, 0x0F)
-
-                blk_pat = bytes((0x91 ^ (i * 3)) & 0xFF for i in range(512))
-                fpga.ram_write(req_pa, struct.pack("<IIQ", 1, 0, 2))  # T_OUT sector 2
-                fpga.ram_write(wbuf, blk_pat)
-                fpga.ram_write(st_pa, b"\xFF")
-                fpga.ram_write(desc + 0, struct.pack("<QIHH", req_pa, 16, 1, 1))
-                fpga.ram_write(desc + 16, struct.pack("<QIHH", wbuf, 512, 1, 2))
-                fpga.ram_write(desc + 32, struct.pack("<QIHH", st_pa, 1, 2, 0))
-                fpga.ram_write(avail, struct.pack("<HHH", 0, 1, 0))
-                fpga.ram_write(used, struct.pack("<HH", 0, 0))
-                fpga.mmio(0x1000_1050, 2, True, 0)
-                self.assertEqual(fpga.ram_read(st_pa, 1), b"\x00")
-                self.assertTrue(fpga.irq_mask & (1 << 3))
-
-                fpga.ram_write(req_pa, struct.pack("<IIQ", 0, 0, 2))  # T_IN sector 2
-                fpga.ram_write(st_pa, b"\xFF")
-                fpga.ram_write(desc + 0, struct.pack("<QIHH", req_pa, 16, 1, 1))
-                fpga.ram_write(desc + 16, struct.pack("<QIHH", rbuf, 512, 3, 2))
-                fpga.ram_write(desc + 32, struct.pack("<QIHH", st_pa, 1, 2, 0))
-                fpga.ram_write(avail, struct.pack("<HHHH", 0, 2, 0, 0))
-                fpga.mmio(0x1000_1050, 2, True, 0)
-                self.assertEqual(fpga.ram_read(st_pa, 1), b"\x00")
-                self.assertEqual(fpga.ram_read(rbuf, 512), blk_pat)
-
-                # 2. Probe real QEMU PCIe ECAM (0x4100_0000 -> QEMU 0x3000_0000) to find NVMe
-                nvme_bdf_base = None
-                for dev in range(1, 8):
-                    ecam = 0x4100_0000 + (dev << 15)
-                    vd = fpga.mmio(ecam + 0x00, 2, False)
-                    cls = fpga.mmio(ecam + 0x08, 2, False) >> 8
-                    if vd != 0xFFFF_FFFF and cls == 0x010802:
-                        nvme_bdf_base = ecam
-                        break
-                self.assertIsNotNone(nvme_bdf_base, "QEMU NVMe controller not found on PCIe ECAM")
-
-                # Assign Raptor BAR0 = 0x5000_0000, enable MemSpace + BusMaster, run Identify + I/O DMA!
-                assert nvme_bdf_base is not None
-                fpga.mmio(nvme_bdf_base + 0x10, 2, True, 0x5000_0000)
-                fpga.mmio(nvme_bdf_base + 0x14, 2, True, 0x0000_0000)
-                fpga.mmio(nvme_bdf_base + 0x04, 1, True, 0x0006)
-                readback_bar0 = fpga.mmio(nvme_bdf_base + 0x10, 2, False) & 0xFFFF_FFF0
-                self.assertEqual(readback_bar0, 0x5000_0000)
-                nvme_vs = fpga.mmio(0x5000_0008, 2, False)
-                self.assertGreaterEqual(nvme_vs, 0x0001_0200)
-
-                asq, acq, id_buf = RAM_BASE + 0x40000, RAM_BASE + 0x41000, RAM_BASE + 0x42000
-                fpga.ram_write(acq, b"\x00" * 4096)
-                fpga.mmio(0x5000_0024, 2, True, (7 << 16) | 7)
-                fpga.mmio(0x5000_0028, 3, True, asq)
-                fpga.mmio(0x5000_0030, 3, True, acq)
-                fpga.mmio(0x5000_0014, 2, True, 0x0046_0001)
-                self.assertEqual(fpga.mmio(0x5000_001C, 2, False) & 1, 1)
-
-                cmd = bytearray(64)
-                struct.pack_into("<IIQQQQI", cmd, 0, 0x0001_0006, 0, 0, 0, id_buf, 0, 1)
-                fpga.ram_write(asq, bytes(cmd))
-                fpga.mmio(0x5000_1000, 2, True, 1)
-                self.assertIn(b"RAPTORNVME0", fpga.ram_read(id_buf + 4, 20))
-                self.assertTrue(fpga.irq_mask & (1 << 11))
-            finally:
-                fpga.tp.close()
-                t.join(timeout=2)
-                s_host.close()
-                backend.close()
-                self.assertFalse(t.is_alive())
-
-    def exercise_dual_disk_cli(self, backend_name, seed_option, *extra):
+    def exercise_dual_disk_cli(self, seed_option, *extra):
         with tempfile.TemporaryDirectory() as td:
             directory = Path(td)
             sock_path = directory / "rqio.sock"
@@ -570,8 +463,8 @@ class TestQemuIoBridge(unittest.TestCase):
             seed.write_bytes(b"S" * 4096)
             protected = seed_option == "--cidata" or "--blk1-ro" in extra
             command = [sys.executable, str(Path(__file__).with_name("raptor_qemu_bridge.py")),
-                       "--socket", str(sock_path), "--backend", backend_name, "--ram-mb", "32",
-                       "--disk", str(root), seed_option, str(seed), *extra]
+                       "--socket", str(sock_path), "--disk", str(root), seed_option, str(seed),
+                       *extra]
             proc = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             sock.settimeout(10)
@@ -629,11 +522,10 @@ class TestQemuIoBridge(unittest.TestCase):
                 self.assertEqual(disk1.completion(), (2, 0))
                 self.assertEqual(fpga.ram_read(disk0.data, 512), b"A" * 512)
                 self.assertEqual(fpga.ram_read(disk1.data, 512), (b"S" if protected else b"B") * 512)
-                if backend_name == "builtin":
-                    self.assertTrue(disk0.read(0x010) & (1 << 9))
-                    disk0.post(4, b"")
-                    disk0.notify()
-                    self.assertEqual(disk0.completion(), (3, 0))
+                self.assertTrue(disk0.read(0x010) & (1 << 9))
+                disk0.post(4, b"")
+                disk0.notify()
+                self.assertEqual(disk0.completion(), (3, 0))
                 disk0.write(0x070, 0)
                 self.assertEqual(fpga.irq_mask, 1 << 7)
                 self.assertEqual(disk1.read(0x044), 1)
@@ -657,29 +549,15 @@ class TestQemuIoBridge(unittest.TestCase):
             self.assertEqual(seed.read_bytes()[512:1024], (b"S" if protected or snapshot else b"B") * 512)
 
     def test_builtin_dual_disks_over_rqio(self):
-        for options in (("--blk1",), ("--cidata",), ("--blk1", "--blk1-ro"), ("--blk1", "--snapshot")):
+        for options in (
+            ("--blk1",),
+            ("--cidata", "--backend", "builtin"),
+            ("--blk1", "--blk1-ro"),
+            ("--blk1", "--snapshot"),
+            ("--cidata", "--snapshot"),
+        ):
             with self.subTest(options=options):
-                self.exercise_dual_disk_cli("builtin", *options)
-
-    @unittest.skipUnless(shutil.which("qemu-system-riscv64"), "qemu-system-riscv64 not installed")
-    def test_live_qemu_dual_disks_over_rqio(self):
-        for options in (("--blk1",), ("--cidata",), ("--cidata", "--snapshot")):
-            with self.subTest(options=options):
-                self.exercise_dual_disk_cli("qemu", *options)
-
-    @unittest.skipUnless(shutil.which("qemu-system-riscv64"), "qemu-system-riscv64 not installed")
-    def test_qemu_seed_only_uses_fourth_mmio_bus(self):
-        with tempfile.TemporaryDirectory() as td:
-            seed = Path(td) / "seed.img"
-            seed.write_bytes(bytes(4096))
-            backend = QemuQtestBackend(blk1_path=seed, blk1_ro=True, ram_mb=32)
-            try:
-                self.assertTrue(any("bus=virtio-mmio-bus.3" in arg for arg in backend.proc.args))
-                self.assertTrue(any("id=hd1,readonly=on" in arg for arg in backend.proc.args))
-                self.assertEqual(backend.mmio_access(0x10001008, 2, False, 0, 0, None), (0, 0))
-                self.assertEqual(backend.mmio_access(0x10004008, 2, False, 0, 0, None), (0, 2))
-            finally:
-                backend.close()
+                self.exercise_dual_disk_cli(*options)
 
     def test_udp_transport_blk_qsel_mmap_snapshot_and_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -1,4 +1,4 @@
-"""Modular RQIO v1 protocol, device models, and backends."""
+"""RQIO v1 protocol, transports, and built-in device models."""
 
 from .builtin_backend import BuiltinBackend
 from .devices import (
@@ -37,7 +37,6 @@ from .protocol import (
     slip_decode_frame,
     slip_encode,
 )
-from .qemu_backend import QemuQtestBackend
 
 __all__ = [
     "BLK0_BASE",
@@ -56,7 +55,6 @@ __all__ = [
     "MSG_MMIO_REQ",
     "MSG_MMIO_RESP",
     "PROTO_VER",
-    "QemuQtestBackend",
     "RAM_BASE",
     "RAM_MAX_SIZE",
     "RawEthernetTransport",

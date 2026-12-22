@@ -15,9 +15,32 @@ make sim
 make coremark
 ```
 
-The [Arty A7-100T board entry](../arty-a7-t100/README.md) supports normal presets,
-DDR3, onboard 100 Mb/s Ethernet, CPU JTAG and Linux/netboot. Select it here with
-`FPGA_BOARD=arty_a7_t100`; its board-directory Makefile provides shorter commands.
+## Board profiles
+
+Run commands in `fpga/litex`. Select `VARIANT=linux32` for RV32/Sv32 or
+`VARIANT=linux64` for RV64/Sv48. The table shows the ordinary FPGA goals.
+Clock columns are requested CPU frequencies in MHz. Device fit and timing
+depend on the build. RV32 Linux advertises at most 1 GiB even where the
+hardware exposes a 2 GiB window.
+
+| `FPGA_BOARD` | `RAPT_CONFIG` | RV32 / RV64 | Main RAM | Peripherals or options |
+| --- | --- | --- | --- | --- |
+| `arty_a7_t100` | `small` | 20 / 20 | 256 MiB DDR3 | MII, CPU JTAG, optional BRAM |
+| `tang_mega_138k_pro` | `default` | 10 / 30 | 512 KiB integrated | Gowin, USB console |
+| `mlk_cu07_ku15p` | `default` | 50 / 30 | 2 GiB DDR4 MIG | Optional CM005 on FMC_A |
+| `mlk_cu08_ku15p` | `default` | 50 / 30 | 2 GiB DDR4 MIG | CM005 on FMC_C, SD |
+| `rk_xcku5p_f` | `small` | 50 / 50 | 2 GiB DDR4 MIG | RTL8211F gigabit Ethernet |
+| `alinx_axau15` | `small` | 60 / 30 | 1 GiB DDR4 MIG | SD |
+| `xilinx_vcu118` | `default` | 50 / 30 | 512 KiB integrated | Optional 1 GiB LiteDRAM |
+
+The [Arty board wrapper](../arty-a7-t100/README.md) offers shorter commands.
+[Fixed netboot](NETBOOT.md) selects 50 MHz on CU08 and RK, or 20 MHz on Arty.
+The [native Ubuntu EBBR launchers](../../docs/ebbr.md) use the RAPT UART loader
+and a separate memory map. See the [preset table](../README.md#choosing-a-boot-path-and-preset)
+for decode widths, L2 and Store-Set MDP settings.
+
+Run the host tests after setup with
+`.venv/bin/python -m unittest discover -s tests -p 'test_*.py'`.
 
 `SIM_JOBS` limits concurrent C++ compilations (default: up to 4); use `make sim-build ROM=bios SIM_JOBS=2` on memory-limited CI runners. `SIM_THREADS` controls runtime simulation threads independently. Always pass a positive build limit: LiteX's omitted job count otherwise produces unlimited `make -j`. `SIM_TIMEOUT` applies to simulation execution, not compilation.
 
@@ -45,13 +68,13 @@ For FPGA targets, the Makefile asks Vivado Hardware Manager for attached Xilinx 
 Vivado load and flash scripts require exactly one JTAG device matching the board's registered part. They never fall back to the first device in the chain, so a KU15P bitstream cannot accidentally be assigned to an AU15P.
 
 When multiple JTAG adapters are connected, select the adapter for a volatile
-load with `FPGA_HW_TARGET='*/2519C98F420A'` (replace the serial with your
+load with `FPGA_HW_TARGET='*/<adapter-id>A'` (replace the serial with your
 adapter's target name). The pattern must match exactly one target, and the
 device part is still checked before programming. For example:
 
 ```sh
 make fpga-load FPGA_BOARD=mlk_cu08_ku15p FPGA_AUTO_DETECT=0 \
-    FPGA_HW_TARGET='*/2519C98F420A' VARIANT=linux32
+    FPGA_HW_TARGET='*/<adapter-id>A' VARIANT=linux32
 ```
 
 Keep the build's other profile arguments when loading. `FPGA_HW_TARGET` selects
@@ -99,8 +122,8 @@ make fpga-load FPGA_BOARD=mlk_cu08_ku15p VARIANT=linux32 \
 
 #### Recommended: fixed current board-validation profile
 
-The default-w4 RV64 profile targets 50 MHz, adds 1 ns of system setup
-uncertainty during implementation, and requires at least +0.3 ns final system
+The RV64 `default-w4` family, including `default-w4-l2`, targets 50 MHz here.
+Implementation adds 1 ns of setup uncertainty and requires at least +0.3 ns final system
 WNS after restoring the original constraints. Generic KU15P builds can set
 `VIVADO_SYS_SETUP_MARGIN_NS` and `VIVADO_SYS_FINAL_WNS_NS` separately. Leaving
 the latter empty retains the implementation-margin requirement. This setup
@@ -117,7 +140,12 @@ make fpga-netboot-rv64-build
 make fpga-netboot-rv64-load
 ```
 
-Run load only after a successful build and when the board is available. This profile fixes CU08, runs both RV32 and RV64 at 50 MHz, defaults to `RAPT_CONFIG=default`, and supports other presets through e.g. `RAPT_CONFIG=small`. It uses MIG DDR, manual SD boot, CM005 FMC_C/ETHA gigabit, full Linux initialization, Vivado 8 threads and Explore routing. DTB offset/address are `0x04000000`/`0x83f00000`. Matching build and load targets use the same parameters; load requires the matching build stamp and an existing, passing timing report. It does not rebuild or program flash.
+The default CU08 netboot profile runs RV32 and RV64 at 50 MHz with
+`RAPT_CONFIG=default`, MIG DDR, manual SD boot, gigabit CM005 FMC_C/ETHA,
+full Linux initialization, eight Vivado threads and Explore routing. The DTB
+offset is `0x04000000` and its address is `0x83f00000`. Run `load` only when
+the board is available and the matching build stamp and timing report pass.
+Loading programs volatile SRAM.
 
 Outputs and workflow locks are isolated by preset and XLEN at `build/netboot-<RAPT_CONFIG>/rv32/{build,soc,netboot}` and `build/netboot-<RAPT_CONFIG>/rv64/{build,soc,netboot}`; they do not reuse the earlier compact temporary candidates. Use `make fpga-netboot-rv32-info` (or `rv64-info`) to see resolved paths. Do **not** substitute bare `make fpga-load` for the paired target.
 
@@ -126,7 +154,18 @@ Each Vivado `soc/gateware/` result has `index.html` for browsing reports and
 The matching `fpga-netboot-rv64-reports` or `fpga-netboot-rv32-reports` target
 regenerates these files from existing reports without rebuilding the bitstream.
 
-The default payloads are downloaded by the paired `build` target when absent: `linux/build/linux-riscv-rv32-qemu-rv32-buildroot-v6.18.51/fw_payload.bin` and `linux/build/linux-riscv-rv64-qemu-rv64-fast-buildroot-v6.18.51/fw_payload.bin`. Repeat `RAPT_CONFIG` for build/load/test steps. Host setup/restore shares `NETBOOT_STATE_ROOT` (default `build/netboot-default`) across presets. Supported location/tool overrides are `NETBOOT_BUILD_ROOT`, `NETBOOT_STATE_ROOT`, `NETBOOT_PAYLOAD_RV32`, `NETBOOT_PAYLOAD_RV64`, `VIVADO`, `VIVADO_JOBS`, and `CROSS`; use absolute paths for custom build/payload locations and repeat them for all workflow steps, or put them in ignored `netboot.local.mk`. Custom build outputs use `<NETBOOT_BUILD_ROOT>/<RAPT_CONFIG>/rvXX/`; older custom-root builds need rebuilding in this layout. Conflicting fixed board/variant/hardware overrides fail explicitly. Use the manual flow below for a different hardware configuration. Do not mix fixed-profile and ordinary targets in the same Make invocation. For the complete flow, including explicit host setup, namespaced TFTP deployment, manual BIOS netboot, Linux startup and network checks, see [NETBOOT.md](NETBOOT.md#fixed-cu08-and-rk-end-to-end-targets). In short, after build use `make fpga-netboot-host-setup`, `make fpga-netboot-rv64-serve`, `make fpga-netboot-rv64-load` and `make fpga-netboot-rv64-console`; manually enter the namespaced `netboot` command printed by `serve` at `litex>`. After Linux starts, close the console and use `make fpga-netboot-rv64-test` (substitute `rv32` throughout as needed). Restore recorded host changes with `make fpga-netboot-host-restore` when finished. Never boot an RV32 SD payload on RV64. Source edits during or after a netboot build do not block it: the stamp and `build.json` record the pre-build input identity (with `sources_changed_during_build`), and `load` warns about stale sources. The bitstream hash and timing checks remain hard failures.
+The paired `build` target fetches missing payloads using the release settings
+in [linux/vars.mk](../../linux/vars.mk). Repeat the board, preset and any
+absolute path overrides for each step. Tool and location overrides include
+`NETBOOT_BUILD_ROOT`, `NETBOOT_STATE_ROOT`, `NETBOOT_PAYLOAD_RV32`,
+`NETBOOT_PAYLOAD_RV64`, `VIVADO`, `VIVADO_JOBS` and `CROSS`. Custom builds use
+`<NETBOOT_BUILD_ROOT>/<RAPT_CONFIG>/rvXX/`. Use separate Make invocations
+for fixed profiles and ordinary targets.
+
+Follow the [netboot workflow](NETBOOT.md#fixed-netboot-profiles) for host setup,
+TFTP deployment and manual BIOS boot. Match the SD payload to the running XLEN.
+The stamp and `build.json` record pre-build input identity and flag source changes.
+Loading warns about stale sources and rejects hash or timing failures.
 
 #### Manual configurable flow
 
@@ -278,15 +317,15 @@ still require board validation; the board manual advertises 2400 MT/s.
 # List all FPGA targets visible through Vivado Hardware Manager:
 make fpga-detect FPGA_DETECT_REFRESH=1
 
-# Build and load the unified 4 GB DDR4/MIG BIOS bitstream:
+# Build and load the BIOS bitstream with a 2 GiB DDR4 MIG window.
 make fpga-build FPGA_BOARD=mlk_cu08_ku15p
 make fpga-load FPGA_BOARD=mlk_cu08_ku15p
 
-# Open the H13 UART (the default on the current host is /dev/ttyUSB1):
-make fpga-console FPGA_BOARD=mlk_cu08_ku15p UART_PORT=/dev/ttyUSB1
+# Set UART to the by-id path for the H13 adapter.
+make fpga-console FPGA_BOARD=mlk_cu08_ku15p UART_PORT="$UART"
 
 # Linux/MIG flow:
-make linux-fpga-rv32-e2e FPGA_BOARD=mlk_cu08_ku15p UART_PORT=/dev/ttyUSB1
+make linux-fpga-rv32-e2e FPGA_BOARD=mlk_cu08_ku15p UART_PORT="$UART"
 ```
 
 The default `LINUX_FPGA_INIT=full` runs `/init`, mounts the runtime filesystems, starts Buildroot services, and provides a console login. The explicit diagnostic option `LINUX_FPGA_INIT=shell` enters `/bin/sh` directly and skips runtime mounts as well as services. Missing `/proc/cpuinfo`, `/sys/devices` or `/dev/null` in this mode does not imply that the kernel lacks those features. With linux-build packages containing `/sbin/raptor-shell`, select `LINUX_FPGA_INIT=prepared-shell` for a fast shell with procfs, sysfs, devtmpfs and devpts mounted. Older packages can use `LINUX_FPGA_INIT=full` for the complete Buildroot init sequence, including networking and SSH host-key generation:
@@ -314,9 +353,8 @@ clock. The selected MIG timing model is `MT40A512M16LY-075`; the 64-bit DDR and
 at this rate still require validation against the fitted memory.
 
 ```bash
-# Source the Vivado settings so `vivado` is on PATH, e.g.:
-source /opt/Xilinx/2025.2/Vivado/settings64.sh
-export XILINXD_LICENSE_FILE=$HOME/.Xilinx/License.lic
+# Source the settings script from the installed Vivado toolchain.
+source "$VIVADO_SETTINGS"
 
 # Build the verified BIOS bitstream (synth + P&R via Vivado), then load it:
 make fpga-build FPGA_BOARD=mlk_cu07_ku15p BOOT_MODE=bios RAPT_CONFIG=default
@@ -349,8 +387,8 @@ Linux-oriented KU15P bitstream: `VARIANT=linux32` or `VARIANT=linux64`, LiteX BI
 KU15P BIOS builds stop at `litex>` after hardware initialization. Enter `sdcardboot` to boot from SD, the namespaced `netboot` command from `serve` for Ethernet, or `serialboot` for a serial upload. This applies to the fixed netboot and RV64 network profiles as well. `BOOT_MODE=bios` selects the firmware; `CONFIG_BIOS_NO_BOOT` disables its automatic startup sequence while preserving these commands. Automatic boot cannot be enabled: `--sdcard-autoboot` is rejected. Private BIOS sources also disable startup dispatch regardless of generated constants, while preserving interactive boot commands. The BIOS is embedded in the bitstream. Rebuild and load that bitstream when changing BIOS sources or boot settings.
 
 ```bash
-source /opt/Xilinx/2025.2/Vivado/settings64.sh
-export XILINXD_LICENSE_FILE=$HOME/.Xilinx/License.lic
+# Source the settings script from the installed Vivado toolchain.
+source "$VIVADO_SETTINGS"
 
 # Build the RV32 bitstream when stale, load it, then upload OpenSBI + Linux:
 make linux-fpga-rv32-e2e UART_PORT=/dev/ttyUSB0
@@ -415,7 +453,7 @@ image32=$(make --no-print-directory --eval='fpga-image-path:;@echo $(FW_LINUX_FP
     fpga-image-path FPGA_BOARD=mlk_cu07_ku15p VARIANT=linux32 RAPT_CONFIG=default)
 sha256sum "$image32"
 
-# RV64 image (linux64 RTL, LP64 stage0, RV64 Linux payload, Sv39 DTB):
+# RV64 image (linux64 RTL, LP64 stage0, RV64 Linux payload, Sv48 DTB)
 make fpga-img-rv64 FPGA_BOARD=mlk_cu07_ku15p VARIANT=linux64 RAPT_CONFIG=default
 image64=$(make --no-print-directory --eval='fpga-image-path:;@echo $(FW_LINUX_FPGA_IMAGE)' \
     fpga-image-path FPGA_BOARD=mlk_cu07_ku15p VARIANT=linux64 RAPT_CONFIG=default)
@@ -492,7 +530,16 @@ sudo blkid -p /dev/sdX1
 sudo fsck.fat -n /dev/sdX1
 ```
 
-Insert the card into the KU15P board, load its Linux bitstream, and open the console (`make linux-fpga-rv32-load FPGA_BOARD=mlk_cu08_ku15p`, then `make fpga-console FPGA_BOARD=mlk_cu08_ku15p UART_PORT=/dev/ttyUSB1`). BIOS waits at the `litex>` prompt after initialization, even with an SD card inserted. Run `sdcardboot` to start from SD manually. The KU15P flow is verified through an interactive BusyBox root shell. Other boards still need their own end-to-end validation.
+Insert the card, load the CU08 Linux bitstream and open the console.
+
+```sh
+make linux-fpga-rv32-load FPGA_BOARD=mlk_cu08_ku15p
+make fpga-console FPGA_BOARD=mlk_cu08_ku15p UART_PORT="$UART"
+```
+
+BIOS waits at the `litex>` prompt after initialization, even with a card inserted.
+Run `sdcardboot` to start from SD. This flow has reached an interactive BusyBox
+root shell on CU08. Other boards need their own end-to-end validation.
 
 Key conventions:
 - The bitstream knobs `BOOT_MODE=bios INTEGRATED_MAIN_RAM_SIZE=0 WITH_MIG=1` are all auto-set by the Linux FPGA profile (`VARIANT=linux32`). The board-specific MIG IP maps external DDR4 at `0x80000000`.
@@ -515,6 +562,10 @@ fpga/litex/
 +-- mk/                 # Derived config (config.mk) and reusable recipes (recipes.mk)
 +-- setup_env.sh        # Environment setup (venv + LiteX install)
 +-- raptor_soc.py       # Verilator simulation SoC entry point
++-- raptor_board.py     # CPU registration, ROM defaults and AXI helpers
++-- arty_a7_t100.py     # Arty A7-100T DDR3, MII and CPU JTAG
++-- rk_xcku5p_f.py      # RK-XCKU5P-F DDR4 and RGMII
++-- xilinx_vcu118.py    # VCU118 with optional LiteDRAM
 +-- tang_mega_138k_pro.py         # Tang Mega 138K Pro FPGA SoC entry point
 +-- ku15p_soc.py                  # Shared KU15P SoC and build flow; explicit immutable board config
 +-- mlk_cu07_ku15p.py             # MLK-CU07-KU15P platform/config entry point
@@ -524,9 +575,8 @@ fpga/litex/
 +-- README.md           # This file
 +-- firmware/           # Sim, integrated-ROM FPGA, and Linux-FPGA stage0 firmware
 +-- benchmarks/         # CoreMark/Embench payloads for LiteX
-+-- tests/              # Small standalone LiteX C payloads
++-- tests/              # Host tests and standalone LiteX C payloads
 +-- scripts/            # LiteX/Vivado patching, reports, load/flash helpers
-+-- glsim/              # Gate-level simulation helpers
 \-- cores/cpu/raptor/   # LiteX CPU integration files
     +-- __init__.py     # Python package marker
     +-- core.py         # CPU class (AXI4 bus, variants, sources)
@@ -622,7 +672,7 @@ RLLMBench uses `rdtime` by default and reports `score_per_sec` from physical sec
 +---------------------------------------------------+
 |  Raptor Core (rapt.sv)                            |
 |  +- Configurable OoO, RV32/RV64 IMAFDC+V+H+Zb*    |
-|  \- AXI4 Master (32..38-bit addr, XLEN-bit data)  |
+|  \- AXI4 master (32-bit LiteX addr, XLEN data)    |
 +---------+-----------------------------------------+
           | AXI4 Full
           v

@@ -129,7 +129,7 @@ class UefiDeviceTreeTest(unittest.TestCase):
                     plic = '/soc/interrupt-controller@c000000'
                     self.assertEqual(get(plic, 'riscv,ndev', 'u'), '31')
                     self.assertEqual(get('/soc/serial@10000000', 'interrupts', 'u'), '1')
-                    rtc = '10009000' if board == 'raptor-ku15p-ebbr' else '101000'
+                    rtc = '101000' if board == 'raptor-rva23-uefi' else '10009000'
                     node = '/soc/rtc@' + rtc
                     self.assertEqual(get(node, 'compatible'), 'google,goldfish-rtc')
                     self.assertEqual(get(node, 'reg', 'x'), f'0 {rtc} 0 1000')

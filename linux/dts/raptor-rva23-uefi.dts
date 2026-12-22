@@ -17,33 +17,8 @@
 			device_type = "cpu";
 			compatible = "riscv";
 			reg = <0>;
-			mmu-type = "riscv,sv48";
-			clock-frequency = <50000000>;
-			/* Join the ASCII rows without their line feeds for the legacy scalar. */
-			riscv,isa = /incbin/("raptor-rva23.isa", 0, 80),
-			            /incbin/("raptor-rva23.isa", 81, 82),
-			            /incbin/("raptor-rva23.isa", 164, 82),
-			            /incbin/("raptor-rva23.isa", 247, 74),
-			            /incbin/("raptor-rva23.isa", 322, 82),
-			            /incbin/("raptor-rva23.isa", 405, 79),
-			            /incbin/("raptor-rva23.isa", 485, 7), [00];
-			riscv,isa-base = "rv64i";
-			riscv,isa-extensions =
-				"i", "m", "a", "f", "d", "c", "b", "v", "h", "zic64b", "zicbom",
-				"zicbop", "zicboz", "ziccamoa", "ziccif", "zicclsm", "ziccrse",
-				"zicntr", "zicond", "zicsr", "zifencei", "zihintntl",
-				"zihintpause", "zihpm", "zimop", "za64rs", "zaamo", "zalrsc",
-				"zawrs", "zfa", "zfbfmin", "zfhmin", "zca", "zcb", "zcd", "zcmop",
-				"zba", "zbb", "zbc", "zbkb", "zbkc", "zbkx", "zbs", "zkn", "zknd",
-				"zkne", "zknh", "zkt", "zvbb", "zvfbfmin", "zvfbfwma", "zvfhmin",
-				"zvkt", "shcounterenw", "shgatpa", "shtvala", "shvsatpa",
-				"shvstvala", "shvstvecd", "smnpm", "smstateen", "ss1p13",
-				"ssccptr", "sscofpmf", "sscounterenw", "ssnpm", "ssstateen",
-				"sstc", "sstvala", "sstvecd", "ssu64xl", "supm", "svade",
-				"svinval", "svnapot", "svpbmt", "svvptc";
-			riscv,cbom-block-size = <64>;
-			riscv,cbop-block-size = <64>;
-			riscv,cboz-block-size = <64>;
+			/include/ "raptor-ebbr-cpu.dtsi"
+
 			cpu_intc: interrupt-controller {
 				compatible = "riscv,cpu-intc";
 				interrupt-controller;
@@ -122,7 +97,7 @@
 			interrupts-extended = <&cpu_intc 3 &cpu_intc 7>;
 		};
 
-		plic: interrupt-controller@c000000 {
+		plic: plic0: interrupt-controller@c000000 {
 			compatible = "sifive,plic-1.0.0", "riscv,plic0";
 			reg = <0 0x0c000000 0 0x1000000>;
 			#address-cells = <0>;
@@ -190,9 +165,7 @@
 			reg = <0 0x41000000 0 0x01000000>;
 			bus-range = <0 0>;
 			ranges = <0x02000000 0 0x50000000 0 0x50000000 0 0x10000000>;
-			interrupt-map-mask = <0 0 0 7>;
-			interrupt-map = <0 0 0 1 &plic 11>, <0 0 0 2 &plic 12>,
-			                <0 0 0 3 &plic 13>, <0 0 0 4 &plic 14>;
+			/include/ "raptor-pcie-irqs.dtsi"
 			dma-coherent;
 		};
 

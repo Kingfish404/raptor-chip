@@ -10,8 +10,10 @@ CROSS_COMPILE ?= riscv64-elf-
 BUILD_ROOT ?=
 .PHONY: help lint programs sim test export synth build clock-test monitor-test rom-test
 help:
-	@echo 'Native JESD fixture: lint programs sim test export synth build clock-test monitor-test'
-	@echo 'Set BUILD_ROOT outside the checkout; CLOCK_HZ defaults to 10000000.'
+	@echo 'Arty native Profile 1 fixture (PLATFORM=jesd)'
+	@echo '  lint programs sim test export synth build clock-test monitor-test rom-test'
+	@echo '  RAPT_CONFIG=chip32-small CLOCK_HZ=10000000 JOBS=2 CROSS_COMPILE=riscv64-elf-'
+	@echo '  Set BUILD_ROOT outside the checkout for generated outputs.'
 lint programs sim export clock-test monitor-test:
 	@test -n "$(BUILD_ROOT)" || { echo 'Set BUILD_ROOT outside the checkout'; exit 1; }
 	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) native/build.py $@ \

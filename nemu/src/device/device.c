@@ -32,8 +32,6 @@ void init_disk();
 void init_net();
 void init_rng();
 void init_sdcard();
-void init_alarm();
-
 void init_intr();
 
 void send_key(uint8_t, bool);
@@ -111,7 +109,7 @@ void init_device()
   IFDEF(CONFIG_HAS_SERIAL, init_serial());
   IFDEF(CONFIG_HAS_TIMER, init_timer());
   IFDEF(CONFIG_HAS_FINISHER, init_finisher());
-  IFDEF(CONFIG_DEVICE, init_fwcfg());
+  init_fwcfg();
   IFDEF(CONFIG_HAS_VGA, init_vga());
   IFDEF(CONFIG_HAS_KEYBOARD, init_i8042());
   IFDEF(CONFIG_HAS_AUDIO, init_audio());
@@ -120,14 +118,6 @@ void init_device()
   IFDEF(CONFIG_HAS_RNG, init_rng());
   IFDEF(CONFIG_HAS_SDCARD, init_sdcard());
 
-#ifndef CONFIG_TARGET_SHARE
-  /* init_alarm() is intentionally deferred to monitor.c, after
-   * init_difftest(). The spike-diff reference forks `dtc` during
-   * sim_t construction and reads its output pipe with a raw read()
-   * that does not handle EINTR; if the 60 Hz virtual timer fires
-   * during that read, sim_t is left half-built and the next access
-   * segfaults. */
-#endif
-
+  // monitor.c arms the alarm after Spike initialization to avoid interrupting its dtc pipe.
   IFNDEF(CONFIG_TARGET_AM, init_intr(););
 }

@@ -313,7 +313,6 @@ $(error Invalid BOOT_MODE='$(BOOT_MODE)'. Use BOOT_MODE=custom or BOOT_MODE=bios
 endif
 endif
 
-WITH_CM005_BRIDGE ?= $(if $(filter mlk_cu08_ku15p,$(FPGA_BOARD)),1,0)
 ifneq (,$(filter 1 yes true on,$(WITH_CM005_BRIDGE)))
 ifneq ($(FPGA_BOARD),mlk_cu08_ku15p)
 $(error CM005 forwarding is supported only on mlk_cu08_ku15p FMC_C A/B)
@@ -322,10 +321,6 @@ endif
 _CM005_BOARD = $(filter mlk_cu07_ku15p mlk_cu08_ku15p,$(FPGA_BOARD))
 _CM005_ENABLED = $(filter 1 yes true on,$(WITH_CM005_BRIDGE))
 WITH_CM005_BRIDGE_FLAG = $(if $(_CM005_BOARD),$(if $(_CM005_ENABLED),,--without-cm005-bridge),)
-WITH_ETHERNET ?= $(or $(BOARD_$(FPGA_BOARD)_DEFAULT_WITH_ETHERNET),0)
-FMC_SLOT ?= $(if $(filter mlk_cu08_ku15p,$(FPGA_BOARD)),c,a)
-ETH_PORT ?= a
-ETH_SPEED ?= $(or $(BOARD_$(FPGA_BOARD)_ETH_SPEED),1000)
 ifneq (,$(filter 1 yes true on,$(WITH_ETHERNET)))
 ifeq (,$(filter 100 1000,$(ETH_SPEED)))
 $(error ETH_SPEED must be 100 or 1000 Mb/s)
@@ -337,12 +332,16 @@ ifeq ($(FPGA_BOARD),arty_a7_t100)
 ifneq ($(ETH_SPEED),100)
 $(error Arty Ethernet requires ETH_SPEED=100)
 endif
+else ifeq ($(FPGA_BOARD),rk_xcku5p_f)
+ifneq ($(ETH_SPEED),1000)
+$(error RK Ethernet requires ETH_SPEED=1000)
+endif
 endif
 endif
 # The PHY ports are in use when either the CPU NIC or CM005 forwarding is enabled.
 _ETHERNET_PORTS_USED = $(filter 1 yes true on,$(WITH_ETHERNET) $(WITH_CM005_BRIDGE))
 _ETHERNET_PORT_ARGS = --fmc-slot=$(FMC_SLOT) --eth-port=$(ETH_PORT) --eth-speed=$(ETH_SPEED)
-ifeq ($(FPGA_BOARD),arty_a7_t100)
+ifneq (,$(filter arty_a7_t100 rk_xcku5p_f,$(FPGA_BOARD)))
 _ETHERNET_PORT_ARGS = --eth-speed=$(ETH_SPEED)
 endif
 WITH_ETHERNET_FLAG = $(if $(filter 1 yes true on,$(WITH_ETHERNET)),--with-ethernet,) \
@@ -440,14 +439,25 @@ _FPGA_BOOT_FLAGS := --boot-mode=bios
 _FPGA_FW_DEP     := $(if $(filter 1,$(LINUX_FPGA_PROFILE)),$(FW_LINUX_FPGA_BIN) $(FW_LINUX_FPGA_SEEDED_DTB) $(LINUX_FPGA_PAYLOAD),)
 endif
 
-_FPGA_FLAGS = --output-dir=$(FPGA_DIR) \
+_KU_BOARD = $(filter mlk_cu07_ku15p mlk_cu08_ku15p rk_xcku5p_f,$(FPGA_BOARD))
+_FPGA_TOOLCHAIN_FLAGS =
+ifeq ($(FPGA_VENDOR),vivado)
+_FPGA_TOOLCHAIN_FLAGS += --vivado-max-threads=$(VIVADO_JOBS) $(VIVADO_INCREMENTAL_FLAG) \
+	--vivado-route-directive=$(VIVADO_ROUTE_DIRECTIVE) \
+	--vivado-synth-directive=$(VIVADO_SYNTH_DIRECTIVE) --vivado-opt-directive=$(VIVADO_OPT_DIRECTIVE)
+ifneq (,$(_KU_BOARD))
+_FPGA_TOOLCHAIN_FLAGS += --vivado-sys-setup-margin-ns=$(VIVADO_SYS_SETUP_MARGIN_NS)
+ifeq ($(VIVADO_NO_TIMING_DRIVEN),1)
+_FPGA_TOOLCHAIN_FLAGS += --vivado-no-timing-driven
+endif
+ifneq ($(VIVADO_SYS_FINAL_WNS_NS),)
+_FPGA_TOOLCHAIN_FLAGS += --vivado-sys-final-wns-ns=$(VIVADO_SYS_FINAL_WNS_NS)
+endif
+endif
+endif
+
+_FPGA_FLAGS = --output-dir=$(FPGA_DIR) $(_FPGA_TOOLCHAIN_FLAGS) \
 	--cpu-variant=$(VARIANT) --sys-clk-freq=$(SYS_CLK) \
-	--vivado-max-threads=$(VIVADO_JOBS) --vivado-route-directive=$(VIVADO_ROUTE_DIRECTIVE) $(VIVADO_INCREMENTAL_FLAG) \
-	--vivado-synth-directive=$(VIVADO_SYNTH_DIRECTIVE) \
-	--vivado-opt-directive=$(VIVADO_OPT_DIRECTIVE) \
-	$(if $(and $(filter mlk_cu07_ku15p mlk_cu08_ku15p rk_xcku5p_f,$(FPGA_BOARD)),$(filter 1,$(VIVADO_NO_TIMING_DRIVEN))),--vivado-no-timing-driven,) \
-	$(if $(filter mlk_cu07_ku15p mlk_cu08_ku15p rk_xcku5p_f,$(FPGA_BOARD)),--vivado-sys-setup-margin-ns=$(VIVADO_SYS_SETUP_MARGIN_NS),) \
-	$(if $(and $(filter mlk_cu07_ku15p mlk_cu08_ku15p rk_xcku5p_f,$(FPGA_BOARD)),$(VIVADO_SYS_FINAL_WNS_NS)),--vivado-sys-final-wns-ns=$(VIVADO_SYS_FINAL_WNS_NS),) \
 	--uart-baudrate=$(UART_BAUD) \
 	$(_FPGA_BOOT_FLAGS) \
 	$(_MAIN_RAM_FLAG) \
@@ -456,17 +466,19 @@ _FPGA_FLAGS = --output-dir=$(FPGA_DIR) \
 
 FPGA_STAMP := $(FPGA_DIR)/.bitstream_stamp
 _CM005_SOURCES = $(addprefix $(LITEX_DIR)/,cm005.py cm005_oversample.py cm005_timing.py \
-	usp_clock.py cm005_bridge.py cm005_bridge_queue.py cm005_switch.py \
+	cm005_bridge.py cm005_bridge_queue.py cm005_switch.py \
 	scripts/check_cm005_aperture.tcl)
 _FPGA_HASH_COMMON_INPUTS = $(PACK_SV) $(RTL_SOURCES) $(FPGA_PY) $(LITEX_DIR)/Makefile \
-	$(LITEX_DIR)/scripts/isolated_pack.py $(LITEX_DIR)/scripts/build_identity.py \
+	$(LITEX_DIR)/raptor_board.py $(LITEX_DIR)/scripts/isolated_pack.py \
+	$(LITEX_DIR)/scripts/build_identity.py \
 	$(if $(and $(_ETHERNET_PORTS_USED),$(_CM005_BOARD)),$(_CM005_SOURCES),) \
 	$(LITEX_DIR)/mk/config.mk $(LITEX_DIR)/mk/recipes.mk \
 	$(LITEX_DIR)/cores/cpu/raptor/core.py \
 	$(wildcard $(LITEX_DIR)/cores/cpu/raptor/*.h $(LITEX_DIR)/cores/cpu/raptor/*.S) \
 	$(if $(filter arty_a7_t100,$(FPGA_BOARD)),$(LITEX_DIR)/scripts/arty_timing.tcl,) \
-	$(if $(filter mlk_cu07_ku15p mlk_cu08_ku15p rk_xcku5p_f,$(FPGA_BOARD)),$(LITEX_DIR)/ku15p_soc.py $(LITEX_DIR)/scripts/vivado_retry_timing.tcl,) \
-	$(if $(filter mlk_cu07_ku15p mlk_cu08_ku15p rk_xcku5p_f,$(FPGA_BOARD)),$(LITEX_DIR)/scripts/vivado_setup_margin.tcl,) \
+	$(if $(_KU_BOARD),$(LITEX_DIR)/ku15p_soc.py $(LITEX_DIR)/usp_clock.py) \
+	$(if $(_KU_BOARD),$(LITEX_DIR)/scripts/vivado_retry_timing.tcl) \
+	$(if $(_KU_BOARD),$(LITEX_DIR)/scripts/vivado_setup_margin.tcl) \
 	$(if $(filter rk_xcku5p_f,$(FPGA_BOARD)),$(LITEX_DIR)/rk_xcku5p_f_platform.py $(RAPTOR_HOME)/fpga/rk-xcku5p-f/constraints/ddr4.xdc,) \
 	$(if $(filter mlk_cu08_ku15p,$(FPGA_BOARD)),$(LITEX_DIR)/mlk_cu08_ku15p_platform.py,) \
 	$(if $(filter mlk_cu08_ku15p,$(FPGA_BOARD)),$(LITEX_DIR)/scripts/ku15p_ddr4_mig.tcl,) \

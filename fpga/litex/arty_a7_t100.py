@@ -1,18 +1,14 @@
 #!/usr/bin/env python3
 """Raptor SoC on Arty A7-100T: DDR3, MII Ethernet and the CPU's JTAG TAP."""
 from pathlib import Path
-import sys
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE / "cores"))
 
-from migen import ClockDomain, ClockSignal, ResetSignal, Signal
+from migen import ClockDomain, ResetSignal, Signal
 from migen.genlib.cdc import MultiReg
-from migen.genlib.resetsync import AsyncResetSynchronizer
 from litex.build.generic_platform import IOStandard, Misc, Pins, Subsignal
 from litex.build.parser import LiteXArgumentParser
 from litex.gen import LiteXModule
-from litex.soc.cores.cpu import CPUS
 from litex.soc.integration.builder import Builder
 from litex.soc.integration.soc_core import SoCCore
 from litex_boards.platforms import digilent_arty
@@ -20,7 +16,7 @@ from litex_boards.targets.digilent_arty import _CRG
 from litedram.modules import MT41K128M16
 from litedram.phy.s7ddrphy import A7DDRPHY
 from liteeth.phy.mii import LiteEthPHYMII
-from cpu.raptor.core import Raptor
+from raptor_board import board_defaults, parse_board_args, export_ethernet_csr
 
 
 class SampledJTAG(LiteXModule):
@@ -68,27 +64,16 @@ class RaptorArtySoC(SoCCore):
         fabric_hz = 80_000_000
         platform = digilent_arty.Platform(variant="a7-100", toolchain="vivado")
         platform.raptor_cpu_clock_domain = "cpu"
-        CPUS["raptor"] = Raptor
-        kwargs["cpu_type"] = "raptor"
-        kwargs.setdefault("cpu_variant", "linux32")
-        kwargs.setdefault("integrated_rom_size", 0x10000)
-        kwargs.setdefault("integrated_sram_size", 0x2000)
-        kwargs.setdefault("integrated_main_ram_size", 0 if with_litedram else 0x20000)
-        kwargs.setdefault("uart_baudrate", 115200)
-        kwargs.setdefault("uart_fifo_depth", 64)
-        kwargs.setdefault("ident", "Raptor LiteX SoC on Arty A7-100T")
-        kwargs["bus_data_width"] = 64
+        platform.raptor_cpu_clock_hz = sys_clk_freq
+        board_defaults(kwargs, "Raptor LiteX SoC on Arty A7-100T", rom_size=0x10000,
+                       ram_size=0 if with_litedram else 0x20000, uart_fifo_depth=64)
         super().__init__(platform, fabric_hz, **kwargs)
         self.cpu.pmem_size = litedram_size if with_litedram else kwargs["integrated_main_ram_size"]
         self.add_config("BIOS_NO_BOOT")
         self.add_config("CPU_CLOCK_FREQUENCY", sys_clk_freq)
         self.crg = _CRG(platform, fabric_hz, with_dram=with_litedram)
         self.crg.cd_cpu = ClockDomain("cpu")
-        if sys_clk_freq == fabric_hz:
-            self.comb += self.crg.cd_cpu.clk.eq(self.crg.cd_sys.clk)
-            self.specials += AsyncResetSynchronizer(self.crg.cd_cpu, ResetSignal("sys"))
-        else:
-            self.crg.pll.create_clkout(self.crg.cd_cpu, sys_clk_freq)
+        self.crg.pll.create_clkout(self.crg.cd_cpu, sys_clk_freq)
         # The PLL domains are related. Keep their relationship for timing;
         # LiteX's AXI CDC marks the synchronizers and constrains FIFO pointers.
 
@@ -151,7 +136,6 @@ def main():
                                 description=__doc__)
     parser.add_target_argument("--sys-clk-freq", type=float, default=20e6,
                                help="CPU clock; DDR3 fabric remains at 80 MHz.")
-    parser.add_target_argument("--boot-mode", choices=("bios", "custom"), default="bios")
     parser.add_target_argument("--with-litedram", action="store_true")
     parser.add_target_argument("--litedram-size", type=lambda s: int(s, 0), default=0x10000000)
     parser.add_target_argument("--with-ethernet", action="store_true")
@@ -160,32 +144,16 @@ def main():
     parser.add_target_argument("--export-ethernet-csr")
     parser.add_target_argument("--vivado-incremental", action="store_true")
     parser.add_target_argument("--synth-only", action="store_true")
-    parser.set_defaults(cpu_type="raptor", cpu_variant="linux32")
-    args = parser.parse_args()
-    soc_kwargs, builder_kwargs = dict(parser.soc_argdict), dict(parser.builder_argdict)
-    if args.boot_mode == "custom":
-        if not soc_kwargs.get("integrated_rom_init"):
-            parser.error("custom boot requires --integrated-rom-init")
-        builder_kwargs["compile_software"] = False
-    elif soc_kwargs.get("integrated_rom_init"):
-        parser.error("BIOS boot cannot use --integrated-rom-init")
+    args, soc_kwargs, builder_kwargs = parse_board_args(parser)
     soc = RaptorArtySoC(sys_clk_freq=int(args.sys_clk_freq), with_litedram=args.with_litedram,
                         litedram_size=args.litedram_size, with_ethernet=args.with_ethernet,
                         with_led_chaser=args.with_led_chaser, **soc_kwargs)
     if args.synth_only:
         soc.platform.toolchain.pre_optimize_commands.append("exit 0")
-    builder = Builder(soc, **builder_kwargs)
     if args.export_ethernet_csr:
-        if not args.with_ethernet:
-            parser.error("--export-ethernet-csr requires --with-ethernet")
-        # Finalization exports the same CSR layout used by the actual bitstream.
-        soc.finalize()
-        from litex.soc.integration.export import get_csr_json
-        output = Path(args.export_ethernet_csr)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(get_csr_json(soc=soc, csr_regions=soc.csr_regions,
-                                       constants=soc.constants, mem_regions=soc.mem_regions))
+        export_ethernet_csr(soc, args.export_ethernet_csr)
     else:
+        builder = Builder(soc, **builder_kwargs)
         run_gateware = (args.build or args.synth_only) and builder.compile_gateware
         builder.build(build_name="arty_a7_t100", run=run_gateware,
                       **parser.toolchain_argdict)

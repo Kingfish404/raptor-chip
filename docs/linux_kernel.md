@@ -6,10 +6,11 @@ title: Linux Kernel Boot
 
 ## Official Ubuntu on RV64
 
-The [mainline EBBR guide](./ebbr.md) covers Ubuntu **26.10** and **26.04 LTS**
-on QEMU and the single-hart KU15P. OpenSBI `fw_dynamic` starts U-Boot, which
-loads Ubuntu GRUB from the official disk's EFI System Partition. Ubuntu boots
-its own kernel, modules and initrd and reads a separate NoCloud seed.
+Start with [mainline EBBR](./ebbr.md) to boot official, unmodified Ubuntu
+**26.10** and **26.04 LTS** images on QEMU or a configured single-hart KU15P.
+OpenSBI `fw_dynamic` starts U-Boot, which loads Ubuntu GRUB from the disk's
+EFI System Partition. Ubuntu boots its own kernel, modules and initrd and
+reads a separate NoCloud seed.
 
 After installing the host dependencies and setting up an SSH public key, run
 these commands from the repository root. The boot target also verifies the
@@ -111,8 +112,8 @@ For unmodified BSD disks in QEMU, use `make -C app/netbsd qemu-image-pristine-rv
 or `make -C app/freebsd qemu-pristine`. The [image launcher](../tools/qemu_io_bridge/README.md)
 keeps BSD provisioning separate from these snapshot boots.
 
-For a board kernel with NFS, ramroot, SquashFS or block storage, use the
-[FPGA distribution workflow](../fpga/common/DISTRO.md). For LiteX BIOS and
+For a custom board kernel with NFS, ramroot, SquashFS or block storage, see the
+[legacy FPGA distribution workflow](../fpga/common/DISTRO.md). For LiteX BIOS and
 Buildroot, see [FPGA netboot](#fpga-netboot).
 
 OpenSBI provides the M-mode execution environment. On the default RV64
@@ -127,14 +128,15 @@ the matching kernel configuration and device tree.
 | Mode                | RTL path                              | Status                                                |
 | ------------------- | ------------------------------------- | ----------------------------------------------------- |
 | RV32 Linux          | Sv32 PTW/TLB + PMP + CLINT/PLIC       | Primary NPC/NEMU flow                                 |
-| RV64 Linux          | Sv39 host translation; H and Sv39x4 for guests | NPC kernel-entry check, NEMU Linux boot and KVM probe |
+| RV64 Linux | Sv39 host, H and Sv39x4 for guests | NPC kernel entry, NEMU boot and KVM probe |
 | RV32/RV64 hard-float | `*gc` DTB + Buildroot F/D payload    | NPC targets are wired; payloads are built separately  |
 | RV32/RV64 FPGA | LiteX BIOS + MIG DDR4 + OpenSBI/Linux | Ethernet/TFTP netboot targets for KU15P and KU5P |
 | Ubuntu EBBR | RV64 QEMU virt or single-hart KU15P | `ubuntu-ebbr-boot` with a signed cloud image |
-| FPGA Linux Distros | RV64 KU5P and CU08-KU15P SoCs | `alpine-*`, `debian-*`, `ubuntu-*` over TFTP + NFS/DDR4/block |
+| Custom FPGA kernel | RV64 KU5P and KU15P | Legacy / Optional with NFS, DDR4 or block storage |
 | RV64 xv6 smoke path | Sv39 PTW/TLB + Svade (software-managed A/D) | Available via `app/tinyos` helpers               |
 
-See [linux/README.md](../linux/README.md) and [app/tinyos/README.md](../app/tinyos/README.md) for the lower-level payload and xv6/egos helpers.
+See [linux/README.md](../linux/README.md) and [app/tinyos/README.md](../app/tinyos/README.md)
+for the lower-level payload and xv6/egos helpers.
 
 ## FPGA netboot
 
@@ -158,19 +160,21 @@ select a vector-enabled preset explicitly for RVV on KU5P.
 
 ### Linux Distributions on FPGA SoCs
 
-For stock Ubuntu on KU15P use [EBBR](./ebbr.md). The separate KU5P and KU15P
-`alpine-kernel`, `debian-kernel` and `ubuntu-kernel` targets build a
-board kernel, OpenSBI payload, and device tree for the RV64 `default` preset
-(or non-vector presets such as `small` for Alpine/Debian). The on-board loader
-fetches the firmware and DTB over TFTP, and Linux mounts its root over
-persistent NFS, DDR4 `ramroot`/`squashfs`, or VirtIO/NVMe/SDHCI block storage.
-[FPGA Linux distribution workflow](../fpga/common/DISTRO.md)
+For stock Ubuntu on a single-hart KU15P, use [`ubuntu-ebbr-boot`](./ebbr.md).
+
+**Legacy / Optional** workflows use [`distro.py`](../fpga/common/scripts/distro.py)
+and [`distro_lib`](../fpga/common/scripts/distro_lib/) for a custom kernel or an
+extracted rootfs on KU5P and KU15P. The [board targets](../fpga/common/DISTRO.md)
+include `alpine-kernel`, `debian-kernel` and `ubuntu-kernel` for RV64 `default`.
+Alpine and Debian also support non-vector presets such as `small`. The loader
+fetches the OpenSBI payload and DTB over TFTP. Linux mounts its root over
+persistent NFS, DDR4 `ramroot`/`squashfs` or VirtIO/NVMe/SDHCI block storage.
 
 The FPGA I/O options provide a VirtIO-MMIO NIC with cache-coherent DMA
 and a bridge to host-backed VirtIO block, SDHCI and PCIe/NVMe devices.
 Use the Ethernet transport on the board. NPC can connect to the same host
 bridge through a local Unix socket.
-[QEMU I/O bridge](../tools/qemu_io_bridge/README.md)
+[RQIO host bridge](../tools/qemu_io_bridge/README.md)
 
 ## RVA23U64 on Linux
 

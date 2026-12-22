@@ -30,7 +30,7 @@ ifeq ($(filter $(ARCHS), $(ARCH)), )
   $(error Expected $$ARCH in {$(ARCHS)}, Got "$(ARCH)")
 endif
 
-### Extract instruction set architecture (`ISA`) and platform from `$ARCH`. Example: `ARCH=x86_64-qemu -> ISA=x86_64; PLATFORM=qemu`
+### Split `ARCH` into `ISA` and `PLATFORM` (e.g., `riscv32-npc` gives `riscv32` and `npc`).
 ARCH_SPLIT = $(subst -, ,$(ARCH))
 ISA        = $(word 1,$(ARCH_SPLIT))
 PLATFORM   = $(word 2,$(ARCH_SPLIT))
@@ -65,7 +65,7 @@ LINKAGE   = $(OBJS) \
 
 ## 3. General Compilation Flags
 
-### (Cross) compilers, e.g., mips-linux-gnu-g++
+### (Cross) compilers, e.g., riscv64-elf-g++
 AS        = $(CROSS_COMPILE)gcc
 CC        = $(CROSS_COMPILE)gcc
 CXX       = $(CROSS_COMPILE)g++
@@ -93,7 +93,7 @@ LDFLAGS  += -z noexecstack
 
 ## 4. Arch-Specific Configurations
 
-### Paste in arch-specific configurations (e.g., from `scripts/x86_64-qemu.mk`)
+### Paste in arch-specific configurations (e.g., from `scripts/riscv32-npc.mk`)
 -include $(AM_HOME)/scripts/$(ARCH).mk
 
 ### For RISC-V targets, auto-detect a usable cross prefix if not provided.

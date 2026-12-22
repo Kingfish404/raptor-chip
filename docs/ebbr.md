@@ -14,13 +14,14 @@ Raptor ROM -> OpenSBI fw_dynamic -> S-mode U-Boot -> BOOTRISCV64.EFI
 | --- | --- | --- |
 | Verify a signed image | `make -C linux ubuntu-ebbr-fetch` | None |
 | Run Ubuntu in QEMU | `make -C linux ubuntu-ebbr-boot` | Persistent qcow2 overlay |
-| Run Ubuntu on a configured KU15P | `make -C fpga/mlk-cu08-ku15p ubuntu-ebbr-boot` with the archive and adapter options below | Persistent raw copy via RQIO |
+| Run Ubuntu on KU15P | `make -C fpga/mlk-cu08-ku15p ubuntu-ebbr-boot` | Raw disk via UDP RQIO |
+| Run Ubuntu on KU5P | `make -C fpga/rk-xcku5p-f ubuntu-ebbr-boot` | Raw disk via Ethernet RQIO |
 | Test the entire boot chain once | `make -C linux boot-qemu-ebbr EBBR_IMAGE="$base"` | Disposable snapshot |
 
 The verified base stays unchanged. Each guest gets its own read-only NoCloud
 seed. Ubuntu can update its kernel and boot files through its package manager.
-The KU15P launcher targets the single-hart 4 GiB RAPT UART configuration.
-For KU5P, multi-hart systems and custom roots see the
+Both FPGA launchers require a [configured single-hart board](#boot-a-configured-single-hart-board).
+For multi-hart systems and custom roots see the
 [board distribution targets](../fpga/common/DISTRO.md).
 [U-Boot network boot](#u-boot-network-boot) is a separate option for a supplied Linux Image.
 
@@ -60,7 +61,7 @@ releases. Use `current` for a daily, `release-YYYYMMDD` for a dated release or
 `YYYYMMDD` for a dated daily. Append the published `.N` suffix when present.
 See Ubuntu's [Resolute releases][cloud] and [Stonking releases][stonking].
 
-Both boot targets include the fetch step. To use a local file, set
+Each boot target includes the fetch step. To use a local file, set
 `EBBR_IMAGE="$base"`. The signed manifest for that series and build is still
 checked. To pin a previous base offline, also pass
 `EBBR_IMAGE_SHA256="$digest"` using the digest already verified against that
@@ -72,7 +73,7 @@ moving release or daily alias.
 ## Boot QEMU and check SSH
 
 QEMU 10.2.4 works with both series. The virt machine supplies its own
-device tree. Its handoff ROM, OpenSBI and U-Boot match the KU15P workflow.
+device tree. Its handoff ROM, OpenSBI and U-Boot match the FPGA workflow.
 The example uses 26.10. For LTS, set `UBUNTU_SERIES=26.04` and use a
 separate state directory for that series.
 
@@ -95,20 +96,30 @@ firmware, EFI, the generic kernel, the initrd and NoCloud evidence, then
 rechecks the base digest. Use the default seed or generate a custom seed with
 `--report-boot` so the guest reports the root and seed devices.
 
-## Boot a configured single-hart KU15P
+## Boot a configured single-hart board
 
-Connect the host to the board LAN with the address and peer configured for
-RQIO. Provide DHCP for the guest. This path uses the UART to load firmware
-and UDP for storage. No separate TFTP or NFS service is needed.
+Use the archive that matches the running bitstream. Both boards need the RAPT
+UART loader, RV64 with Sv48 and vectors, DDR, coherent DMA, VirtIO-Net and RQIO.
+Use a single-hart preset such as `default` and enable `VIRTIO_NET=1 QEMU_BRIDGE=1`
+when building. Setting these options at launch cannot change a loaded design.
+The launcher checks the manifest, timing pass, SHA-256 entries for the manifest,
+bitstream and `board.dtb`, and the DTB's board identity, CPU count, MMU and DDR.
 
-Use the archive for the running 4 GiB Sv48 bitstream. It needs the RAPT UART
-loader, coherent DMA, vector support, VirtIO-Net, RQIO and both CM005 options.
-Set `ARCHIVE`, `UART` and `TARGET` to that archive, the adapter's stable UART
-by-id path and its matching hardware target (`*/<adapter-id>A`). Confirm the
-downstream board is idle before any reset or load. On a shared bridge set
-`IDLE_CHECK` to an executable that checks this and exits nonzero if busy.
-The launcher checks the archive and matching adapter before opening the UART.
-It never flashes or resets the FPGA.
+| Board | Archive bitstream | RAM at `0x80000000` | Additional build settings |
+| --- | --- | --- | --- |
+| MLK-CU08-KU15P | `rapt_cu08.bit` | 4 GiB | `CM005_BRIDGE=1 CM005_ETHERNET=1` |
+| RK-XCKU5P-F | `rapt_rk.bit` | 2 GiB | `WITH_ETHERNET=1` |
+
+Set `ARCHIVE` to the archive directory and `TARGET` to `*/<adapter-id>A`.
+Use the matching channel B `UART` path under `/dev/serial/by-id/`, ending in
+`_<adapter-id>-if01-port0`. CU08 uses a Xilinx adapter. RK accepts FTDI or
+Xilinx. On a shared link set `IDLE_CHECK` to an executable that exits nonzero
+if the downstream board is busy. The launcher checks the adapter before opening
+the UART. It never flashes or resets the FPGA. Supply DHCP for the guest.
+Neither TFTP nor NFS is required.
+
+CU08 carries storage over UDP. Set `UBUNTU_SERVER` and `RQIO_PEER` if the
+configured host and FPGA differ from `192.168.50.1` and `192.168.50.93`.
 
 ```sh
 make -C fpga/mlk-cu08-ku15p ubuntu-ebbr-boot \
@@ -117,20 +128,40 @@ make -C fpga/mlk-cu08-ku15p ubuntu-ebbr-boot \
   CM005_BRIDGE=1 CM005_ETHERNET=1 QEMU_BRIDGE=1
 ```
 
+RK uses raw Ethernet frames (EtherType `0x88b5`). Set `IFACE` to the dedicated
+Linux host interface on the same isolated Ethernet segment. The backend needs
+permission to open a packet socket (`CAP_NET_RAW`). Ordinary RK builds default
+to `QEMU_BRIDGE=0` and cannot supply the two VirtIO disks.
+
+```sh
+make -C fpga/rk-xcku5p-f ubuntu-ebbr-boot \
+  UBUNTU_STATE="$state" UBUNTU_SERIES=26.10 UBUNTU_ARCHIVE="$ARCHIVE" \
+  UART_PORT="$UART" HW_TARGET="$TARGET" UBUNTU_IDLE_CHECK="$IDLE_CHECK" \
+  RQIO_IFACE="$IFACE" WITH_ETHERNET=1 QEMU_BRIDGE=1
+```
+
+Both targets accept `UBUNTU_SSH_KEY` for the cloud user's public key. The
+custom RK root's test key does not apply to this guest. The corresponding
+`tools/qemu_io_bridge/os_image_boot.py` commands are `ubuntu-ebbr ku15p` and
+`ubuntu-ebbr ku5p`. For the latter, `--iface` supplies `RQIO_IFACE`.
+
 The launcher waits for `RAPT ready` and interrupts automatic warm restore.
 If already stopped at that ROM prompt, add `ROM_READY=1`. It checks the idle
 hook immediately before loading, starts RQIO, uploads a CRC-checked warm bundle
 and sets the Goldfish clock from host UTC in U-Boot. The boot ROM runs from
 DDR at `0x82201000`. The DTB keeps the 4 MiB warm buffer at `0xbfc00000`
-reserved, uses the archived hart ISA and drops unused PCIe and SDHCI nodes.
-KU15P uses the native RTC address `0x10009000`. The QEMU virt address can
-fault on an FPGA RTC write.
+reserved. The launcher copies the archived ISA, CPU clock and UART clock and
+removes unused PCIe and SDHCI nodes from the runtime DTB. All native trees,
+including the CU08 SMP2 tree, share the [FPGA device definitions](../linux/dts/raptor-fpga-ebbr.dtsi).
+They advertise a one-byte TX FIFO, a zero TX threshold and no loopback test.
+U-Boot must write the RTC at `0x10009000` on both boards. Accessing the QEMU
+virt RTC at `0x00101000` can fault on the FPGA.
 
 Firmware runs at 115200 8N1. The stock GRUB menu may be hidden with zero
 timeout. When GRUB supplies `console=ttyS0` without a speed, Linux uses 9600.
 The launcher switches rates after the EFI device label and switches back at
 Linux reboot. Use `UBUNTU_KERNEL_BAUD=115200` for an image that specifies it.
-The KU15P default, `GRUB_TIMEOUTS=1`, interrupts the menu and uses GRUB's own
+The FPGA default, `GRUB_TIMEOUTS=1`, interrupts the menu and uses GRUB's own
 console to load Ubuntu's `/vmlinuz` and `/initrd.img` symlinks. This requires
 the standard separate Ubuntu boot partition and `cloudimg-rootfs` label.
 The transient command changes no file in the image. It selects `earlycon=sbi`
@@ -150,7 +181,7 @@ These settings last for one boot. The 26.04 command keeps only the early
 boot settings and combines ordering rules to fit the 7.0 EFI stub's 1024-byte
 limit. Pass the correct `UBUNTU_SERIES` when booting a pinned local file.
 
-For a new KU15P guest the seed sets the SSH login grace period to 600
+For a new FPGA guest the seed sets the SSH login grace period to 600
 seconds and allows the per-user systemd manager 900 seconds to stop after
 the last logout. The distribution's five-second logout deadline can expire
 even with no interactive programs open. These drop-ins persist in the guest.
@@ -167,7 +198,7 @@ to check the effective settings after a package upgrade.
 
 The stock upki client can time out after 30 seconds while transferring the
 first multi-megabyte revocation filter. When the Ubuntu cache is empty and
-the default endpoint is configured, the KU15P seed runs a short helper as
+the default endpoint is configured, the FPGA seed runs a short helper as
 the unprivileged `upki` user. It fetches the manifest and base filter from
 `https://upki.ubuntu.com/revocation/`, checks size and SHA-256, and publishes
 only a complete, missing filter. Each HTTPS request has a five-minute limit.
@@ -211,20 +242,20 @@ PackageKit first gives its D-Bus service time to initialize before Ubuntu's
 four-second APT notification hook. Keep the SSH session alive through the
 post-update cache builders.
 
-The raw copy at `$state/ku15p/disk.raw` is compared sector by sector before
-first use. Reuse the same state and base on subsequent boots. Check free
-space in both `/` and `/boot` before upgrading kernels. Shut down cleanly
+Each board has a separate raw disk under `$state/ku15p/disk.raw` or
+`$state/ku5p/disk.raw`. The launcher compares it sector by sector before first use.
+Reuse the same state and base on subsequent boots. Check free space in both
+`/` and `/boot` before upgrading kernels. Shut down cleanly
 before making a backup or moving a working disk. The original cloud image
 remains a separate recovery source.
 
 ### Keep RQIO alive while a disk is mounted
 
-The KU15P command starts an independent built-in UDP backend. It reports
-its PID and writes `rqio.log`, `uart.log` and `uart.index` under
-`$state/ku15p`. The index records host Unix time, byte offset and length.
-Use `TRACE_BLK=1` for a timestamped disk 0 request trace. Allow UDP port
-9885 on the board LAN and use the host address and peer configured in the
-bitstream. Override `UBUNTU_SERVER` and `RQIO_PEER` if necessary. The FPGA
+Each board command starts a separate RQIO backend. It reports its PID and
+writes `rqio.log`, `uart.log` and `uart.index` beside its working disk.
+The index records host Unix time, byte offset and length. Use `TRACE_BLK=1`
+for a timestamped disk 0 request trace. On CU08 allow UDP port 9885.
+The FPGA
 supplies VirtIO-Net independently. RQIO serves the writable raw OS disk
 on IRQ 3 and the read-only NoCloud disk on IRQ 7.
 
@@ -262,6 +293,10 @@ systemd-run --user --unit=raptor-rqio --collect --service-type=exec \
 journalctl --user -u raptor-rqio -f
 ```
 
+For a standalone RK disk service use `--transport raw-eth --iface "$IFACE"`
+in place of the UDP transport and both address flags. Point both disk paths at
+`$state/ku5p/` and ensure the service has packet socket access.
+
 The backend rejects qcow2 files and concurrent writers. Use `--snapshot` only
 for disposable testing. Keep RQIO running through a guest reboot. After a
 guest shutdown has completed, stop the corresponding service with
@@ -297,16 +332,16 @@ release) by overriding `EBBR_FW`, `EBBR_UBOOT`, `EBBR_OPENSBI_SHA256`, and
 use a regional mirror for `ebbr-fetch`. The Ubuntu launcher uses the pinned pair.
 
 The static trees describe 4 GiB DDR on KU15P and 2 GiB on KU5P.
-Use the tree matching the configured hardware. The KU15P Ubuntu launcher
+Use the tree matching the configured hardware. The FPGA Ubuntu launcher
 removes unused PCIe and SDHCI nodes. A QEMU guest uses the FDT generated
 by its own virt machine, including its own interrupt assignments.
 
 | Hardware | Physical address | PLIC IRQ |
 | --- | --- | --- |
-| BootROM / scratch SRAM | `0x20000000` / `0x20010000` | |
+| BootROM / native FPGA scratch SRAM | `0x20000000` / `0x0f000000` | |
 | CLINT / PLIC (31 sources) | `0x02000000` / `0x0c000000` | |
 | NS16550 UART | `0x10000000` | 1 |
-| Syscon finisher / Goldfish RTC | `0x00100000` / `0x10009000` (KU15P), `0x00101000` (generic static tree) | RTC 6 |
+| Syscon finisher / Goldfish RTC | `0x00100000` / `0x10009000` (FPGA), `0x00101000` (generic) | RTC 6 |
 | Watchdog (`snps,dw-wdt`, FPGA boards) | `0x1000a000` | 8 |
 | VirtIO block 0 (Ubuntu) / net | `0x10001000` / `0x10002000` | 3 / 2 |
 | VirtIO RNG / block 1 (seed) | `0x10003000` / `0x10004000` | 5 / 7 |

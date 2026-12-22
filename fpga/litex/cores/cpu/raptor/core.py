@@ -1,7 +1,7 @@
 #
-# Raptor CPU — LiteX integration
+# Raptor CPU - LiteX integration
 #
-# Dual-issue out-of-order RISC-V core (RV32/RV64 IMAC + Zb* extensions).
+# The RTL preset selects issue width, caches and the Store-Set Lite predictor.
 # AXI4 master bus, 31 external PLIC interrupt sources.
 
 import os
@@ -65,6 +65,8 @@ class Raptor(CPU):
         return flags
 
     def __init__(self, platform, variant="linux32"):
+        if variant not in CPU_VARIANTS:
+            raise ValueError(f"Unknown Raptor CPU variant: {variant}")
         self.platform = platform
         self.variant = variant
         self.human_name = f"Raptor ({variant})"
@@ -84,6 +86,9 @@ class Raptor(CPU):
 
         # AXI4 master peripheral bus (connected to main SoC bus).
         axi_if = axi.AXIInterface(data_width=self.data_width, address_width=32, id_width=4)
+        # The cluster drives XLEN-bit addresses. LiteX maps physical memory below 4 GiB.
+        awaddr, araddr = Signal(self.data_width), Signal(self.data_width)
+        self.comb += [axi_if.aw.addr.eq(awaddr[:32]), axi_if.ar.addr.eq(araddr[:32])]
         self.periph_buses = [axi_if]
         self.memory_buses = []
 
@@ -111,36 +116,36 @@ class Raptor(CPU):
             i_external_write_pending_i=0,
             i_external_write_first_i=0,
             i_external_write_last_i=0,
-            # AXI4 Master — Write Address Channel.
+            # AXI4 Master - Write Address Channel.
             o_io_master_awvalid=axi_if.aw.valid,
             i_io_master_awready=axi_if.aw.ready,
             o_io_master_awid=axi_if.aw.id,
-            o_io_master_awaddr=axi_if.aw.addr,
+            o_io_master_awaddr=awaddr,
             o_io_master_awlen=axi_if.aw.len,
             o_io_master_awsize=axi_if.aw.size,
             o_io_master_awburst=axi_if.aw.burst,
             o_io_master_awcache=axi_if.aw.cache,
-            # AXI4 Master — Write Data Channel.
+            # AXI4 Master - Write Data Channel.
             o_io_master_wvalid=axi_if.w.valid,
             i_io_master_wready=axi_if.w.ready,
             o_io_master_wdata=axi_if.w.data,
             o_io_master_wstrb=axi_if.w.strb,
             o_io_master_wlast=axi_if.w.last,
-            # AXI4 Master — Write Response Channel.
+            # AXI4 Master - Write Response Channel.
             i_io_master_bvalid=axi_if.b.valid,
             o_io_master_bready=axi_if.b.ready,
             i_io_master_bid=axi_if.b.id,
             i_io_master_bresp=axi_if.b.resp,
-            # AXI4 Master — Read Address Channel.
+            # AXI4 Master - Read Address Channel.
             o_io_master_arvalid=axi_if.ar.valid,
             i_io_master_arready=axi_if.ar.ready,
             o_io_master_arid=axi_if.ar.id,
-            o_io_master_araddr=axi_if.ar.addr,
+            o_io_master_araddr=araddr,
             o_io_master_arlen=axi_if.ar.len,
             o_io_master_arsize=axi_if.ar.size,
             o_io_master_arburst=axi_if.ar.burst,
             o_io_master_arcache=axi_if.ar.cache,
-            # AXI4 Master — Read Data Channel.
+            # AXI4 Master - Read Data Channel.
             i_io_master_rvalid=axi_if.r.valid,
             o_io_master_rready=axi_if.r.ready,
             i_io_master_rid=axi_if.r.id,
@@ -185,7 +190,6 @@ class Raptor(CPU):
             os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", ".."),
         )
         raptor_home = os.path.abspath(raptor_home)
-        rtl_dir = os.path.join(raptor_home, "rtl")
 
         # Do not invoke sim/Makefile: its Kconfig includes and shared exports
         # are not independent of concurrent simulator/other-XLEN builds.
@@ -286,22 +290,16 @@ class Raptor(CPU):
         icache_size = cache_block_size * (1 << config_int("RAPT_L1I_LEN")) * icache_ways
         dcache_size = cache_block_size * (1 << config_int("RAPT_L1D_LEN")) * dcache_ways
 
-        # Pin the Raptor CLINT mtime tick rate to the LiteX sys_clk so that
-        # `rdtime` advances once per cycle (MTIME_DIV=1). Without this the
-        # RTL default (RAPT_CORE_CLOCK_MHZ=1000, RAPT_MTIME_FREQ_MHZ=10)
-        # gives MTIME_DIV=100 and any firmware that assumes
-        # `EE_TICKS_PER_SEC == sys_clk_freq` (e.g. CoreMark) reports
-        # wall-clock times that are 100x too small.
-        # Injected via RAPT_PACK_VFLAGS so it flows into the sim pack rule
-        # (see add_sources below). Only set when the user hasn't already
-        # pinned the rate themselves.
-        sys_clk_mhz = max(1, int(round(soc.sys_clk_freq / 1_000_000)))
+        # Tick once per CPU cycle, including on Arty's separate CPU clock.
+        # Make normally pins both rates. Direct Python builds need the same defaults.
+        cpu_hz = getattr(self.platform, "raptor_cpu_clock_hz", soc.sys_clk_freq)
+        cpu_mhz = max(1, round(cpu_hz / 1_000_000))
         existing = os.environ.get("RAPT_PACK_VFLAGS", "")
         extra = []
         if "-DRAPT_CORE_CLOCK_MHZ=" not in existing:
-            extra.append(f"-DRAPT_CORE_CLOCK_MHZ={sys_clk_mhz}")
+            extra.append(f"-DRAPT_CORE_CLOCK_MHZ={cpu_mhz}")
         if "-DRAPT_MTIME_FREQ_MHZ=" not in existing:
-            extra.append(f"-DRAPT_MTIME_FREQ_MHZ={sys_clk_mhz}")
+            extra.append(f"-DRAPT_MTIME_FREQ_MHZ={cpu_mhz}")
         if extra:
             os.environ["RAPT_PACK_VFLAGS"] = (existing + " " + " ".join(extra)).strip()
 

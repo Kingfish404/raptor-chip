@@ -12,9 +12,8 @@ import time
 
 COMMON = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(COMMON / "scripts"))
-from upload import Serial, ack, load, packet, start_stage, stream_console, wait_for_rom
-
-STAGE_ADDRESS = 0x8f000000
+from upload import (STAGE_ADDRESS, Serial, build_stage, jump, load, start_stage,
+                    stream_console, wait_for_rom)
 
 
 def baudrate(serial, baud):
@@ -31,10 +30,11 @@ def baudrate(serial, baud):
 def build(directory, clock_hz, baud, cross="riscv64-unknown-elf-"):
     if baud <= 0 or clock_hz % (16 * baud) or not 1 <= clock_hz // (16 * baud) <= 65535:
         raise ValueError("upload baud must divide the UART clock exactly")
+    source = COMMON / "firmware/boot.c"
+    sources = (Path(__file__), COMMON / "scripts/upload.py", source, source.with_name("start.S"))
     inputs = {"clock_hz": clock_hz, "baud": baud,
               "compiler": subprocess.check_output([cross + "gcc", "--version"], text=True),
-              "sources": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in
-                          (Path(__file__), COMMON / "firmware/boot.c", COMMON / "firmware/start.S")}}
+              "sources": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}}
     key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:20]
     out = directory / key
     out.mkdir(parents=True, exist_ok=True)
@@ -49,32 +49,7 @@ def build(directory, clock_hz, baud, cross="riscv64-unknown-elf-"):
         '#define FPGA_XLEN_STRING "64"\n#define UART_BASE 0x10000000u\n'
         '#define RAM_BASE 0x80000000u\n#define RAM_BYTES 0x80000000u\n'
         f"#define UART_DIVISOR {clock_hz // (16 * baud)}u\n")
-    (out / "loader.ld").write_text('''OUTPUT_ARCH(riscv)
-ENTRY(_start)
-MEMORY {
-  rom (rx) : ORIGIN = 0x8f000000, LENGTH = 64K
-  sram (rw) : ORIGIN = 0x8f010000, LENGTH = 8K
-}
-SECTIONS {
-  .text : { KEEP(*(.text.start)) *(.text*) *(.rodata*) *(.srodata*) } > rom
-  .data : { *(.data*) *(.sdata*) } > sram
-  ASSERT(SIZEOF(.data) == 0, "unexpected initialized loader data")
-  .bss (NOLOAD) : { . = ALIGN(8); _bss_start = .; *(.bss*) *(.sbss*) *(COMMON)
-                   . = ALIGN(8); _bss_end = .; } > sram
-  __global_pointer$ = ORIGIN(sram) + 0x800;
-  _stack_top = ORIGIN(sram) + LENGTH(sram);
-  ASSERT(_bss_end <= _stack_top - 2048, "loader stack overflow")
-  /DISCARD/ : { *(.comment*) *(.eh_frame*) }
-}
-''')
-    subprocess.run([cross + "gcc", "-march=rv64imac_zicsr_zifencei", "-mabi=lp64", "-mcmodel=medany",
-                    "-Os", "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-msmall-data-limit=0",
-                    "-nostdlib", "-Wall", "-Wextra", "-Werror", "-Wl,--build-id=none", "-Wl,--no-relax",
-                    "-I", str(out), "-T", str(out / "loader.ld"), str(COMMON / "firmware/start.S"),
-                    str(COMMON / "firmware/boot.c"), "-o", str(out / "loader.elf")], check=True)
-    subprocess.run([cross + "objcopy", "-O", "binary", str(out / "loader.elf"), str(binary)], check=True)
-    if not 0 < binary.stat().st_size <= 65536:
-        raise RuntimeError("invalid RAM loader size")
+    binary = build_stage(out, source, cross, xlen=64, optimize="-Os", sram_kib=8, stack_bytes=2048)
     manifest = {"inputs": inputs, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return binary
@@ -102,8 +77,7 @@ def upload(port, firmware, dtb, stage, baud, *, wait_ready=False, console=False)
             print(f"Uploaded {offset + len(chunk)}/{len(payload)} bytes "
                   f"({time.monotonic() - started:.1f}s)", flush=True)
         load(serial, 0x8fff0000, dtb.read_bytes())
-        serial.write(packet(2, 0x80000000, 0x8fff0000))
-        ack(serial)
+        jump(serial, 0x80000000, 0x8fff0000)
         baudrate(serial, 115200)
         print("Starting OpenSBI/Linux; console is 115200 baud", flush=True)
         if console:

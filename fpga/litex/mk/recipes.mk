@@ -656,7 +656,7 @@ fpga-tinyos-check:
 		echo "      Prepare/build command:"; \
 		echo "        make fpga-xv6-prepare"; \
 		echo "      Required before FPGA serialboot can be correct:"; \
-		echo "        - RV64/Sv39 FPGA CPU/bitstream, not the current RV32 VARIANT=linux32 bitstream"; \
+		echo "        - RV64/Sv48 FPGA CPU/bitstream (VARIANT=linux64)"; \
 		echo "        - UART/CLINT/PLIC/virtio-blk map compatible with xv6, or an xv6 LiteX port"; \
 		echo "        - $(LINUX_FPGA_XV6_DISK) exposed as the xv6 block device"; \
 		echo "      Simulator validation command:"; \
@@ -864,14 +864,8 @@ fpga-flash: fpga-bitstream-current
 	@$(FPGA_LOAD_TOOL_CHECK)
 	$(FPGA_FLASH_CMD)
 
-mlk-cu07-ku15p:
-	@$(call _make,fpga FPGA_BOARD=mlk_cu07_ku15p)
-
-mlk-cu08-ku15p:
-	@$(call _make,fpga FPGA_BOARD=mlk_cu08_ku15p)
-
-xilinx-vcu118:
-	@$(call _make,fpga FPGA_BOARD=xilinx_vcu118)
+mlk-cu07-ku15p mlk-cu08-ku15p xilinx-vcu118:
+	@$(call _make,fpga FPGA_BOARD=$(subst -,_,$@))
 
 .PHONY: netboot-flow-context
 netboot-flow-context:
@@ -951,4 +945,6 @@ info:
 
 help:
 	@echo "Usage: make <target> [VAR=value ...]"
+	@echo "FPGA_BOARD choices are $(BOARDS)"
+	@echo "VARIANT=linux32 (Sv32) or linux64 (Sv48). RAPT_CONFIG selects an rtl/configs preset."
 	@awk '/^[a-zA-Z0-9_-]+:.*## / { target=$$0; sub(/:.*/, "", target); desc=$$0; sub(/.*## /, "", desc); printf "  %-30s %s\n", target, desc }' $(MAKEFILE_LIST)

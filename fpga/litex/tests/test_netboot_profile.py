@@ -9,10 +9,36 @@ import unittest
 
 LITEX = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(LITEX / 'scripts'))
-from netboot_flow import lock
+from netboot_flow import lock, matches_uart
 
 
 class NetbootProfileTest(unittest.TestCase):
+    def test_console_channel_is_board_specific(self):
+        adapters = {
+            "arty_a7_t100": ("Digilent_Digilent_USB_Device",),
+            "mlk_cu08_ku15p": ("Xilinx_MiLianKe",),
+            "rk_xcku5p_f": ("FTDI_FT2232H", "Xilinx_FT2232H"),
+        }
+        for board, products in adapters.items():
+            for product in products:
+                uart = f"usb-{product}_EXAMPLE-if01-port0"
+                with self.subTest(board=board, product=product):
+                    self.assertFalse(matches_uart(board, uart.replace("if01", "if00")))
+                    self.assertEqual([b for b in adapters if matches_uart(b, uart)], [board])
+
+    def test_onboard_ethernet_profiles(self):
+        for board, mhz, speed in (("arty_a7_t100", 20, 100), ("rk_xcku5p_f", 50, 1000)):
+            for bits in (32, 64):
+                with self.subTest(board=board, bits=bits):
+                    target = f"fpga-netboot-rv{bits}-info"
+                    settings = self.expand(target, f"FPGA_BOARD={board}")[0][1]
+                    self.assertEqual(settings["RAPT_CONFIG"], "small")
+                    self.assertEqual(settings["SYS_CLK"], str(mhz * 1_000_000))
+                    self.assertEqual(settings["ETH_SPEED"], str(speed))
+                    self.assertEqual(settings["WITH_MIG"], str(int(board == "rk_xcku5p_f")))
+                    self.assertEqual(settings["WITH_LITEDRAM"], str(int(board == "arty_a7_t100")))
+                    self.assertEqual(settings["WITH_CM005_BRIDGE"], "0")
+
     def test_help_declarations(self):
         text = (LITEX / "Makefile").read_text()
         for xlen in (32, 64):
@@ -171,6 +197,13 @@ class NetbootProfileTest(unittest.TestCase):
         self.assertEqual(settings["FPGA_DIR"], "/tmp/netboot path/default/rv32/soc")
         self.assertEqual(settings["LINUX_IMG"], "/tmp/payload path/fw.bin")
         self.assertEqual(settings["VIVADO"], "/opt/tool path/vivado")
+
+    def test_w4_l2_uses_the_same_rv64_timing_settings(self):
+        settings = self.expand("fpga-netboot-rv64-info", "RAPT_CONFIG=default-w4-l2")[0][1]
+        self.assertEqual(settings["VIVADO_SYNTH_DIRECTIVE"], "default")
+        self.assertEqual(settings["VIVADO_NO_TIMING_DRIVEN"], "1")
+        self.assertEqual(settings["VIVADO_SYS_SETUP_MARGIN_NS"], "1.0")
+        self.assertEqual(settings["VIVADO_SYS_FINAL_WNS_NS"], "0.3")
 
     def test_w4_performance_profile_is_shared_by_all_operations(self):
         for xlen in (32, 64):

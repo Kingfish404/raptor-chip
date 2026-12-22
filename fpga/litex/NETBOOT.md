@@ -1,32 +1,33 @@
 # LiteX BIOS netboot (RV32 / RV64)
 
-## 可读的 bundle 名称
+## Bundle names
 
-新发行版 bundle 使用 `<distro>-linux<version>-<UTC时间>-<8位校验码>`，例如：
+Distribution bundles use `<distro>-linux<version>-<UTC-time>-<8-hex-digits>`.
+Use the exact command printed by `serve`. A typical BIOS command looks like this.
 
 ```text
 netboot raptor-netboot/rv64/alpine-linux6_18_51-20260916T102205Z-ad6ce74b/boot.json
 ```
 
-版本号中的点以 `_` 代替，兼容已有 BIOS 的路径字符限制。时间是 bundle 打包构建时间，`Z` 表示 UTC；上述时间对应北京时间 2026-09-16 18:22:05。重复使用同一缓存 bundle 不改变名称。短校验码区分同一秒内不同配置，manifest 保留完整 SHA256，发布仍拒绝覆盖不同内容。内部构建缓存继续使用内容哈希。
+Underscores in the kernel version work with the BIOS path parser. The timestamp
+records packaging time. A cached bundle keeps its original name. The short hash
+distinguishes builds in the same second and the manifest retains the full SHA-256.
+Publishing refuses to overwrite different content.
 
-2026-09-17 清理后保留的发行版启动入口：
+Use `scripts/netboot_distro_publish.py BUNDLE` to publish an existing distribution
+bundle. Keep any older bundles still referenced by recovery images or hardware
+manifests. [netboot_names.py](scripts/netboot_names.py) defines the namespace.
 
-| XLEN | 系统 | bundle 名称 |
-| --- | --- | --- |
-| RV64 | Alpine（原镜像已实板验证） | `alpine-linux6_18_51-20260916T102205Z-ad6ce74b` |
-| RV64 | Debian（QEMU 验证，未实板验证） | `debian-linux6_18_51-20260916T100454Z-2c0cad36` |
-| RV32 | Buildroot（QEMU 验证，未实板验证） | `buildroot-linux6_18_51-20260916T074319Z-c7d5bb59` |
+## Fixed netboot profiles
 
-这些存量镜像没有原始打包时间字段，迁移使用旧 manifest 的文件时间，记录 `bundle_time_source=legacy-manifest-mtime`，不声称重新编译。重命名仅修改 `boot.json` 与 manifest，内核、DTB、固件及 rootfs 字节保持不变；`renamed_from` 绑定原始路径和 manifest 哈希。新名称通过 TFTP 读取校验，未重复实板启动。
+Run from `fpga/litex`. Connect UART/JTAG and a dedicated host Ethernet interface.
+Repeat the same `FPGA_BOARD` and `RAPT_CONFIG` for all hardware steps.
 
-25 个旧实验镜像目录已移至 TFTP 根目录之外的 `/srv/raptor-netboot-archive/20260917-semantic-names/`，`plan.json` 保存原路径和文件哈希，可按原路径恢复。仍被引用的两个硬件基础包、`mmc-recovery` 及其原 Alpine 依赖保留原路径。当前引用和持有构建锁的本地缓存不清理；本地清理清单在 `build/netboot-bundle-archive/20260917/manifest.json`。
-
-可用 `scripts/netboot_relabel.py SOURCE --output-root OUTPUT` 将旧发行版 bundle 复制为新名称，再用 `scripts/netboot_distro_publish.py OUTPUT/BUNDLE` 发布。该命令不自动归档源目录，不加载 FPGA，也不执行 netboot。
-
-## Fixed CU08 and RK end-to-end targets
-
-Run from `fpga/litex` with the CU08 UART/JTAG available and FMC_C/ETHA connected to a dedicated host Ethernet interface. For RK-XCKU5P-F V1.2, pass `FPGA_BOARD=rk_xcku5p_f` to every command below, including host setup/restore; connect its onboard Ethernet PHY to the dedicated host interface. The RK board Makefile provides the same targets with board selection built in.
+| `FPGA_BOARD` | Default preset | CPU | RAM | Ethernet |
+| --- | --- | --- | --- | --- |
+| `mlk_cu08_ku15p` (default) | `default` | 50 MHz | 2 GiB MIG | CM005 FMC_C/ETHA, 1 Gb/s |
+| `rk_xcku5p_f` | `small` | 50 MHz | 2 GiB MIG | Onboard RTL8211F, 1 Gb/s |
+| `arty_a7_t100` | `small` | 20 MHz | 256 MiB LiteDRAM | Onboard MII, 100 Mb/s |
 
 ```sh
 make fpga-netboot-rv64-check
@@ -44,7 +45,14 @@ make fpga-netboot-rv64-test
 make fpga-netboot-host-restore
 ```
 
-Replace `rv64` with `rv32` throughout for RV32. `load` only programs the FPGA; enter `netboot` yourself at the BIOS prompt. Build, load and boot are separate. CU08 defaults to `RAPT_CONFIG=default`; RK defaults to `RAPT_CONFIG=small`. Repeat the same board and preset for all build/load/test steps. Host setup/restore is shared across presets and does not require a build or FPGA tools. Both profiles fix 50 MHz, MIG DDR, BIOS, gigabit Ethernet and full Linux initialization. CU08 uses CM005 FMC_C/ETHA; RK uses its onboard RTL8211F RGMII PHY and maps 2 GiB of DDR4. BIOS stops at `litex>` after initialization; enter the exact namespaced `netboot` command printed by `serve` manually. The profile does not automatically shrink the CPU to make routing pass. The RK RV64 `small` profile passed Vivado 2025.2 routing at 50 MHz (WNS +0.118 ns, WHS +0.005 ns, zero failing setup/hold endpoints); its bitstream loaded on the detected XCKU5P-F, and MIG calibration plus a 16 MiB BIOS memory test passed. Physical netboot is still pending: the RTL8211F reported link down and BIOS ARP failed before TFTP, so Linux network operation has not been verified.
+Replace `rv64` with `rv32` throughout for RV32. The BIOS stops at `litex>`.
+Enter the namespaced `netboot` command printed by `serve` after `load`. Host setup
+and restore share state across presets and work without a build or FPGA tools.
+
+The RK RV64 `small` profile passed Vivado 2025.2 routing at 50 MHz with WNS
++0.118 ns, WHS +0.005 ns and zero failing setup or hold endpoints. MIG calibration
+and a 16 MiB BIOS memory test passed. The RTL8211F reported link down and BIOS
+ARP failed before TFTP. Linux networking on RK still needs hardware validation.
 
 Builds automatically write an offline HTML dashboard alongside the Vivado reports
 at `fpga/litex/build/netboot-<RAPT_CONFIG>/rvXX/soc/gateware/index.html`
@@ -86,8 +94,8 @@ Vivado on PATH or a single standard installation, one board UART by-id, and one 
 
 ```make
 # Only needed when discovery is ambiguous:
-NETBOOT_INTERFACE = ens10f0np0
-NETBOOT_UART = /dev/serial/by-id/usb-Xilinx_MiLianKe.JTAG1U1_2519C98F420-if01-port0
+NETBOOT_INTERFACE = <dedicated-interface>
+NETBOOT_UART = /dev/serial/by-id/usb-<adapter>_<serial>-if01-port0
 ```
 
 `NETBOOT_BUILD_ROOT` can select an absolute output container; custom outputs live at `<NETBOOT_BUILD_ROOT>/<RAPT_CONFIG>/rvXX/`. Use the same setting for all build/load/test steps. Existing custom-root outputs using the older `<NETBOOT_BUILD_ROOT>/rvXX/` layout need a new paired build.

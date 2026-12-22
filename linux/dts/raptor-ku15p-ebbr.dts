@@ -1,44 +1,15 @@
-/include/ "raptor-rva23-uefi.dts"
+/include/ "raptor-fpga-ebbr.dtsi"
 
 / {
 	model = "Raptor MLK-CU08-KU15P RVA23S64 EBBR";
 	compatible = "raptor,cu08", "raptor,rva23";
 
-	wdt_clk: wdt-clock {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <1000000>;
-	};
-
 	soc {
-		/delete-node/ rtc@101000;
-
-		rtc@10009000 {
-			compatible = "google,goldfish-rtc";
-			reg = <0 0x10009000 0 0x1000>;
-			interrupts = <6>;
-		};
-
 		bridge@18000000 {
 			compatible = "raptor,cm005-forwarder-v1";
 			reg = <0 0x18000000 0 0x1000>;
-		};
-
-		watchdog@1000a000 {
-			compatible = "snps,dw-wdt";
-			reg = <0 0x1000a000 0 0x1000>;
-			clocks = <&wdt_clk>;
-			interrupts = <8>;
-			timeout-sec = <120>;
 		};
 	};
 };
 
 &ddr { reg = <0 0x80000000 1 0>; };
-
-/* The RTL UART has a single TX holding register and no modem loopback. */
-&uart0 {
-	fifo-size = <1>;
-	tx-threshold = <0>;
-	no-loopback-test;
-};

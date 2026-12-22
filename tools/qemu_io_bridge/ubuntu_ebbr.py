@@ -1,7 +1,8 @@
-"""Verified Ubuntu cloud images on QEMU or a single-hart KU15P with the RAPT UART ROM."""
+"""Verified Ubuntu cloud images on QEMU or native KU5P and KU15P boards with the RAPT UART ROM."""
 
 import argparse
 import base64
+from dataclasses import dataclass
 import fcntl
 import json
 import os
@@ -16,7 +17,7 @@ import time
 
 import ebbr_cidata
 import ebbr_firmware as fw
-from ebbr_image import checked_digest, verify_image
+from ebbr_image import checked_digest, detect_image_format, verify_image
 from ebbr_qemu import qemu_ebbr_command
 from raptor_qemu_bridge import udp_bridge_command
 import ubuntu_cloud
@@ -26,35 +27,70 @@ import upload
 # past the header. ROM op 4 verifies and restores all five segments on warm reset.
 ENTRY = fw.HEADER_ADDR + 4096
 CPU = "/cpus/cpu@0"
+UART = "/soc/serial@10000000"
 
 
-def check_adapter(target, port):
-    """Match the Xilinx JTAG channel A serial to its companion UART by-id name."""
+@dataclass(frozen=True)
+class Board:
+    dts: Path
+    bitstream: str
+    compatible: str
+    memory: str
+    ethernet_flags: tuple[str, ...]
+
+
+BOARDS = {
+    "ku15p": Board(fw.KU15P_DTS, "rapt_cu08.bit", "raptor,cu08", "0 80000000 1 0",
+                   ("cm005_bridge", "cm005_ethernet")),
+    "ku5p": Board(fw.KU5P_DTS, "rapt_rk.bit", "raptor,rk-xcku5p-f", "0 80000000 0 80000000",
+                  ("ethernet",)),
+}
+
+
+def check_adapter(target, port, board="ku15p"):
+    """Match the JTAG channel A serial to the same adapter's channel B UART."""
     match = re.fullmatch(r"\*/([A-Za-z0-9]+)A", target)
-    if (not match or Path(port).parent != Path("/dev/serial/by-id")
-            or not port.endswith(f"_{match[1]}-if01-port0")):
+    path = Path(port)
+    if (not match or path.parent != Path("/dev/serial/by-id")
+            or not path.name.endswith(f"_{match[1]}-if01-port0")):
         raise ValueError("supply matching HW_TARGET (*/<id>A) and UART_PORT by-id paths")
+    if board == "ku5p":
+        tags = ("FTDI", "FT2232", "Xilinx")
+        if (not any(tag in path.name for tag in tags)
+                or any(tag in path.name for tag in ("MiLianKe", "Digilent"))):
+            raise ValueError("KU5P needs its FTDI/Xilinx interface 01 UART")
+    elif "Xilinx" not in path.name:
+        raise ValueError("KU15P needs its Xilinx interface 01 UART")
 
 
-def check_archive(archive):
-    config = json.loads((archive / "manifest.json").read_text())["configuration"]
-    for flag in ("cm005_bridge", "cm005_ethernet", "qemu_bridge", "virtio_net",
-                 "coherent_dma", "vector"):
+def check_archive(archive, target="ku15p"):
+    profile = BOARDS[target]
+    manifest = json.loads((archive / "manifest.json").read_text())
+    config = manifest.get("configuration") if isinstance(manifest, dict) else None
+    if not isinstance(config, dict):
+        raise ValueError("expected a configuration object in manifest.json")
+    for flag in (*profile.ethernet_flags, "qemu_bridge", "virtio_net", "coherent_dma", "vector"):
         if config.get(flag) != 1:
-            raise ValueError(f"archive needs {flag}=1")
+            raise ValueError(f"{target} archive needs {flag}=1")
     if config.get("xlen") != 64 or config.get("memory") != "ddr":
         raise ValueError("expected an RV64 DDR bitstream")
+    if config.get("nharts", 1) != 1 or config.get("sampling"):
+        raise ValueError("expected a single-hart RAPT UART bitstream")
     if (archive / "timing.pass").read_text().strip() != "PASS":
         raise ValueError("archive lacks a timing pass")
     sums = (archive / "SHA256SUMS").read_text().splitlines()
-    for name in ("board.dtb", "manifest.json", "rapt_cu08.bit"):
-        digest, = [s.split()[0] for s in sums if s.endswith("  " + name)]
-        checked_digest(archive / name, digest)
+    for name in ("board.dtb", "manifest.json", profile.bitstream):
+        digests = [s.partition("  ")[0] for s in sums if s.partition("  ")[2] == name]
+        if len(digests) != 1:
+            raise ValueError(f"expected one SHA256SUMS entry for {name}")
+        checked_digest(archive / name, digests[0])
     board = archive / "board.dtb"
-    if ("cpu@1" in subprocess.check_output(["fdtget", "-l", board, "/cpus"], text=True)
+    nodes = subprocess.check_output(["fdtget", "-l", board, "/cpus"], text=True).split()
+    if (profile.compatible not in prop(board, "/", "compatible").split()
+            or [node for node in nodes if node.startswith("cpu@")] != ["cpu@0"]
             or prop(board, CPU, "mmu-type") != "riscv,sv48"
-            or prop(board, "/memory@80000000", "reg", "x") != "0 80000000 1 0"):
-        raise ValueError("expected a single-hart Sv48 KU15P with 4 GiB DDR")
+            or prop(board, "/memory@80000000", "reg", "x") != profile.memory):
+        raise ValueError(f"expected a single-hart Sv48 {target} with DDR reg <{profile.memory}>")
     return board
 
 
@@ -65,11 +101,11 @@ def prop(dtb, node, name, kind="s"):
 def warm_image(bundle, board, dtb):
     fw.verify_bundle(bundle)
     dtb.write_bytes((bundle / "ebbr.dtb").read_bytes())
-    # Advertise only the extensions implemented by this build, including its clock.
-    for name in ("riscv,isa", "riscv,isa-extensions", "clock-frequency"):
-        kind = "u" if name == "clock-frequency" else "s"
-        values = prop(board, CPU, name, kind).split()
-        subprocess.run(["fdtput", "-t", kind, dtb, CPU, name, *values], check=True)
+    # The UART divisor and the CPU clock must both follow the running bitstream.
+    for node, name, kind in ((CPU, "riscv,isa", "s"), (CPU, "riscv,isa-extensions", "s"),
+                             (CPU, "clock-frequency", "u"), (UART, "clock-frequency", "u")):
+        values = prop(board, node, name, kind).split()
+        subprocess.run(["fdtput", "-t", kind, dtb, node, name, *values], check=True)
     for node in ("/soc/pcie@41000000", "/soc/sdhci@42000000"):
         subprocess.run(["fdtput", "-r", dtb, node], check=True)
     paths, header = fw.firmware_slots(bundle, dtb)
@@ -246,10 +282,34 @@ def console(serial, bridge, directory, kernel_baud, grub_timeouts=False, series=
     raise RuntimeError(f"RQIO exited with status {bridge.returncode}. See rqio.log")
 
 
+def raw_bridge_command(iface, disk, *, cidata=None, blk1=None, snapshot=False, trace_blk=False):
+    """Start the RK storage server in its own process on the selected Ethernet segment."""
+    if cidata and blk1:
+        raise ValueError("choose one of cidata or blk1")
+    cmd = [sys.executable, "-u", str(Path(__file__).with_name("os_image_boot.py")),
+           "rqio-raw", "--iface", iface, "--disk", str(disk)]
+    if cidata:
+        cmd += ["--cidata", str(cidata.resolve())]
+    elif blk1:
+        cmd += ["--blk1", str(blk1.resolve())]
+    if snapshot:
+        cmd.append("--snapshot")
+    if trace_blk:
+        cmd.append("--trace-blk")
+    return cmd
+
+
+def bridge_command(args, disk, seed):
+    if args.target == "ku5p":
+        # RK uses the SoC's raw EtherType transport. Only CU08 selects RqioUdpMode.
+        return raw_bridge_command(args.iface, disk, cidata=seed, trace_blk=args.trace_blk)
+    return udp_bridge_command(args.server, args.bridge_ip, args.rqio_port, disk,
+                              cidata=seed, trace_blk=args.trace_blk)
+
+
 def boot_board(args, work, disk, bundle, board):
     data = warm_image(bundle, board, work / "runtime.dtb")
-    cmd = udp_bridge_command(args.server, args.bridge_ip, args.rqio_port, disk,
-                             cidata=bundle / "cidata.img", trace_blk=args.trace_blk)
+    cmd = bridge_command(args, disk, bundle / "cidata.img")
     # Lock before setting termios so a competing invocation cannot change a live console.
     lock = os.open(args.port, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
     try:
@@ -287,6 +347,8 @@ def run_session(args, work, serial, cmd, data):
             termios.tcflush(serial.fd, termios.TCIFLUSH)
             print(f"Uploading {len(data)} bytes over UART", flush=True)
             upload.load(serial, upload.WARM_REBOOT_ADDR, data)
+            if bridge.poll() is not None:
+                raise RuntimeError(f"RQIO exited during upload. See {log.name}")
         except BaseException:
             bridge.terminate()
             bridge.wait()
@@ -303,15 +365,49 @@ def run_session(args, work, serial, cmd, data):
                       file=sys.stderr)
 
 
+def working_disk(work, report, target):
+    """Keep a separate persistent disk per board, including the original KU15P layout."""
+    if target != "ku5p":
+        return ubuntu_cloud.working_disk(work, report, target)
+
+    # The cloud helper exposes its verified raw conversion only under "ku15p".
+    # Stage it privately, then publish the complete instance under the KU5P name.
+    instance = work / target
+    src = Path(report["image"]).resolve()
+    if instance.is_symlink() or src.is_relative_to(instance.resolve()):
+        raise ValueError("keep the pristine image outside the writable guest directory")
+    disk = instance / "disk.raw"
+    if not instance.exists():
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            staged = ubuntu_cloud.working_disk(Path(tmp), report, "ku15p")
+            staged.parent.rename(instance)
+        return disk
+
+    size = report["disk_size_bytes"]
+    expected = {"sha256": report["sha256_before"], "bytes": size}
+    if json.loads((instance / "source.json").read_text()) != expected:
+        raise ValueError("existing disk uses a different base. Select a new work directory")
+    if disk.is_symlink() or not disk.is_file() or disk.samefile(src):
+        raise ValueError("invalid working disk or alias of pristine image")
+    if disk.stat().st_size != size or detect_image_format(disk) != "raw":
+        raise ValueError("persistent raw disk size or format changed")
+    return disk
+
+
 def ubuntu_boot(args: argparse.Namespace) -> int:
     """Prepare a signed, unmodified Ubuntu base plus an independent persistent guest."""
     work = args.work_dir.expanduser().resolve()
     board = None
-    if args.target == "ku15p":
+    profile = BOARDS.get(args.target)
+    if profile:
         if not (args.port and args.hw_target and args.archive):
-            raise ValueError("ku15p requires --port, --hw-target and --archive")
-        check_adapter(args.hw_target, args.port)
-        board = check_archive(args.archive)
+            raise ValueError(f"{args.target} requires --port, --hw-target and --archive")
+        check_adapter(args.hw_target, args.port, args.target)
+        board = check_archive(args.archive, args.target)
+        if args.target == "ku5p" and not args.iface:
+            raise ValueError("ku5p requires --iface for raw Ethernet RQIO")
+        if args.target == "ku15p" and args.iface:
+            raise ValueError("ku15p uses UDP RQIO. Omit --iface")
     work.mkdir(parents=True, exist_ok=True)
     if args.sha256:
         if not args.image or not re.fullmatch("[a-fA-F0-9]{64}", args.sha256):
@@ -327,7 +423,7 @@ def ubuntu_boot(args: argparse.Namespace) -> int:
     if not re.fullmatch(r"(?:ssh-|ecdsa-|sk-)[^ ]+ [a-zA-Z0-9+/=]+(?: [^\n]*)?", key):
         raise ValueError("supply one OpenSSH public key via --ssh-key")
     with fw.bundle_lock(work, fcntl.LOCK_EX | fcntl.LOCK_NB):
-        disk = ubuntu_cloud.working_disk(work, report, args.target)
+        disk = working_disk(work, report, args.target)
     instance = disk.parent
     print(f"Persistent working disk {disk}", flush=True)
     with fw.bundle_lock(instance, fcntl.LOCK_EX | fcntl.LOCK_NB):
@@ -342,12 +438,13 @@ def ubuntu_boot(args: argparse.Namespace) -> int:
                 ebbr_cidata.create_cidata_image(
                     staged, fmt="fat16", instance_id=f"ubuntu-{args.target}-{report['sha256_before'][:12]}",
                     ssh_authorized_keys=[key], serial_autologin=False, report_boot=True,
-                    slow_board=args.target == "ku15p",
+                    slow_board=profile is not None,
                 )
                 staged.replace(seed)
         firmware, uboot = fw.ensure_ebbr_upstream()
         bundle = instance / "ebbr"
-        fw.prepare_ebbr(bundle, firmware, uboot, dts=fw.KU15P_DTS, cidata=seed)
+        fw.prepare_ebbr(bundle, firmware, uboot, dts=profile.dts if profile else fw.DEFAULT_DTS,
+                        cidata=seed)
         try:
             if args.target == "qemu":
                 with qemu_ebbr_command(
@@ -363,7 +460,7 @@ def ubuntu_boot(args: argparse.Namespace) -> int:
 
 def add_ubuntu_parser(sub):
     p = sub.add_parser("ubuntu-ebbr", help="Fetch or boot a stock Ubuntu RV64 cloud disk")
-    p.add_argument("target", choices=("fetch", "qemu", "ku15p"))
+    p.add_argument("target", choices=("fetch", "qemu", *BOARDS))
     p.add_argument("--work-dir", type=Path, required=True)
     p.add_argument("--series", choices=ubuntu_cloud.SERIES, default="26.10")
     p.add_argument("--build", default="release", help="release[-DATE], current or DATE")
@@ -373,9 +470,10 @@ def add_ubuntu_parser(sub):
     p.add_argument("--ssh-key", type=Path, default=Path.home() / ".ssh/id_ed25519.pub")
     p.add_argument("--cpu", default="rva23s64")
     p.add_argument("--ssh-port", type=int, default=2222)
-    p.add_argument("--archive", type=Path, help="Directory of the already running KU15P bitstream")
+    p.add_argument("--archive", type=Path, help="Archive of the running board bitstream")
     p.add_argument("--port", help="Stable UART device by-id")
     p.add_argument("--hw-target", help="JTAG adapter identity for matching the UART only")
+    p.add_argument("--iface", help="Host NIC for KU5P raw Ethernet RQIO")
     p.add_argument("--server", default="192.168.50.1")
     p.add_argument("--bridge-ip", default="192.168.50.93")
     p.add_argument("--rqio-port", type=int, default=9885)

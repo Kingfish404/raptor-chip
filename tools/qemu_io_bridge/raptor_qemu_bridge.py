@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
 """Host RQIO v1 MMIO + IRQ + DMA bridge for Raptor FPGA softcore and Verilator.
 
-Connects Raptor's `rapt_qemu_io_bridge.sv` (or Verilator `--qemu-io-socket`)
-to either:
-  1. Unmodified upstream `qemu-system-riscv64 -M virt` via a shared-memory
-     proxy stub exposing VirtIO-Blk, VirtIO-Net, PCIe NVMe, and SDHCI (`--backend qemu`), or
-  2. Deterministic built-in VirtIO-Blk, VirtIO-Net, Platform SDHCI (SDMA/ADMA2),
-     and PCIe ECAM + NVMe 1.4 models (`--backend builtin`),
-over L2 Raw Ethernet (`0x88B5`), SLIP+CRC16 serial/JTAG, or Unix domain socket.
+Serve built-in VirtIO, Goldfish RTC, SDHCI and PCIe/NVMe devices over UDP,
+raw Ethernet, SLIP serial or a Unix domain socket.
 """
 
 from __future__ import annotations
@@ -44,7 +39,6 @@ from rqio import (  # noqa: F401 - re-exported for backward compatibility
     BuiltinBackend,
     DmaRequester,
     GoldfishRtcMmio,
-    QemuQtestBackend,
     RawEthernetTransport,
     SlipFdTransport,
     Transport,
@@ -61,7 +55,7 @@ from rqio import (  # noqa: F401 - re-exported for backward compatibility
 
 def serve_session(
     transport: Transport,
-    backend: BuiltinBackend | QemuQtestBackend,
+    backend: BuiltinBackend,
     on_step: Callable[[], None] | None = None,
 ) -> None:
     dma = DmaRequester(transport)
@@ -150,8 +144,8 @@ def main() -> int:
         help="FPGA UDP peer addr:port (--transport udp)",
     )
     parser.add_argument("--device", help="Serial TTY/PTY device (--transport serial)")
-    parser.add_argument("--backend", choices=("builtin", "qemu"), default="builtin")
-    parser.add_argument("--qemu-bin", default="qemu-system-riscv64")
+    parser.add_argument("--backend", choices=("builtin",), default="builtin",
+                        help="Accepted for compatibility. The bridge always uses built-in devices.")
     parser.add_argument("--disk", type=Path, help="VirtIO-Blk raw disk image")
     disks = parser.add_mutually_exclusive_group()
     disks.add_argument("--blk1", type=Path, help="second raw VirtIO disk (IRQ 7)")
@@ -165,7 +159,6 @@ def main() -> int:
         "--snapshot", action="store_true",
         help="Map disk images copy-on-write in RAM without modifying files",
     )
-    parser.add_argument("--ram-mb", type=int, default=1024, help="Guest RAM aperture in MiB")
     parser.add_argument("--blk-irq", type=int, default=3, help="PLIC IRQ for VirtIO-Blk")
     parser.add_argument("--trace-blk", action="store_true",
                         help="Log built-in disk 0 request times, types, sectors and lengths")
@@ -175,31 +168,16 @@ def main() -> int:
         parser.error("--blk1-ro requires --blk1 or --cidata")
     if args.blk_irq == BLK1_IRQ and (args.blk1 or args.cidata):
         parser.error("IRQ 7 is reserved for the second disk")
-    backend: BuiltinBackend | QemuQtestBackend
-    if args.backend == "qemu":
-        backend = QemuQtestBackend(
-            qemu_bin=args.qemu_bin,
-            disk_path=args.disk,
-            blk1_path=args.blk1 or args.cidata,
-            blk1_ro=args.blk1_ro or args.cidata is not None,
-            nvme_path=args.nvme,
-            sdhci_path=args.sdhci,
-            ram_mb=args.ram_mb,
-            snapshot=args.snapshot,
-            blk_irq=args.blk_irq,
-        )
-    else:
-        backend = BuiltinBackend(
-            disk_path=args.disk,
-            blk1_path=args.blk1 or args.cidata,
-            blk1_ro=args.blk1_ro or args.cidata is not None,
-            sdhci_path=args.sdhci,
-            nvme_path=args.nvme,
-            blk_irq=args.blk_irq,
-            snapshot=args.snapshot,
-        )
-
-        backend.virtio_blk0.trace = args.trace_blk
+    backend = BuiltinBackend(
+        disk_path=args.disk,
+        blk1_path=args.blk1 or args.cidata,
+        blk1_ro=args.blk1_ro or args.cidata is not None,
+        sdhci_path=args.sdhci,
+        nvme_path=args.nvme,
+        blk_irq=args.blk_irq,
+        snapshot=args.snapshot,
+    )
+    backend.virtio_blk0.trace = args.trace_blk
 
     try:
         if args.transport == "unix":

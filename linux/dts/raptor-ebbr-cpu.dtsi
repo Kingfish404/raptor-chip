@@ -1,0 +1,27 @@
+	mmu-type = "riscv,sv48";
+	clock-frequency = <50000000>;
+	/* Join the ASCII rows without their line feeds for the legacy scalar. */
+	riscv,isa = /incbin/("raptor-rva23.isa", 0, 80),
+	            /incbin/("raptor-rva23.isa", 81, 82),
+	            /incbin/("raptor-rva23.isa", 164, 82),
+	            /incbin/("raptor-rva23.isa", 247, 74),
+	            /incbin/("raptor-rva23.isa", 322, 82),
+	            /incbin/("raptor-rva23.isa", 405, 79),
+	            /incbin/("raptor-rva23.isa", 485, 7), [00];
+	riscv,isa-base = "rv64i";
+	riscv,isa-extensions =
+		"i", "m", "a", "f", "d", "c", "b", "v", "h", "zic64b", "zicbom",
+		"zicbop", "zicboz", "ziccamoa", "ziccif", "zicclsm", "ziccrse",
+		"zicntr", "zicond", "zicsr", "zifencei", "zihintntl",
+		"zihintpause", "zihpm", "zimop", "za64rs", "zaamo", "zalrsc",
+		"zawrs", "zfa", "zfbfmin", "zfhmin", "zca", "zcb", "zcd", "zcmop",
+		"zba", "zbb", "zbc", "zbkb", "zbkc", "zbkx", "zbs", "zkn", "zknd",
+		"zkne", "zknh", "zkt", "zvbb", "zvfbfmin", "zvfbfwma", "zvfhmin",
+		"zvkt", "shcounterenw", "shgatpa", "shtvala", "shvsatpa",
+		"shvstvala", "shvstvecd", "smnpm", "smstateen", "ss1p13",
+		"ssccptr", "sscofpmf", "sscounterenw", "ssnpm", "ssstateen",
+		"sstc", "sstvala", "sstvecd", "ssu64xl", "supm", "svade",
+		"svinval", "svnapot", "svpbmt", "svvptc";
+	riscv,cbom-block-size = <64>;
+	riscv,cbop-block-size = <64>;
+	riscv,cboz-block-size = <64>;

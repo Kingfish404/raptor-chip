@@ -72,12 +72,20 @@ loader and transfers the Linux image and device tree over the CPU NIC.
 
 For the LiteX BIOS and DDR4/CM005 Ethernet netboot profile, run
 `make -C fpga/litex FPGA_BOARD=mlk_cu08_ku15p fpga-netboot-rv64-build`. See the
-[netboot workflow](../litex/NETBOOT.md#fixed-cu08-and-rk-end-to-end-targets).
+[netboot workflow](../litex/NETBOOT.md#fixed-netboot-profiles).
 
 ## Linux (Ubuntu 26.10 / Debian 13 / Alpine 3.24) and BSD (NetBSD 11 / FreeBSD 15)
 
 For stock Ubuntu 26.10 or 26.04 LTS use `ubuntu-ebbr-boot` with the archive,
-adapter and network settings in the [EBBR guide](../../docs/ebbr.md).
+adapter and network settings in the [EBBR guide](../../docs/ebbr.md#boot-a-configured-single-hart-board).
+Select a native `rapt_cu08.bit` archive with one RV64 hart, Sv48, vectors,
+4 GiB DDR and `CM005_BRIDGE=1 CM005_ETHERNET=1 QEMU_BRIDGE=1`. The launcher
+uses a Xilinx channel B UART and UDP RQIO. The LiteX BIOS profile maps 2 GiB.
+
+```sh
+make -C fpga/mlk-cu08-ku15p ubuntu-ebbr-boot UBUNTU_ARCHIVE="$ARCHIVE" \
+  UART_PORT="$UART" HW_TARGET="$TARGET" UBUNTU_IDLE_CHECK="$IDLE_CHECK"
+```
 This boots the official EFI disk with a separate NoCloud seed on a configured
 single-hart KU15P. Guest writes persist in a raw copy on the host.
 
@@ -118,7 +126,7 @@ make -C app/freebsd fpga-boot-pristine \
 | `CM005_BRIDGE` | `1` | CM005 A↔B forwarding; requires at least 50 MHz |
 | `CM005_ETHERNET` | `1` | Add the CPU NIC to the CM005 switch |
 | `QEMU_BRIDGE` | `CM005_ETHERNET` | Enable RQIO storage |
-| `CLOCK_MHZ` | `50` | CPU clock target: 25, 50, 60, 75, 80, 85, 90, 95, 96 or 100 MHz |
+| `CLOCK_MHZ` | `50` | CPU clock in MHz, 25, 50, 60, 75, 80, 85, 90, 95, 96, 100 or 105 |
 | `RAM_BYTES` | `131072` | BRAM main RAM size; power of two, 16 KiB–1 MiB |
 | `USE_RESET_BUTTON` | `0` | Set to `1` to enable the active-low reset button |
 | `DDR_PART` | `MT40A512M16LY-075` | MIG memory-part selection; see board details below |
@@ -202,6 +210,7 @@ Addresses are generated from `rtl/configs/memory_map.json`:
 | PLIC | `0x0c000000` | Interrupt controller; UART source 1, CM005 NIC source 2 |
 | Scratch SRAM | `0x0f000000` | 8 KiB; includes the ROM monitor's stack |
 | UART | `0x10000000` | Byte-spaced 8250 registers, 115200 baud, 8N1 |
+| RQIO block devices | `0x10001000`, `0x10004000` | OS disk and seed when enabled, IRQs 3 and 7 |
 | VirtIO-Net | `0x10002000` | CPU NIC with PLIC source 2 |
 | CM005 diagnostics | `0x18000000` | 64 KiB MMIO window when enabled; generated register map |
 | Boot ROM / reset vector | `0x20000000` | 64 KiB, initialized from `boot.hex` |
@@ -238,9 +247,10 @@ of BRAM. Add `--wait-ready` when starting the uploader before a reset; omit it
 when the ROM monitor is already waiting.
 
 Uploads use CRC32-checked chunks of at most 4096 bytes. The monitor rejects
-writes outside main RAM and never jumps automatically after reset or a failed
-upload. A failed upload may have modified its destination; upload it again
-before requesting execution.
+writes outside main RAM. Repeat a failed upload before requesting execution.
+On a software or watchdog warm reset, a valid saved image can boot automatically
+after the UART interrupt window. The EBBR launcher interrupts this countdown
+when it sees `RAPT ready` and checks the replacement image before starting it.
 
 ## CM005 forwarding
 

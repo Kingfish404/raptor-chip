@@ -1,8 +1,8 @@
 #include <device/map.h>
-#include <memory/paddr.h>
 #include <cpu/cpu.h>
 #include <cpu/multidiff.h>
 #include <cpu/diffjournal.h>
+#include "virtio-mmio.h"
 
 #include <arpa/inet.h>
 #include <poll.h>
@@ -16,35 +16,9 @@
 #define VIRTIO_NET_SIZE 0x1000u
 #define VIRTIO_NET_IRQ CONFIG_NET_PLIC_IRQ
 
-#define VIRTIO_MMIO_MAGIC_VALUE 0x000u
-#define VIRTIO_MMIO_VERSION 0x004u
-#define VIRTIO_MMIO_DEVICE_ID 0x008u
-#define VIRTIO_MMIO_VENDOR_ID 0x00cu
-#define VIRTIO_MMIO_DEVICE_FEATURES 0x010u
-#define VIRTIO_MMIO_DEVICE_FEATURES_SEL 0x014u
-#define VIRTIO_MMIO_DRIVER_FEATURES 0x020u
-#define VIRTIO_MMIO_DRIVER_FEATURES_SEL 0x024u
-#define VIRTIO_MMIO_QUEUE_SEL 0x030u
-#define VIRTIO_MMIO_QUEUE_NUM_MAX 0x034u
-#define VIRTIO_MMIO_QUEUE_NUM 0x038u
-#define VIRTIO_MMIO_QUEUE_READY 0x044u
-#define VIRTIO_MMIO_QUEUE_NOTIFY 0x050u
-#define VIRTIO_MMIO_INTERRUPT_STATUS 0x060u
-#define VIRTIO_MMIO_INTERRUPT_ACK 0x064u
-#define VIRTIO_MMIO_STATUS 0x070u
-#define VIRTIO_MMIO_QUEUE_DESC_LOW 0x080u
-#define VIRTIO_MMIO_QUEUE_DESC_HIGH 0x084u
-#define VIRTIO_MMIO_DRIVER_DESC_LOW 0x090u
-#define VIRTIO_MMIO_DRIVER_DESC_HIGH 0x094u
-#define VIRTIO_MMIO_DEVICE_DESC_LOW 0x0a0u
-#define VIRTIO_MMIO_DEVICE_DESC_HIGH 0x0a4u
 #define VIRTIO_MMIO_CONFIG 0x100u
 
-#define VIRTIO_CONFIG_S_DRIVER_OK 4u
 #define VIRTIO_NET_F_MAC 5u
-#define VIRTIO_F_VERSION_1 32u
-#define VRING_DESC_F_NEXT 1u
-#define VRING_DESC_F_WRITE 2u
 #define VIRTIO_NET_RX_QUEUE 0u
 #define VIRTIO_NET_TX_QUEUE 1u
 #define VIRTIO_NET_QUEUE_COUNT 2u
@@ -54,14 +28,6 @@
 #define VIRTIO_NET_HDR_LEN 12u
 #define VIRTIO_NET_MAX_FRAME 65536u
 #define SLIRP_MAX_POLL_FDS 256u
-
-typedef struct
-{
-  uint64_t addr;
-  uint32_t len;
-  uint16_t flags;
-  uint16_t next;
-} __attribute__((packed)) virtq_desc_t;
 
 typedef struct
 {
@@ -153,7 +119,8 @@ static void close_net(void)
 
 static void input_error(void)
 {
-  fprintf(stderr, "virtio-net: invalid script; expected tx|poll AFTER_TX HEX (ordered per phase, bounded regular file)\n");
+  fprintf(stderr, "virtio-net: invalid script; expected tx|poll AFTER_TX HEX "
+          "(ordered per phase, bounded regular file)\n");
   exit(EXIT_FAILURE);
 }
 
@@ -188,10 +155,12 @@ static void load_net_inputs(const char *path)
     uint64_t after_tx = strtoull(ordinal, &end, 10);
     unsigned channel = !strcmp(phase, "tx");
     size_t size = !strcmp(hex, "-") ? 0 : strlen(hex) / 2;
-    if (errno || *end || (channel && !after_tx) || net_input_count[channel] == 512 ||
+    size_t count = net_input_count[channel];
+    if (errno || *end || (channel && !after_tx) || count == 512 ||
         (size && strlen(hex) % 2) || (!size && strcmp(hex, "-")) ||
         size > VIRTIO_NET_MAX_FRAME - VIRTIO_NET_HDR_LEN || total + size > 16 * 1024 * 1024 ||
-        (net_input_count[channel] && after_tx < net_inputs[channel][net_input_count[channel] - 1].after_tx)) input_error();
+        (count && after_tx < net_inputs[channel][count - 1].after_tx))
+      input_error();
     NetInput *input = &net_inputs[channel][net_input_count[channel]++];
     input->after_tx = after_tx;
     input->size = size;
@@ -226,16 +195,6 @@ bool nemu_net_reset_state(void)
   return !memcmp(&net, zero, sizeof(net)) && !transmitted && !net_input_next[0] && !net_input_next[1];
 }
 
-static bool guest_mem_read(uint64_t addr, void *buf, size_t len)
-{
-  return paddr_dma_read((paddr_t)addr, buf, len);
-}
-
-static bool guest_mem_write(uint64_t addr, const void *buf, size_t len)
-{
-  return paddr_dma_write((paddr_t)addr, buf, len);
-}
-
 static bool read_desc(const virtio_net_queue_t *queue, uint16_t idx,
                       virtq_desc_t *desc)
 {
@@ -258,30 +217,13 @@ static bool queue_pop(virtio_net_queue_t *queue, uint16_t *head)
   if (!queue_is_ready(queue))
     return false;
 
-  uint16_t avail_idx;
-  if (!guest_mem_read(queue->driver_addr + 2, &avail_idx, sizeof(avail_idx))) return false;
-  if (queue->last_avail_idx == avail_idx)
-    return false;
-
-  uint64_t ring_addr = queue->driver_addr + 4 +
-                       (uint64_t)(queue->last_avail_idx % queue->num) * 2;
-  if (!guest_mem_read(ring_addr, head, sizeof(*head))) return false;
-  queue->last_avail_idx++;
-  return *head < queue->num;
+  return virtq_pop_available(queue->driver_addr, queue->num, &queue->last_avail_idx, head);
 }
 
 static bool queue_push(virtio_net_queue_t *queue, uint16_t head, uint32_t len)
 {
-  uint16_t used_idx;
-  if (!guest_mem_read(queue->device_addr + 2, &used_idx, sizeof(used_idx))) return false;
-
-  uint64_t elem_addr = queue->device_addr + 4 +
-                       (uint64_t)(used_idx % queue->num) * 8;
-  uint32_t elem_id = head;
-  if (!guest_mem_write(elem_addr, &elem_id, sizeof(elem_id)) ||
-      !guest_mem_write(elem_addr + 4, &len, sizeof(len))) return false;
-  used_idx++;
-  if (!guest_mem_write(queue->device_addr + 2, &used_idx, sizeof(used_idx))) return false;
+  if (!virtq_push_used(queue->device_addr, queue->num, head, len))
+    return false;
 
   net.interrupt_status |= 1u;
   plic_raise_net_irq(VIRTIO_NET_IRQ);
@@ -509,39 +451,6 @@ void nemu_net_poll_inputs(uint64_t ticks)
   }
 }
 
-static uint64_t io_read_value(uint32_t offset, int len)
-{
-  uint64_t value = 0;
-  for (int i = 0; i < len; i++)
-    value |= (uint64_t)virtio_net_base[offset + i] << (i * 8);
-  return value;
-}
-
-static void io_write_value(uint32_t offset, int len, uint64_t value)
-{
-  for (int i = 0; i < len; i++)
-    virtio_net_base[offset + i] = (uint8_t)(value >> (i * 8));
-}
-
-static void write_reg32(uint32_t *reg, uint32_t offset, int len)
-{
-  uint32_t shift = (offset & 0x3u) * 8u;
-  uint64_t mask = ((1ull << (len * 8)) - 1ull) << shift;
-  uint64_t value = io_read_value(offset, len) << shift;
-  *reg = (uint32_t)(((uint64_t)*reg & ~mask) | (value & mask));
-}
-
-static void write_reg64(uint64_t *reg, uint32_t offset, int len, bool high)
-{
-  uint32_t shift = (offset & 0x3u) * 8u;
-  uint64_t mask = ((1ull << (len * 8)) - 1ull) << shift;
-  uint64_t part = high ? (*reg >> 32) : (*reg & 0xffffffffull);
-  uint64_t value = io_read_value(offset, len) << shift;
-  part = (part & ~mask) | (value & mask);
-  *reg = high ? ((*reg & 0xffffffffull) | (part << 32))
-              : ((*reg & ~0xffffffffull) | (part & 0xffffffffull));
-}
-
 static virtio_net_queue_t *selected_queue(void)
 {
   return net.queue_sel < VIRTIO_NET_QUEUE_COUNT
@@ -592,21 +501,21 @@ static void virtio_net_io_handler(uint32_t offset, int len, bool is_write)
     switch (base)
     {
     case VIRTIO_MMIO_DEVICE_FEATURES_SEL:
-      write_reg32(&net.device_features_sel, offset, len);
+      write_reg32(virtio_net_base, &net.device_features_sel, offset, len);
       break;
     case VIRTIO_MMIO_DRIVER_FEATURES:
-      write_reg32(&net.driver_features[net.driver_features_sel & 1u], offset, len);
+      write_reg32(virtio_net_base, &net.driver_features[net.driver_features_sel & 1u], offset, len);
       break;
     case VIRTIO_MMIO_DRIVER_FEATURES_SEL:
-      write_reg32(&net.driver_features_sel, offset, len);
+      write_reg32(virtio_net_base, &net.driver_features_sel, offset, len);
       break;
     case VIRTIO_MMIO_QUEUE_SEL:
-      write_reg32(&net.queue_sel, offset, len);
+      write_reg32(virtio_net_base, &net.queue_sel, offset, len);
       break;
     case VIRTIO_MMIO_QUEUE_NUM:
       if (queue)
       {
-        write_reg32(&queue->num, offset, len);
+        write_reg32(virtio_net_base, &queue->num, offset, len);
         if (queue->num > VIRTIO_NET_QUEUE_NUM_MAX)
           queue->num = VIRTIO_NET_QUEUE_NUM_MAX;
       }
@@ -614,39 +523,39 @@ static void virtio_net_io_handler(uint32_t offset, int len, bool is_write)
     case VIRTIO_MMIO_QUEUE_READY:
       if (queue)
       {
-        write_reg32(&queue->ready, offset, len);
+        write_reg32(virtio_net_base, &queue->ready, offset, len);
         queue->ready &= 1u;
       }
       break;
     case VIRTIO_MMIO_QUEUE_NOTIFY:
-      if ((uint32_t)io_read_value(offset, len) == VIRTIO_NET_TX_QUEUE)
+      if ((uint32_t)virtio_load(virtio_net_base, offset, len) == VIRTIO_NET_TX_QUEUE)
         service_tx_queue();
       break;
     case VIRTIO_MMIO_INTERRUPT_ACK:
-      net.interrupt_status &= ~(uint32_t)io_read_value(offset, len);
+      net.interrupt_status &= ~(uint32_t)virtio_load(virtio_net_base, offset, len);
       break;
     case VIRTIO_MMIO_STATUS:
-      write_reg32(&net.status, offset, len);
+      write_reg32(virtio_net_base, &net.status, offset, len);
       if (net.status == 0)
         reset_regs();
       break;
     case VIRTIO_MMIO_QUEUE_DESC_LOW:
-      if (queue) write_reg64(&queue->desc_addr, offset, len, false);
+      if (queue) write_reg64(virtio_net_base, &queue->desc_addr, offset, len, false);
       break;
     case VIRTIO_MMIO_QUEUE_DESC_HIGH:
-      if (queue) write_reg64(&queue->desc_addr, offset, len, true);
+      if (queue) write_reg64(virtio_net_base, &queue->desc_addr, offset, len, true);
       break;
     case VIRTIO_MMIO_DRIVER_DESC_LOW:
-      if (queue) write_reg64(&queue->driver_addr, offset, len, false);
+      if (queue) write_reg64(virtio_net_base, &queue->driver_addr, offset, len, false);
       break;
     case VIRTIO_MMIO_DRIVER_DESC_HIGH:
-      if (queue) write_reg64(&queue->driver_addr, offset, len, true);
+      if (queue) write_reg64(virtio_net_base, &queue->driver_addr, offset, len, true);
       break;
     case VIRTIO_MMIO_DEVICE_DESC_LOW:
-      if (queue) write_reg64(&queue->device_addr, offset, len, false);
+      if (queue) write_reg64(virtio_net_base, &queue->device_addr, offset, len, false);
       break;
     case VIRTIO_MMIO_DEVICE_DESC_HIGH:
-      if (queue) write_reg64(&queue->device_addr, offset, len, true);
+      if (queue) write_reg64(virtio_net_base, &queue->device_addr, offset, len, true);
       break;
     default:
       break;
@@ -654,7 +563,7 @@ static void virtio_net_io_handler(uint32_t offset, int len, bool is_write)
     return;
   }
 
-  io_write_value(base, 4, read_reg32(base));
+  virtio_store(virtio_net_base, base, 4, read_reg32(base));
 }
 
 /* libslirp retains this callback table for the lifetime of the instance. */

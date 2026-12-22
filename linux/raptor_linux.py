@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -16,7 +17,6 @@ RVA23_OPTIONS = ('RISCV_ALTERNATIVE', 'RISCV_ISA_V', 'RISCV_ISA_V_DEFAULT_ENABLE
                  'RISCV_ISA_SUPM', 'RISCV_ISA_SVNAPOT', 'RISCV_ISA_SVPBMT',
                  'RISCV_ISA_ZAWRS', 'RISCV_ISA_ZBA', 'RISCV_ISA_ZBB',
                  'RISCV_ISA_ZICBOM', 'RISCV_ISA_ZICBOP', 'RISCV_ISA_ZICBOZ', 'KVM')
-RVA23_USER_OPTIONS = RVA23_OPTIONS
 NEMU_RVA23_OPTIONS = (*RVA23_OPTIONS, '64BIT', 'MMU', 'MFD_SYSCON', 'POWER_RESET',
                      'POWER_RESET_SYSCON_POWEROFF')
 
@@ -39,6 +39,17 @@ def identity(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
+def kernel_offset(image, bits, fdt_offset):
+    """Validate a RISC-V Image and return its load offset from the start of RAM."""
+    with image.open('rb') as stream:
+        header = stream.read(64)
+    require(header[56:60] == b'RSC\x05', 'bad kernel Image')
+    offset, size = struct.unpack_from('<QQ', header, 8)
+    require(offset == (0x400000 if bits == 32 else 0x200000), 'kernel XLEN/load alignment mismatch')
+    require(offset + size < fdt_offset, 'kernel runtime overlaps FDT')
+    return offset
+
+
 def kernel(package, cache, cross, profile='fpga', rootfs=None, init='/sbin/raptor-init'):
     """Build in an isolated O= directory from the release-pinned source archive."""
     manifest = json.loads((package / 'manifest.json').read_text())
@@ -46,8 +57,8 @@ def kernel(package, cache, cross, profile='fpga', rootfs=None, init='/sbin/rapto
     require((profile == 'sim') == bool(rootfs), 'sim kernel requires an embedded initramfs')
     if profile == 'nemu-rva23':
         require(manifest.get('bits') == 64, 'NEMU RVA23 kernel requires RV64')
-    for name in ('kernel.config',):
-        require(sha(package / name) == manifest['files'][name], 'source hash mismatch: ' + name)
+    require(sha(package / 'kernel.config') == manifest['files']['kernel.config'],
+            'source hash mismatch: kernel.config')
     source_file = package / 'kernel-source.json'
     if source_file.exists():
         require(sha(source_file) == manifest['files']['kernel-source.json'], 'kernel source metadata mismatch')
@@ -75,7 +86,7 @@ def kernel(package, cache, cross, profile='fpga', rootfs=None, init='/sbin/rapto
         options += NEMU_RVA23_OPTIONS
     elif manifest.get('bits') == 64:
         # Runtime alternatives consult the CPU's advertised ISA.
-        options += RVA23_USER_OPTIONS
+        options += RVA23_OPTIONS
     # FPGA network acceptance traces skb drop reasons. Keep event tracing
     # available without instrumenting every function; simulators omit both.
     disabled = ['LEGACY_PTYS', 'BLK_DEV_IO_TRACE', 'BPF_EVENTS',
@@ -85,8 +96,9 @@ def kernel(package, cache, cross, profile='fpga', rootfs=None, init='/sbin/rapto
     build_vars = ['KBUILD_BUILD_USER=raptor', 'KBUILD_BUILD_HOST=netboot',
                   'KBUILD_BUILD_TIMESTAMP=1970-01-01 00:00:00 +0000', 'KBUILD_BUILD_VERSION=1']
     large_rootfs = bool(rootfs and rootfs.stat().st_size > 64 * 1024 * 1024)
-    key = identity([source, manifest['files']['kernel.config'], compiler, options, disabled, build_vars,
-                    profile, sha(rootfs) if rootfs else None, init, 'cmdline-ramfs-v1' if large_rootfs else 'cmdline-v1'])
+    key = identity([source, manifest['files']['kernel.config'], compiler, options, disabled,
+                    build_vars, profile, sha(rootfs) if rootfs else None, init,
+                    'cmdline-ramfs-v1' if large_rootfs else 'cmdline-v1'])
     output = cache / key
     if output.exists():
         receipt = json.loads((output / 'built.json').read_text())
@@ -97,7 +109,8 @@ def kernel(package, cache, cross, profile='fpga', rootfs=None, init='/sbin/rapto
     archive = cache / f'linux-{version}.tar.xz'
     if not archive.exists():
         part = archive.with_suffix('.part')
-        subprocess.run(['curl', '--fail', '--location', '--retry', '3', '-o', str(part), source['archive_url']], check=True)
+        subprocess.run(['curl', '--fail', '--location', '--retry', '3', '-o', str(part),
+                        source['archive_url']], check=True)
         require(sha(part) == source['sha256'], 'kernel archive hash mismatch')
         part.replace(archive)
     require(sha(archive) == source['sha256'], 'kernel archive hash mismatch')
@@ -172,6 +185,16 @@ def background_services(source):
 ''' + source[end:]
 
 
+def write_newc(stream, name, mode, data=b'', *, ino=0, uid=0, gid=0, device=(0, 0)):
+    """Write one newc record with separate four-byte padding for the name and contents."""
+    encoded = name.encode() + b'\0'
+    fields = (ino, mode, uid, gid, 1, 0, len(data), 0, 0, *device, len(encoded), 0)
+    header = b'070701' + ''.join(f'{v:08x}' for v in fields).encode() + encoded
+    stream.write(header + b'\0' * (-len(header) % 4))
+    stream.write(data)
+    stream.write(b'\0' * (-len(data) % 4))
+
+
 def export_rootfs(disk, root, work, persistence_runtime=None):
     extraction = run('debugfs', '-R', f'rdump / {root}', disk).decode()
     (work / 'extract.log').write_text(extraction)
@@ -210,7 +233,6 @@ def export_rootfs(disk, root, work, persistence_runtime=None):
         name = 'usr/sbin/raptor-persist' if sbin.is_symlink() else 'sbin/raptor-persist'
         (root / name).write_bytes(persistence_runtime.read_bytes())
         entries[name] = (stat.S_IFREG | 0o755, 0, 0)
-        boot = root / 'etc/init.d/raptor-boot'
         source = boot.read_text()
         if '/sbin/raptor-persist' not in source:
             require(source.count('/bin/busybox hostname raptor') == 1, 'unknown distro boot hook')
@@ -227,12 +249,6 @@ def export_rootfs(disk, root, work, persistence_runtime=None):
                 (root / name).symlink_to('/bin/busybox')
                 entries[name] = (stat.S_IFLNK | 0o777, 0, 0)
     with (work / 'rootfs.cpio').open('wb') as stream:
-        def emit(ino, name, mode, uid, gid, data, device=(0, 0)):
-            encoded = name.encode() + b'\0'
-            fields = (ino, mode, uid, gid, 1, 0, len(data), 0, 0, *device, len(encoded), 0)
-            header = b'070701' + ''.join(f'{v:08x}' for v in fields).encode() + encoded
-            stream.write(header + b'\0' * (-len(header) % 4))
-            stream.write(data + b'\0' * (-len(data) % 4))
         for ino, (name, (mode, uid, gid)) in enumerate(sorted(entries.items()), 1):
             path = root / name
             require(stat.S_IFMT(path.lstat().st_mode) == stat.S_IFMT(mode), f'extracted type mismatch: {name}')
@@ -243,15 +259,16 @@ def export_rootfs(disk, root, work, persistence_runtime=None):
             else:
                 require(stat.S_ISDIR(mode), f'unsupported rootfs special file: {name}')
                 data = b''
-            emit(ino, name, mode, uid, gid, data)
+            write_newc(stream, name, mode, data, ino=ino, uid=uid, gid=gid)
         # Embedded initramfs must provide an initial console before userspace
         # mounts devtmpfs. Encode guest device nodes; never create host devices.
         if 'dev' not in entries:
-            emit(len(entries) + 1, 'dev', stat.S_IFDIR | 0o755, 0, 0, b'')
+            write_newc(stream, 'dev', stat.S_IFDIR | 0o755, ino=len(entries) + 1)
         for index, (name, major, minor) in enumerate((('console', 5, 1), ('null', 1, 3)), 2):
             require('dev/' + name not in entries, 'unexpected device in disk rootfs')
-            emit(len(entries) + index, 'dev/' + name, stat.S_IFCHR | 0o600, 0, 0, b'', (major, minor))
-        emit(0, 'TRAILER!!!', 0, 0, 0, b'')
+            write_newc(stream, 'dev/' + name, stat.S_IFCHR | 0o600,
+                       ino=len(entries) + index, device=(major, minor))
+        write_newc(stream, 'TRAILER!!!', 0)
     with (work / 'rootfs.cpio').open('rb') as source, (work / 'rootfs.cpio.gz').open('wb') as target:
         with gzip.GzipFile(filename='', mode='wb', compresslevel=1, fileobj=target, mtime=0) as compressed:
             shutil.copyfileobj(source, compressed)

@@ -11,7 +11,8 @@ unavailable() {
     printf '%s\n' "$*" > "$state/status"
     mkdir -p /data
     if ! mounted /data; then
-        mount -t tmpfs -o ro,nosuid,nodev,noexec,size=4k,mode=0555 raptor-no-data /data || log 'WARNING: cannot protect /data'
+        mount -t tmpfs -o ro,nosuid,nodev,noexec,size=4k,mode=0555 raptor-no-data /data ||
+            log 'WARNING: cannot protect /data'
     fi
     log "$*; home/root remain in RAM"
     exit 0
@@ -82,7 +83,7 @@ targets='home root'
 [ "$logs" -eq 0 ] || targets="$targets var/log"
 # Seed each directory atomically only once. Never overwrite saved content.
 for target in $targets; do
-    case "$target" in var/log) name=log ;; *) name=$target ;; esac
+    name=${target##*/}
     saved=$base/$name
     [ ! -L "$saved" ] && [ ! -L "/$target" ] || { log "refusing symlink $target"; exit 1; }
     mkdir -p "/$target"
@@ -96,8 +97,7 @@ for target in $targets; do
 done
 bound=''
 for target in $targets; do
-    case "$target" in var/log) name=log ;; *) name=$target ;; esac
-    if mounted "/$target" || ! mount --bind "$base/$name" "/$target"; then
+    if mounted "/$target" || ! mount --bind "$base/${target##*/}" "/$target"; then
         for old in $bound; do umount "/$old" || true; done
         log "bind mount failed: $target; persistence setup incomplete"
         exit 1

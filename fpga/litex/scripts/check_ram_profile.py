@@ -12,6 +12,8 @@ def main():
     args = parser.parse_args()
     if not 0 < args.hardware <= 0x80000000:
         parser.error("main_ram must fit in the 2 GiB PMA window")
+    if args.hardware & (args.hardware - 1):
+        parser.error("main_ram must be a power of two for the CPU PMA window")
     if not 0 < args.linux <= args.hardware:
         parser.error("Linux DT memory must fit in the gateware main_ram window")
     if args.xlen == 32 and args.linux > 0x40000000:

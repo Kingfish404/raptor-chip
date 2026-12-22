@@ -103,9 +103,12 @@ def check():
              "RV32 Linux 1 GiB cap")
     same("fpga/litex/Makefile", r"LINUX_FPGA_UART_BASE\s*:=\s*(0x[\da-fA-F_]+)",
          number(regions["litex_uart"]["base"]), "Linux UART base")
-    for board in ("ku15p_soc.py", "alinx_axau15.py", "xilinx_vcu118.py", "tang_mega_138k_pro.py"):
-        contains(f"fpga/litex/{board}", r'kwargs\["bus_data_width"\]\s*=\s*64',
-                 "64-bit Wishbone setting must override LiteX's CLI default")
+    contains("fpga/litex/raptor_board.py", r'kwargs\["bus_data_width"\]\s*=\s*64',
+             "64-bit Wishbone setting must override LiteX's CLI default")
+    for board in ("ku15p_soc.py", "rk_xcku5p_f.py", "arty_a7_t100.py",
+                  "alinx_axau15.py", "xilinx_vcu118.py", "tang_mega_138k_pro.py"):
+        contains(f"fpga/litex/{board}", r'\bboard_defaults\s*\(\s*kwargs\b',
+                 "board must apply shared 64-bit Wishbone defaults")
     sim_soc = "fpga/litex/raptor_soc.py"
     contains(sim_soc, r"^SIM_BUS_DATA_WIDTH\s*=\s*64$", "64-bit simulation Wishbone bus")
     contains(sim_soc, r'kwargs\["bus_data_width"\]\s*=\s*SIM_BUS_DATA_WIDTH\b',

@@ -1,0 +1,13 @@
+/*
+ * NetBSD probes the PCIe bridge in the QEMU virt tree before it mounts
+ * the root filesystem. The simulators use virtio-mmio for the root disk.
+ * NEMU also provides network and RNG transports.
+ */
+/include/ "spike-virtio-blk.dtsi"
+/include/ "spike-nemu.dtsi"
+
+&chosen { bootargs = "root=dk1"; };
+
+/* At 10 MHz the 115200 baud divisor misses NetBSD's tolerance by 8.5%.
+ * Use the QEMU reference clock so comopen() succeeds. */
+&uart0 { clock-frequency = <3686400>; };

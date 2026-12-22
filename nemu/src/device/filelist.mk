@@ -14,11 +14,10 @@
 #**************************************************************************************/
 
 DIRS-y += src/device/io
-SRCS-$(CONFIG_DEVICE) += src/device/device.c src/device/alarm.c src/device/intr.c
+SRCS-$(CONFIG_DEVICE) += src/device/device.c src/device/alarm.c src/device/intr.c src/device/fwcfg.c
 SRCS-$(CONFIG_HAS_SERIAL) += src/device/serial.c
 SRCS-$(CONFIG_HAS_TIMER) += src/device/timer.c
 SRCS-$(CONFIG_HAS_FINISHER) += src/device/finisher.c
-SRCS-$(CONFIG_DEVICE) += src/device/fwcfg.c
 SRCS-$(CONFIG_HAS_KEYBOARD) += src/device/keyboard.c
 SRCS-$(CONFIG_HAS_VGA) += src/device/vga.c
 SRCS-$(CONFIG_HAS_AUDIO) += src/device/audio.c
@@ -30,10 +29,10 @@ SRCS-$(CONFIG_HAS_SDCARD) += src/device/sdcard.c
 SRCS-BLACKLIST-$(CONFIG_TARGET_AM) += src/device/alarm.c
 
 ifndef CONFIG_TARGET_AM
-ifneq ($(filter y,$(CONFIG_HAS_KEYBOARD) $(CONFIG_HAS_AUDIO) $(CONFIG_VGA_SHOW_SCREEN)),)
+ifneq ($(filter y,$(CONFIG_HAS_KEYBOARD) $(CONFIG_VGA_SHOW_SCREEN)),)
 SDL_CONFIG ?= sdl2-config
 ifeq ($(shell $(SDL_CONFIG) --version 2>/dev/null),)
-$(error Keyboard, audio or graphical display requires SDL2 development files ($(SDL_CONFIG)))
+$(error Keyboard or graphical display requires SDL2 development files ($(SDL_CONFIG)))
 endif
 CFLAGS += $(shell $(SDL_CONFIG) --cflags)
 LIBS += $(shell $(SDL_CONFIG) --libs)

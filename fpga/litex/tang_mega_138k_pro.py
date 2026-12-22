@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 
-import os
-import sys
-
-_here = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(_here, "cores"))
-
-from cpu.raptor.core import Raptor
+from raptor_board import board_defaults, parse_board_args
 
 from migen import *
 from migen.genlib.resetsync import AsyncResetSynchronizer
@@ -14,7 +8,6 @@ from migen.genlib.resetsync import AsyncResetSynchronizer
 from litex.gen import *
 from litex.build.parser import LiteXArgumentParser
 from litex.soc.cores.clock.gowin_gw5a import GW5APLL
-from litex.soc.cores.cpu import CPUS
 from litex.soc.cores.led import LedChaser
 from litex.soc.integration.builder import Builder
 from litex.soc.integration.soc_core import SoCCore
@@ -22,12 +15,9 @@ from litex.soc.integration.soc_core import SoCCore
 from litex_boards.platforms import sipeed_tang_mega_138k_pro
 
 
-CPUS["raptor"] = Raptor
-
 DEFAULT_FPGA_SYS_CLK = int(10e6)
 DEFAULT_FPGA_SYNTH_MAXFAN = 24
 DEFAULT_FPGA_ROUTE_MAXFAN = 8
-DEFAULT_FPGA_BOOT_MODE = "bios"
 
 
 class Platform(sipeed_tang_mega_138k_pro.Platform):
@@ -105,31 +95,7 @@ class RaptorTangMega138KSoC(SoCCore):
             route_maxfan=route_maxfan,
         )
 
-        kwargs["cpu_type"] = "raptor"
-        kwargs.setdefault("cpu_variant", "linux32")
-        kwargs.setdefault("ident", "Raptor LiteX SoC on Tang Mega 138K Pro")
-        kwargs.setdefault("ident_version", True)
-        kwargs.setdefault("uart_name", "serial")
-        kwargs.setdefault("uart_baudrate", 115200)
-        # Larger RX FIFO gives the IRQ-driven LiteX UART driver more slack
-        # vs. our trap-entry latency (~32 GPR save/restore + dispatch). Keeps
-        # back-to-back 64B SFL frames from overflowing the HW FIFO. Default
-        # was 16 (1.4 ms @ 115200) — bump to 64 (5.6 ms).
-        kwargs.setdefault("uart_fifo_depth", 64)
-        kwargs.setdefault("integrated_rom_size", 0x8000)
-        kwargs.setdefault("integrated_sram_size", 0x2000)
-        kwargs.setdefault("integrated_main_ram_size", 0)
-        kwargs["bus_data_width"] = 64
-        # Tighten the wishbone interconnect timeout so that an access to
-        # an unmapped address (e.g. a stray `mem_read 0xdeadbeef` from BIOS)
-        # raises wb.err quickly. The AXI<->Wishbone bridge translates wb.err
-        # to AXI SLVERR; combined with the in-CPU bus-error -> access-fault
-        # path (P1) and the BIOS exception recovery (P2), an erroneous access
-        # is reported and the BIOS prompt is restored without deadlock.
-        # Default is 1e6 cycles (~100 ms @ 10 MHz); 4096 cycles (~410 us)
-        # is plenty for any real slave on this SoC.
-        kwargs.setdefault("bus_timeout", 4096)
-
+        board_defaults(kwargs, "Raptor LiteX SoC on Tang Mega 138K Pro", uart_fifo_depth=64)
         SoCCore.__init__(self, platform, sys_clk_freq, **kwargs)
         self.cpu.pmem_size = kwargs["integrated_main_ram_size"] or None
         self.add_config("BIOS_NO_BOOT")
@@ -171,35 +137,11 @@ def main():
         help="Gowin PnR route maxfan guideline for Tang Mega routing relief.",
     )
     parser.add_target_argument(
-        "--boot-mode",
-        default=DEFAULT_FPGA_BOOT_MODE,
-        choices=["bios", "custom"],
-        help="Boot image source for the integrated ROM.",
-    )
-    parser.add_target_argument(
         "--with-led-chaser",
         action="store_true",
         help="Enable LedChaser (off by default on the Pro to relieve PnR density).",
     )
-    parser.set_defaults(cpu_type="raptor", cpu_variant="linux32")
-
-    args = parser.parse_args()
-
-    soc_kwargs = dict(parser.soc_argdict)
-    builder_kwargs = dict(parser.builder_argdict)
-    has_integrated_rom_init = soc_kwargs.get("integrated_rom_init") not in (None, [], "")
-
-    if args.boot_mode == "custom":
-        if not has_integrated_rom_init:
-            parser.error("--boot-mode=custom requires --integrated-rom-init=<path>")
-        # Custom bring-up ROM fully replaces LiteX BIOS; skip software build.
-        builder_kwargs["compile_software"] = False
-    else:
-        if has_integrated_rom_init:
-            parser.error("--boot-mode=bios cannot be combined with --integrated-rom-init; use --boot-mode=custom")
-        if not builder_kwargs.get("compile_software", True):
-            parser.error("--boot-mode=bios requires software compilation; remove --no-compile-software or use --boot-mode=custom")
-
+    args, soc_kwargs, builder_kwargs = parse_board_args(parser)
     soc = RaptorTangMega138KSoC(
         sys_clk_freq=int(args.sys_clk_freq),
         synth_maxfan=args.synth_maxfan,

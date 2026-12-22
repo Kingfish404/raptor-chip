@@ -8,6 +8,7 @@ The optional counter firmware and direct kernel payload serve the BSD targets.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 import os
 from pathlib import Path
 import re
@@ -29,7 +30,8 @@ from ebbr_firmware import ensure_ebbr_upstream  # noqa: E402
 from ebbr_image import sha256_file  # noqa: E402
 import ebbr_qemu as qemu  # noqa: E402
 import netboot  # noqa: E402
-from raptor_qemu_bridge import udp_bridge_command  # noqa: E402
+from raptor_qemu_bridge import serve_session, udp_bridge_command  # noqa: E402
+from rqio import BuiltinBackend, RawEthernetTransport  # noqa: E402
 import ubuntu_ebbr  # noqa: E402
 
 
@@ -303,10 +305,11 @@ def fpga_boot(args: argparse.Namespace) -> int:
         blk1=bool(args.cidata or args.blk1),
     )
 
-    bridge_cmd = udp_bridge_command(
-        args.server, args.bridge_ip, args.rqio_port, disk,
-        cidata=args.cidata, blk1=args.blk1, snapshot=args.snapshot,
-    )
+    storage = dict(cidata=args.cidata, blk1=args.blk1, snapshot=args.snapshot)
+    if args.iface:
+        bridge_cmd = ubuntu_ebbr.raw_bridge_command(args.iface, disk, **storage)
+    else:
+        bridge_cmd = udp_bridge_command(args.server, args.bridge_ip, args.rqio_port, disk, **storage)
     bridge_log = (work_dir / "rqio_bridge.log").open("w")
     print("+", " ".join(bridge_cmd), flush=True)
     bridge_proc = subprocess.Popen(
@@ -417,11 +420,36 @@ def fpga_boot(args: argparse.Namespace) -> int:
         bridge_log.close()
 
 
+def raw_session(args: argparse.Namespace) -> int:
+    """Signal readiness to the UART loader only after locking storage and binding the NIC."""
+    with closing(BuiltinBackend(disk_path=args.disk, blk1_path=args.cidata or args.blk1,
+                                blk1_ro=args.cidata is not None, snapshot=args.snapshot,
+                                blk_irq=3)) as backend:
+        backend.virtio_blk0.trace = args.trace_blk
+        with closing(RawEthernetTransport(args.iface)) as transport:
+            print(f"RQIO ready on {args.iface}", flush=True)
+            serve_session(transport, backend)
+    return 0
+
+
+def add_storage_args(parser):
+    parser.add_argument("--disk", type=Path, required=True)
+    disks = parser.add_mutually_exclusive_group()
+    disks.add_argument("--cidata", type=Path, help="read-only NoCloud seed disk")
+    disks.add_argument("--blk1", type=Path, help="second writable raw disk")
+    parser.add_argument("--snapshot", action="store_true")
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
 
     ubuntu_ebbr.add_ubuntu_parser(sub)
+
+    raw = sub.add_parser("rqio-raw", help="Serve KU5P disks over raw Ethernet")
+    raw.add_argument("--iface", required=True)
+    add_storage_args(raw)
+    raw.add_argument("--trace-blk", action="store_true")
 
     pfw = sub.add_parser("firmware", help="Stage stock OpenSBI 1.9 + U-Boot 2025.10 (or build custom)")
     pfw.add_argument("--work-dir", type=Path, required=True)
@@ -456,13 +484,11 @@ def main() -> int:
     ppr.add_argument("--kernel", type=Path, help="Optional NetBSD kernel for fast QEMU boot")
     ppr.add_argument("--timeout", type=int, default=420)
 
-    pfb = sub.add_parser("fpga-boot", help="Boot .img/.raw on FPGA over VirtIO-Net + UDP RQIO")
+    pfb = sub.add_parser("fpga-boot", help="Boot .img/.raw on FPGA over VirtIO-Net and RQIO")
     pfb.add_argument("--board", type=Path, default=REPO / "fpga/mlk-cu08-ku15p")
     pfb.add_argument("--dtb", type=Path, help="Override the board EBBR device tree")
-    pfb.add_argument("--disk", type=Path, required=True)
-    disks = pfb.add_mutually_exclusive_group()
-    disks.add_argument("--cidata", type=Path, help="read-only NoCloud seed disk")
-    disks.add_argument("--blk1", type=Path, help="second writable raw disk")
+    add_storage_args(pfb)
+    pfb.add_argument("--iface", help="Dedicated host NIC for native RK raw Ethernet RQIO")
     pfb.add_argument("--work-dir", type=Path, required=True)
     pfb.add_argument("--port", required=True, help="FPGA UART serial device")
     pfb.add_argument("--kernel", type=Path, help="Optional direct flat kernel binary")
@@ -473,12 +499,11 @@ def main() -> int:
                      help="Use OpenSBI with U-mode rdcycle/rdinstret enabled")
     pfb.add_argument("--bootargs", default="")
     pfb.add_argument("--server", default="192.168.50.1")
-    pfb.add_argument("--loader-ip", default="192.168.50.92")
-    pfb.add_argument("--bridge-ip", default="192.168.50.93")
-    pfb.add_argument("--mac", default="02:52:41:50:15:01")
+    pfb.add_argument("--loader-ip", help="FPGA TFTP loader address")
+    pfb.add_argument("--bridge-ip", help="FPGA UDP peer for CU08 or a custom UDP build")
+    pfb.add_argument("--mac", help="FPGA VirtIO-Net MAC address")
     pfb.add_argument("--tftp-port", type=int, default=6969)
     pfb.add_argument("--rqio-port", type=int, default=9885)
-    pfb.add_argument("--snapshot", action="store_true")
     pfb.add_argument("--wait-ready", action="store_true")
     pfb.add_argument("--keep-pcie", action="store_true")
     pfb.add_argument("--keep-alive", action="store_true")
@@ -487,6 +512,8 @@ def main() -> int:
     pfb.add_argument("--boot-timeout", type=int, default=900)
 
     args = p.parse_args()
+    if args.cmd == "rqio-raw":
+        return raw_session(args)
     if args.cmd == "ubuntu-ebbr":
         try:
             return ubuntu_ebbr.ubuntu_boot(args)
@@ -505,6 +532,15 @@ def main() -> int:
         provision_image(args.os, args.src.resolve(), args.dst.resolve(),
                         args.work_dir.resolve(), args.kernel, timeout_s=args.timeout)
         return 0
+    rk = args.board.resolve().name == "rk-xcku5p-f"
+    args.mac = args.mac or ("02:52:41:50:05:01" if rk else "02:52:41:50:15:01")
+    args.loader_ip = args.loader_ip or ("192.168.50.88" if rk else "192.168.50.92")
+    if rk and not (args.iface or args.bridge_ip):
+        p.error("native RK requires --iface for raw Ethernet RQIO")
+    if args.iface and args.bridge_ip:
+        p.error("choose either --iface or --bridge-ip")
+    if not args.iface and not args.bridge_ip:
+        args.bridge_ip = "192.168.50.93"
     return fpga_boot(args)
 
 

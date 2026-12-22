@@ -60,11 +60,13 @@ NETBOOT_PAYLOAD_RV64 ?= $(LINUX_RV64GC_DIST_DIR)/fw_payload.bin
 VIVADO ?= vivado
 VIVADO_JOBS ?= 8
 # W4 variants need the full area optimization pass; keep other preset defaults intact.
-_nb_w4_configs := default-w4 default-w4-cache
-NETBOOT_SYNTH_DIRECTIVE ?= $(if $(filter 64,$(_nb_xlen)),$(if $(filter $(_nb_w4_configs),$(RAPT_CONFIG)),default,RuntimeOptimized),default)
+_nb_w4 = $(filter $(W4_CONFIGS),$(RAPT_CONFIG))
+_nb_rv64_w4 = $(and $(filter 64,$(_nb_xlen)),$(_nb_w4))
+_nb_fast_synth = $(and $(filter 64,$(_nb_xlen)),$(if $(_nb_w4),,1))
+NETBOOT_SYNTH_DIRECTIVE ?= $(if $(_nb_fast_synth),RuntimeOptimized,default)
 # Avoid the W4 synthesis timing-optimization blowup. Placement/routing and final
 # timing checks still use the original clocks and the W4 setup margin below.
-NETBOOT_NO_TIMING_DRIVEN ?= $(if $(and $(filter 64,$(_nb_xlen)),$(filter $(_nb_w4_configs),$(RAPT_CONFIG))),1,0)
+NETBOOT_NO_TIMING_DRIVEN ?= $(if $(_nb_rv64_w4),1,0)
 # Vivado 2025.2 crashes in BRAM power optimization for the 32-way L1D.
 # RuntimeOptimized keeps the logic optimizations while omitting that optional pass.
 NETBOOT_OPT_DIRECTIVE ?= $(if $(filter default-cache middle-cache,$(RAPT_CONFIG)),RuntimeOptimized,default)
@@ -88,8 +90,8 @@ _nb_payload = $(NETBOOT_PAYLOAD_RV$(_nb_xlen))
 # RV64 presets use the performance-tested fetch pipeline and take the IOQ
 # load boundary from the preset.
 _nb_rv64_pack_flags = -DRAPT_FETCH_RESPONSE_STAGE=0
-_nb_setup_margin = $(if $(and $(filter 64,$(_nb_xlen)),$(filter $(_nb_w4_configs),$(RAPT_CONFIG))),1.0,0)
-_nb_final_wns = $(if $(and $(filter 64,$(_nb_xlen)),$(filter $(_nb_w4_configs),$(RAPT_CONFIG))),0.3,)
+_nb_setup_margin = $(if $(_nb_rv64_w4),1.0,0)
+_nb_final_wns = $(if $(_nb_rv64_w4),0.3,)
 _nb_is_arty := $(filter arty_a7_t100,$(_nb_board))
 _nb_has_sd := $(if $(filter mlk_cu08_ku15p,$(_nb_board)),1,0)
 _nb_cpu_clock := $(if $(_nb_is_arty),20000000,50000000)

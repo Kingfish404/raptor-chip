@@ -1,9 +1,9 @@
-# Raptor RQIO Direct FPGA / RTL to QEMU I/O & DMA Bridge
+# Raptor RQIO host bridge for FPGA and Verilator
 
-`raptor_qemu_bridge.py` connects the Raptor RVA23S64 softcore (on FPGA via
-[`rapt_qemu_io_bridge.sv`](../../fpga/common/rtl/rapt_qemu_io_bridge.sv) or in Verilator
-simulation via [`mmio-qemu-bridge.cc`](../../sim/csrc/mem/mmio-qemu-bridge.cc)) directly
-to upstream `qemu-system-riscv64` (or the self-contained `builtin` device model).
+`raptor_qemu_bridge.py` handles MMIO, interrupts and DMA using built-in device
+models. It connects to [the FPGA bridge](../../fpga/common/rtl/rapt_qemu_io_bridge.sv)
+or [the Verilator adapter](../../sim/csrc/mem/mmio-qemu-bridge.cc). The bridge
+runs without QEMU. Existing commands can still pass `--backend builtin`.
 
 ## Boot official OS images
 
@@ -32,6 +32,9 @@ disk. The FPGA path can load firmware over TFTP using the board's RAM loader.
 
 ## Memory Map & Interrupts
 
+The bridge models VirtIO 1.2 devices, a Goldfish RTC, SDHCI with SDMA and
+ADMA2, and a PCIe NVMe 1.4 controller.
+
 | Device | Raptor Physical Address | Size | PLIC IRQ (FPGA / Sim) |
 | --- | --- | --- | --- |
 | `Goldfish RTC` (`google,goldfish-rtc`) | `0x10009000` (native FPGA) / `0x00101000` (sim) | `4 KiB` | `6` / `6` |
@@ -43,16 +46,18 @@ disk. The FPGA path can load firmware over TFTP using the board's RAM loader.
 | `SDHCI` (`arasan,sdhci-8.9a` v3.00) | `0x42000000` | `4 KiB` | `4` / `4` |
 | `PCIe 32-bit MMIO` (`NVMe` BAR0) | `0x50000000` | `256 MiB` | `11` (`INTA`) |
 
-Both backends attach the root disk with `--disk` and an optional second
-raw disk with `--blk1`. For a FAT or ISO9660 NoCloud seed, use `--cidata` to
+Attach a raw root disk with `--disk` and an optional second raw disk with
+`--blk1`. For a FAT or ISO9660 NoCloud seed, use `--cidata` to
 open the image read-only and advertise VIRTIO_BLK_F_RO. `--blk1-ro` also
 write-protects an explicit `--blk1` image. Each disk owns its virtqueue, used
 index and interrupt status. RQIO serializes transfer messages on the link while
 both queues can have outstanding requests and pending interrupts.
-Use raw disks with `--backend builtin`. Convert a qcow2 image into a separate
-raw copy before serving it. For disposable writes, add `--snapshot`.
 
-## Transports & Backends
+Convert qcow2 images to separate raw copies before serving them. The bridge
+uses writable file mappings by default. For disposable writes, add
+`--snapshot` to keep changes in memory.
+
+## Transports
 
 - `--transport udp --udp-bind 192.168.50.1:9885 --udp-peer 192.168.50.93:9885`:
   Unprivileged IPv4/UDP RQIO tunnel (requires **no `sudo` or `CAP_NET_RAW`**).
@@ -66,29 +71,20 @@ raw copy before serving it. For disposable writes, add `--snapshot`.
   byte-stream fallback over UART/JTAG-UART.
 - `--transport unix --socket /tmp/raptor-rqio.sock`: Local Unix stream socket
   for Verilator simulation (`--qemu-io-socket=/tmp/raptor-rqio.sock`).
-- `--backend builtin`: Self-contained OASIS VirtIO 1.2 (`VirtIO-Blk`,
-  `VirtIO-Net`, `VirtIO-RNG`), Goldfish RTC, SDHCI v3.00 (SDMA + ADMA2), and
-  PCIe ECAM + NVMe 1.4 backend with zero-copy `mmap` disk backing (persistent
-  `MAP_SHARED` by default, or copy-on-write `--snapshot` to boot unmodified
-  upstream `.img`/`.raw` OS images without touching disk files).
-- `--backend qemu`: Spawns stock `qemu-system-riscv64 -machine virt` with a
-  self-relocating RV64I shared-memory proxy stub (`memory-backend-file,share=on`),
-  forwarding MMIO, PLIC pending interrupts, and VirtIO/NVMe DMA descriptors
-  directly to QEMU's upstream `virtio-blk-device`, `nvme`, and `sdhci-pci`.
 
 ## Usage Examples
 
 ```sh
-# Run unit and live qemu-system-riscv64 DMA integration tests:
+# Run bridge and image launcher tests.
 python3 -m unittest discover -s tools/qemu_io_bridge -p 'test_*.py' -v
 
 # Set HOST_IFACE to the host Ethernet interface connected to the FPGA.
 sudo python3 tools/qemu_io_bridge/raptor_qemu_bridge.py \
-  --transport raw-eth --iface "$HOST_IFACE" --backend qemu \
+  --transport raw-eth --iface "$HOST_IFACE" \
   --disk rootfs.ext4 --cidata cidata.img --nvme data.ext4
 
-# Connect Verilator simulation over Unix socket to stock QEMU:
+# Serve Verilator over a Unix socket with the simulator's block IRQ.
 python3 tools/qemu_io_bridge/raptor_qemu_bridge.py \
-  --transport unix --socket /tmp/raptor-rqio.sock --backend qemu \
+  --transport unix --socket /tmp/raptor-rqio.sock \
   --blk-irq 1 --disk rootfs.ext4 --nvme data.ext4
 ```

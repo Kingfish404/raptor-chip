@@ -1,23 +1,10 @@
 #!/usr/bin/env python3
-#
-# raptor_soc.py — LiteX SoC with Raptor CPU (Verilator simulation only)
-#
-# Usage:
-#   python3 raptor_soc.py            # build sim
-#   python3 raptor_soc.py --run      # build + run sim
-#
+"""Raptor LiteX SoC for Verilator simulation. Add --run to start it after building."""
 
-import os
-import sys
 import argparse
+import os
 
-# ------------------------------------------------------------------
-# Patch LiteX CPU registry to include Raptor
-# ------------------------------------------------------------------
-_here = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(_here, "cores"))
-
-from cpu.raptor.core import Raptor
+from raptor_board import Raptor
 
 from migen import *
 from litex.gen import *
@@ -28,14 +15,10 @@ from litex.build.sim import SimPlatform
 from litex.build.sim.config import SimConfig
 from litex.build.sim.verilator import verilator_build_args, verilator_build_argdict
 
-from litex.soc.cores.cpu import CPUS
 from litex.soc.integration.soc_core import SoCCore
 from litex.soc.integration.builder import Builder, builder_args, builder_argdict
-from litex.gen import LiteXModule
 
-# Register Raptor CPU in LiteX.
-CPUS["raptor"] = Raptor
-
+SIM_RAM_BYTES = 64 * 1024 * 1024
 SIM_BUS_DATA_WIDTH = 64
 
 # Sim IOs (minimal for Verilator) ------------------------------------------------------------------
@@ -71,7 +54,8 @@ class RaptorSoC(SoCCore):
         **kwargs,
     ):
         # Force Raptor CPU.
-        kwargs["cpu_type"] = "raptor"
+        kwargs["cpu_type"] = Raptor.name
+        kwargs.setdefault("cpu_variant", "linux32")
 
         # Sim-only: always SimPlatform with sim UART.
         if platform is None:
@@ -82,7 +66,7 @@ class RaptorSoC(SoCCore):
         # Default 64 MB main RAM at 0x80000000.
         # OpenSBI generic platform relocates FDT to _fw_start + 0x2200000 (~34 MB),
         # so we need at least 36 MB.  64 MB leaves headroom for kernel payloads.
-        kwargs.setdefault("integrated_main_ram_size", 0x400_0000)
+        kwargs.setdefault("integrated_main_ram_size", SIM_RAM_BYTES)
         kwargs["bus_data_width"] = SIM_BUS_DATA_WIDTH
 
         # Set defaults (don't override if already provided by CLI).
@@ -95,7 +79,7 @@ class RaptorSoC(SoCCore):
 
         # SoCCore (includes CPU, bus, SRAM, UART, timer).
         SoCCore.__init__(self, platform, sys_clk_freq, **kwargs)
-        self.cpu.pmem_size = kwargs["integrated_main_ram_size"]
+        self.cpu.pmem_size = kwargs["integrated_main_ram_size"] or None
         self.add_config("BIOS_NO_BOOT")
 
         # Sim CRG.
@@ -182,9 +166,10 @@ def main():
 
         # Auto-expand main_ram if payload exceeds configured size.
         payload_size = os.path.getsize(args.ram_init)
-        current_size = soc_kwargs.get("integrated_main_ram_size", 0x80_0000)
+        current_size = soc_kwargs.get("integrated_main_ram_size", SIM_RAM_BYTES)
         if payload_size > current_size:
-            new_size = ((payload_size + 0x3F_FFFF) >> 22) << 22  # Round up to 4MB
+            # The CPU PMA window must be a power of two even for large payloads.
+            new_size = 1 << (payload_size - 1).bit_length()
             print(
                 f"[INFO] Expanding main_ram: {current_size//(1024*1024)}MB -> "
                 f"{new_size//(1024*1024)}MB (payload: {payload_size/(1024*1024):.1f}MB)"

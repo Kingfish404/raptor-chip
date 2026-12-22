@@ -157,9 +157,6 @@ void serial_poll_stdin(void) {
 }
 #elif defined(CONFIG_SERIAL_INPUT_FIFO)
 void serial_poll_stdin(void) {}
-#ifndef CONFIG_TARGET_AM
-void serial_set_lf_to_cr(bool enable) { (void)enable; }
-#endif
 #elif !defined(CONFIG_TARGET_AM)
 void serial_set_lf_to_cr(bool enable) { (void)enable; }
 #endif /* CONFIG_SERIAL_INPUT_FIFO */
@@ -609,16 +606,13 @@ void init_serial()
   serial_us16550_base[UART_MSR] = UART_MSR_DCD | UART_MSR_DSR | UART_MSR_CTS;
   serial_us16550_base[UART_MCR] = UART_MCR_OUT2;
   tx_irq_pending = false;
-#ifdef CONFIG_HAS_PORT_IO
-  add_pio_map("serial", CONFIG_SERIAL_PORT, serial_base, 8, serial_io_handler);
-#else
   add_mmio_map("serial", CONFIG_SERIAL_MMIO, serial_base, 8, serial_io_handler);
   // https://github.com/riscv-software-src/riscv-isa-sim/blob/master/riscv/platform.h
   // https://github.com/riscv-software-src/riscv-isa-sim/blob/master/riscv/ns16550.cc
-  add_mmio_map("serial_ns16550", CONFIG_SERIAL_MMIO_US16550, serial_us16550_base, 0x100, serial_io_handler_ns16550);
+  add_mmio_map("serial_ns16550", CONFIG_SERIAL_MMIO_US16550, serial_us16550_base, 0x100,
+               serial_io_handler_ns16550);
   // egos HARDWARE platform LiteX UART (mvendorid==666 path)
   init_litex_uart();
-#endif
 
   // Raw terminal mode is deferred to first serial_poll_stdin() call,
   // so SDB readline works in non-batch mode.

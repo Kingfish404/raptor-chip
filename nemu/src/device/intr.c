@@ -100,7 +100,8 @@ static void plic_update_mip(void)
         {
             // External SEIP must not overwrite M-mode's software pending bit.
             hart->seip = has_irq;
-            hart->sr[CSR_SIP] = riscv_hart_mip_value(hart) & hart->sr[CSR_MIDELEG] & (word_t)riscv_supervisor_irq_mask();
+            hart->sr[CSR_SIP] = riscv_hart_mip_value(hart) & hart->sr[CSR_MIDELEG] &
+                                (word_t)riscv_supervisor_irq_mask();
         }
     }
 #ifdef NEMU_HAS_THREADS
@@ -240,18 +241,6 @@ void plic_restore_checkpoint(const uint8_t *priority, uint32_t pending,
         plic_threshold[ctx] = threshold[ctx];
     }
     plic_update_mip();
-}
-
-// Keep the old timer-interrupt API for backward compatibility.
-// With the new CLINT implementation, timer interrupts are delivered via MIP.MTIP
-// rather than this flag. This function is now only used as a fallback for the
-// alarm-based timer path (non-cycle-based mode).
-void dev_raise_intr(void)
-{
-  // In the new model, CLINT directly maintains MIP.MTIP.
-  // Call clint_update_mip() to refresh MIP from current timer state.
-  extern void clint_update_mip(void);
-  clint_update_mip();
 }
 
 // ---------------------------------------------------------------------------

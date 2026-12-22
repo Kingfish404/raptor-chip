@@ -18,8 +18,15 @@ ifeq ($(filter $(JOIN),pins internal),)
 $(error JOIN must be pins or internal)
 endif
 
-.PHONY: all export synth build program test clean-help
+.PHONY: all help export synth build program test clean-help
 all: build
+
+help:
+	@echo 'Arty octal-link fixture (PLATFORM=octal)'
+	@echo '  export synth build retime program payloads'
+	@echo '  test test-flash test-loader check-host format-check clean-help'
+	@echo '  JOIN=internal|pins OUT=path HW_OUT=path SIM_FAST=0|1'
+	@echo '  CROSS_COMPILE=riscv64-elf- PYTHON=python3 VIVADO=vivado'
 
 $(BUILD)/boot.bin: firmware/boot.S firmware/boot.c firmware/boot.ld
 	mkdir -p $(BUILD)

@@ -1,9 +1,4 @@
 /include/ "spike-rv32ima.dts"
 
-/ {
-	memory@80000000 {
-		// PK eagerly clears every advertised page during boot.  Keep app
-		// regressions small; Linux and memory-stress use the full-size DTS.
-		reg = <0x00 0x80000000 0x00 0x00800000>;
-	};
-};
+/* PK clears every advertised page at boot. Limit app regressions to 8 MiB. */
+&ram { reg = <0x00 0x80000000 0x00 0x00800000>; };

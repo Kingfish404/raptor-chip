@@ -25,12 +25,12 @@ CROSS ?= riscv64-unknown-elf- ## Bare-metal toolchain prefix for the boot ROM
 VIVADO ?= vivado ## Vivado executable
 JOBS ?= 4 ## Vivado and Verilator jobs (1-32)
 BUILD_ROOT ?= $(BOARD_DIR)/build ## Output root; each configuration gets its own subdirectory
-HW_TARGET ?= ## JTAG target glob for load, e.g. */0ABC01A (empty: the only target)
+HW_TARGET ?= ## JTAG target for load or EBBR UART matching (*/<adapter-id>A)
 TRACE ?= 0 ## Set to 1 to dump the focused boot AXI waveform in sim
 VECTOR ?= auto ## V extension (auto follows the preset; 0 disables; 1 enables)
 VIRTIO_NET ?= ## Local RTL virtio-mmio NIC (default for enabled Ethernet, 0 for legacy)
 QEMU_BRIDGE ?= 0 ## Enable RQIO storage slots (0|1)
-COHERENT_DMA ?= ## I/O DMA coherency advertised in DT (0|1, empty follows the cache topology)
+COHERENT_DMA ?= ## DMA coherency advertised for VirtIO and RQIO (0|1, default 1)
 VECTOR_DEVICE_TEST ?= 0 ## Include the MMIO fault-test peripheral (requires V)
 # A trailing `## doc` leaves a space in the value; strip it before quoting.
 $(foreach v,PYTHON XLEN NHARTS RAPT_CONFIG MEMORY CLOCK_MHZ RAM_BYTES USE_RESET_BUTTON \
@@ -99,3 +99,30 @@ refresh-software: ## Rebuild the ROM and DTB of a built bitstream if its hardwar
 	refresh-software
 
 include $(COMMON_DIR)/distro.mk
+
+# ============================================================================
+# Stock Ubuntu EBBR (already configured single-hart RV64 board)
+# ============================================================================
+
+include $(COMMON_DIR)/../../linux/ubuntu-ebbr.mk
+UBUNTU_ARCHIVE ?= ## Archive of the running bitstream with board.dtb and SHA256SUMS
+UBUNTU_IDLE_CHECK ?= ## Optional executable to check that the shared link is idle
+UBUNTU_KERNEL_BAUD ?= 9600 ## Stock kernel console speed (9600|115200)
+GRUB_TIMEOUTS ?= 1 ## Extend guest timeouts on the GRUB command line (0|1)
+ROM_READY ?= 0 ## Set to 1 only when already stopped at the RAPT ready prompt
+TRACE_BLK ?= 0 ## Trace RQIO disk 0 requests (0|1)
+$(foreach v,UBUNTU_ARCHIVE UBUNTU_IDLE_CHECK UBUNTU_KERNEL_BAUD GRUB_TIMEOUTS ROM_READY TRACE_BLK,\
+	$(eval $(v) := $(strip ${$(v)})))
+
+.PHONY: ubuntu-ebbr-boot
+ubuntu-ebbr-boot: ## Boot a signed Ubuntu cloud disk via RAPT UART and RQIO (no programming)
+	@$(foreach v,$(EBBR_NIC_FLAGS) QEMU_BRIDGE,\
+		test "$($(v))" = 1 || { echo "Need $(v)=1"; exit 1; };)
+	@test -n "$(UBUNTU_ARCHIVE)" || { echo "Set UBUNTU_ARCHIVE to the loaded archive"; exit 1; }
+	$(PYTHON) ../../tools/qemu_io_bridge/os_image_boot.py ubuntu-ebbr $(EBBR_TARGET) \
+		$(ubuntu_image_args) --port "$(UART_PORT)" --hw-target "$(HW_TARGET)" \
+		--archive "$(UBUNTU_ARCHIVE)" $(if $(filter 1,$(ROM_READY)),--rom-ready) \
+		$(EBBR_TRANSPORT) --kernel-baud "$(UBUNTU_KERNEL_BAUD)" \
+		$(if $(filter 1,$(GRUB_TIMEOUTS)),--grub-timeouts,--no-grub-timeouts) \
+		$(if $(UBUNTU_IDLE_CHECK),--idle-check "$(UBUNTU_IDLE_CHECK)") \
+		$(if $(filter 1,$(TRACE_BLK)),--trace-blk)

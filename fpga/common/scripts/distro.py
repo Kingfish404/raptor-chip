@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Ubuntu, Debian, and Alpine preparation and boot for Raptor FPGA board profiles."""
+"""Legacy / Optional FPGA workflow for custom kernels and extracted rootfs trees
+on Ubuntu, Debian and Alpine. For official, unmodified Ubuntu images on QEMU or
+single-hart KU15P, start with mainline EBBR (ubuntu-ebbr-boot in docs/ebbr.md).
+"""
 import argparse
 import contextlib
 import fcntl
@@ -106,8 +109,6 @@ def board_parser():
     args, _ = parser.parse_known_args()
     if args.board:
         configure(args.board)
-    elif BOARD is None:
-        parser.error("--board is required")
     return parser
 
 
@@ -202,9 +203,7 @@ def main():
     parser.add_argument(
         "--native-build", dest="board_build", type=Path, help=argparse.SUPPRESS
     )
-    parser.add_argument(
-        "--board-build-root", dest="board_build_root", type=Path, default=BOARD / "build"
-    )
+    parser.add_argument("--board-build-root", type=Path)
     parser.add_argument(
         "--native-build-root", dest="board_build_root", type=Path, help=argparse.SUPPRESS
     )
@@ -217,7 +216,9 @@ def main():
         "--vector", default="auto", choices=("auto", "0", "1"),
         help="V extension override (auto follows preset, 0 disables, 1 enables)",
     )
-    clock_choices = [int(mhz) for mhz in PROFILE.get("mmcm_mult_div_out", (25, 50, 75, 100))]
+    clock_choices = None
+    if PROFILE:
+        clock_choices = [int(mhz) for mhz in PROFILE.get("mmcm_mult_div_out", (25, 50, 75, 100))]
     parser.add_argument("--clock-mhz", type=int, choices=clock_choices, default=50)
     parser.add_argument(
         "--root-device", default="nfs",
@@ -256,7 +257,7 @@ def main():
     disks.add_argument("--cidata", type=Path, help="read-only NoCloud seed on the RQIO host")
     parser.add_argument(
         "--qemu-bridge", type=int, choices=(0, 1),
-        help="enable FPGA-to-QEMU RQIO direct MMIO + AXI4-DMA bridge",
+        help="enable the RQIO MMIO and DMA bridge to host devices",
     )
     parser.add_argument("--server", default="192.168.50.1")
     parser.add_argument(
@@ -266,11 +267,9 @@ def main():
         "--ssh-key", type=Path, help="optional SSH public key for root (no password SSH)"
     )
     parser.add_argument("--port", help="board UART; use /dev/serial/by-id for stable selection")
+    parser.add_argument("--transport", choices=("tftp", "uart"))
     parser.add_argument(
-        "--transport", choices=("tftp", "uart"), default=PROFILE["ubuntu"]["transport"]
-    )
-    parser.add_argument(
-        "--boot-ip", default=PROFILE["ubuntu"]["boot_ip"],
+        "--boot-ip",
         help="reserved loader IPv4 address on the server LAN; Linux uses DHCP",
     )
     parser.add_argument(
@@ -283,7 +282,15 @@ def main():
     )
     parser.add_argument("--wait-ready", action="store_true")
     parser.add_argument("--console", action="store_true")
+    if BOARD is not None:
+        parser.set_defaults(
+            board_build_root=BOARD / "build",
+            transport=PROFILE["ubuntu"]["transport"],
+            boot_ip=PROFILE["ubuntu"]["boot_ip"],
+        )
     args = parser.parse_args()
+    if BOARD is None:
+        parser.error("--board is required")
     if args.virtio_net is None:
         args.virtio_net = 1
     if (args.cidata or args.blk1) and not args.qemu_bridge:

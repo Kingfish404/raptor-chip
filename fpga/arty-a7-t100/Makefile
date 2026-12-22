@@ -31,6 +31,9 @@ endif
 ifeq ($(filter $(MEMORY),ddr bram),)
 $(error MEMORY must be ddr or bram)
 endif
+ifeq ($(filter 20 25 50 100,$(CLOCK_MHZ)),)
+$(error CLOCK_MHZ must be 20, 25, 50 or 100)
+endif
 _quote = '$(subst ','"'"',$(1))'
 _ddr := $(if $(filter ddr,$(MEMORY)),1,0)
 _main_ram := $(if $(filter ddr,$(MEMORY)),0,$(RAM_BYTES))
@@ -55,12 +58,13 @@ _litex_linux-upload := fpga-upload
 _litex_reports := fpga-reports-index
 .PHONY: help $(_targets) debug test
 help:
-	@echo 'Arty Raptor SoC: info prepare synth build load console linux-image linux-upload'
+	@echo 'Arty Raptor SoC: info prepare synth build load console linux-image linux-upload reports'
 	@echo '  netboot-{build,load,info,reports,check,bundle,serve,test,console}, debug, test'
 	@echo '  XLEN=32|64 RAPT_CONFIG=small MEMORY=ddr|bram CLOCK_MHZ=20|25|50|100'
 	@echo '  BUILD_ROOT=path UART_PORT=device HW_TARGET=glob JOBS=4 VIVADO=vivado'
 	@echo '  debug: RAPT_PROBE_SERIAL=<CMSIS-DAP serial> (ChipKIT ck13/12/11/10)'
-	@echo '  Octal-link fixture: make PLATFORM=octal <original-target> JOIN=internal|pins'
+	@echo '  Use PLATFORM=octal JOIN=internal|pins for the octal-link fixture'
+	@echo '  Use PLATFORM=jesd for the native JESD fixture'
 $(_targets):
 	+$(MAKE) -C $(LITEX) $(_litex_$@) $(_args)
 

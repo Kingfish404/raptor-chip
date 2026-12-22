@@ -57,12 +57,23 @@ preparation, TFTP or UART loading, NFS or DDR4 `squashfs`/`ramroot` boot, and st
 `app/` benchmark installation (`*-apps`). Board `ubuntu-*`, `debian-*`, and `alpine-*`
 targets default to RV64 `default`, 50 MHz (with `CLOCK_MHZ=75` also timing-closed for
 `default`), DDR4, and onboard Ethernet (`debian-*` and `alpine-*` also support non-vector
-RV64 presets such as `RAPT_CONFIG=small`). Pass `UBUNTU_HTTP_PROXY=http://192.168.50.1:7890`
+RV64 presets such as `RAPT_CONFIG=small`). Pass `UBUNTU_HTTP_PROXY="$PROXY_URL"`
 at `*-boot` time to propagate HTTP/HTTPS proxy settings automatically to `apk`, `apt`,
 and SSH sessions. The CPU uses the upstream VirtIO-MMIO network driver
 by default. The [shared configuration](../common/linux/distro.config) enables
 VirtIO. The [register ABI](ETHERNET.md) describes the older board MAC interface.
-The [stock Ubuntu EBBR launcher](../../docs/ebbr.md) targets QEMU and KU15P.
+
+For dual-hart Alpine, the board selects `SMP_RAPT_CONFIG=small-smp2`. The
+[stock Ubuntu EBBR launcher](../../docs/ebbr.md#boot-a-configured-single-hart-board)
+uses a single RV64 hart with vectors, Sv48 and 2 GiB DDR. Use a matching
+`rapt_rk.bit` archive built with `RAPT_CONFIG=default WITH_ETHERNET=1 QEMU_BRIDGE=1`.
+The default RK build omits RQIO. Select the dedicated raw Ethernet interface
+and the matching FTDI/Xilinx channel B UART as described in the guide.
+
+```sh
+make -C fpga/rk-xcku5p-f ubuntu-ebbr-boot UBUNTU_ARCHIVE="$ARCHIVE" \
+  UART_PORT="$UART" HW_TARGET="$TARGET" RQIO_IFACE="$IFACE" UBUNTU_SSH_KEY="$PUBLIC_KEY"
+```
 
 For physical Ethernet checks, use `scripts/ethernet_synth.tcl` and
 `scripts/ethernet_route.tcl`; the latter routes only the MAC at the board pins.
@@ -119,6 +130,9 @@ and BIOS ARP exchange must succeed before TFTP can start.
 | `XLEN` | `64` | `32` or `64` |
 | `RAPT_CONFIG` | `small` | CPU preset from `rtl/configs/` |
 | `MEMORY` | `ddr` | `ddr` or `bram` main RAM |
+| `WITH_ETHERNET` | `1` | Onboard gigabit Ethernet with VirtIO-Net |
+| `WITH_JTAG_DEBUG` | `0` | USER4 debug tunnel |
+| `QEMU_BRIDGE` | `0` | Enable raw Ethernet RQIO storage at build time |
 | `CLOCK_MHZ` | `50` | CPU clock target: `25`, `50`, `75` or `100` MHz |
 | `RAM_BYTES` | `131072` | BRAM main RAM size; power of two, 16 KiB-1 MiB |
 | `USE_RESET_BUTTON` | `0` | Set to `1` to enable the active-low reset button |
@@ -168,7 +182,8 @@ two-stage CPU-domain synchronizer.
 
 One differential input buffer feeds the CPU MMCM and MIG
 (`System_Clock=No_Buffer`); MIG supplies its own internal clock buffering.
-The CPU uses a 1 GHz MMCM VCO. The DDR profile uses 2666 MT/s, CL=19/CWL=14
+The MMCM VCO runs at 1500 MHz with Ethernet or 1200 MHz without it.
+The DDR profile uses 2666 MT/s, CL=19/CWL=14
 and a 333.333 MHz UI clock. A vendor AXI converter handles data-width conversion
 and the CPU/UI clock crossing. `DCIRESET` initializes I/O impedance calibration;
 its lock status crosses a two-stage synchronizer before MIG reset is released.
@@ -196,6 +211,7 @@ Addresses are generated from `rtl/configs/memory_map.json`:
 | PLIC | `0x0c000000` | Interrupt controller; UART source 1, Ethernet source 2 |
 | Scratch SRAM | `0x0f000000` | 8 KiB; includes the ROM monitor's stack |
 | UART | `0x10000000` | Byte-spaced 8250 registers, 115200 baud, 8N1 |
+| RQIO block devices | `0x10001000`, `0x10004000` | OS disk and seed when enabled, IRQs 3 and 7 |
 | VirtIO-Net | `0x10002000` | Default CPU NIC with PLIC source 2 |
 | Legacy Ethernet | `0x18000000` | 64 KiB MMIO + packet SRAM when enabled (`ETHERNET.md`) |
 | Boot ROM / reset vector | `0x20000000` | 64 KiB, initialized from `boot.hex` |
@@ -232,9 +248,10 @@ of BRAM. Add `--wait-ready` when starting the uploader before a reset; omit it
 when the ROM monitor is already waiting.
 
 Uploads use CRC32-checked chunks of at most 4096 bytes. The monitor rejects
-writes outside main RAM and never jumps automatically after reset or a failed
-upload. A failed upload may have modified its destination; upload it again
-before requesting execution.
+writes outside main RAM. Repeat a failed upload before requesting execution.
+On a software or watchdog warm reset, a valid saved image can boot automatically
+after the UART interrupt window. The EBBR launcher interrupts this countdown
+when it sees `RAPT ready` and checks the replacement image before starting it.
 
 ## OpenSBI and Linux
 

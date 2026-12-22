@@ -3,9 +3,18 @@
 
 WITH_ETHERNET ?= 1 ## Add the onboard RGMII gigabit Ethernet MAC with VirtIO-Net NIC (0|1)
 WITH_JTAG_DEBUG ?= 0 ## Keep off by default on KU5P (217k LUTs); enable for small presets
-SMP_RAPT_CONFIG ?= small-smp2 ## Default multi-hart Alpine SMP preset on KU5P (RV64GC, 64% LUTs)
+SMP_RAPT_CONFIG ?= small-smp2 ## Dual-hart Alpine preset for KU5P (RV64GC)
+# The distro test key is for the custom root only. Cloud guests use the user's key.
+ifeq ($(origin UBUNTU_SSH_KEY),undefined)
+ubuntu-ebbr-boot: UBUNTU_SSH_KEY :=
+endif
 UBUNTU_SSH_KEY ?= $(CURDIR)/keys/ubuntu-test.pub ## SSH public key installed for root
-BOARD_VARIABLES := WITH_ETHERNET
+EBBR_TARGET := ku5p
+EBBR_NIC_FLAGS := WITH_ETHERNET
+RQIO_IFACE ?= ## Host NIC for the KU5P raw Ethernet RQIO link
+EBBR_TRANSPORT = $(if $(RQIO_IFACE),--iface "$(RQIO_IFACE)")
+ubuntu-ebbr-boot: QEMU_BRIDGE = 1
+BOARD_VARIABLES := WITH_ETHERNET RQIO_IFACE
 BOARD_OPTIONS = --ethernet $(WITH_ETHERNET)
 
 include ../common/board.mk

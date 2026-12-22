@@ -4,15 +4,16 @@ import argparse
 import contextlib
 import fcntl
 import gzip
+import io
 import json
 from pathlib import Path
 import shutil
 import stat
-import struct
 import subprocess
 import tempfile
 
-from raptor_linux import HOME, export_rootfs, identity, kernel, require, run, sha
+from raptor_linux import (HOME, export_rootfs, identity, kernel, kernel_offset,
+                          require, run, sha, write_newc)
 
 
 @contextlib.contextmanager
@@ -32,15 +33,12 @@ def verify(path):
 
 def overlay(raw, entries):
     """Concatenate a newc overlay, retaining release ownership and special files."""
-    raw = bytearray(raw)
-    raw.extend(b'\0' * (-len(raw) % 4))
+    stream = io.BytesIO()
+    stream.write(raw)
+    stream.write(b'\0' * (-len(raw) % 4))
     for name, content in [*entries.items(), ('TRAILER!!!', b'')]:
-        encoded = name.encode() + b'\0'
-        fields = (0, stat.S_IFREG | 0o755, 0, 0, 1, 0, len(content), 0, 0, 0, 0, len(encoded), 0)
-        header = b'070701' + ''.join(f'{v:08x}' for v in fields).encode() + encoded
-        raw.extend(header + b'\0' * (-len(header) % 4))
-        raw.extend(content + b'\0' * (-len(content) % 4))
-    return bytes(raw)
+        write_newc(stream, name, stat.S_IFREG | 0o755, content)
+    return stream.getvalue()
 
 
 def rootfs(package, cache):
@@ -60,7 +58,6 @@ def rootfs(package, cache):
         if is_disk:
             (work / 'root').mkdir()
             export_rootfs(package / source, work / 'root', work, HOME / 'raptor-persist.sh')
-            raw = (work / 'rootfs.cpio').read_bytes()
         else:
             init = b'''#!/bin/sh
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -95,8 +92,9 @@ esac
             names = ('rootfs.cpio', 'rootfs.cpio.gz')
             for name in names:
                 shutil.copyfile(work / name, stage / name)
-            (stage / 'manifest.json').write_text(json.dumps({'files': {n: sha(stage / n) for n in names},
-                                                          'source': inputs, 'bytes': len(raw)}))
+            record = {'files': {n: sha(stage / n) for n in names}, 'source': inputs,
+                      'bytes': (stage / 'rootfs.cpio').stat().st_size}
+            (stage / 'manifest.json').write_text(json.dumps(record))
             stage.rename(output)
     return output
 
@@ -156,14 +154,10 @@ def build(package, bits, distro, profile, output, cache, cross):
         shutil.copyfile(package / 'fw_dynamic.bin', stage / 'fw_dynamic.bin')
         for name in ('rootfs.cpio', 'rootfs.cpio.gz'):
             shutil.copyfile(ram / name, stage / name)
-        header = (stage / 'Image').read_bytes()[:64]
-        require(header[56:60] == b'RSC\x05', 'bad kernel Image')
-        limit = 0x0fff0000 if profile == 'sim' else 0x03f00000
-        offset = 0x400000 if bits == 32 else 0x200000
-        require(struct.unpack_from('<Q', header, 8)[0] == offset, 'kernel XLEN/load alignment mismatch')
-        require(struct.unpack_from('<Q', header, 16)[0] + offset < limit, 'kernel runtime overlaps FDT')
+        kernel_offset(stage / 'Image', bits, 0x0fff0000 if profile == 'sim' else 0x03f00000)
         record = {'schema': 'raptor-linux-v1', 'bits': bits, 'distro': distro, 'profile': profile,
-                  'kernel_version': manifest['kernel_version'], 'source_manifest_sha256': sha(package / 'manifest.json'),
+                  'kernel_version': manifest['kernel_version'],
+                  'source_manifest_sha256': sha(package / 'manifest.json'),
                   'builder_sha256': sha(Path(__file__)), 'runtime_sha256': sha(HOME / 'raptor-persist.sh'),
                   'kernel_builder_sha256': sha(HOME / 'raptor_linux.py'), 'rootfs_persistent': False,
                   'compiler': run(cross + 'gcc', '--version').decode(),

@@ -1,0 +1,10 @@
+	riscv,pmpregions = <0x10>;
+	riscv,pmpgranularity = <0x04>;
+	clock-frequency = <0x3b9aca00>;
+
+	interrupt-controller {
+		#address-cells = <0x02>;
+		#interrupt-cells = <0x01>;
+		interrupt-controller;
+		compatible = "riscv,cpu-intc";
+	};

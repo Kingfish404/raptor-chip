@@ -23,6 +23,7 @@ ROOT = HOME.parent
 sys.path.insert(0, str(ROOT / 'sim/gsim'))
 from raptor_dse import parse_rapt_config  # noqa: E402
 ASSETS = HOME / 'distro-boot'
+INTERACTIVE_ARGS = ' systemd.mask=raptor-distro-check.timer raptor.interactive=1'
 SOURCES = {
     'debian': {
         'os_id': 'debian', 'release': '13', 'build': '20261123-2671',
@@ -106,8 +107,7 @@ def download(distro, directory):
     source = SOURCES[distro]
     archive = _fetch_verified(source['url'], source['algorithm'], source['digest'], directory)
     if 'packages_url' in source:
-        _fetch_verified(source['packages_url'], source['packages_algorithm'],
-                        source['packages_digest'], directory)
+        download_packages(distro, directory)
     return archive
 
 
@@ -171,10 +171,10 @@ def _install_apks_python(repo_dir, tree, root_packages):
         name = fields.get('P')
         if not name:
             continue
-        deps = [tok.split('=')[0].split('<')[0].split('>')[0].lstrip('!')
+        deps = [re.split(r'[=<>]', tok, maxsplit=1)[0]
                 for tok in fields.get('D', '').split()
                 if not tok.startswith('!')]
-        packages[name] = {'version': fields['V'], 'deps': deps, 'raw': block}
+        packages[name] = {'version': fields['V'], 'deps': deps}
         provides.setdefault(name, name)
         for prov in fields.get('p', '').split():
             provides.setdefault(prov.split('=')[0], name)
@@ -223,16 +223,20 @@ def populate_alpine_tree(mini_archive, packages_archive, tree,
             _install_apks_python(apks_root / 'apks/riscv64', tree, extra_packages)
 
 
+def _make_ext4(tree, size):
+    disk = tree.parent / 'rootfs.ext4'
+    with disk.open('xb') as stream:
+        stream.truncate(size)
+    run(['/usr/sbin/mke2fs', '-q', '-t', 'ext4', '-F', '-m', '0', '-d', tree, disk])
+    shutil.rmtree(tree)
+
+
 def make_tar_disk(archive, directory):
     tree = directory / 'tree'
     tree.mkdir()
     run(['/usr/bin/tar', '--extract', '--file', archive, '--directory', tree,
          '--numeric-owner', '--same-owner', '--same-permissions'])
-    disk = directory / 'rootfs.ext4'
-    with disk.open('xb') as stream:
-        stream.truncate(4 * 1024**3)
-    run(['/usr/sbin/mke2fs', '-q', '-t', 'ext4', '-F', '-m', '0', '-d', tree, disk])
-    shutil.rmtree(tree)
+    _make_ext4(tree, 4 * 1024**3)
 
 
 def make_alpine_disk(mini_archive, packages_archive, directory):
@@ -240,24 +244,55 @@ def make_alpine_disk(mini_archive, packages_archive, directory):
     tree.mkdir()
     populate_alpine_tree(mini_archive, packages_archive, tree, preserve_owner=False)
     run(['ssh-keygen', '-q', '-A', '-f', tree])
-    disk = directory / 'rootfs.ext4'
-    with disk.open('xb') as stream:
-        stream.truncate(256 * 1024**2)
-    run(['/usr/sbin/mke2fs', '-q', '-t', 'ext4', '-F', '-m', '0', '-d', tree, disk])
-    shutil.rmtree(tree)
+    _make_ext4(tree, 256 * 1024**2)
 
 
-def customize(disk, directory, harts=1):
+def _install_file(local, name, mode):
+    return ['rm ' + name, f'write {local} {name}',
+            f'set_inode_field {name} uid 0', f'set_inode_field {name} gid 0',
+            f'set_inode_field {name} mode {mode}']
+
+
+def _overlay_commands(directory, harts, files, extra_dirs, *, executables=None):
+    """Prepare the common guest files and SMP probe for both init systems."""
+    probe = directory / 'smp-check'
     run(['riscv64-linux-gnu-gcc', '-O2', '-static', '-pthread', '-march=rv64gc', '-mabi=lp64d',
-         ASSETS / 'smp_check.c', '-o', directory / 'smp-check'])
-    key_stage = directory / 'ssh-keys'
-    key_stage.mkdir(exist_ok=True)
-    (key_stage / 'etc/ssh').mkdir(parents=True, exist_ok=True)
-    run(['ssh-keygen', '-q', '-A', '-f', key_stage])
+         ASSETS / 'smp_check.c', '-o', probe])
+    executables = executables or {}
     files = {
         '/etc/raptor-harts': str(harts) + '\n',
         '/etc/fstab': '/dev/vda / ext4 defaults 0 1\n',
         '/etc/hostname': 'raptor-' + directory.name + '\n',
+        **files,
+        **executables,
+    }
+    dirs = {str(parent) for name in files for parent in Path(name).parents if str(parent) != '/'}
+    dirs.update(extra_dirs)
+    commands = ['mkdir ' + d for d in sorted(dirs, key=lambda d: (len(Path(d).parts), d))]
+    for index, (name, content) in enumerate(files.items()):
+        local = directory / f'overlay-{index}'
+        local.write_text(content)
+        mode = '0100755' if name in executables else '0100644'
+        commands.extend(_install_file(local, name, mode))
+    commands.extend(_install_file(probe, '/usr/local/lib/raptor-smp-check', '0100755'))
+    return commands
+
+
+def _apply_overlay(disk, directory, commands):
+    command_file = directory / 'debugfs.commands'
+    command_file.write_text('\n'.join(commands) + '\n')
+    debugfs_bin = shutil.which('debugfs') or '/usr/sbin/debugfs'
+    e2fsck_bin = shutil.which('e2fsck') or '/usr/sbin/e2fsck'
+    with (directory / 'customize.log').open('w') as log:
+        run([debugfs_bin, '-w', '-f', command_file, disk], stdout=log, stderr=subprocess.STDOUT)
+    run([e2fsck_bin, '-fn', disk], stdout=subprocess.DEVNULL)
+
+
+def customize(disk, directory, harts=1):
+    key_stage = directory / 'ssh-keys'
+    (key_stage / 'etc/ssh').mkdir(parents=True, exist_ok=True)
+    run(['ssh-keygen', '-q', '-A', '-f', key_stage])
+    files = {
         '/etc/locale.conf': 'LANG=C.UTF-8\n',
         '/etc/vconsole.conf': 'KEYMAP=us\n',
         '/etc/systemd/network/10-raptor.network': '[Match]\nName=eth* en*\n\n[Network]\nDHCP=yes\n',
@@ -269,31 +304,12 @@ def customize(disk, directory, harts=1):
         '/etc/systemd/system/raptor-distro-check.timer': (ASSETS / 'check.timer').read_text(),
         '/usr/local/lib/raptor-distro-check': (ASSETS / 'check.sh').read_text(),
     }
-    commands = []
-    directories = sorted({str(parent) for name in files for parent in Path(name).parents
-                          if str(parent) != '/'} | {'/etc/ssh'},
-                         key=lambda name: len(Path(name).parts))
-    commands.extend('mkdir ' + name for name in directories)
-    commands.append('mkdir /etc/systemd/system/timers.target.wants')
-    for index, (name, content) in enumerate(files.items()):
-        local = directory / ('overlay-' + str(index))
-        local.write_text(content)
-        commands.extend(['rm ' + name, f'write {local} {name}',
-                         f'set_inode_field {name} uid 0', f'set_inode_field {name} gid 0',
-                         f'set_inode_field {name} mode 0100644'])
+    commands = _overlay_commands(directory, harts, files,
+                                 ['/etc/ssh', '/etc/systemd/system/timers.target.wants'])
     for key_file in sorted((key_stage / 'etc/ssh').iterdir()):
-        guest_path = '/etc/ssh/' + key_file.name
         mode = '0100644' if key_file.name.endswith('.pub') else '0100600'
-        commands.extend(['rm ' + guest_path, f'write {key_file} {guest_path}',
-                         f'set_inode_field {guest_path} uid 0',
-                         f'set_inode_field {guest_path} gid 0',
-                         f'set_inode_field {guest_path} mode {mode}'])
+        commands.extend(_install_file(key_file, '/etc/ssh/' + key_file.name, mode))
     commands.extend([
-        'rm /usr/local/lib/raptor-smp-check',
-        f'write {directory / "smp-check"} /usr/local/lib/raptor-smp-check',
-        'set_inode_field /usr/local/lib/raptor-smp-check mode 0100755',
-        'set_inode_field /usr/local/lib/raptor-smp-check uid 0',
-        'set_inode_field /usr/local/lib/raptor-smp-check gid 0',
         'rm /etc/systemd/system/timers.target.wants/raptor-distro-check.timer',
         'symlink /etc/systemd/system/timers.target.wants/raptor-distro-check.timer '
         '../raptor-distro-check.timer',
@@ -306,18 +322,10 @@ def customize(disk, directory, harts=1):
                  'snapd.service', 'snapd.socket', 'snapd.seeded.service', 'pollinate.service'):
         commands.extend(['rm /etc/systemd/system/' + unit,
                          'symlink /etc/systemd/system/' + unit + ' /dev/null'])
-    command_file = directory / 'debugfs.commands'
-    command_file.write_text('\n'.join(commands) + '\n')
-    debugfs_bin = shutil.which('debugfs') or '/usr/sbin/debugfs'
-    e2fsck_bin = shutil.which('e2fsck') or '/usr/sbin/e2fsck'
-    with (directory / 'customize.log').open('w') as log:
-        run([debugfs_bin, '-w', '-f', command_file, disk], stdout=log, stderr=subprocess.STDOUT)
-    run([e2fsck_bin, '-fn', disk], stdout=subprocess.DEVNULL)
+    _apply_overlay(disk, directory, commands)
 
 
 def customize_alpine(disk, directory, harts=1):
-    run(['riscv64-linux-gnu-gcc', '-O2', '-static', '-pthread', '-march=rv64gc', '-mabi=lp64d',
-         ASSETS / 'smp_check.c', '-o', directory / 'smp-check'])
     inittab = (
         '::sysinit:/sbin/openrc sysinit\n'
         '::sysinit:/sbin/openrc boot\n'
@@ -335,16 +343,15 @@ def customize_alpine(disk, directory, harts=1):
         '(sleep 2; /bin/sh /usr/local/lib/raptor-distro-check >/dev/console 2>&1) &\n'
     )
     files = {
-        '/etc/raptor-harts': (str(harts) + '\n', '0100644'),
-        '/etc/fstab': ('/dev/vda / ext4 defaults 0 1\n', '0100644'),
-        '/etc/hostname': ('raptor-' + directory.name + '\n', '0100644'),
-        '/etc/apk/repositories': (ALPINE_REPOSITORIES, '0100644'),
-        '/etc/network/interfaces': (
-            'auto lo\niface lo inet loopback\n\nauto eth0\niface eth0 inet dhcp\n', '0100644'),
-        '/etc/inittab': (inittab, '0100644'),
-        '/usr/local/sbin/raptor-autologin': ('#!/bin/sh\nexec /bin/login -f root\n', '0100755'),
-        '/usr/local/lib/raptor-distro-check': ((ASSETS / 'check-alpine.sh').read_text(), '0100755'),
-        '/etc/local.d/raptor-distro-check.start': (local_hook, '0100755'),
+        '/etc/apk/repositories': ALPINE_REPOSITORIES,
+        '/etc/network/interfaces': ('auto lo\niface lo inet loopback\n\n'
+                                    'auto eth0\niface eth0 inet dhcp\n'),
+        '/etc/inittab': inittab,
+    }
+    executables = {
+        '/usr/local/sbin/raptor-autologin': '#!/bin/sh\nexec /bin/login -f root\n',
+        '/usr/local/lib/raptor-distro-check': (ASSETS / 'check-alpine.sh').read_text(),
+        '/etc/local.d/raptor-distro-check.start': local_hook,
     }
     runlevels = {
         'sysinit': ('devfs', 'dmesg', 'mdev'),
@@ -352,36 +359,14 @@ def customize_alpine(disk, directory, harts=1):
         'default': ('sshd', 'local'),
         'shutdown': ('killprocs', 'mount-ro', 'savecache'),
     }
-    commands = []
-    dirs = {str(parent) for name in files for parent in Path(name).parents if str(parent) != '/'}
-    dirs.update({'/etc/runlevels', *[f'/etc/runlevels/{lvl}' for lvl in runlevels]})
-    for dname in sorted(dirs, key=lambda item: len(Path(item).parts)):
-        commands.append('mkdir ' + dname)
-    for index, (name, (content, mode)) in enumerate(files.items()):
-        local = directory / ('overlay-' + str(index))
-        local.write_text(content)
-        commands.extend(['rm ' + name, f'write {local} {name}',
-                         f'set_inode_field {name} uid 0', f'set_inode_field {name} gid 0',
-                         f'set_inode_field {name} mode {mode}'])
-    commands.extend([
-        'rm /usr/local/lib/raptor-smp-check',
-        f'write {directory / "smp-check"} /usr/local/lib/raptor-smp-check',
-        'set_inode_field /usr/local/lib/raptor-smp-check mode 0100755',
-        'set_inode_field /usr/local/lib/raptor-smp-check uid 0',
-        'set_inode_field /usr/local/lib/raptor-smp-check gid 0',
-        'set_inode_field /etc/shadow mode 0100600',
-    ])
+    dirs = ['/etc/runlevels', *(f'/etc/runlevels/{lvl}' for lvl in runlevels)]
+    commands = _overlay_commands(directory, harts, files, dirs, executables=executables)
+    commands.append('set_inode_field /etc/shadow mode 0100600')
     for lvl, svcs in runlevels.items():
         for svc in svcs:
             link = f'/etc/runlevels/{lvl}/{svc}'
             commands.extend(['rm ' + link, f'symlink {link} /etc/init.d/{svc}'])
-    command_file = directory / 'debugfs.commands'
-    command_file.write_text('\n'.join(commands) + '\n')
-    debugfs_bin = shutil.which('debugfs') or '/usr/sbin/debugfs'
-    e2fsck_bin = shutil.which('e2fsck') or '/usr/sbin/e2fsck'
-    with (directory / 'customize.log').open('w') as log:
-        run([debugfs_bin, '-w', '-f', command_file, disk], stdout=log, stderr=subprocess.STDOUT)
-    run([e2fsck_bin, '-fn', disk], stdout=subprocess.DEVNULL)
+    _apply_overlay(disk, directory, commands)
 
 
 def nemu_build_flags(sanitize=None):
@@ -393,7 +378,7 @@ def nemu_build_flags(sanitize=None):
     if platform.machine() == 'x86_64':
         build += ['-mcmodel=medium', '-mlarge-data-threshold=16777216']
     build += ['-Wno-unused-function']
-    return ['CFLAGS_BUILD=' + ' '.join(build)] if build else []
+    return ['CFLAGS_BUILD=' + ' '.join(build)]
 
 
 def build_nemu(directory, xlen=64, sanitize=None):
@@ -484,7 +469,7 @@ def prepare_sim_mrom(directory, interactive=False, memory_mib=256, harts=1, pres
                 'initcall_blacklist=jent_mod_init,brd_init random.trust_bootloader=on '
                 'lpj=50000 systemd.show_status=yes')
     if interactive:
-        bootargs += ' systemd.mask=raptor-distro-check.timer raptor.interactive=1'
+        bootargs += INTERACTIVE_ARGS
     run(['fdtput', '-t', 's', dtb, '/chosen', 'bootargs', bootargs])
     mrom_dir = directory / f'sim-mrom-{tag}'
     cross = ('riscv64-linux-gnu-' if shutil.which('riscv64-linux-gnu-gcc')
@@ -552,12 +537,7 @@ def prepare(args):
     directory.mkdir(parents=True)
     disk = directory / 'rootfs.ext4'
     fmt = SOURCES[args.distro]['format']
-    if fmt == 'qcow2':
-        raw = directory / 'cloud.raw'
-        run(['qemu-img', 'convert', '-O', 'raw', archive, raw])
-        extract_partition(raw, disk)
-        raw.unlink()
-    elif fmt == 'raw-tar':
+    if fmt == 'raw-tar':
         run(['/usr/bin/tar', '--sparse', '--extract', '--file', archive,
              '--directory', directory, 'disk.raw'])
         raw = directory / 'disk.raw'
@@ -622,7 +602,7 @@ def check(args):
         bootargs = run(['fdtget', '-t', 's', dtb, '/chosen', 'bootargs'],
                        capture_output=True).stdout.decode().strip()
         run(['fdtput', '-t', 's', dtb, '/chosen', 'bootargs',
-             bootargs + ' systemd.mask=raptor-distro-check.timer raptor.interactive=1'])
+             bootargs + INTERACTIVE_ARGS])
     rva23 = record.get('source', {}).get('isa_profile') == 'rva23'
     if args.engine == 'nemu':
         command = [str(binary), '-b', '-n', '-t', str(dtb),
@@ -673,8 +653,7 @@ def check(args):
                    'random.trust_bootloader=on',
                    '-kernel', str(directory / 'Image')]
         if interactive:
-            command[command.index('-append') + 1] += (
-                ' systemd.mask=raptor-distro-check.timer raptor.interactive=1')
+            command[command.index('-append') + 1] += INTERACTIVE_ARGS
     environment = dict(os.environ, NEMU_HOME=str(ROOT / 'nemu'), NEMU_STATUS_DIR=str(directory),
                        TMPDIR=str(directory))
     if interactive:

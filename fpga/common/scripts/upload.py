@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import select
 import struct
+import subprocess
 import termios
 import time
 import zlib
@@ -19,6 +20,8 @@ WARM_HEADER_BYTES = 32 + WARM_MAX_SEGMENTS * 16
 WARM_REBOOT_ADDR = 0xBFC00000
 WARM_REBOOT_MAX = 0x00400000
 CHUNK = 4096
+STAGE_ADDRESS = 0x8f000000
+STAGE_BYTES = 64 * 1024
 
 
 def packet(op, address, count, crc=0):
@@ -120,12 +123,54 @@ def wait_for_rom(serial):
         tail = (tail + value)[-32:]
 
 
+def jump(serial, entry, dtb=0):
+    serial.write(packet(2, entry, dtb))
+    ack(serial)
+
+
+def build_stage(directory, source, cross, *, xlen, optimize, sram_kib, stack_bytes, nharts=1):
+    """Link a freestanding RAM loader with room for its BSS and stack."""
+    linker = directory / "loader.ld"
+    elf = directory / "loader.elf"
+    binary = directory / "loader.bin"
+    linker.write_text(f'''OUTPUT_ARCH(riscv)
+ENTRY(_start)
+MEMORY {{
+  rom (rx) : ORIGIN = {STAGE_ADDRESS:#x}, LENGTH = {STAGE_BYTES // 1024}K
+  sram (rw) : ORIGIN = {STAGE_ADDRESS + STAGE_BYTES:#x}, LENGTH = {sram_kib}K
+}}
+SECTIONS {{
+  .text : {{ KEEP(*(.text.start)) *(.text*) *(.rodata*) *(.srodata*) }} > rom
+  .data : {{ *(.data*) *(.sdata*) }} > sram
+  ASSERT(SIZEOF(.data) == 0, "unexpected initialized loader data")
+  .bss (NOLOAD) : {{ . = ALIGN(8); _bss_start = .; *(.bss*) *(.sbss*) *(COMMON)
+                   . = ALIGN(8); _bss_end = .; }} > sram
+  __global_pointer$ = ORIGIN(sram) + 0x800;
+  _stack_top = ORIGIN(sram) + LENGTH(sram);
+  ASSERT(_bss_end <= _stack_top - {stack_bytes}, "loader stack overflow")
+  /DISCARD/ : {{ *(.comment*) *(.eh_frame*) }}
+}}
+''')
+    abi = "ilp32" if xlen == 32 else "lp64"
+    extra = [f"-DFPGA_NHARTS={nharts}"] if nharts > 1 else []
+    subprocess.run([
+        cross + "gcc", f"-march=rv{xlen}imac_zicsr_zifencei", f"-mabi={abi}", "-mcmodel=medany",
+        optimize, "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-msmall-data-limit=0",
+        "-nostdlib", "-Wall", "-Wextra", "-Werror", "-Wl,--build-id=none", "-Wl,--no-relax",
+        *extra, "-I", str(directory), "-T", str(linker), str(source.with_name("start.S")),
+        str(source), "-o", str(elf),
+    ], check=True)
+    subprocess.run([cross + "objcopy", "-O", "binary", str(elf), str(binary)], check=True)
+    if not 0 < binary.stat().st_size <= STAGE_BYTES:
+        raise RuntimeError("invalid RAM loader size")
+    return binary
+
+
 def start_stage(serial, stage, address):
     """Upload a RAM loader and transfer control to it using RAPT op 2."""
     termios.tcflush(serial.fd, termios.TCIFLUSH)
     load(serial, address, stage.read_bytes())
-    serial.write(packet(2, address, 0))
-    ack(serial)
+    jump(serial, address)
 
 
 def stream_console(serial):
@@ -204,8 +249,7 @@ def main():
                 load(serial, address, data)
                 print(f"Loaded {len(data)} bytes at {address:#x}: {path}", flush=True)
             if args.entry is not None:
-                serial.write(packet(2, args.entry, args.dtb))
-                ack(serial)
+                jump(serial, args.entry, args.dtb)
         if args.console:
             stream_console(serial)
     finally:

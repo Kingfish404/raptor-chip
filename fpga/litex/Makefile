@@ -1,5 +1,7 @@
 # fpga/litex/Makefile — Raptor LiteX SoC build system. Run `make help` for targets/vars.
 
+W4_CONFIGS := default-w4 default-w4-%
+
 # Fixed netboot entry points bypass normal profile parsing until the recursive
 # invocation has supplied the complete board configuration.
 ifneq ($(filter fpga-netboot-%,$(MAKECMDGOALS)),)
@@ -81,11 +83,8 @@ include $(LITEX_DIR)/mk/config.mk
 # ---------------------------------------------------------------------------
 # Linux FPGA profile: enabled on FPGA goals when VARIANT is linux32/linux64.
 #
-# It flips the FPGA board/MIG/clock/baud/boot defaults to the KU15P Linux
-# bring-up flow, so `make fpga-* VARIANT=linux32` behaves like the retired
-# `linux-fpga-*` commands. Sim goals (`make sim VARIANT=linux32`, `make linux32`)
-# do not contain "fpga" and therefore keep the simulation defaults.
-#
+# FPGA goals select the board's memory, clock, baud rate and boot defaults.
+# Simulation keeps its own defaults.
 # When an FPGA goal is requested without an explicit VARIANT and no Gowin IDE is
 # installed (GOWIN_APP empty, e.g. on Linux), the on-board Gowin Tang flow cannot
 # run, so default to VARIANT=linux32 (the KU15P Linux/MIG Vivado profile).
@@ -207,7 +206,7 @@ override RAPT_PACK_VFLAGS := $(strip $(RAPT_PACK_VFLAGS) -DRAPT_FPGA_LUTRAM=1)
 endif
 # W4 FPGA builds use the registered fetch boundary validated for timing.
 # Keep an explicit 0/1 override for matched performance/implementation studies.
-ifeq ($(RAPT_CONFIG),default-w4)
+ifneq (,$(filter $(W4_CONFIGS),$(RAPT_CONFIG)))
 ifeq (,$(filter -DRAPT_FETCH_RESPONSE_STAGE -DRAPT_FETCH_RESPONSE_STAGE=%,$(RAPT_PACK_VFLAGS)))
 override RAPT_PACK_VFLAGS := $(strip $(RAPT_PACK_VFLAGS) -DRAPT_FETCH_RESPONSE_STAGE=1)
 endif
@@ -762,11 +761,11 @@ bios: ## Alias: make sim ROM=bios (run LiteX BIOS in sim) {SOC,PAYLOAD,TRACE,SIM
 # ==============================================================================
 
 # Help declarations only; invoking these selects mk/netboot-profile.mk above.
-fpga-netboot-rv32-build: ## Build fixed CU08 RV32 Linux BIOS with gigabit Ethernet/netboot
+fpga-netboot-rv32-build: ## Build RV32 netboot BIOS for CU08, RK or Arty
 fpga-netboot-rv32-load: ## Load matching fixed RV32 netboot bitstream after timing checks (stale sources warn)
 fpga-netboot-rv32-info: ## Show fixed RV32 netboot configuration and output paths
 fpga-netboot-rv32-reports: ## Refresh RV32 netboot HTML report dashboard without synthesis
-fpga-netboot-rv64-build: ## Build fixed CU08 RV64 Linux BIOS with gigabit Ethernet/netboot
+fpga-netboot-rv64-build: ## Build RV64 netboot BIOS for CU08, RK or Arty
 fpga-netboot-rv64-load: ## Load matching fixed RV64 netboot bitstream after timing checks (stale sources warn)
 fpga-netboot-rv64-info: ## Show fixed RV64 netboot configuration and output paths
 fpga-netboot-rv64-reports: ## Refresh RV64 netboot HTML report dashboard without synthesis
@@ -812,6 +811,7 @@ fpga-gen: memory-map-check ram-profile-check $(PACK_SV) $(_FPGA_FW_DEP) ## Gener
 fpga-build: memory-map-check ram-profile-check $(PACK_SV) $(_FPGA_FW_DEP) ## Build FPGA bitstream (synth + P&R) {BOOT_MODE,FPGA_BOARD,RAPT_CONFIG,INTEGRATED_MAIN_RAM_SIZE,WITH_LED_CHASER}
 
 ifeq ($(FPGA_BOARD),arty_a7_t100)
+.PHONY: fpga-synth
 fpga-synth: memory-map-check ram-profile-check $(PACK_SV) $(_FPGA_FW_DEP) ## Synthesize Arty SoC without implementation
 	$(call _run_litex_target,$(_FPGA_FLAGS) --synth-only)
 endif
@@ -834,6 +834,8 @@ fpga-flash: ## Write bitstream to external SPI flash (persists across power cycl
 fpga: fpga-build fpga-load ## Build + load (volatile) in one shot
 
 mlk-cu07-ku15p: ## Build + load on MLK-CU07-KU15P (Vivado) {BOOT_MODE,RAPT_CONFIG}
+
+mlk-cu08-ku15p: ## Build + load on MLK-CU08-KU15P (Vivado) {BOOT_MODE,RAPT_CONFIG}
 
 xilinx-vcu118: ## Build + load on Xilinx VCU118 (Vivado) {BOOT_MODE,RAPT_CONFIG}
 

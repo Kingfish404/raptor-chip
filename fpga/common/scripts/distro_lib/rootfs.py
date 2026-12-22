@@ -292,16 +292,11 @@ def extract_debian_rootfs(archive, stage):
 
     with tempfile.TemporaryDirectory(prefix=".debian-disk-", dir=stage.parent) as temp:
         tmp_dir = Path(temp)
-        fmt = distro.SOURCES["debian"]["format"]
-        if fmt == "qcow2":
-            raw = tmp_dir / "disk.raw"
-            distro.run(["qemu-img", "convert", "-O", "raw", archive, raw])
-        else:
-            distro.run([
-                "tar", "--sparse", "--extract", "--file", archive,
-                "--directory", tmp_dir, "disk.raw",
-            ])
-            raw = tmp_dir / "disk.raw"
+        raw = tmp_dir / "disk.raw"
+        distro.run([
+            "tar", "--sparse", "--extract", "--file", archive,
+            "--directory", tmp_dir, "disk.raw",
+        ])
         ext4 = tmp_dir / "rootfs.ext4"
         distro.extract_partition(raw, ext4)
         raw.unlink()
@@ -446,9 +441,10 @@ def rootfs(args):
             distro.alpine_board_services(stage, args)
             distro.run(["ssh-keygen", "-q", "-A", "-f", stage])
         else:
-            if fmt in ("raw-tar", "qcow2"):
+            if fmt == "raw-tar":
                 distro.extract_debian_rootfs(archive, stage)
             else:
+                distro.require(fmt == "tar", f"unsupported rootfs format: {fmt}")
                 distro.run([
                     "tar", "--extract", "--file", archive, "--directory", stage,
                     "--numeric-owner", "--same-owner", "--xattrs", "--xattrs-include=*",

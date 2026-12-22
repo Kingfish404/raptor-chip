@@ -14,9 +14,8 @@ import zlib
 
 COMMON = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(COMMON / "scripts"))
-from upload import Serial, start_stage, stream_console, wait_for_rom
+from upload import STAGE_ADDRESS, Serial, build_stage, start_stage, stream_console, wait_for_rom
 
-STAGE_ADDRESS = 0x8f000000
 INITRD_ADDRESS = 0x90000000
 MAX_INITRD_BYTES = 512 * 1024 * 1024
 
@@ -40,7 +39,6 @@ def build(directory, firmware, dtb, server, client, port, cross="riscv64-unknown
           network=None, xlen=64, initrd=None):
     if xlen not in (32, 64):
         raise ValueError("the TFTP loader requires XLEN 32 or 64")
-    abi = "ilp32" if xlen == 32 else "lp64"
     server, client = ipaddress.IPv4Address(server), ipaddress.IPv4Address(client)
     if server == client or not 1 <= port <= 65535:
         raise ValueError("distinct server/client addresses and a valid TFTP port are required")
@@ -80,43 +78,14 @@ def build(directory, firmware, dtb, server, client, port, cross="riscv64-unknown
             value = int(value, 0) if isinstance(value, str) else int(value)
             config += f"#define NETBOOT_{key.upper()} {value}u\n"
     (directory / "netboot_config.h").write_text(config)
-    (directory / "loader.ld").write_text('''OUTPUT_ARCH(riscv)
-ENTRY(_start)
-MEMORY {
-  rom (rx) : ORIGIN = 0x8f000000, LENGTH = 64K
-  sram (rw) : ORIGIN = 0x8f010000, LENGTH = 64K
-}
-SECTIONS {
-  .text : { KEEP(*(.text.start)) *(.text*) *(.rodata*) *(.srodata*) } > rom
-  .data : { *(.data*) *(.sdata*) } > sram
-  ASSERT(SIZEOF(.data) == 0, "unexpected initialized loader data")
-  .bss (NOLOAD) : { . = ALIGN(8); _bss_start = .; *(.bss*) *(.sbss*) *(COMMON)
-                   . = ALIGN(8); _bss_end = .; } > sram
-  __global_pointer$ = ORIGIN(sram) + 0x800;
-  _stack_top = ORIGIN(sram) + LENGTH(sram);
-  ASSERT(_bss_end <= _stack_top - 4096, "loader stack overflow")
-  /DISCARD/ : { *(.comment*) *(.eh_frame*) }
-}
-''')
-    march = f"rv{xlen}imac_zicsr_zifencei"
     nharts = sum(
         1 for name in subprocess.check_output(
             ["fdtget", "-l", "/dev/stdin", "/cpus"], input=dtb
         ).decode().splitlines()
         if name.startswith("cpu@")
     )
-    extra = [f"-DFPGA_NHARTS={nharts}"] if nharts > 1 else []
-    subprocess.run([cross + "gcc", f"-march={march}", f"-mabi={abi}", "-mcmodel=medany",
-                    "-O2", "-ffreestanding", "-fno-builtin", "-fno-stack-protector", "-msmall-data-limit=0",
-                    "-nostdlib", "-Wall", "-Wextra", "-Werror", "-Wl,--build-id=none", "-Wl,--no-relax",
-                    *extra, "-I", str(directory), "-T", str(directory / "loader.ld"),
-                    str(COMMON / "firmware/start.S"), str(COMMON / "firmware/netboot.c"),
-                    "-o", str(directory / "loader.elf")], check=True)
-    binary = directory / "loader.bin"
-    subprocess.run([cross + "objcopy", "-O", "binary", str(directory / "loader.elf"), str(binary)], check=True)
-    if not 0 < binary.stat().st_size <= 65536:
-        raise RuntimeError("invalid RAM loader size")
-    return binary
+    return build_stage(directory, COMMON / "firmware/netboot.c", cross, xlen=xlen, optimize="-O2",
+                       sram_kib=64, stack_bytes=4096, nharts=nharts)
 
 
 class Server:

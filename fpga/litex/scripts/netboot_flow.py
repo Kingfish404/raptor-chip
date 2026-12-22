@@ -71,6 +71,20 @@ def choose(candidates, requested, label):
     return candidates[0]
 
 
+def matches_uart(board, name):
+    """Match the console channel without selecting a different attached board."""
+    if '-if01-' not in name:
+        return False
+    if board == 'mlk_cu08_ku15p':
+        return 'MiLianKe' in name
+    if board == 'arty_a7_t100':
+        return 'Digilent' in name
+    if board == 'rk_xcku5p_f':
+        return ('MiLianKe' not in name and 'Digilent' not in name
+                and any(tag in name for tag in ('Xilinx', 'FTDI', 'FT2232')))
+    return False
+
+
 def vivado(value):
     found = shutil.which(value)
     if found:
@@ -566,8 +580,7 @@ class Flow:
 
     def serial_device(self):
         candidates = [str(p) for p in Path('/dev/serial/by-id').glob('*')
-                      if ('MiLianKe' in p.name if self.board == 'mlk_cu08_ku15p'
-                          else 'FTDI' in p.name or 'FT2232' in p.name) and 'if01' in p.name]
+                      if matches_uart(self.board, p.name)]
         device = choose(candidates, self.args.uart, 'NETBOOT_UART')
         require(Path(device).exists(), f'UART missing: {device}')
         return str(Path(device).resolve())

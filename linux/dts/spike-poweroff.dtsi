@@ -1,0 +1,12 @@
+&finisher {
+	compatible = "sifive,test1", "sifive,test0", "syscon";
+};
+
+/ {
+	poweroff {
+		compatible = "syscon-poweroff";
+		regmap = <&finisher>;
+		offset = <0>;
+		value = <0x5555>;
+	};
+};

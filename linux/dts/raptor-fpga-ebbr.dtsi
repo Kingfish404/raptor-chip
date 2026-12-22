@@ -1,0 +1,27 @@
+/include/ "raptor-rva23-uefi.dts"
+/include/ "raptor-ebbr-watchdog.dtsi"
+
+/ {
+	soc {
+		/delete-node/ rtc@101000;
+		/delete-node/ sram@20010000;
+
+		rtc@10009000 {
+			compatible = "google,goldfish-rtc";
+			reg = <0 0x10009000 0 0x1000>;
+			interrupts = <6>;
+		};
+
+		sram@f000000 {
+			compatible = "mmio-sram";
+			reg = <0 0x0f000000 0 0x2000>;
+		};
+	};
+};
+
+/* The native UART has a single TX holding register and no modem loopback. */
+&uart0 {
+	fifo-size = <1>;
+	tx-threshold = <0>;
+	no-loopback-test;
+};

@@ -1,19 +1,12 @@
 #!/usr/bin/env python3
 
-import os
-import sys
-
-_here = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(_here, "cores"))
-
-from cpu.raptor.core import Raptor
+from raptor_board import board_defaults, parse_board_args
 
 from migen import *
 
 from litex.gen import *
 from litex.build.parser import LiteXArgumentParser
 from litex.soc.cores.clock import USIDELAYCTRL, USMMCM
-from litex.soc.cores.cpu import CPUS
 from litex.soc.cores.led import LedChaser
 from litex.soc.integration.builder import Builder
 from litex.soc.integration.soc_core import SoCCore
@@ -23,10 +16,7 @@ from litedram.modules import EDY4016A
 from litedram.phy import usddrphy
 
 
-CPUS["raptor"] = Raptor
-
 DEFAULT_FPGA_SYS_CLK = int(75e6)
-DEFAULT_FPGA_BOOT_MODE = "bios"
 
 
 class _CRG(LiteXModule):
@@ -98,19 +88,7 @@ class RaptorVCU118SoC(SoCCore):
     ):
         platform = xilinx_vcu118.Platform(toolchain="vivado")
 
-        kwargs["cpu_type"] = "raptor"
-        kwargs.setdefault("cpu_variant", "linux32")
-        kwargs.setdefault("ident", "Raptor LiteX SoC on Xilinx VCU118")
-        kwargs.setdefault("ident_version", True)
-        kwargs.setdefault("uart_name", "serial")
-        kwargs.setdefault("uart_baudrate", 115200)
-        kwargs.setdefault("uart_fifo_depth", 64)
-        kwargs.setdefault("integrated_rom_size", 0x8000)
-        kwargs.setdefault("integrated_sram_size", 0x2000)
-        kwargs.setdefault("integrated_main_ram_size", 0)
-        kwargs["bus_data_width"] = 64
-        kwargs.setdefault("bus_timeout", 4096)
-
+        board_defaults(kwargs, "Raptor LiteX SoC on Xilinx VCU118", uart_fifo_depth=64)
         if with_litedram and kwargs.get("integrated_main_ram_size", 0) != 0:
             raise ValueError(
                 "--with-litedram requires --integrated-main-ram-size=0"
@@ -155,12 +133,6 @@ def main():
         help="System clock frequency.",
     )
     parser.add_target_argument(
-        "--boot-mode",
-        default=DEFAULT_FPGA_BOOT_MODE,
-        choices=["bios", "custom"],
-        help="Boot image source for the integrated ROM.",
-    )
-    parser.add_target_argument(
         "--with-led-chaser",
         action="store_true",
         help="Enable the eight user LEDs.",
@@ -181,31 +153,7 @@ def main():
         action="store_true",
         help="Reserved for compatibility with the common FPGA Makefile.",
     )
-    parser.set_defaults(cpu_type="raptor", cpu_variant="linux32")
-
-    args = parser.parse_args()
-    soc_kwargs = dict(parser.soc_argdict)
-    builder_kwargs = dict(parser.builder_argdict)
-    has_integrated_rom_init = soc_kwargs.get("integrated_rom_init") not in (
-        None,
-        [],
-        "",
-    )
-
-    if args.boot_mode == "custom":
-        if not has_integrated_rom_init:
-            parser.error(
-                "--boot-mode=custom requires --integrated-rom-init=<path>"
-            )
-        builder_kwargs["compile_software"] = False
-    else:
-        if has_integrated_rom_init:
-            parser.error(
-                "--boot-mode=bios cannot be combined with --integrated-rom-init"
-            )
-        if not builder_kwargs.get("compile_software", True):
-            parser.error("--boot-mode=bios requires software compilation")
-
+    args, soc_kwargs, builder_kwargs = parse_board_args(parser)
     soc = RaptorVCU118SoC(
         sys_clk_freq=int(args.sys_clk_freq),
         with_litedram=args.with_litedram,

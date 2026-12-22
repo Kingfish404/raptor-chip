@@ -2,13 +2,11 @@
 """Raptor LiteX SoC for RK-XCKU5P-F V1.2 with DDR4 and onboard RGMII."""
 
 import os
-import sys
 
 _here = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(_here, "cores"))
 
-from cpu.raptor.core import Raptor
-from ku15p_soc import AXIClockDomainCrossing, AXIInitGate, KU15PBoard, main as run_target
+from raptor_board import AXIClockDomainCrossing, AXIInitGate, board_defaults
+from ku15p_soc import KU15PBoard, main as run_target
 import rk_xcku5p_f_platform as rk_platform
 
 from migen import Cat, ClockDomain, ClockDomainsRenamer, ClockSignal, If, Instance, ResetSignal, Signal
@@ -19,7 +17,6 @@ from litex.build.io import DifferentialInput
 from litex.gen import LiteXModule
 from litex.soc.cores.clock import USPMMCM
 from usp_clock import USPIDELAYCTRL
-from litex.soc.cores.cpu import CPUS
 from litex.soc.cores.led import LedChaser
 from litex.soc.integration.soc import SoCRegion
 from litex.soc.integration.soc_core import SoCCore
@@ -30,12 +27,11 @@ from liteeth.phy.common import LiteEthPHYHWReset, LiteEthPHYMDIO
 from liteeth.phy.usrgmii import LiteEthPHYRGMIITX
 
 
-CPUS["raptor"] = Raptor
-
 BOARD = KU15PBoard(
     name="rk_xcku5p_f",
     ident="Raptor LiteX SoC on RK-XCKU5P-F V1.2",
     platform=rk_platform.Platform,
+    default_sys_clk=50_000_000,
     bare_hold_uncertainty=0.050,
 )
 
@@ -250,19 +246,9 @@ class RaptorRKSoC(SoCCore):
             raise ValueError("MIG window must be a power of two up to 2 GiB")
 
         platform = board.platform(toolchain="vivado")
-        kwargs["cpu_type"] = "raptor"
-        kwargs.setdefault("cpu_variant", "linux32")
-        kwargs.setdefault("ident", board.ident)
-        kwargs.setdefault("ident_version", True)
-        kwargs.setdefault("uart_name", "serial")
-        kwargs.setdefault("uart_baudrate", 115200)
-        kwargs.setdefault("integrated_rom_size", 0x8000)
-        kwargs.setdefault("integrated_sram_size", 0x2000)
-        kwargs.setdefault("integrated_main_ram_size", 0)
-        kwargs["bus_data_width"] = 64
-        kwargs.setdefault("bus_timeout", 4096)
+        board_defaults(kwargs, board.ident)
         SoCCore.__init__(self, platform, sys_clk_freq, **kwargs)
-        self.cpu.pmem_size = mig_size if with_mig else kwargs["integrated_main_ram_size"]
+        self.cpu.pmem_size = mig_size if with_mig else kwargs["integrated_main_ram_size"] or None
         self.add_config("BIOS_NO_BOOT")
         self.cm005_oversampled_rx = False  # Shared build entry point's report hook.
         self.crg = _CRG(platform, sys_clk_freq, with_ethernet)

@@ -14,10 +14,10 @@
  ***************************************************************************************/
 
 #include <device/map.h>
-#include <memory/paddr.h>
 #include <cpu/cpu.h>
 #include <cpu/multidiff.h>
 #include <cpu/diffjournal.h>
+#include "virtio-mmio.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -28,44 +28,9 @@
 #define VIRTIO_RNG_SIZE 0x1000u
 #define VIRTIO_RNG_IRQ CONFIG_RNG_PLIC_IRQ
 
-#define VIRTIO_MMIO_MAGIC_VALUE 0x000u
-#define VIRTIO_MMIO_VERSION 0x004u
-#define VIRTIO_MMIO_DEVICE_ID 0x008u
-#define VIRTIO_MMIO_VENDOR_ID 0x00cu
-#define VIRTIO_MMIO_DEVICE_FEATURES 0x010u
-#define VIRTIO_MMIO_DEVICE_FEATURES_SEL 0x014u
-#define VIRTIO_MMIO_DRIVER_FEATURES 0x020u
-#define VIRTIO_MMIO_DRIVER_FEATURES_SEL 0x024u
-#define VIRTIO_MMIO_QUEUE_SEL 0x030u
-#define VIRTIO_MMIO_QUEUE_NUM_MAX 0x034u
-#define VIRTIO_MMIO_QUEUE_NUM 0x038u
-#define VIRTIO_MMIO_QUEUE_READY 0x044u
-#define VIRTIO_MMIO_QUEUE_NOTIFY 0x050u
-#define VIRTIO_MMIO_INTERRUPT_STATUS 0x060u
-#define VIRTIO_MMIO_INTERRUPT_ACK 0x064u
-#define VIRTIO_MMIO_STATUS 0x070u
-#define VIRTIO_MMIO_QUEUE_DESC_LOW 0x080u
-#define VIRTIO_MMIO_QUEUE_DESC_HIGH 0x084u
-#define VIRTIO_MMIO_DRIVER_DESC_LOW 0x090u
-#define VIRTIO_MMIO_DRIVER_DESC_HIGH 0x094u
-#define VIRTIO_MMIO_DEVICE_DESC_LOW 0x0a0u
-#define VIRTIO_MMIO_DEVICE_DESC_HIGH 0x0a4u
-
-#define VIRTIO_CONFIG_S_DRIVER_OK 4u
-#define VIRTIO_F_VERSION_1 32u
-#define VRING_DESC_F_NEXT 1u
-#define VRING_DESC_F_WRITE 2u
 #define VIRTIO_RNG_DEVICE_ID 4u
 #define VIRTIO_RNG_QUEUE_NUM_MAX 8u
 #define HOST_RANDOM_CHUNK_SIZE 256u
-
-typedef struct
-{
-  uint64_t addr;
-  uint32_t len;
-  uint16_t flags;
-  uint16_t next;
-} __attribute__((packed)) virtq_desc_t;
 
 static uint8_t *virtio_rng_base;
 static int host_random_fd = -1;
@@ -86,18 +51,7 @@ static struct
   uint16_t last_avail_idx;
 } rng;
 
-void plic_raise_irq(int irq);
 void plic_raise_rng_irq(int irq);
-
-static bool guest_mem_read(uint64_t addr, void *buf, size_t len)
-{
-  return paddr_dma_read((paddr_t)addr, buf, len);
-}
-
-static bool guest_mem_write(uint64_t addr, const void *buf, size_t len)
-{
-  return paddr_dma_write((paddr_t)addr, buf, len);
-}
 
 static bool host_random_read(void *buf, size_t len)
 {
@@ -157,34 +111,12 @@ static bool queue_pop(uint16_t *head)
   if (!queue_is_ready())
     return false;
 
-  uint16_t avail_idx;
-  if (!guest_mem_read(rng.driver_addr + 2, &avail_idx, sizeof(avail_idx)))
-    return false;
-  if (rng.last_avail_idx == avail_idx)
-    return false;
-
-  uint64_t ring_addr = rng.driver_addr + 4 +
-                       (uint64_t)(rng.last_avail_idx % rng.queue_num) * 2;
-  if (!guest_mem_read(ring_addr, head, sizeof(*head)))
-    return false;
-  rng.last_avail_idx++;
-  return *head < rng.queue_num;
+  return virtq_pop_available(rng.driver_addr, rng.queue_num, &rng.last_avail_idx, head);
 }
 
 static bool queue_push(uint16_t head, uint32_t len)
 {
-  uint16_t used_idx;
-  if (!guest_mem_read(rng.device_addr + 2, &used_idx, sizeof(used_idx)))
-    return false;
-
-  uint64_t elem_addr = rng.device_addr + 4 +
-                       (uint64_t)(used_idx % rng.queue_num) * 8;
-  uint32_t elem_id = head;
-  if (!guest_mem_write(elem_addr, &elem_id, sizeof(elem_id)) ||
-      !guest_mem_write(elem_addr + 4, &len, sizeof(len)))
-    return false;
-  used_idx++;
-  if (!guest_mem_write(rng.device_addr + 2, &used_idx, sizeof(used_idx)))
+  if (!virtq_push_used(rng.device_addr, rng.queue_num, head, len))
     return false;
 
   rng.interrupt_status |= 1u;
@@ -234,39 +166,6 @@ static void service_queue(void)
       break;
 }
 
-static uint64_t io_read_value(uint32_t offset, int len)
-{
-  uint64_t value = 0;
-  for (int i = 0; i < len; i++)
-    value |= (uint64_t)virtio_rng_base[offset + i] << (i * 8);
-  return value;
-}
-
-static void io_write_value(uint32_t offset, int len, uint64_t value)
-{
-  for (int i = 0; i < len; i++)
-    virtio_rng_base[offset + i] = (uint8_t)(value >> (i * 8));
-}
-
-static void write_reg32(uint32_t *reg, uint32_t offset, int len)
-{
-  uint32_t shift = (offset & 0x3u) * 8u;
-  uint64_t mask = ((1ull << (len * 8)) - 1ull) << shift;
-  uint64_t value = io_read_value(offset, len) << shift;
-  *reg = (uint32_t)(((uint64_t)*reg & ~mask) | (value & mask));
-}
-
-static void write_reg64(uint64_t *reg, uint32_t offset, int len, bool high)
-{
-  uint32_t shift = (offset & 0x3u) * 8u;
-  uint64_t mask = ((1ull << (len * 8)) - 1ull) << shift;
-  uint64_t part = high ? (*reg >> 32) : (*reg & 0xffffffffull);
-  uint64_t value = io_read_value(offset, len) << shift;
-  part = (part & ~mask) | (value & mask);
-  *reg = high ? ((*reg & 0xffffffffull) | (part << 32))
-              : ((*reg & ~0xffffffffull) | (part & 0xffffffffull));
-}
-
 static uint32_t read_reg32(uint32_t base)
 {
   switch (base)
@@ -296,55 +195,55 @@ static void virtio_rng_io_handler(uint32_t offset, int len, bool is_write)
     switch (base)
     {
     case VIRTIO_MMIO_DEVICE_FEATURES_SEL:
-      write_reg32(&rng.device_features_sel, offset, len);
+      write_reg32(virtio_rng_base, &rng.device_features_sel, offset, len);
       break;
     case VIRTIO_MMIO_DRIVER_FEATURES:
-      write_reg32(&rng.driver_features[rng.driver_features_sel & 1u], offset, len);
+      write_reg32(virtio_rng_base, &rng.driver_features[rng.driver_features_sel & 1u], offset, len);
       break;
     case VIRTIO_MMIO_DRIVER_FEATURES_SEL:
-      write_reg32(&rng.driver_features_sel, offset, len);
+      write_reg32(virtio_rng_base, &rng.driver_features_sel, offset, len);
       break;
     case VIRTIO_MMIO_QUEUE_SEL:
-      write_reg32(&rng.queue_sel, offset, len);
+      write_reg32(virtio_rng_base, &rng.queue_sel, offset, len);
       break;
     case VIRTIO_MMIO_QUEUE_NUM:
-      write_reg32(&rng.queue_num, offset, len);
+      write_reg32(virtio_rng_base, &rng.queue_num, offset, len);
       if (rng.queue_num > VIRTIO_RNG_QUEUE_NUM_MAX)
         rng.queue_num = VIRTIO_RNG_QUEUE_NUM_MAX;
       break;
     case VIRTIO_MMIO_QUEUE_READY:
-      write_reg32(&rng.queue_ready, offset, len);
+      write_reg32(virtio_rng_base, &rng.queue_ready, offset, len);
       rng.queue_ready &= 1u;
       break;
     case VIRTIO_MMIO_QUEUE_NOTIFY:
-      if ((uint32_t)io_read_value(offset, len) == 0)
+      if ((uint32_t)virtio_load(virtio_rng_base, offset, len) == 0)
         service_queue();
       break;
     case VIRTIO_MMIO_INTERRUPT_ACK:
-      rng.interrupt_status &= ~(uint32_t)io_read_value(offset, len);
+      rng.interrupt_status &= ~(uint32_t)virtio_load(virtio_rng_base, offset, len);
       break;
     case VIRTIO_MMIO_STATUS:
-      write_reg32(&rng.status, offset, len);
+      write_reg32(virtio_rng_base, &rng.status, offset, len);
       if (rng.status == 0)
         reset_regs();
       break;
     case VIRTIO_MMIO_QUEUE_DESC_LOW:
-      write_reg64(&rng.desc_addr, offset, len, false);
+      write_reg64(virtio_rng_base, &rng.desc_addr, offset, len, false);
       break;
     case VIRTIO_MMIO_QUEUE_DESC_HIGH:
-      write_reg64(&rng.desc_addr, offset, len, true);
+      write_reg64(virtio_rng_base, &rng.desc_addr, offset, len, true);
       break;
     case VIRTIO_MMIO_DRIVER_DESC_LOW:
-      write_reg64(&rng.driver_addr, offset, len, false);
+      write_reg64(virtio_rng_base, &rng.driver_addr, offset, len, false);
       break;
     case VIRTIO_MMIO_DRIVER_DESC_HIGH:
-      write_reg64(&rng.driver_addr, offset, len, true);
+      write_reg64(virtio_rng_base, &rng.driver_addr, offset, len, true);
       break;
     case VIRTIO_MMIO_DEVICE_DESC_LOW:
-      write_reg64(&rng.device_addr, offset, len, false);
+      write_reg64(virtio_rng_base, &rng.device_addr, offset, len, false);
       break;
     case VIRTIO_MMIO_DEVICE_DESC_HIGH:
-      write_reg64(&rng.device_addr, offset, len, true);
+      write_reg64(virtio_rng_base, &rng.device_addr, offset, len, true);
       break;
     default:
       break;
@@ -352,7 +251,7 @@ static void virtio_rng_io_handler(uint32_t offset, int len, bool is_write)
     return;
   }
 
-  io_write_value(base, 4, read_reg32(base));
+  virtio_store(virtio_rng_base, base, 4, read_reg32(base));
 }
 
 void init_rng(void)

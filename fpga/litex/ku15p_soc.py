@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared Raptor LiteX SoC implementation for MLK KU15P boards.
+"""Raptor LiteX SoC for MLK KU15P and shared build entry for RK KU5P.
 
 Board entry points supply immutable platform and timing policy explicitly.
 Pin assignments remain in each board platform; generated outputs stay separate.
@@ -8,13 +8,14 @@ Pin assignments remain in each board platform; generated outputs stay separate.
 from dataclasses import dataclass
 
 import os
-import sys
 import math
 
 _here = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(_here, "cores"))
 
-from cpu.raptor.core import Raptor
+from raptor_board import (
+    Raptor, AXIClockDomainCrossing, AXIInitGate,
+    board_defaults, parse_board_args, export_ethernet_csr,
+)
 
 from migen import *
 from migen.genlib.cdc import MultiReg
@@ -26,22 +27,18 @@ from litex.build.parser import LiteXArgumentParser
 
 from litex.soc.cores.clock import USPMMCM
 from usp_clock import USPIDELAYCTRL
-from litex.soc.cores.cpu import CPUS
 from litex.soc.cores.led import LedChaser
 from litex.soc.integration.builder import Builder
 from litex.soc.integration.soc import SoCRegion
 from litex.soc.integration.soc_core import SoCCore
-from litex.soc.interconnect import axi, stream
+from litex.soc.interconnect import axi
 
 
 from litedram.modules import MT40A512M16
 from litedram.phy import usddrphy
 
 
-CPUS["raptor"] = Raptor
-
 DEFAULT_FPGA_SYS_CLK = int(75e6)
-DEFAULT_FPGA_BOOT_MODE = "bios"
 KU15P_SYNTH_OPTIONS = " -resource_sharing off -no_lc -fanout_limit 24"
 
 
@@ -52,7 +49,9 @@ class KU15PBoard:
     platform: type
     cm005_rx_tuned: bool = False
     bare_hold_uncertainty: float = 0.250
-    default_fmc_slot: str = "a"
+    default_fmc_slot: str | None = None
+    forward_cm005: bool = False
+    default_sys_clk: int = DEFAULT_FPGA_SYS_CLK
     mig_tcl: str = "ku15p_ddr4_mig.tcl"
 
 
@@ -285,60 +284,6 @@ class _CRG(LiteXModule):
 # AXI / DDR4 MIG ---------------------------------------------------------------
 
 
-class AXIClockDomainCrossing(LiteXModule):
-    def __init__(self, master, slave, cd_from="sys", cd_to="sys", depth=16):
-        if cd_from == cd_to:
-            self.comb += master.connect(slave)
-            return
-
-        aw_cdc = stream.ClockDomainCrossing(
-            master.aw.description, cd_from, cd_to, depth=depth, buffered=True, with_common_rst=True
-        )
-        w_cdc = stream.ClockDomainCrossing(
-            master.w.description, cd_from, cd_to, depth=depth, buffered=True, with_common_rst=True
-        )
-        b_cdc = stream.ClockDomainCrossing(
-            master.b.description, cd_to, cd_from, depth=depth, buffered=True, with_common_rst=True
-        )
-        ar_cdc = stream.ClockDomainCrossing(
-            master.ar.description, cd_from, cd_to, depth=depth, buffered=True, with_common_rst=True
-        )
-        r_cdc = stream.ClockDomainCrossing(
-            master.r.description, cd_to, cd_from, depth=depth, buffered=True, with_common_rst=True
-        )
-        self.submodules += aw_cdc, w_cdc, b_cdc, ar_cdc, r_cdc
-        self.comb += [
-            master.aw.connect(aw_cdc.sink),
-            aw_cdc.source.connect(slave.aw),
-            master.w.connect(w_cdc.sink),
-            w_cdc.source.connect(slave.w),
-            slave.b.connect(b_cdc.sink),
-            b_cdc.source.connect(master.b),
-            master.ar.connect(ar_cdc.sink),
-            ar_cdc.source.connect(slave.ar),
-            slave.r.connect(r_cdc.sink),
-            r_cdc.source.connect(master.r),
-        ]
-
-
-class AXIInitGate(LiteXModule):
-    def __init__(self, master, slave, enable):
-        self.comb += [
-            master.aw.connect(slave.aw, omit={"valid", "ready"}),
-            master.w.connect(slave.w, omit={"valid", "ready"}),
-            master.ar.connect(slave.ar, omit={"valid", "ready"}),
-            slave.b.connect(master.b),
-            slave.r.connect(master.r),
-
-            slave.aw.valid.eq(master.aw.valid & enable),
-            master.aw.ready.eq(slave.aw.ready & enable),
-            slave.w.valid.eq(master.w.valid & enable),
-            master.w.ready.eq(slave.w.ready & enable),
-            slave.ar.valid.eq(master.ar.valid & enable),
-            master.ar.ready.eq(slave.ar.ready & enable),
-        ]
-
-
 class KU15PDDR4MIG(LiteXModule):
     def __init__(self, platform, mig_tcl):
         self.bus = axi.AXIInterface(
@@ -486,9 +431,9 @@ class RaptorKU15PSoC(SoCCore):
             raise ValueError("Automatic boot is disabled; enter sdcardboot or netboot manually at litex>")
         fmc_slot = (fmc_slot or board.default_fmc_slot).lower()
         eth_port = eth_port.lower()
-        oversampled_rx = (board.name, fmc_slot, eth_port) == ("mlk_cu08_ku15p", "c", "a")
+        oversampled_rx = board.cm005_rx_tuned and (fmc_slot, eth_port) == ("c", "a")
         if with_cm005_bridge is None:
-            with_cm005_bridge = board.name == "mlk_cu08_ku15p"
+            with_cm005_bridge = board.forward_cm005
         if with_cm005_bridge and (not oversampled_rx or eth_speed != 1000 or with_litedram):
             raise ValueError("CM005 forwarding requires CU08 FMC_C port A, 1000 Mb/s and MIG or SRAM; "
                              "use --without-cm005-bridge for other wiring or LiteDRAM")
@@ -496,20 +441,7 @@ class RaptorKU15PSoC(SoCCore):
         self.with_cm005_bridge = with_cm005_bridge
         platform = board.platform(toolchain="vivado")
 
-        kwargs["cpu_type"] = "raptor"
-        kwargs.setdefault("cpu_variant", "linux32")
-        kwargs.setdefault("ident", board.ident)
-        kwargs.setdefault("ident_version", True)
-        kwargs.setdefault("uart_name", "serial")
-        kwargs.setdefault("uart_baudrate", 115200)
-        kwargs.setdefault("integrated_rom_size", 0x8000)
-        kwargs.setdefault("integrated_sram_size", 0x2000)
-        kwargs.setdefault("integrated_main_ram_size", 0)
-        kwargs["bus_data_width"] = 64
-        # Tighten the wishbone interconnect timeout so an access to an unmapped
-        # address raises wb.err quickly (mirrors the Tang Mega SoC).
-        kwargs.setdefault("bus_timeout", 4096)
-
+        board_defaults(kwargs, board.ident)
         if with_litedram and with_mig:
             raise ValueError("--with-litedram and --with-mig are mutually exclusive")
         if with_litedram and kwargs.get("integrated_main_ram_size", 0) != 0:
@@ -659,15 +591,9 @@ def main(board, soc_class=RaptorKU15PSoC):
     )
     parser.add_target_argument(
         "--sys-clk-freq",
-        default=DEFAULT_FPGA_SYS_CLK,
+        default=board.default_sys_clk,
         type=float,
         help="System clock frequency.",
-    )
-    parser.add_target_argument(
-        "--boot-mode",
-        default=DEFAULT_FPGA_BOOT_MODE,
-        choices=["bios", "custom"],
-        help="Boot image source for the integrated ROM.",
     )
     parser.add_target_argument(
         "--with-led-chaser",
@@ -701,14 +627,15 @@ def main(board, soc_class=RaptorKU15PSoC):
         action="store_true",
         help="Enable the on-board 4-bit SDCard controller and DMA engine.",
     )
+    nic = "CM005 YT8531" if board.default_fmc_slot else "onboard RTL8211F"
     parser.add_target_argument("--with-ethernet", action="store_true",
-                               help="Enable the CM005 YT8531 Ethernet MAC.")
+                               help=f"Enable the {nic} Ethernet port.")
     parser.add_target_argument("--without-cm005-bridge", action="store_true",
                                help="Disable default CU08 FMC_C A/B forwarding (disconnects KU5P transit).")
     parser.add_target_argument("--sdcard-autoboot", action="store_true",
                                help="Unsupported legacy option; automatic boot is rejected.")
     parser.add_target_argument("--eth-speed", type=int, choices=[100, 1000], default=1000,
-                               help="Fixed CM005 link speed in Mb/s (default: 1000).")
+                               help="Link speed in Mb/s (RK supports 1000 only).")
     parser.add_target_argument("--export-ethernet-csr", metavar="PATH",
                                help="Finalize SoC and export CSR JSON only, without building firmware or gateware.")
     parser.add_target_argument("--fmc-slot", default=board.default_fmc_slot, choices=["a", "b", "c"],
@@ -738,41 +665,9 @@ def main(board, soc_class=RaptorKU15PSoC):
         "--vivado-sys-final-wns-ns", type=float, default=None,
         help="Minimum final system WNS under original constraints; defaults to the implementation margin.",
     )
-    parser.set_defaults(cpu_type="raptor", cpu_variant="linux32")
-
-    args = parser.parse_args()
-
-    soc_kwargs = dict(parser.soc_argdict)
+    args, soc_kwargs, builder_kwargs = parse_board_args(parser)
     soc_kwargs["uart_fifo_depth"] = max(int(soc_kwargs.get("uart_fifo_depth", 16)), 1024)
-    builder_kwargs = dict(parser.builder_argdict)
-    has_integrated_rom_init = soc_kwargs.get("integrated_rom_init") not in (
-        None,
-        [],
-        "",
-    )
-
-    if args.export_ethernet_csr:
-        if not args.with_ethernet:
-            parser.error("--export-ethernet-csr requires --with-ethernet")
-    elif args.boot_mode == "custom":
-        if not has_integrated_rom_init:
-            parser.error(
-                "--boot-mode=custom requires --integrated-rom-init=<path>"
-            )
-        builder_kwargs["compile_software"] = False
-    else:
-        if has_integrated_rom_init:
-            parser.error(
-                "--boot-mode=bios cannot be combined with --integrated-rom-init; "
-                "use --boot-mode=custom"
-            )
-        if not builder_kwargs.get("compile_software", True):
-            parser.error(
-                "--boot-mode=bios requires software compilation; remove "
-                "--no-compile-software or use --boot-mode=custom"
-            )
-
-    if board.name in ("mlk_cu08_ku15p", "mlk_cu07_ku15p"):
+    if board.default_fmc_slot:
         soc_kwargs["with_cm005_bridge"] = False if args.without_cm005_bridge else None
 
     soc = soc_class(
@@ -796,13 +691,7 @@ def main(board, soc_class=RaptorKU15PSoC):
         soc.add_constant("UART_POLLING")
 
     if args.export_ethernet_csr:
-        from pathlib import Path
-        from litex.soc.integration.export import get_csr_json
-        soc.finalize()
-        destination = Path(args.export_ethernet_csr)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(get_csr_json(soc=soc, csr_regions=soc.csr_regions,
-            constants=soc.constants, mem_regions=soc.mem_regions))
+        export_ethernet_csr(soc, args.export_ethernet_csr)
         return
 
     # Preserve the existing board-specific hold uncertainty; DDR builds use

@@ -17,6 +17,7 @@ repository root:
 
 ```sh
 make -C fpga/arty-a7-t100 info
+make -C fpga/arty-a7-t100 test
 make -C fpga/arty-a7-t100 prepare XLEN=32 RAPT_CONFIG=small
 make -C fpga/arty-a7-t100 synth XLEN=32 RAPT_CONFIG=small
 make -C fpga/arty-a7-t100 build XLEN=32 RAPT_CONFIG=small
@@ -26,7 +27,8 @@ make -C fpga/arty-a7-t100 console UART_PORT=/dev/ttyUSB1
 
 Defaults are `XLEN=32 RAPT_CONFIG=small MEMORY=ddr CLOCK_MHZ=20`. `XLEN=64`
 is supported by the integration, subject to the selected preset's device fit.
-The `chip32-*` presets accept RV32 only. Do not infer fit from successful source
+Linux uses Sv32 on RV32 and advertises Sv48 on RV64. The `chip32-*` presets
+accept RV32 only. Do not infer fit from successful source
 generation: both LUT capacity and routed timing must pass for an actual image.
 `synth` stops before placement and routing; `build` refuses bitstream generation
 when final timing fails. `load` also requires the matching build stamp and a
@@ -121,9 +123,11 @@ Ethernet traffic or a Linux login on physical hardware.
 
 ## Verification and preset evaluation
 
-`make -C fpga/arty-a7-t100 test` checks clock separation, sampled JTAG edges,
-memory geometry, CSR export and the netboot profile. Evaluate device resources
-for all presets, with output outside the checkout:
+`make -C fpga/arty-a7-t100 test` elaborates RV32 and RV64 with DDR3 and BRAM.
+It checks the CPU and fabric clocks, CLINT rate, memory regions, Ethernet and
+JTAG wiring without programming a board. The [LiteX tests](../litex/tests/)
+also cover board arguments and netboot profiles. To evaluate preset resources,
+choose an output directory outside the checkout.
 
 ```sh
 python3 fpga/common/scripts/evaluate_configs.py --output /path/to/evaluation \

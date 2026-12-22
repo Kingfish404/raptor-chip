@@ -8,6 +8,7 @@ BOARD = KU15PBoard(
     name="mlk_cu07_ku15p",
     ident="Raptor LiteX SoC on MLK-CU07-KU15P",
     platform=platform.Platform,
+    default_fmc_slot="a",
 )
 
 

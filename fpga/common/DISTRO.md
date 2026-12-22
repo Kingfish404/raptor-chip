@@ -1,21 +1,24 @@
-# Linux distribution boot with a board kernel
+# Linux distribution boot on FPGA
 
-For **Ubuntu 26.10 or 26.04 LTS with its own kernel**, use the
-[mainline EBBR workflow](../../docs/ebbr.md) on QEMU or a configured
-single-hart KU15P. The `ubuntu-ebbr-boot` target verifies the official
-cloud image, starts U-Boot and supplies a separate NoCloud seed. It skips
-kernel builds, rootfs extraction and NFS setup.
+Start with [mainline EBBR](../../docs/ebbr.md) for official, unmodified
+**Ubuntu 26.10 or 26.04 LTS** images. Run `make -C linux ubuntu-ebbr-boot`
+for QEMU or follow the guide's `ubuntu-ebbr-boot` instructions for a configured
+single-hart KU15P. Ubuntu boots its own kernel and initrd through U-Boot and
+GRUB. A separate NoCloud seed supplies the guest configuration. Writes go to
+a QEMU overlay or a KU15P raw copy, leaving the verified image unchanged.
 
-Use the board-kernel targets below for KU5P, SMP, custom storage or a
-shared kernel across Ubuntu, Debian and Alpine. For the separate LiteX BIOS
-and Buildroot workflow see [LiteX netboot](../litex/NETBOOT.md).
+## Legacy / Optional custom kernel and extracted rootfs
 
-## Build and boot a board kernel
+The board targets below use [`distro.py`](scripts/distro.py) and
+[`distro_lib`](scripts/distro_lib/) for KU5P, SMP, custom storage or a shared
+kernel across Ubuntu, Debian and Alpine. They can build a board kernel and
+extract a distribution rootfs. The EBBR image workflow skips both steps.
+For LiteX BIOS and Buildroot, see [LiteX netboot](../litex/NETBOOT.md).
 
 The `ubuntu-boot`, `debian-boot` and `alpine-boot` targets use each board's SystemVerilog SoC.
 Shared code, Linux sources, and benchmark tools live under `fpga/common/`; board
 profiles select the physical NIC, MAC address, loader IP, and hostname. The boot chain is
-boot ROM → small RAM TFTP loader → OpenSBI/Linux → Ethernet → distribution `/sbin/init`
+boot ROM -> small RAM TFTP loader -> OpenSBI/Linux -> Ethernet -> distribution `/sbin/init`
 (`systemd` for Ubuntu 26.10 / Debian 13 `Trixie`, `OpenRC` + `BusyBox` + `musl` for
 Alpine 3.24) over persistent NFS, DDR4 `squashfs` (`OverlayFS`), DDR4 `ramroot`, or
 VirtIO/NVMe/SDHCI block storage. The default preset is RV64 `default` (RVA23U64/RVA23S64;
@@ -263,7 +266,7 @@ fpga/litex/.venv/bin/python -m unittest discover \
   -s fpga/litex/tests -p 'test_cm005_*.py'
 ```
 
-## Standard DMA Block Devices, `virtio-mmio` NIC, and QEMU I/O Bridge
+## Standard DMA block devices, VirtIO-MMIO NIC and RQIO host bridge
 
 [`distro.config`](linux/distro.config) also builds in upstream mainline drivers for:
 
@@ -288,9 +291,9 @@ and supports bounce buffers for packet buffers when configured. The RTL also
 accepts VERSION_1 as the only negotiated transport bit. Reset drains the
 outstanding AXI transaction before the MMIO write completes, so a later driver
 can reuse queue memory.
-[U-Boot MMIO](https://github.com/u-boot/u-boot/blob/v2026.01/drivers/virtio/virtio_mmio.c) ·
-[Network](https://github.com/u-boot/u-boot/blob/v2026.01/drivers/virtio/virtio_net.c) ·
-[Feature negotiation](https://github.com/u-boot/u-boot/blob/v2026.01/drivers/virtio/virtio-uclass.c) ·
+[U-Boot MMIO](https://github.com/u-boot/u-boot/blob/v2026.01/drivers/virtio/virtio_mmio.c) |
+[Network](https://github.com/u-boot/u-boot/blob/v2026.01/drivers/virtio/virtio_net.c) |
+[Features](https://github.com/u-boot/u-boot/blob/v2026.01/drivers/virtio/virtio-uclass.c) |
 [Split ring](https://github.com/u-boot/u-boot/blob/v2026.01/drivers/virtio/virtio_ring.c)
 
 Linux uses the DMA mapping API when ACCESS_PLATFORM is negotiated. The native
@@ -302,8 +305,8 @@ invalidates CPU reservations on a probed line, so the board DT defaults to
 legacy non-coherent bitstreams). The RTL publishes `used.idx` before checking
 the driver's interrupt suppression flag, allowing Linux to re-enable callbacks
 while RX DMA is in flight.
-[Linux MMIO](https://github.com/torvalds/linux/blob/v6.18/drivers/virtio/virtio_mmio.c) ·
-[Split ring](https://github.com/torvalds/linux/blob/v6.18/drivers/virtio/virtio_ring.c) ·
+[Linux MMIO](https://github.com/torvalds/linux/blob/v6.18/drivers/virtio/virtio_mmio.c) |
+[Split ring](https://github.com/torvalds/linux/blob/v6.18/drivers/virtio/virtio_ring.c) |
 [Network](https://github.com/torvalds/linux/blob/v6.18/drivers/net/virtio_net.c)
 
 ### Root and NoCloud disks
@@ -330,9 +333,8 @@ python3 tools/qemu_io_bridge/raptor_qemu_bridge.py --transport udp \
   --backend builtin --disk "$ROOT_DISK" --cidata "$SEED"
 ```
 
-Use `--backend qemu` for QEMU's block devices, with `--ram-mb` set to the
-guest RAM size so the proxy can address all guest DMA buffers. Both backends expose
-`--cidata` as read-only with VIRTIO_BLK_F_RO. Use `--blk1` for a writable
+The built-in RQIO host exposes `--cidata` as read-only with VIRTIO_BLK_F_RO.
+Keep it running while the guest uses the disks. Use `--blk1` for a writable
 second disk or `--blk1-ro` to write-protect it. The bundle records the host
 arguments in `rqio_blk1_args`. Its DTB describes the slots independently of
 the image filenames or root filesystem type. Check the root
@@ -342,10 +344,11 @@ the RNG, SDHCI and PCIe/NVMe windows. [RQIO host and device map](../../tools/qem
 
 ## 5-OS Footprint, SSH Interactivity, and Microbenchmark Comparison (50 MHz KU15P)
 
-Controlled measurements on MLK-CU08-KU15P (`rv64-default-w4` @ 50 MHz, no L2,
-`rapt_fpga_soc` with `VirtIO-Net`, 5 trials per SSH metric):
+Measurements used MLK-CU08-KU15P (`rv64-default-w4` at 50 MHz, no L2,
+`rapt_fpga_soc` with `VirtIO-Net`). Each SSH metric covers five trials.
+Warm SSH used `ControlMaster`. The `fork+exec` test ran `/bin/true`.
 
-| OS (`riscv64`) | Init & Libc | Idle RAM | Cold SSH | Warm SSH (`ControlMaster`) | `fork+exec` (`/bin/true`) | CoreMark (`CM/MHz` / IPC) |
+| OS (RV64) | Init & Libc | Idle RAM | Cold SSH | Warm SSH | `fork+exec` | CoreMark (CM/MHz / IPC) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | **Alpine 3.24.4** | `OpenRC` + `musl` | **13.5 MiB** | **16.46 s** | **1.12 s** | **294.5 ms** | 2.90 / 0.932 |
 | **NetBSD 11.1** | `rc.d` + BSD `libc` | **23.3 MiB** | **18.97 s** | 2.66 s | 842.5 ms | **3.18 / 1.086** |
