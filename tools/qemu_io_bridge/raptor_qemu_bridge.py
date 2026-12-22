@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import socket
 import struct
+import sys
 import time
 from typing import Callable
 
@@ -112,6 +113,27 @@ def _parse_host_port(spec: str, default_port: int = 9885) -> tuple[str, int]:
     return spec, default_port
 
 
+def udp_bridge_command(server, peer, port, disk, *, cidata=None, blk1=None,
+                       snapshot=False, trace_blk=False):
+    """Build the host command for a native board's two RQIO storage slots."""
+    if cidata and blk1:
+        raise ValueError("choose one of cidata or blk1")
+    cmd = [
+        sys.executable, "-u", str(Path(__file__).resolve()),
+        "--transport", "udp", "--udp-bind", f"{server}:{port}", "--udp-peer", f"{peer}:{port}",
+        "--backend", "builtin", "--disk", str(disk), "--blk-irq", "3",
+    ]
+    if cidata:
+        cmd += ["--cidata", str(cidata.resolve())]
+    elif blk1:
+        cmd += ["--blk1", str(blk1.resolve())]
+    if snapshot:
+        cmd.append("--snapshot")
+    if trace_blk:
+        cmd.append("--trace-blk")
+    return cmd
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -145,6 +167,8 @@ def main() -> int:
     )
     parser.add_argument("--ram-mb", type=int, default=1024, help="Guest RAM aperture in MiB")
     parser.add_argument("--blk-irq", type=int, default=3, help="PLIC IRQ for VirtIO-Blk")
+    parser.add_argument("--trace-blk", action="store_true",
+                        help="Log built-in disk 0 request times, types, sectors and lengths")
     args = parser.parse_args()
 
     if args.blk1_ro and not (args.blk1 or args.cidata):
@@ -175,6 +199,8 @@ def main() -> int:
             snapshot=args.snapshot,
         )
 
+        backend.virtio_blk0.trace = args.trace_blk
+
     try:
         if args.transport == "unix":
             if not args.socket:
@@ -192,6 +218,7 @@ def main() -> int:
             b_host, b_port = _parse_host_port(args.udp_bind)
             p_host, p_port = _parse_host_port(args.udp_peer)
             tp = UdpTransport(b_host, b_port, p_host, p_port)
+            print(f"RQIO ready on {args.udp_bind} for {args.udp_peer}", flush=True)
         else:
             if not args.device:
                 parser.error("--device is required for --transport serial")

@@ -6,12 +6,8 @@ import fcntl
 import hashlib
 import json
 from pathlib import Path
-import shutil  # noqa: F401 - re-exported for test compatibility
 import subprocess
 import sys
-import threading  # noqa: F401 - re-exported for test compatibility
-
-from fpga_build import upgrade_rqio_dts  # noqa: F401
 
 COMMON = Path(__file__).resolve().parents[1]
 REPO = COMMON.parents[1]
@@ -70,7 +66,6 @@ from distro_lib import (  # noqa: E402, F401
     extract_debian_rootfs,
     inject_phram_dtb,
     inspect_combined_squashfs_initrd,
-    install_kernel_driver,
     is_openrc_rootfs,
     kernel,
     kernel_inputs,
@@ -295,7 +290,7 @@ def main():
         parser.error("the second disk requires --qemu-bridge 1")
     if not (args.virtio_net or args.qemu_bridge):
         print(
-            "DEPRECATED: private Ethernet drivers. Use --virtio-net 1 for mainline drivers.",
+            "DEPRECATED: legacy board NIC selection. Prefer --virtio-net 1.",
             file=sys.stderr,
         )
     require(1 <= args.jobs <= 32, "jobs must be between 1 and 32")

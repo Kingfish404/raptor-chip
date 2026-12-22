@@ -7,8 +7,10 @@ import fcntl
 import os
 from pathlib import Path
 import pty
+import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 
@@ -61,7 +63,7 @@ class DistroTests(unittest.TestCase):
         self.assertNotIn("# CONFIG_MMC is not set", lines)
         self.assertNotIn("# CONFIG_MTD is not set", lines)
 
-    def test_kernel_reuse_checks_driver_and_word_pio_provenance(self):
+    def test_legacy_nic_reuses_prebuilt_kernel(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             config = root / "kernel.config"
@@ -72,6 +74,8 @@ class DistroTests(unittest.TestCase):
             args = SimpleNamespace(kernel_dir=root, virtio_net=0)
             ubuntu.configure(FPGA / "rk-xcku5p-f")
             self.assertEqual(ubuntu.kernel(args), root)
+            with self.assertRaisesRegex(RuntimeError, "VIRTIO_NET=1"):
+                ubuntu.kernel_inputs(args)
             ubuntu.configure(FPGA / "mlk-cu08-ku15p")
             self.assertEqual(ubuntu.kernel(args), root)
 
@@ -88,7 +92,7 @@ class DistroTests(unittest.TestCase):
                 inputs = ubuntu.kernel_inputs(args)
                 self.assertEqual(inputs["nic"], "virtio_net")
                 self.assertEqual(set(inputs["driver"]), {"distro.config"})
-                ubuntu.install_kernel_driver(root / "absent-tree", inputs["nic"])
+                self.assertEqual(inputs["driver"]["distro.config"], ubuntu.sha(linux / "distro.config"))
             args.kernel_dir = root
             config = root / "kernel.config"
             for mode in ("y", "m"):
@@ -333,7 +337,7 @@ class DistroTests(unittest.TestCase):
             self.assertIn("x-systemd.automount", fstab)
 
     def test_squashfs_packaging_preserves_full_rootfs(self):
-        if ubuntu.shutil.which("mksquashfs") is None:
+        if shutil.which("mksquashfs") is None:
             self.skipTest("mksquashfs not installed")
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "rootfs"
@@ -349,7 +353,7 @@ class DistroTests(unittest.TestCase):
             self.assertTrue(out.is_file())
             self.assertEqual(out.read_bytes()[:4], b"hsqs")
             self.assertTrue((root / "usr/share/doc/pkg/README").is_file())
-            if ubuntu.shutil.which("riscv64-linux-gnu-gcc") is not None:
+            if shutil.which("riscv64-linux-gnu-gcc") is not None:
                 cpio_gz = Path(temp) / "initramfs.cpio.gz"
                 cpio_sz = ubuntu.build_switchroot_initramfs(cpio_gz, "riscv64-linux-gnu-")
                 self.assertGreater(cpio_sz, 0)
@@ -361,7 +365,7 @@ class DistroTests(unittest.TestCase):
                 self.assertEqual((packed_cpio, packed_sqsh), (found_cpio, found_sqsh))
 
     def test_runtime_dtb_stamps_epoch_proxy_and_mirror(self):
-        if ubuntu.shutil.which("dtc") is None or ubuntu.shutil.which("fdtget") is None:
+        if shutil.which("dtc") is None or shutil.which("fdtget") is None:
             self.skipTest("dtc/fdtget not installed")
         with tempfile.TemporaryDirectory() as temp:
             dts = Path(temp) / "test.dts"
@@ -420,7 +424,7 @@ class DistroTests(unittest.TestCase):
             initrd = Path(temp) / "alpine-initrd.img"
             ubuntu.build_ramroot(root, initrd, "192.168.50.1", root)
             self.assertGreater(initrd.stat().st_size, 0)
-            if ubuntu.shutil.which("mksquashfs") is not None:
+            if shutil.which("mksquashfs") is not None:
                 sqsh = Path(temp) / "alpine.sqsh"
                 ubuntu.build_squashfs(root, sqsh, "192.168.50.1", root, use_sudo=False)
                 self.assertEqual(sqsh.read_bytes()[:4], b"hsqs")
@@ -490,7 +494,7 @@ class DistroTests(unittest.TestCase):
                     req = conn.recv(64)
                     conn.sendall(b"OK:" + req)
 
-            worker = ubuntu.threading.Thread(target=serve_once, daemon=True)
+            worker = threading.Thread(target=serve_once, daemon=True)
             worker.start()
             with ubuntu.board_proxy_context(f"http://127.0.0.1:{up_port}", "127.0.0.1") as url:
                 relay_port = int(url.rsplit(":", 1)[1])
@@ -526,7 +530,7 @@ class DistroTests(unittest.TestCase):
             (tree / "sub").mkdir(parents=True)
             (tree / "sub/hot.bin").write_bytes(b"R" * 8192)
             (tree / "sub/skip.a").write_bytes(b"A" * 4096)
-            host_cc = ubuntu.shutil.which("gcc")
+            host_cc = shutil.which("gcc")
             if host_cc is not None:
                 host_bin = tmp_path / "raptor-ramcache-host"
                 ubuntu.run([host_cc, "-O2", "-Wall", "-Wextra", "-Werror",
@@ -534,7 +538,7 @@ class DistroTests(unittest.TestCase):
                             "-o", str(host_bin)])
                 ubuntu.run([str(host_bin), "--oneshot", "--total-mb", "16",
                             "--pin-mb", "4", "--root", str(tree)])
-            if ubuntu.shutil.which("riscv64-linux-gnu-gcc") is not None:
+            if shutil.which("riscv64-linux-gnu-gcc") is not None:
                 rv_bin = ubuntu.build_ramcache_daemon(tmp_path / "raptor-ramcache")
                 self.assertIsNotNone(rv_bin)
                 self.assertTrue(rv_bin.is_file())

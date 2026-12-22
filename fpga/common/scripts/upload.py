@@ -111,6 +111,29 @@ def load(serial, address, data):
         ack(serial)
 
 
+def wait_for_rom(serial):
+    """Echo the banner while waiting for the RAPT packet loader."""
+    tail = b""
+    while not tail.endswith(b"RAPT ready\r\n"):
+        value = serial.read(timeout=60)
+        os.write(1, value)
+        tail = (tail + value)[-32:]
+
+
+def start_stage(serial, stage, address):
+    """Upload a RAM loader and transfer control to it using RAPT op 2."""
+    termios.tcflush(serial.fd, termios.TCIFLUSH)
+    load(serial, address, stage.read_bytes())
+    serial.write(packet(2, address, 0))
+    ack(serial)
+
+
+def stream_console(serial):
+    while True:
+        if select.select([serial.fd], [], [], 1)[0]:
+            os.write(1, os.read(serial.fd, 4096))
+
+
 def number(value):
     return int(value, 0)
 
@@ -162,11 +185,7 @@ def main():
     serial = Serial(args.port, args.baud)
     try:
         if args.wait_ready:
-            tail = b""
-            while not tail.endswith(b"RAPT ready\r\n"):
-                c = serial.read(timeout=60)
-                os.write(1, c)
-                tail = (tail + c)[-32:]
+            wait_for_rom(serial)
         else:
             # Drain stale banner bytes; callers must already have seen ready.
             termios.tcflush(serial.fd, termios.TCIFLUSH)
@@ -188,9 +207,7 @@ def main():
                 serial.write(packet(2, args.entry, args.dtb))
                 ack(serial)
         if args.console:
-            while True:
-                if select.select([serial.fd], [], [], 1)[0]:
-                    os.write(1, os.read(serial.fd, 4096))
+            stream_console(serial)
     finally:
         serial.close()
 

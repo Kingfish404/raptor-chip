@@ -34,7 +34,6 @@ from .images import (
 from .kernel import (
     board_directory,
     configure_kernel,
-    install_kernel_driver,
     kernel,
     kernel_inputs,
     kernel_nic,
@@ -109,7 +108,6 @@ __all__ = [
     "extract_debian_rootfs",
     "inject_phram_dtb",
     "inspect_combined_squashfs_initrd",
-    "install_kernel_driver",
     "is_openrc_rootfs",
     "kernel",
     "kernel_inputs",

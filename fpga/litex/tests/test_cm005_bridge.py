@@ -217,7 +217,8 @@ class BridgeMACPipelineTest(unittest.TestCase):
                 stats["ba_drop"] = (yield ba.dropped.status)
                 yield
 
-        run_simulation(simulation_fragment(dut),
+        run_simulation(
+            simulation_fragment(dut),
             {"eth_rx": drive(a, inputs_a, True), "eth_b_rx": drive(b, inputs_b, False),
              "eth_tx": monitor(a, outputs_a), "eth_b_tx": monitor(b, outputs_b), "sys": status()},
             clocks={"sys": 20000, "eth_rx": 6400, "eth_b_rx": 8000,
@@ -235,8 +236,9 @@ class BridgeMACPipelineTest(unittest.TestCase):
 
 
 class SwitchTest(unittest.TestCase):
-    def exercise(self, frames, *, blocked=None, errors=None, slots=8):
-        dut = CM005Switch(slots=slots)
+    def exercise(self, frames, *, blocked=None, errors=None, slots=None):
+        # The overflow case needs the same small capacity at both physical and CPU outputs.
+        dut = CM005Switch() if slots is None else CM005Switch(slots=slots, cpu_rx_slots=slots)
         output = [[], [], []]
         partial = [bytearray(), bytearray(), bytearray()]
         stats = {}
@@ -391,7 +393,8 @@ class SlowTXTest(unittest.TestCase):
                             if current:
                                 underflows.append(len(current))
                         yield
-                run_simulation(simulation_fragment(dut),
+                run_simulation(
+                    simulation_fragment(dut),
                     {'sys': driver(), 'eth_tx': monitor()},
                     clocks={'sys': round(1e12/frequency), 'eth_tx': 8000, 'eth_rx': 8000})
                 self.assertEqual(output, [framed(frame) for frame in frames])

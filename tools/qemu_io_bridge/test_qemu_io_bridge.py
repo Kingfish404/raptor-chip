@@ -13,7 +13,10 @@ import time
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from rqio.protocol import DmaRequester
 from raptor_qemu_bridge import (
     BuiltinBackend,
     GoldfishRtcMmio,
@@ -152,6 +155,47 @@ class BlockQueue:
 
 
 class TestQemuIoBridge(unittest.TestCase):
+    def test_exclusive_udp_and_wrong_sender(self):
+        def udp():
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.addCleanup(sock.close)
+            sock.bind(("127.0.0.1", 0))
+            return sock
+
+        peer, other = udp(), udp()
+        host = UdpTransport("127.0.0.1", 0, *peer.getsockname())
+        self.addCleanup(host.close)
+        endpoint = host.sock.getsockname()
+        with self.assertRaises(OSError):
+            UdpTransport(*endpoint, *peer.getsockname())
+        other.sendto(b"unexpected", endpoint)
+        self.assertEqual(host.recv_msg_timeout(0.03), b"")
+        other.sendto(b"unexpected", endpoint)
+        peer.sendto(b"expected", endpoint)
+        self.assertEqual(host.recv_msg(), b"expected")
+        self.assertEqual(host.peer, peer.getsockname())
+
+    def test_refuse_short_dma_read(self):
+        tp = mock.Mock()
+        tp.recv_msg_timeout.return_value = struct.pack(
+            "<2sBBHHB3x", MAGIC, PROTO_VER, MSG_DMA_READ_RESP, 1, 8, 0) + b"half"
+        with self.assertRaisesRegex(RuntimeError, "short FPGA DMA read"):
+            DmaRequester(tp).dma_read(RAM_BASE, 8)
+
+    def test_disk_exclusivity_and_format(self):
+        with tempfile.TemporaryDirectory() as td:
+            disk = Path(td) / "os.img"
+            disk.write_bytes(bytes(4096))
+            backend = BuiltinBackend(disk_path=disk)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    BuiltinBackend(disk_path=disk)
+            finally:
+                backend.close()
+            disk.write_bytes(b"QFI\xfb" + bytes(4092))
+            with self.assertRaisesRegex(ValueError, "qcow2"):
+                BuiltinBackend(disk_path=disk)
+
     def test_slip_crc16_roundtrip_with_escapes(self) -> None:
         payload = bytes([0x52, 0x51, 0x01, 0xC0, 0xDB, 0xDC, 0xDD, 0x00, 0xFF])
         encoded = slip_encode(payload)
@@ -290,8 +334,10 @@ class TestQemuIoBridge(unittest.TestCase):
             self.assertTrue(fpga.irq_mask & (1 << 11))
         finally:
             fpga.tp.close()
+            t.join(timeout=2)
             s_host.close()
             backend.close()
+            self.assertFalse(t.is_alive())
 
     def test_builtin_virtio_rng_and_goldfish_rtc_over_rqio(self) -> None:
         s_host, s_fpga = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -372,8 +418,10 @@ class TestQemuIoBridge(unittest.TestCase):
             self.assertEqual(fpga.mmio(0x0010_1018, 2, False), 0)
         finally:
             fpga.tp.close()
+            t.join(timeout=2)
             s_host.close()
             backend.close()
+            self.assertFalse(t.is_alive())
 
     def test_goldfish_rtc_atomic_latch_and_alarm_unit(self) -> None:
         fake_now = [0]
@@ -508,8 +556,10 @@ class TestQemuIoBridge(unittest.TestCase):
                 self.assertTrue(fpga.irq_mask & (1 << 11))
             finally:
                 fpga.tp.close()
+                t.join(timeout=2)
                 s_host.close()
                 backend.close()
+                self.assertFalse(t.is_alive())
 
     def exercise_dual_disk_cli(self, backend_name, seed_option, *extra):
         with tempfile.TemporaryDirectory() as td:
@@ -579,6 +629,11 @@ class TestQemuIoBridge(unittest.TestCase):
                 self.assertEqual(disk1.completion(), (2, 0))
                 self.assertEqual(fpga.ram_read(disk0.data, 512), b"A" * 512)
                 self.assertEqual(fpga.ram_read(disk1.data, 512), (b"S" if protected else b"B") * 512)
+                if backend_name == "builtin":
+                    self.assertTrue(disk0.read(0x010) & (1 << 9))
+                    disk0.post(4, b"")
+                    disk0.notify()
+                    self.assertEqual(disk0.completion(), (3, 0))
                 disk0.write(0x070, 0)
                 self.assertEqual(fpga.irq_mask, 1 << 7)
                 self.assertEqual(disk1.read(0x044), 1)
@@ -626,43 +681,6 @@ class TestQemuIoBridge(unittest.TestCase):
             finally:
                 backend.close()
 
-    @unittest.skipUnless(
-        shutil.which("dtc") and shutil.which("fdtget"),
-        "dtc/fdtget not installed",
-    )
-    def test_runtime_dtb_moves_old_rtc_off_seed_disk(self):
-        from os_image_boot import prepare_runtime_dtb
-        with tempfile.TemporaryDirectory() as td:
-            out = Path(td)
-            dts = out / "old.dts"
-            dts.write_text("""/dts-v1/;
-/ {
-    #address-cells = <2>; #size-cells = <2>;
-    chosen {};
-    aliases { rtc0 = &old_rtc; };
-    soc {
-        #address-cells = <2>; #size-cells = <2>; ranges;
-        plic: interrupt-controller { interrupt-controller; #interrupt-cells = <1>; #address-cells = <0>; };
-        old_rtc: rtc@10004000 { compatible = "google,goldfish-rtc"; reg = <0 0x10004000 0 0x1000>;
-                                interrupt-parent = <&plic>; interrupts = <11>; };
-        virtio_mmio@10001000 { compatible = "virtio,mmio"; reg = <0 0x10001000 0 0x1000>;
-                               interrupt-parent = <&plic>; interrupts = <1>; dma-coherent; };
-    };
-};
-""")
-            base = out / "base.dtb"
-            subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", base, dts], check=True)
-            runtime = prepare_runtime_dtb(base, out / "runtime.dtb", ram_mb=0, blk1=True)
-            def get(node, prop, kind):
-                return subprocess.check_output(["fdtget", "-t", kind, runtime, node, prop], text=True).strip()
-            self.assertEqual(get("/aliases", "rtc0", "s"), "/soc/rtc@10009000")
-            self.assertEqual(get("/soc/rtc@10009000", "reg", "x"), "0 10009000 0 1000")
-            self.assertEqual(get("/soc/rtc@10009000", "interrupts", "i"), "6")
-            self.assertEqual(get("/soc/virtio_mmio@10001000", "interrupts", "i"), "3")
-            self.assertEqual(get("/soc/virtio_mmio@10004000", "reg", "x"), "0 10004000 0 1000")
-            self.assertEqual(get("/soc/virtio_mmio@10004000", "interrupts", "i"), "7")
-            self.assertEqual(get("/soc/virtio_mmio@10004000", "dma-coherent", "s"), "")
-
     def test_udp_transport_blk_qsel_mmap_snapshot_and_dedup(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             disk_file = Path(td) / "test.raw"
@@ -683,7 +701,13 @@ class TestQemuIoBridge(unittest.TestCase):
             fpga_sock.bind(("127.0.0.1", 0))
             fpga_port = fpga_sock.getsockname()[1]
 
-            host_tp = UdpTransport("127.0.0.1", 0, "127.0.0.1", fpga_port)
+            class TestTransport(UdpTransport):
+                # UDP has no EOF. Wake the receiver before closing its socket.
+                def recv_msg(self):
+                    data = super().recv_msg()
+                    return None if data == b"test-done" else data
+
+            host_tp = TestTransport("127.0.0.1", 0, "127.0.0.1", fpga_port)
             host_port = host_tp.sock.getsockname()[1]
 
             t = threading.Thread(
@@ -725,31 +749,13 @@ class TestQemuIoBridge(unittest.TestCase):
                 self.assertEqual(udp_mmio(13, 0x1000_1034, 2, False), 0)
                 rw_be.disk[0:4] = b"PERS"
             finally:
+                fpga_sock.sendto(b"test-done", ("127.0.0.1", host_port))
+                t.join(timeout=2)
                 fpga_sock.close()
                 host_tp.close()
                 rw_be.close()
+                self.assertFalse(t.is_alive())
             self.assertEqual(disk_file.read_bytes()[0:4], b"PERS")
-
-    @unittest.skipUnless(
-        shutil.which("dtc") and shutil.which("riscv64-unknown-elf-gcc"),
-        "dtc or riscv64-unknown-elf-gcc not installed",
-    )
-    def test_os_image_boot_uses_unified_ebbr_firmware(self):
-        from os_image_boot import build_ebbr_bundle, build_firmware, ensure_ebbr_upstream
-
-        fw_dyn, ub_bin = ensure_ebbr_upstream()
-        self.assertTrue(fw_dyn.is_file())
-        self.assertTrue(ub_bin.is_file())
-        with tempfile.TemporaryDirectory() as td:
-            work = Path(td)
-            dyn2, ub2 = build_firmware(work)
-            self.assertEqual(dyn2, fw_dyn)
-            self.assertEqual(ub2, ub_bin)
-            bundle = build_ebbr_bundle(work, smp=True)
-            for key in ("bootrom", "fw_dynamic", "uboot", "dtb", "header"):
-                self.assertTrue(bundle[key].is_file(), f"missing {key}")
-            self.assertLess(bundle["bootrom"].stat().st_size, 512)
-            self.assertEqual(bundle["header"].read_bytes()[:4], b"EBBR")
 
 
 if __name__ == "__main__":

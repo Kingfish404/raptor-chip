@@ -22,12 +22,15 @@ def kernel_inputs(args):
     import distro
 
     driver = distro.kernel_nic(args)
-    files = ["distro.config"]
-    builder_fns = (kernel_nic, kernel_inputs, configure_kernel, install_kernel_driver, kernel)
+    distro.require(
+        driver in ("virtio_net", "liteeth"),
+        "mainline Linux needs VIRTIO_NET=1 on this board or a prebuilt UBUNTU_KERNEL_DIR",
+    )
+    builder_fns = (kernel_nic, kernel_inputs, configure_kernel, kernel)
     return {
         "kernel": json.loads((distro.COMMON / "linux/kernel-source.json").read_text()),
         "nic": driver,
-        "driver": {name: distro.sha(distro.COMMON / "linux" / name) for name in files},
+        "driver": {"distro.config": distro.sha(distro.COMMON / "linux/distro.config")},
         "compiler": subprocess.check_output([args.cross + "gcc", "--version"], text=True),
         "opensbi": distro.opensbi_fingerprint(),
         "builder": distro.digest(
@@ -49,13 +52,12 @@ def configure_kernel(tree, obj, args):
     distro.run(make + ["defconfig"])
     command = [tree / "scripts/config", "--file", obj / ".config"]
     driver = distro.kernel_nic(args)
-    private_nics = {"RAPTOR_ETH": "raptor", "LITEX_LITEETH": "liteeth"}
     for line in (distro.COMMON / "linux/distro.config").read_text().splitlines():
         setting = re.fullmatch(r"CONFIG_(\w+)=(.*)", line)
         disabled = re.fullmatch(r"# CONFIG_(\w+) is not set", line)
         if setting:
             name, value = setting.groups()
-            if name in private_nics and driver != private_nics[name]:
+            if name == "LITEX_LITEETH" and driver != "liteeth":
                 continue
             if value == "y":
                 command += ["-e", name]
@@ -84,12 +86,8 @@ def configure_kernel(tree, obj, args):
     )
     for name in required_builtins:
         distro.require(f"CONFIG_{name}=y\n" in config, "resolved kernel lacks built-in " + name)
-    for name, nic in private_nics.items():
-        if nic == driver:
-            distro.require(
-                f"CONFIG_{name}=y\n" in config,
-                "resolved kernel lacks built-in " + name,
-            )
+    if driver == "liteeth":
+        distro.require("CONFIG_LITEX_LITEETH=y\n" in config, "kernel lacks built-in LITEX_LITEETH")
     for name in ("VT", "BLK_DEV_LOOP"):
         distro.require(
             f"CONFIG_{name}=y\n" not in config,
@@ -100,12 +98,6 @@ def configure_kernel(tree, obj, args):
         "NFS boot requires empty initramfs and DT-provided command line",
     )
     return make
-
-
-def install_kernel_driver(tree, driver):
-    # Mainline VirtIO-Net (CONFIG_VIRTIO_NET) and LiteEth (CONFIG_LITEX_LITEETH)
-    # require no out-of-tree kernel drivers or patches.
-    _ = (tree, driver)
 
 
 def kernel(args):
@@ -189,7 +181,6 @@ def kernel(args):
         if not (tree / "Makefile").exists():
             with tarfile.open(archive) as bundle:
                 bundle.extractall(directory, filter="data")
-        distro.install_kernel_driver(tree, inputs["nic"])
         obj.mkdir(exist_ok=True)
         make = distro.configure_kernel(tree, obj, args)
         distro.run(make + ["-j" + str(args.jobs), "Image"])

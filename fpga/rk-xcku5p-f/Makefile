@@ -1,6 +1,5 @@
 # RK-XCKU5P-F board build: SoC bitstream and Linux distributions.
 # Run `make help` for every target and variable; see README.md for workflows.
-.DEFAULT_GOAL := help
 
 WITH_ETHERNET ?= 1 ## Add the onboard RGMII gigabit Ethernet MAC with VirtIO-Net NIC (0|1)
 WITH_JTAG_DEBUG ?= 0 ## Keep off by default on KU5P (217k LUTs); enable for small presets
@@ -10,10 +9,9 @@ BOARD_VARIABLES := WITH_ETHERNET
 BOARD_OPTIONS = --ethernet $(WITH_ETHERNET)
 
 include ../common/board.mk
-include ../common/distro.mk
 
-# Ubuntu uses the onboard Ethernet MAC.
-$(UBUNTU_BITSTREAM_TARGETS): override WITH_ETHERNET := 1
+# Distro builds use the onboard Ethernet MAC.
+$(DISTRO_BITSTREAM_TARGETS): override WITH_ETHERNET := 1
 
 # ============================================================================
 # Board tests

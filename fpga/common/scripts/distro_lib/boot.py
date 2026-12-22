@@ -13,6 +13,9 @@ import threading
 import time
 import urllib.parse
 
+from board_dtb import STORAGE_BUSES, rewrite_io_dtb
+from ebbr_firmware import inject_rng_seed
+
 ALLOWED_BLOCK_ROOTS = (
     "/dev/vda", "/dev/vda1", "/dev/nvme0n1", "/dev/nvme0n1p1",
     "/dev/mmcblk0", "/dev/mmcblk0p1",
@@ -84,32 +87,11 @@ def bootargs(args):
 
 def prune_unused_io_dtb(dtb_path, root_dev, qemu_bridge=False):
     """Strip unmapped legacy rtc@101000 and unused RQIO nodes in standalone boots."""
-    import distro
-
-    dts = subprocess.check_output(
-        ["dtc", "-I", "dtb", "-O", "dts", str(dtb_path)],
-        text=True,
-        stderr=subprocess.DEVNULL,
-    )
-    original = dts
-    if qemu_bridge:
-        dts = distro.upgrade_rqio_dts(dts, blk1=True)
-    patterns = [r"\n\s*rtc@101000\s*\{.*?\n\s*\};"]
+    remove = ["rtc@101000"]
     if not qemu_bridge and root_dev in ("nfs", "ramroot", "squashfs"):
-        patterns += [
-            r"\n\s*virtio_mmio@10001000\s*\{.*?\n\s*\};",
-            r"\n\s*virtio_mmio@10003000\s*\{.*?\n\s*\};",
-            r"\n\s*virtio_mmio@10004000\s*\{.*?\n\s*\};",
-            r"\n\s*sdhci@42000000\s*\{.*?\n\s*\};",
-            r"\n\s*pci@41000000\s*\{.*?\n\s*\};",
-        ]
-    for pat in patterns:
-        dts = re.sub(pat, "", dts, flags=re.S)
-    if dts != original:
-        with tempfile.TemporaryDirectory(prefix=".prune-dts-", dir=dtb_path.parent) as temp:
-            dts_file = Path(temp) / "ubuntu.dts"
-            dts_file.write_text(dts)
-            distro.run(["dtc", "-I", "dts", "-O", "dtb", "-o", str(dtb_path), str(dts_file)])
+        remove.extend(STORAGE_BUSES)
+        remove.extend(("virtio_mmio@10001000", "virtio_mmio@10003000", "virtio_mmio@10004000"))
+    rewrite_io_dtb(dtb_path, dtb_path, rqio=qemu_bridge, blk1=qemu_bridge, remove=remove)
 
 
 def serve(args, remove=False):
@@ -163,15 +145,12 @@ def check(args):
         )
     else:
         node = distro.PROFILE["ubuntu"]["ethernet_node"]
-        if net["driver"] in ("raptor_dma", "native_dma"):
-            allowed_eth = {"raptor,ethernet-v2", "raptor,native-ethernet-v2"}
-        elif net["driver"] == "liteeth":
+        if net["driver"] == "liteeth":
             allowed_eth = {"litex,liteeth"}
         else:
             allowed_eth = {"raptor,ethernet-v1", "raptor,native-ethernet-v1"}
         distro.require(get(node, "compatible") in allowed_eth, "bundle Ethernet driver mismatch")
-        if net["driver"] in ("raptor", "native") or (
-                net["driver"] in ("raptor_dma", "native_dma") and not net.get("fixed_link")):
+        if net["driver"] in ("raptor", "native"):
             distro.require(get(node, "phy-mode") == "rgmii-txid", "wrong PHY delay mode")
     root_dev = getattr(args, "root_device", "nfs") or "nfs"
     has_rqio_disk = bool(
@@ -378,11 +357,7 @@ def stamp_runtime_dtb(dtb, *, host_epoch=None, http_proxy=None, apt_mirror=None,
                       mac_override=None, eth_node=None):
     import distro
 
-    subprocess.run(
-        ["fdtput", "-t", "bx", str(dtb), "/chosen", "rng-seed",
-         *[f"{b:02x}" for b in os.urandom(64)]],
-        check=True,
-    )
+    inject_rng_seed(dtb, size=64)
     epoch = int(time.time()) if host_epoch is None else int(host_epoch)
     distro.require(epoch >= 0, "invalid host epoch")
     subprocess.run(

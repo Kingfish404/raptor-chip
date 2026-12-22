@@ -1,4 +1,5 @@
 """Unit and integration tests for EBBR/UEFI DTB and zero-mod Ubuntu tooling."""
+import hashlib
 import io
 import os
 import json
@@ -12,10 +13,13 @@ import tempfile
 import threading
 import zlib
 import unittest
+from unittest import mock
 from contextlib import redirect_stdout
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import uboot_efi
+import ubuntu_cloud
+import ebbr_upki
 from uboot_efi import (
     DEFAULT_DTS,
     ESP_GUID,
@@ -125,8 +129,11 @@ class UefiDeviceTreeTest(unittest.TestCase):
                     plic = '/soc/interrupt-controller@c000000'
                     self.assertEqual(get(plic, 'riscv,ndev', 'u'), '31')
                     self.assertEqual(get('/soc/serial@10000000', 'interrupts', 'u'), '1')
-                    self.assertEqual(get('/soc/rtc@101000', 'compatible'), 'google,goldfish-rtc')
-                    self.assertEqual(get('/soc/rtc@101000', 'interrupts', 'u'), '6')
+                    rtc = '10009000' if board == 'raptor-ku15p-ebbr' else '101000'
+                    node = '/soc/rtc@' + rtc
+                    self.assertEqual(get(node, 'compatible'), 'google,goldfish-rtc')
+                    self.assertEqual(get(node, 'reg', 'x'), f'0 {rtc} 0 1000')
+                    self.assertEqual(get(node, 'interrupts', 'u'), '6')
                     for bus, irq in [('virtio_blk0@10001000', 3), ('virtio_net@10002000', 2),
                                      ('virtio_rng@10003000', 5), ('virtio_blk1@10004000', 7),
                                      ('sdhci@42000000', 4)]:
@@ -144,6 +151,110 @@ class UefiDeviceTreeTest(unittest.TestCase):
                     for reset, value in [('reboot', '7777'), ('poweroff', '5555')]:
                         self.assertEqual(get('/' + reset, 'compatible'), 'syscon-' + reset)
                         self.assertEqual(get('/' + reset, 'value', 'x'), value)
+
+
+class UbuntuCloudTest(unittest.TestCase):
+    def test_release_point_and_daily(self):
+        for series, build, stem, suffix in [
+            ('26.04', 'release', 'ubuntu-26.04.1', 'releases/resolute/release'),
+            ('26.10', 'release-20261201.1', 'ubuntu-26.10', 'releases/stonking/release-20261201.1'),
+            ('26.10', 'current', 'stonking', 'stonking/current'),
+            ('26.04', '20260701', 'resolute', 'resolute/20260701'),
+        ]:
+            self.assertTrue(ubuntu_cloud.directory(series, build).endswith('/' + suffix))
+            name = stem + '-server-cloudimg-riscv64.img'
+            line = 'f' * 64 + ' *' + name
+            sums = line.replace('riscv64', 'amd64') + '\n' + line + '\n' + line + '.manifest'
+            self.assertEqual(ubuntu_cloud.manifest_entry(sums, series, build), ('f' * 64, name))
+            with self.assertRaises(ValueError):
+                ubuntu_cloud.manifest_entry(sums + '\n' + line, series, build)
+            with self.assertRaises(ValueError):
+                ubuntu_cloud.manifest_entry(line + '.xz', series, build)
+        with self.assertRaises(ValueError):
+            ubuntu_cloud.directory('26.10', 'release/../current')
+
+    def test_bad_signature_prevents_image_download(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            keyring = cache / 'keyring'
+            keyring.touch()
+            failure = subprocess.CalledProcessError(1, 'gpgv')
+            with mock.patch.object(ubuntu_cloud, 'download') as fetch, \
+                    mock.patch.object(subprocess, 'run', side_effect=failure) as check:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    ubuntu_cloud.fetch_verified(cache, '26.10', 'release', keyring)
+                self.assertEqual(check.call_args.args[0][:3], ['gpgv', '--keyring', keyring.resolve()])
+                self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(list(cache.iterdir()), [keyring])
+
+    @unittest.skipUnless(shutil.which('qemu-img'), 'qemu-img required')
+    def test_guest_writes_persist_only_in_separate_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            src = work / 'ubuntu.img'
+            make_synthetic_gpt_image(src)
+            digest = sha256_file(src)
+            report = dict(image=str(src), format='raw', sha256_before=digest,
+                          disk_size_bytes=src.stat().st_size)
+            raw = ubuntu_cloud.working_disk(work, report, 'ku15p')
+            self.assertEqual(raw.read_bytes(), src.read_bytes())
+            with raw.open('r+b') as f:
+                f.seek(8192)
+                f.write(b'update')
+            self.assertEqual(ubuntu_cloud.working_disk(work, report, 'ku15p'), raw)
+            self.assertEqual(raw.read_bytes()[8192:8198], b'update')
+            overlay = ubuntu_cloud.working_disk(work, report, 'qemu')
+            self.assertEqual(ubuntu_cloud.working_disk(work, report, 'qemu'), overlay)
+            self.assertEqual(sha256_file(src), digest)
+            for target in ('qemu', 'ku15p'):
+                with self.assertRaisesRegex(ValueError, 'different base'):
+                    ubuntu_cloud.working_disk(work, dict(report, sha256_before='1' * 64), target)
+            raw.unlink()
+            raw.hardlink_to(src)
+            with self.assertRaisesRegex(ValueError, 'alias'):
+                ubuntu_cloud.working_disk(work, report, 'ku15p')
+
+    def test_slow_board_keeps_cloud_user_and_disables_auto_login(self):
+        key = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest'
+        user_data = render_user_data(ssh_authorized_keys=[key], slow_board=True,
+                                     serial_autologin=False, report_boot=True)
+        self.assertEqual(user_data.count(key), 1)
+        self.assertIn('  - default', user_data)
+        self.assertNotIn('  - name: "ubuntu"', user_data)
+        self.assertNotIn('autologin', user_data)
+        self.assertIn('ssh_genkeytypes: [ed25519]', user_data)
+        self.assertIn('/etc/systemd/system/user@.service.d/zz-raptor.conf', user_data)
+        self.assertIn('TimeoutStopSec=900s', user_data)
+        self.assertNotIn('GSSAPIAuthentication', user_data)
+        self.assertIn('modprobe kvm', user_data)
+        self.assertIn('modprobe dw_wdt', user_data)
+        self.assertIn('setpriv --reuid=upki --regid=upki', user_data)
+        self.assertNotIn('EBBR_UPKI', render_user_data())
+        self.assertIn('/run/cloud-init/instance-data.json', user_data)
+        self.assertNotIn('cloud-init query', user_data)
+        self.assertNotIn('runcmd:', user_data)
+        self.assertNotIn('systemctl daemon-reload', user_data)
+
+    def test_initial_revocation_filter_checks_digest_and_keeps_existing_cache(self):
+        data = b'filter'
+        name = '20261202-0-default.filter'
+        manifest = json.dumps({'files': [
+            {'filename': '../' + name},
+            {'filename': name + '.delta'},
+            {'filename': name, 'size': len(data), 'hash': hashlib.sha256(data).hexdigest()},
+        ]})
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(ebbr_upki, 'download') as get:
+            cache = Path(td)
+            get.side_effect = [manifest, b'broken', manifest, data, manifest]
+            with self.assertRaisesRegex(ValueError, 'manifest mismatch'):
+                ebbr_upki.prime(cache)
+            self.assertEqual(list(cache.iterdir()), [])
+            ebbr_upki.prime(cache)
+            self.assertEqual((cache / name).read_bytes(), data)
+            (cache / name).write_bytes(b'existing')
+            ebbr_upki.prime(cache)
+            self.assertEqual((cache / name).read_bytes(), b'existing')
+            self.assertEqual(get.call_count, 5)
 
 
 class CidataTest(unittest.TestCase):

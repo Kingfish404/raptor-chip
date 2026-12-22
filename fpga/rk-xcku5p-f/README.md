@@ -59,9 +59,10 @@ targets default to RV64 `default`, 50 MHz (with `CLOCK_MHZ=75` also timing-close
 `default`), DDR4, and onboard Ethernet (`debian-*` and `alpine-*` also support non-vector
 RV64 presets such as `RAPT_CONFIG=small`). Pass `UBUNTU_HTTP_PROXY=http://192.168.50.1:7890`
 at `*-boot` time to propagate HTTP/HTTPS proxy settings automatically to `apk`, `apt`,
-and SSH sessions. The controller's [register ABI](ETHERNET.md)
-and physical interface are board-specific; the Linux driver is under
-[`fpga/common/linux`](../common/linux/).
+and SSH sessions. The CPU uses the upstream VirtIO-MMIO network driver
+by default. The [shared configuration](../common/linux/distro.config) enables
+VirtIO. The [register ABI](ETHERNET.md) describes the older board MAC interface.
+The [stock Ubuntu EBBR launcher](../../docs/ebbr.md) targets QEMU and KU15P.
 
 For physical Ethernet checks, use `scripts/ethernet_synth.tcl` and
 `scripts/ethernet_route.tcl`; the latter routes only the MAC at the board pins.
@@ -190,12 +191,13 @@ Addresses are generated from `rtl/configs/memory_map.json`:
 
 | Region | Base address | Size / behavior |
 |---|---|---|
-| Goldfish RTC | `0x00101000` | 4 KiB wall-clock RTC; PLIC source 6 |
+| Goldfish RTC | `0x10009000` | 4 KiB wall-clock RTC; PLIC source 6 |
 | CLINT | `0x02000000` | Cluster timer; 1 MHz `mtime` |
 | PLIC | `0x0c000000` | Interrupt controller; UART source 1, Ethernet source 2 |
 | Scratch SRAM | `0x0f000000` | 8 KiB; includes the ROM monitor's stack |
 | UART | `0x10000000` | Byte-spaced 8250 registers, 115200 baud, 8N1 |
-| Ethernet | `0x18000000` | 64 KiB MMIO + packet SRAM when enabled (`ETHERNET.md`) |
+| VirtIO-Net | `0x10002000` | Default CPU NIC with PLIC source 2 |
+| Legacy Ethernet | `0x18000000` | 64 KiB MMIO + packet SRAM when enabled (`ETHERNET.md`) |
 | Boot ROM / reset vector | `0x20000000` | 64 KiB, initialized from `boot.hex` |
 | Main RAM | `0x80000000` | `RAM_BYTES` in BRAM mode; 1 GiB RV32 / 2 GiB RV64 in DDR mode |
 

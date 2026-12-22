@@ -5,11 +5,36 @@
 simulation via [`mmio-qemu-bridge.cc`](../../sim/csrc/mem/mmio-qemu-bridge.cc)) directly
 to upstream `qemu-system-riscv64` (or the self-contained `builtin` device model).
 
+## Boot official OS images
+
+Start with [Ubuntu 26.10 or 26.04 LTS via mainline EBBR](../../docs/ebbr.md).
+The Ubuntu launcher verifies the signed image manifest, checks the EFI fallback
+and uses a separate read-only NoCloud disk. From the repository root, with the
+host tools and public key described in the guide, run
+
+```sh
+make -C linux ubuntu-ebbr-fetch
+make -C linux ubuntu-ebbr-boot
+# Select the LTS release for either target with UBUNTU_SERIES=26.04
+```
+
+QEMU runs the entire guest locally and writes to a qcow2 overlay. On an already
+configured single-hart KU15P, the board's `ubuntu-ebbr-boot` target starts
+the [Ubuntu launcher](ubuntu_ebbr.py) with an RQIO UDP backend serving a
+writable raw copy and the seed. Keep the backend running until the guest has
+shut down. The base stays unchanged in both cases.
+
+[os_image_boot.py](os_image_boot.py) also boots FreeBSD and NetBSD with the
+same [firmware](../../linux/ebbr_firmware.py) and [QEMU helpers](../../linux/ebbr_qemu.py).
+Use `make -C app/freebsd qemu-pristine` or `make -C app/netbsd qemu-image-pristine-rv64`
+for a snapshot. Optional [BSD provisioning](bsd_provision.py) works on a separate
+disk. The FPGA path can load firmware over TFTP using the board's RAM loader.
+
 ## Memory Map & Interrupts
 
 | Device | Raptor Physical Address | Size | PLIC IRQ (FPGA / Sim) |
 | --- | --- | --- | --- |
-| `Goldfish RTC` (`google,goldfish-rtc`) | `0x00101000` | `4 KiB` | `6` / `6` |
+| `Goldfish RTC` (`google,goldfish-rtc`) | `0x10009000` (native FPGA) / `0x00101000` (sim) | `4 KiB` | `6` / `6` |
 | `virtio_blk0` (`virtio,mmio` v2) | `0x10001000` | `4 KiB` | `3` / `1` |
 | `VirtIO-Net` (`virtio,mmio` v2) | `0x10002000` | `4 KiB` | `2` / `2` |
 | `VirtIO-RNG` (`virtio,mmio` v2) | `0x10003000` | `4 KiB` | `5` / `5` |
@@ -18,12 +43,14 @@ to upstream `qemu-system-riscv64` (or the self-contained `builtin` device model)
 | `SDHCI` (`arasan,sdhci-8.9a` v3.00) | `0x42000000` | `4 KiB` | `4` / `4` |
 | `PCIe 32-bit MMIO` (`NVMe` BAR0) | `0x50000000` | `256 MiB` | `11` (`INTA`) |
 
-Both block backends attach the root disk with `--disk` and an optional second
+Both backends attach the root disk with `--disk` and an optional second
 raw disk with `--blk1`. For a FAT or ISO9660 NoCloud seed, use `--cidata` to
 open the image read-only and advertise VIRTIO_BLK_F_RO. `--blk1-ro` also
 write-protects an explicit `--blk1` image. Each disk owns its virtqueue, used
 index and interrupt status. RQIO serializes transfer messages on the link while
 both queues can have outstanding requests and pending interrupts.
+Use raw disks with `--backend builtin`. Convert a qcow2 image into a separate
+raw copy before serving it. For disposable writes, add `--snapshot`.
 
 ## Transports & Backends
 
@@ -49,20 +76,15 @@ both queues can have outstanding requests and pending interrupts.
   forwarding MMIO, PLIC pending interrupts, and VirtIO/NVMe DMA descriptors
   directly to QEMU's upstream `virtio-blk-device`, `nvme`, and `sdhci-pci`.
 
-`os_image_boot.py` wraps `raptor_qemu_bridge.py` (`--transport udp`) +
-`fpga/common/scripts/netboot.py` (`VirtIO-Net` TFTP) + `OpenSBI + U-Boot UEFI`
-to boot unmodified upstream FreeBSD (`app/freebsd/`) and NetBSD (`app/netbsd/`)
-`.img`/`.raw` disk images directly on Raptor FPGA boards.
-
 ## Usage Examples
 
 ```sh
 # Run unit and live qemu-system-riscv64 DMA integration tests:
 python3 -m unittest discover -s tools/qemu_io_bridge -p 'test_*.py' -v
 
-# Connect FPGA board over host Ethernet interface to stock QEMU:
+# Set HOST_IFACE to the host Ethernet interface connected to the FPGA.
 sudo python3 tools/qemu_io_bridge/raptor_qemu_bridge.py \
-  --transport raw-eth --iface enp3s0 --backend qemu \
+  --transport raw-eth --iface "$HOST_IFACE" --backend qemu \
   --disk rootfs.ext4 --cidata cidata.img --nvme data.ext4
 
 # Connect Verilator simulation over Unix socket to stock QEMU:

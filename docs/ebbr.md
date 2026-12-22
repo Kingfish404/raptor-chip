@@ -1,101 +1,285 @@
-# RV64 Mainline EBBR & U-Boot Netboot Guide (Zero to SSH)
+# Boot official Ubuntu 26 images with mainline EBBR
 
-Raptor boots mainline Linux, Ubuntu, Debian, Alpine, NetBSD, and FreeBSD through
-one unified **EBBR firmware stack** with **zero custom Ethernet/TFTP bootloaders
-and zero out-of-tree kernel drivers**:
+Use `ubuntu-ebbr-boot` for **Ubuntu 26.10** (default) or **26.04 LTS** on RV64.
+Raptor boots the official RISC-V cloud disk through its EFI System Partition.
+The disk supplies GRUB, the distribution kernel, its modules, the initrd and
+the ext4 root. Only the Raptor handoff ROM is built locally.
 
 ```text
-ebbr_bootrom (416 B / 504 B SMP) -> Stock OpenSBI (fw_dynamic) -> Stock U-Boot (S-mode)
-  ├─ Path A (Netboot): VirtIO-Net DHCP -> TFTP boot.scr.uimg -> Image (+ initrd/NFS) -> SSH
-  └─ Path B (Disk):    GPT ESP -> GRUB (BOOTRISCV64.EFI) -> Upstream Ubuntu .img + CIDATA -> SSH
+Raptor ROM -> OpenSBI fw_dynamic -> S-mode U-Boot -> BOOTRISCV64.EFI
+           -> Ubuntu GRUB -> Ubuntu kernel + initrd -> cloud-init (NoCloud)
 ```
 
-The FPGA supplies only two board-specific artifacts: the tiny reset ROM
-(`ebbr_bootrom.hex`) and a static hardware DTB (`raptor-ku15p-ebbr.dts`,
-`raptor-ku15p-ebbr-smp2.dts`, or `raptor-ku5p-ebbr.dts`). KU15P maps 4 GiB DDR4
-and KU5P maps 2 GiB DDR4. Both expose IO-coherent `dma-coherent` VirtIO/SDHCI/NVMe
-devices, a 50 MHz NS16550 UART, a 1 MHz CLINT timebase, a Goldfish RTC, and a
-DesignWare APB watchdog (`snps,dw-wdt`).
-[OpenSBI handoff ABI][sbi] · [S-mode U-Boot][uboot] · [Ubuntu RISC-V images][ubuntu]
-
-| Hardware | Physical address | PLIC IRQ |
+| Goal | Entry point from the repository root | Guest writes |
 | --- | --- | --- |
-| BootROM / scratch SRAM | `0x20000000` / `0x20010000` | |
-| CLINT / PLIC (31 sources) | `0x02000000` / `0x0c000000` | |
-| NS16550 UART | `0x10000000` | 1 |
-| Syscon finisher / Goldfish RTC | `0x00100000` / `0x00101000` | RTC 6 |
-| Watchdog (`snps,dw-wdt`, FPGA boards) | `0x1000a000` | 8 |
-| VirtIO block 0 (Ubuntu) / net | `0x10001000` / `0x10002000` | 3 / 2 |
-| VirtIO RNG / block 1 (seed) | `0x10003000` / `0x10004000` | 5 / 7 |
-| SDHCI | `0x42000000` | 4 |
-| PCIe ECAM / MMIO (NVMe) | `0x41000000` / `0x50000000` | INTx 11–14 |
+| Verify a signed image | `make -C linux ubuntu-ebbr-fetch` | None |
+| Run Ubuntu in QEMU | `make -C linux ubuntu-ebbr-boot` | Persistent qcow2 overlay |
+| Run Ubuntu on a configured KU15P | `make -C fpga/mlk-cu08-ku15p ubuntu-ebbr-boot` with the archive and adapter options below | Persistent raw copy via RQIO |
+| Test the entire boot chain once | `make -C linux boot-qemu-ebbr EBBR_IMAGE="$base"` | Disposable snapshot |
 
-All six DMA devices declare `dma-coherent` and use the hardware IO-coherent path,
-so stock `u-boot-qemu` and upstream Linux kernels work unmodified with L1/L2
-write-back caches enabled. Syscon writes of `0x7777` reboot and `0x5555` power off.
+The verified base stays unchanged. Each guest gets its own read-only NoCloud
+seed. Ubuntu can update its kernel and boot files through its package manager.
+The KU15P launcher targets the single-hart 4 GiB RAPT UART configuration.
+For KU5P, multi-hart systems and custom roots see the
+[board distribution targets](../fpga/common/DISTRO.md).
+[U-Boot network boot](#u-boot-network-boot) is a separate option for a supplied Linux Image.
 
-## 1. Host Setup From Zero
+## Host setup
 
-### 1.1 Install host packages (Ubuntu / Debian host)
+On Ubuntu, install the host tools and prepare a public key for persistent boots.
+The QEMU executable must support `-cpu rva23s64` and emit
+`riscv,isa-extensions` in its device tree. The host distribution's default
+version may be too old. Check `qemu-system-riscv64 -cpu help` first.
 
 ```sh
 sudo apt update
-sudo apt install -y \
-  python3 make curl device-tree-compiler gcc-riscv64-unknown-elf \
-  binutils-riscv64-unknown-elf openssh-client util-linux \
-  qemu-system-riscv64 qemu-utils
-
-# Optional: needed for FPGA LAN netboot (DHCP/NFS) and JTAG loading
-sudo apt install -y dnsmasq nfs-kernel-server openocd mtools
+sudo apt install -y python3 make curl device-tree-compiler gcc-riscv64-unknown-elf \
+  binutils-riscv64-unknown-elf openssh-client util-linux qemu-system-misc \
+  qemu-utils mtools gpgv ubuntu-keyring
+test -f ~/.ssh/id_ed25519.pub || ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519
 ```
 
-Generate an Ed25519 SSH key if you do not already have one:
+## Select and verify a release
+
+Run from the repository root. Use absolute paths for Make variables that name
+files because `make -C` changes directory. On a non-Ubuntu host, supply
+`UBUNTU_KEYRING` pointing to a trusted Ubuntu cloud image keyring. The download
+uses curl's proxy environment and verifies `SHA256SUMS.gpg` with `gpgv` before
+selecting the RISC-V server cloud disk. Both the GPT and the RV64 EFI fallback
+are inspected and the image digest is checked again.
 
 ```sh
-test -f ~/.ssh/id_ed25519 || ssh-keygen -t ed25519 -N "" -f ~/.ssh/id_ed25519
+state="$HOME/.local/share/raptor/ubuntu-26.10"
+make -C linux ubuntu-ebbr-fetch UBUNTU_SERIES=26.10 UBUNTU_STATE="$state"
+make -C linux ubuntu-ebbr-fetch UBUNTU_SERIES=26.04
 ```
 
-### 1.2 Configure the board LAN (`192.168.50.1/24`) for FPGA Netboot
+Choose `UBUNTU_SERIES=26.04` (Resolute LTS) or `26.10` (Stonking).
+`UBUNTU_BUILD=release` follows the latest published release, including point
+releases. Use `current` for a daily, `release-YYYYMMDD` for a dated release or
+`YYYYMMDD` for a dated daily. Append the published `.N` suffix when present.
+See Ubuntu's [Resolute releases][cloud] and [Stonking releases][stonking].
 
-Assign a static IP to the host Ethernet interface connected to the board (replace
-`<HOST_IFACE>` with your NIC name, e.g. `eth0` or `enp3s0`):
+Both boot targets include the fetch step. To use a local file, set
+`EBBR_IMAGE="$base"`. The signed manifest for that series and build is still
+checked. To pin a previous base offline, also pass
+`EBBR_IMAGE_SHA256="$digest"` using the digest already verified against that
+build's signed manifest. Firmware must be cached for a fully offline boot.
+Keep the base and its pathname intact. A changed digest requires a fresh
+`UBUNTU_STATE`. This protects the installed system and its updates from a
+moving release or daily alias.
+
+## Boot QEMU and check SSH
+
+QEMU 10.2.4 works with both series. The virt machine supplies its own
+device tree. Its handoff ROM, OpenSBI and U-Boot match the KU15P workflow.
+The example uses 26.10. For LTS, set `UBUNTU_SERIES=26.04` and use a
+separate state directory for that series.
 
 ```sh
-sudo ip addr replace 192.168.50.1/24 dev <HOST_IFACE>
-sudo ip link set <HOST_IFACE> up
+make -C linux ubuntu-ebbr-boot UBUNTU_STATE="$state" UBUNTU_SSH_PORT=2222
+# In a second terminal, after cloud-init has installed the key
+ssh -p 2222 ubuntu@127.0.0.1
 ```
 
-Configure `dnsmasq` (for example in `/etc/dnsmasq.d/raptor.conf`) so stock U-Boot
-receives its IP address, TFTP server address, and `boot.scr.uimg` filename via
-standard DHCP:
+Set `UBUNTU_SSH_KEY` to one OpenSSH public key. By default the launcher reads
+`~/.ssh/id_ed25519.pub`. The separate read-only NoCloud disk provides the
+Ubuntu user, key and DHCP for Ethernet. Serial autologin is disabled. The first
+boot consumes the key. Use guest account tools to change it later. QEMU writes
+only to `$state/qemu/disk.qcow2`, an overlay backed by the verified image.
 
-```ini
-interface=<HOST_IFACE>
-bind-interfaces
-dhcp-range=192.168.50.80,192.168.50.120,255.255.255.0,12h
-dhcp-host=02:52:41:50:05:01,192.168.50.88
-dhcp-host=02:52:41:50:15:01,192.168.50.90
-dhcp-boot=boot.scr.uimg,raptor-host,192.168.50.1
-```
+To check a previously verified base without creating a persistent guest,
+set `base` to the absolute image path printed by `ubuntu-ebbr-fetch` and run
+`make -C linux boot-qemu-ebbr EBBR_IMAGE="$base"`. The check waits for
+firmware, EFI, the generic kernel, the initrd and NoCloud evidence, then
+rechecks the base digest. Use the default seed or generate a custom seed with
+`--report-boot` so the guest reports the root and seed devices.
 
-If booting with an NFS root filesystem, export it in `/etc/exports` (use `async`
-and `no_root_squash` to avoid per-write stalls):
+## Boot a configured single-hart KU15P
 
-```text
-/srv/nfs/raptor 192.168.50.0/24(rw,async,no_subtree_check,no_root_squash)
-```
+Connect the host to the board LAN with the address and peer configured for
+RQIO. Provide DHCP for the guest. This path uses the UART to load firmware
+and UDP for storage. No separate TFTP or NFS service is needed.
+
+Use the archive for the running 4 GiB Sv48 bitstream. It needs the RAPT UART
+loader, coherent DMA, vector support, VirtIO-Net, RQIO and both CM005 options.
+Set `ARCHIVE`, `UART` and `TARGET` to that archive, the adapter's stable UART
+by-id path and its matching hardware target (`*/<adapter-id>A`). Confirm the
+downstream board is idle before any reset or load. On a shared bridge set
+`IDLE_CHECK` to an executable that checks this and exits nonzero if busy.
+The launcher checks the archive and matching adapter before opening the UART.
+It never flashes or resets the FPGA.
 
 ```sh
-sudo systemctl restart dnsmasq
-sudo exportfs -ra
+make -C fpga/mlk-cu08-ku15p ubuntu-ebbr-boot \
+  UBUNTU_STATE="$state" UBUNTU_SERIES=26.10 UBUNTU_ARCHIVE="$ARCHIVE" \
+  UART_PORT="$UART" HW_TARGET="$TARGET" UBUNTU_IDLE_CHECK="$IDLE_CHECK" \
+  CM005_BRIDGE=1 CM005_ETHERNET=1 QEMU_BRIDGE=1
 ```
 
-## 2. Fetch Latest Upstream OpenSBI & U-Boot
+The launcher waits for `RAPT ready` and interrupts automatic warm restore.
+If already stopped at that ROM prompt, add `ROM_READY=1`. It checks the idle
+hook immediately before loading, starts RQIO, uploads a CRC-checked warm bundle
+and sets the Goldfish clock from host UTC in U-Boot. The boot ROM runs from
+DDR at `0x82201000`. The DTB keeps the 4 MiB warm buffer at `0xbfc00000`
+reserved, uses the archived hart ISA and drops unused PCIe and SDHCI nodes.
+KU15P uses the native RTC address `0x10009000`. The QEMU virt address can
+fault on an FPGA RTC write.
 
-`linux/uboot_efi.py` pins the latest official Ubuntu archive stock packages and
-verifies every `.deb` and unpacked binary by SHA-256:
-- **OpenSBI**: `opensbi 1.9-1` (`fw_dynamic.bin`, SBI v3.0)
-- **U-Boot**: `u-boot-qemu 2025.10-0ubuntu6` (`u-boot.bin`, S-mode with `EFI_LOADER`,
+Firmware runs at 115200 8N1. The stock GRUB menu may be hidden with zero
+timeout. When GRUB supplies `console=ttyS0` without a speed, Linux uses 9600.
+The launcher switches rates after the EFI device label and switches back at
+Linux reboot. Use `UBUNTU_KERNEL_BAUD=115200` for an image that specifies it.
+The KU15P default, `GRUB_TIMEOUTS=1`, interrupts the menu and uses GRUB's own
+console to load Ubuntu's `/vmlinuz` and `/initrd.img` symlinks. This requires
+the standard separate Ubuntu boot partition and `cloudimg-rootfs` label.
+The transient command changes no file in the image. It selects `earlycon=sbi`
+and 115200 baud, allows two hours for device discovery and limits udev to two
+workers. Public systemd drop-ins allow 900 seconds for the module loader and
+start cloud-init after the EFI mount and Netplan setup. Netplan runs after
+systemd-tmpfiles and keeps both Ubuntu 26 post-start commands with two hours
+for the udev reload. Both commands use `rd.multipath=0` because the initrd
+reaches each disk over a single path.
+
+On 26.10 the launcher waits for a D-Bus round trip, extends the bus timeout
+and uses the installed module tree with `rd.driver.export=0`. It allows 900
+seconds for Plymouth and cloud-init cleanup. The snap seed check and firmware
+metadata refresh wait for their daemons. The command sets
+`SNAPD_STANDBY_WAIT=30m` and gives fwupd two hours to start and refresh.
+These settings last for one boot. The 26.04 command keeps only the early
+boot settings and combines ordering rules to fit the 7.0 EFI stub's 1024-byte
+limit. Pass the correct `UBUNTU_SERIES` when booting a pinned local file.
+
+For a new KU15P guest the seed sets the SSH login grace period to 600
+seconds and allows the per-user systemd manager 900 seconds to stop after
+the last logout. The distribution's five-second logout deadline can expire
+even with no interactive programs open. These drop-ins persist in the guest.
+
+On first boot the guest uses a `tmpfiles.extra` credential to create a missing
+`/etc/netplan/50-cloud-init.yaml` with the same DHCP policy as NoCloud. The
+create-only rule leaves existing contents intact. Cloud-init processes the
+seed, sees identical network settings and skips a second `netplan generate`.
+That command can otherwise exceed the fixed `systemctl daemon-reload`
+deadline on a 50 MHz hart. Only the guest writes its persistent configuration.
+Keep secrets out of kernel arguments. The SSH public key goes on the seed.
+Inspect `/proc/cmdline` and `systemctl cat cloud-init-main netplan-configure`
+to check the effective settings after a package upgrade.
+
+The stock upki client can time out after 30 seconds while transferring the
+first multi-megabyte revocation filter. When the Ubuntu cache is empty and
+the default endpoint is configured, the KU15P seed runs a short helper as
+the unprivileged `upki` user. It fetches the manifest and base filter from
+`https://upki.ubuntu.com/revocation/`, checks size and SHA-256, and publishes
+only a complete, missing filter. Each HTTPS request has a five-minute limit.
+On a network failure boot continues. The distribution's `upki-fetch.service`
+verifies the filter, fetches deltas and handles subsequent updates. Inspect
+`journalctl -u upki-fetch` and run `upki verify` to check the resulting cache.
+
+With `GRUB_TIMEOUTS=0` the launcher lets GRUB run its original default entry.
+On a 50 MHz hart the default 90-second timeout can expire before systemd
+finds the BOOT and UEFI partitions, sending the guest to emergency mode.
+
+Find the board's address from its Ethernet MAC and DHCP lease. The RQIO
+endpoint belongs to the bridge and has a different address. Check the guest
+with the following commands after connecting as `ubuntu`. On first boot at
+50 MHz, allow hours for provisioning. The listening SSH socket can precede
+a usable shell by tens of minutes. The seed requests the stock KVM and
+DW watchdog modules. Loading the watchdog module leaves the watchdog disarmed.
+
+```sh
+ssh -o ConnectTimeout=1800 -o ServerAliveInterval=120 -o ServerAliveCountMax=60 \
+  -o KexAlgorithms=curve25519-sha256 -o Ciphers=chacha20-poly1305@openssh.com "ubuntu@$GUEST"
+# In the guest
+cloud-init status --wait --long
+uname -a
+dpkg-query -W 'linux-image*'
+ls -l /dev/kvm /dev/watchdog0
+lsblk -f
+findmnt /
+ip -brief addr
+systemctl --failed
+sudo dmesg --level=err
+sudo systemctl start packagekit.service  # if installed
+sudo apt-get -o APT::Update::Error-Mode=any update
+apt-cache policy linux-image-virtual linux-image-generic
+```
+
+Some cloud disks install `linux-image-virtual` and a versioned `-generic`
+kernel. Check the installed package and candidates before changing the
+metapackage. On 50 MHz the first APT index build can take hours. Starting
+PackageKit first gives its D-Bus service time to initialize before Ubuntu's
+four-second APT notification hook. Keep the SSH session alive through the
+post-update cache builders.
+
+The raw copy at `$state/ku15p/disk.raw` is compared sector by sector before
+first use. Reuse the same state and base on subsequent boots. Check free
+space in both `/` and `/boot` before upgrading kernels. Shut down cleanly
+before making a backup or moving a working disk. The original cloud image
+remains a separate recovery source.
+
+### Keep RQIO alive while a disk is mounted
+
+The KU15P command starts an independent built-in UDP backend. It reports
+its PID and writes `rqio.log`, `uart.log` and `uart.index` under
+`$state/ku15p`. The index records host Unix time, byte offset and length.
+Use `TRACE_BLK=1` for a timestamped disk 0 request trace. Allow UDP port
+9885 on the board LAN and use the host address and peer configured in the
+bitstream. Override `UBUNTU_SERVER` and `RQIO_PEER` if necessary. The FPGA
+supplies VirtIO-Net independently. RQIO serves the writable raw OS disk
+on IRQ 3 and the read-only NoCloud disk on IRQ 7.
+
+Use only one backend per disk and endpoint. Keep the host awake. The launcher
+starts RQIO in a separate session. Losing the launcher also loses automated
+RTC setup and baud changes, and a login manager can kill the whole session
+on logout. Run the complete Make command in a user service for unattended
+operation. From the repository root with the same variables as in the KU15P boot example,
+use this command in place of the foreground launch.
+
+```sh
+mkdir -p "$state"
+systemd-run --user --unit=raptor-ubuntu --service-type=exec \
+  --working-directory="$PWD" --setenv="PATH=$PATH" -p ExitType=cgroup \
+  -p "StandardOutput=append:$state/console.log" -p "StandardError=append:$state/console.log" \
+  make -C fpga/mlk-cu08-ku15p ubuntu-ebbr-boot UBUNTU_STATE="$state" \
+  UBUNTU_ARCHIVE="$ARCHIVE" UART_PORT="$UART" HW_TARGET="$TARGET" \
+  UBUNTU_IDLE_CHECK="$IDLE_CHECK" CM005_BRIDGE=1 CM005_ETHERNET=1 QEMU_BRIDGE=1
+systemctl --user status raptor-ubuntu
+tail -F "$state/console.log"
+```
+
+Ensure the user manager survives logout and check the service before leaving
+the board unattended. These transient services expire at host shutdown.
+If you use a separate firmware loader, run only the following standalone disk
+service for an already prepared instance. Set `SERVER` and `PEER` to the host
+and FPGA RQIO addresses.
+
+```sh
+systemd-run --user --unit=raptor-rqio --collect --service-type=exec \
+  /usr/bin/python3 -u "$PWD/tools/qemu_io_bridge/raptor_qemu_bridge.py" \
+  --transport udp --backend builtin \
+  --udp-bind "$SERVER:9885" --udp-peer "$PEER:9885" \
+  --disk "$state/ku15p/disk.raw" --cidata "$state/ku15p/ebbr/cidata.img" --blk-irq 3
+journalctl --user -u raptor-rqio -f
+```
+
+The backend rejects qcow2 files and concurrent writers. Use `--snapshot` only
+for disposable testing. Keep RQIO running through a guest reboot. After a
+guest shutdown has completed, stop the corresponding service with
+`systemctl --user stop raptor-ubuntu` or `systemctl --user stop raptor-rqio`.
+For a foreground launch, send SIGTERM to the recorded backend PID after
+shutdown. Stopping it under a mounted root can lose writes or hang the hart.
+
+## Firmware and device trees
+
+[Firmware preparation](../linux/ebbr_firmware.py) verifies the pinned Ubuntu
+archive packages and extracted binaries by SHA-256. The
+[command line](../linux/uboot_efi.py) also exposes image inspection, seed
+creation, firmware packaging and QEMU checks.
+
+The pinned versions are listed below.
+
+- **OpenSBI** `opensbi 1.9-1` (`fw_dynamic.bin`, SBI v3.0)
+- **U-Boot** `u-boot-qemu 2025.10-0ubuntu6` (`u-boot.bin`, S-mode with `EFI_LOADER`,
   `virtio-net`, `virtio-blk`, `nvme`, `sdhci`, DHCP/TFTP/PXE)
 
 ```sh
@@ -107,140 +291,56 @@ For multi-hart SMP bitstreams (`default-smp2` / `default-w4-l2-smp2`), pass
 `EBBR_SMP=1` and `EBBR_DTS=dts/raptor-ku15p-ebbr-smp2.dts` so `ebbr_bootrom`
 releases all secondary harts into OpenSBI HSM instead of parking them.
 
-To pin another stock release (for example an LTS package or a future U-Boot
-release), override `EBBR_FW`, `EBBR_UBOOT`, `EBBR_OPENSBI_SHA256`, and
+For the lower-level `prepare-ebbr` target, pin another stock release (for example an LTS package or a future U-Boot
+release) by overriding `EBBR_FW`, `EBBR_UBOOT`, `EBBR_OPENSBI_SHA256`, and
 `EBBR_UBOOT_SHA256` without editing any repository files. Set `EBBR_MIRROR` to
-use a regional mirror.
+use a regional mirror for `ebbr-fetch`. The Ubuntu launcher uses the pinned pair.
 
-## 3. Path A: Mainline U-Boot Netboot to SSH (Zero `netboot.c`)
+The static trees describe 4 GiB DDR on KU15P and 2 GiB on KU5P.
+Use the tree matching the configured hardware. The KU15P Ubuntu launcher
+removes unused PCIe and SDHCI nodes. A QEMU guest uses the FDT generated
+by its own virt machine, including its own interrupt assignments.
 
-Stock `u-boot-qemu` automatically performs `DHCP -> TFTP boot.scr.uimg` over
-`virtio-net#0` whenever no local UEFI disk takes precedence. This replaces the
-legacy custom `netboot.c` ARP/IPv4/TFTP loader.
+| Hardware | Physical address | PLIC IRQ |
+| --- | --- | --- |
+| BootROM / scratch SRAM | `0x20000000` / `0x20010000` | |
+| CLINT / PLIC (31 sources) | `0x02000000` / `0x0c000000` | |
+| NS16550 UART | `0x10000000` | 1 |
+| Syscon finisher / Goldfish RTC | `0x00100000` / `0x10009000` (KU15P), `0x00101000` (generic static tree) | RTC 6 |
+| Watchdog (`snps,dw-wdt`, FPGA boards) | `0x1000a000` | 8 |
+| VirtIO block 0 (Ubuntu) / net | `0x10001000` / `0x10002000` | 3 / 2 |
+| VirtIO RNG / block 1 (seed) | `0x10003000` / `0x10004000` | 5 / 7 |
+| SDHCI | `0x42000000` | 4 |
+| PCIe ECAM / MMIO (NVMe) | `0x41000000` / `0x50000000` | INTx 11–14 |
 
-### 3.1 Prepare the TFTP root (`boot.scr.uimg` + `pxelinux.cfg/default` + `Image`)
+### Dedicated EBBR ROM loading
 
-For **NFS root** on a real FPGA board:
-
-```sh
-make -C linux ebbr-netboot-prepare \
-  EBBR_KERNEL=/path/to/Image \
-  EBBR_NETBOOT_MODE=nfs \
-  EBBR_NFS_SERVER=192.168.50.1 \
-  EBBR_NFS_ROOT=/srv/nfs/raptor
-```
-
-Or for an **initrd / ramroot** or **VirtIO disk** root:
-
-```sh
-make -C linux ebbr-netboot-prepare \
-  EBBR_KERNEL=/path/to/Image \
-  EBBR_INITRD=/path/to/initrd.img \
-  EBBR_NETBOOT_MODE=initrd
-```
-
-### 3.2 Serve TFTP on the host and boot the board
-
-Start the built-in RFC 2348 (`blksize=1468`) read-only TFTP server:
-
-```sh
-sudo make -C linux ebbr-tftp-serve EBBR_TFTP_PORT=69
-```
-
-Load the EBBR firmware bundle once onto the board (Section 5 below). U-Boot will
-automatically obtain its IP via DHCP, download `boot.scr.uimg` and `Image`, boot
-Linux, mount the root filesystem, and start `sshd`.
-
-### 3.3 Quick verification in QEMU (no FPGA hardware required)
-
-Verify the exact `ebbr_bootrom (SMP=2) -> OpenSBI -> U-Boot -> TFTP -> Linux`
-chain locally in QEMU before touching hardware:
-
-```sh
-make -C linux boot-qemu-netboot \
-  EBBR_SMP=1 \
-  EBBR_DTS=dts/raptor-ku15p-ebbr-smp2.dts \
-  EBBR_DISK=/path/to/rootfs.ext4 \
-  EBBR_LOG=/tmp/raptor-netboot.log
-```
-
-## 4. Path B: Unmodified Upstream Ubuntu `.img` (UEFI + `cidata` -> SSH)
-
-Download an official Ubuntu 26.04 LTS (`resolute`) or 26.10 RISC-V server/cloud
-image and verify it without modifying a single byte:
-
-```sh
-make -C linux verify-image EBBR_IMAGE=/path/to/ubuntu-26.04-server-cloudimg-riscv64.img
-```
-
-Create a NoCloud `cidata.img` seed disk that injects your SSH public key and
-optional serial autologin (leaving the Ubuntu `.img` untouched):
-
-```sh
-python3 linux/uboot_efi.py cidata \
-  --format fat16 \
-  --ssh-key ~/.ssh/id_ed25519.pub \
-  --report-boot \
-  -o /tmp/cidata.img
-```
-
-Assemble the EBBR firmware bundle (add `EBBR_SMP=1` and
-`EBBR_DTS=dts/raptor-ku15p-ebbr-smp2.dts` for dual-hart SMP):
-
-```sh
-make -C linux prepare-ebbr \
-  EBBR_DTS=dts/raptor-ku15p-ebbr.dts \
-  EBBR_CIDATA=/tmp/cidata.img
-```
-
-Verify the full chain (`ebbr_bootrom -> OpenSBI -> U-Boot -> GRUB -> upstream
-vmlinuz/initrd -> cloud-init`) in a disposable QEMU snapshot:
-
-```sh
-make -C linux boot-qemu-ebbr \
-  EBBR_IMAGE=/path/to/ubuntu-26.04-server-cloudimg-riscv64.img \
-  EBBR_CIDATA=/tmp/cidata.img
-```
-
-## 5. Load Firmware onto the FPGA and SSH In
-
-### 5.1 Attach RQIO dual-disk bridge (for Path B `.img` + `cidata.img` only)
-
-Path A (pure NFS/initrd netboot) does **not** need RQIO. For Path B (booting a
-disk `.img` over RQIO), leave the host bridge running during boot:
-
-```sh
-python3 tools/qemu_io_bridge/raptor_qemu_bridge.py \
-  --transport udp --backend qemu \
-  --disk /path/to/working.raw \
-  --cidata /tmp/cidata.img \
-  --blk-irq 3
-```
-
-### 5.2 Load `fw_dynamic.bin` + `u-boot.bin` + `ebbr.dtb` via JTAG SBA
-
-Use a bitstream built with `ebbr_bootrom.hex` as `RomFile`:
+These commands apply only to a bitstream that already uses
+`ebbr_bootrom.hex` as `RomFile`. The RAPT UART workflow above loads a warm
+bundle and needs none of these steps. For a dedicated EBBR ROM, generate
+the OpenOCD script with the matching hardware DTS.
 
 ```sh
 make -C linux jtag-load-script EBBR_DTS=dts/raptor-ku15p-ebbr.dts
-openocd -f /path/to/board-target.cfg -f linux/build/ebbr/load.tcl
+openocd -f "$OPENOCD_CFG" -f linux/build/ebbr/load.tcl
 ```
 
-Or run both steps together with `make -C linux boot-fpga-ebbr OPENOCD_CFG=...`.
-Attach a serial terminal (`115200 8N1`) to watch OpenSBI, U-Boot, and Linux:
+The combined `boot-fpga-ebbr` target takes the same `EBBR_DTS` and
+`OPENOCD_CFG` settings. Use a 115200 8N1 serial terminal for firmware logs.
 
 ```sh
-picocom -b 115200 /dev/serial/by-id/<BOARD-UART>
+picocom -b 115200 "$UART"
 ```
 
-Alternative loading modes supported by `ebbr_bootrom.S`:
-- **Memory-mapped Flash**: pass `EBBR_FLASH_HEADER=<aligned-phys-addr>` to
-  `prepare-ebbr` and program `ebbr.flash` once for standalone cold boot.
-- **UART fallback**: on a cold board without a DDR/Flash header, the ROM prints
-  `EBBR\r\n` at 115200 8N1; send the bundle directly:
+The dedicated ROM also supports flash and a UART fallback.
+
+- **Memory-mapped flash** accepts `EBBR_FLASH_HEADER=<aligned-phys-addr>` at
+  `prepare-ebbr` time. Program `ebbr.flash` once for standalone cold boot.
+- **UART fallback** runs on a cold board without a DDR or flash header. The ROM prints
+  `EBBR\r\n` at 115200 8N1. Close any terminal using the UART and send the bundle.
   ```sh
   stty -F "$UART" 115200 raw -echo -crtscts
-  cat ebbr.header fw_dynamic.bin u-boot.bin ebbr.dtb > "$UART"
+  (cd linux/build/ebbr && cat ebbr.header fw_dynamic.bin u-boot.bin ebbr.dtb) > "$UART"
   ```
 
 | DDR destination | Contents |
@@ -248,50 +348,47 @@ Alternative loading modes supported by `ebbr_bootrom.S`:
 | `0x80000000` | Generic `fw_dynamic.bin` |
 | `0x80200000` | S-mode `u-boot.bin` |
 | `0x82000000` | `ebbr.dtb` |
-| `0x82200000` | 32-byte `ebbr.header` (offset `+24` carries `"SMP0"` when `EBBR_SMP=1`) |
+| `0x82200000` | 32-byte `ebbr.header` (the ROM writes `"SMP0"` at offset `+24` when `EBBR_SMP=1`) |
 
-### 5.3 Connect over SSH (with fast multiplexing)
+## U-Boot network boot
 
-Add connection sharing to `~/.ssh/config` so repeated commands on 50–100 MHz FPGA
-cores reuse a single SSH handshake:
+Use this path for a separate Linux `Image` suitable for `booti` and a matching
+initrd, NFS export or block root. Supply the necessary drivers before mounting
+root. An EFI `vmlinuz` may require an EFI loader or decompression. The
+[U-Boot TFTP server](../linux/ebbr_netboot.py) serves a directory of boot
+files. The [board RAM loader](../fpga/common/scripts/netboot.py) serves a
+different protocol with a per-boot list of approved payloads.
 
-```sshconfig
-Host raptor-fpga
-    HostName 192.168.50.90
-    User ubuntu
-    IdentityFile ~/.ssh/id_ed25519
-    IdentitiesOnly yes
-    Compression no
-    ConnectTimeout 600
-    ControlMaster auto
-    ControlPersist 30m
-    ControlPath ~/.ssh/raptor-%C
-```
-
-Then connect (use `User root` for NFS/Alpine roots, `User ubuntu` for `cidata`
-Ubuntu cloud images; KU5P defaults to `192.168.50.88`):
+For a local check, use a kernel and initrd that start an interactive shell or
+login service. QEMU provides DHCP and TFTP internally. This test uses a
+two-hart handoff ROM and checks serial milestones up to the shell or login prompt.
 
 ```sh
-ssh raptor-fpga "uname -a && nproc && ip -brief addr"
+make -C linux ebbr-netboot-prepare EBBR_KERNEL="$IMAGE" EBBR_INITRD="$INITRD" \
+  EBBR_NETBOOT_MODE=initrd
+make -C linux boot-qemu-netboot EBBR_SMP=1 EBBR_DTS=dts/raptor-ku15p-ebbr-smp2.dts
 ```
 
-## 6. Troubleshooting Checklist
+For a disk root use `EBBR_NETBOOT_MODE=disk` during preparation and pass a
+partitioned `EBBR_DISK` with root on `/dev/vda1` to `boot-qemu-netboot`.
+For a board on an isolated LAN, configure DHCP to advertise
+`boot.scr.uimg` and the host TFTP address. Provide an NFS export if needed.
+An example NFS setup uses the following commands on the host.
 
-- **NFS mount fails with `Unknown parameter`**: keep `nfsroot=` strictly to
-  `vers=3,tcp,nolock,rsize=32768,wsize=32768` (`pxe-prepare` generates this
-  automatically; never put `noatime` inside `nfsroot=`).
-- **U-Boot DHCP succeeds but TFTP says `File not found`**: confirm `dnsmasq`
-  advertises `dhcp-boot=boot.scr.uimg,raptor-host,192.168.50.1` and
-  `ebbr-tftp-serve` is running on UDP port 69 of `192.168.50.1`.
-- **`apt` / TLS certificate errors after cold reset**: the FPGA Goldfish RTC is
-  volatile across power cycles; sync the clock from the host if NTP has not yet
-  converged:
-  ```sh
-  ssh raptor-fpga "sudo date -u -s '@$(date +%s)'"
-  ```
+```sh
+make -C linux ebbr-netboot-prepare EBBR_KERNEL="$IMAGE" EBBR_NETBOOT_MODE=nfs \
+  EBBR_NFS_SERVER=192.168.50.1 EBBR_NFS_ROOT=/srv/nfs/raptor
+sudo make -C linux ebbr-tftp-serve EBBR_TFTP_HOST=192.168.50.1 EBBR_TFTP_PORT=69
+```
+
+Use the matching firmware and hardware tree and select network boot in U-Boot.
+The generated tree contains `Image`, `boot.cmd`, `boot.scr.uimg` and
+`pxelinux.cfg/default`. Keep NFS options in `nfsroot=` compatible with the
+kernel. SSH availability depends on the supplied root filesystem.
+
+[OpenSBI handoff ABI][sbi] and [S-mode U-Boot][uboot] describe the firmware interface.
 
 [sbi]: https://github.com/riscv-software-src/opensbi/blob/master/include/sbi/fw_dynamic.h
 [uboot]: https://docs.u-boot.org/en/latest/board/emulation/qemu-riscv.html
-[ubuntu]: https://ubuntu.com/hardware/docs/boards/how-to/ubuntu_supported/qemu-riscv/
-[release]: https://cdimage.ubuntu.com/releases/26.04/release/
-[cloud]: https://cloud-images.ubuntu.com/releases/26.04/release-20261108/
+[cloud]: https://cloud-images.ubuntu.com/releases/resolute/
+[stonking]: https://cloud-images.ubuntu.com/releases/stonking/

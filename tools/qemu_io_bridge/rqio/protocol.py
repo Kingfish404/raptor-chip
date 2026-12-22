@@ -180,15 +180,18 @@ class UdpTransport(Transport):
         peer_host: str = "192.168.50.93",
         peer_port: int = 9885,
     ) -> None:
-        self.peer = (peer_host, peer_port)
+        self.peer = (socket.gethostbyname(peer_host), peer_port)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
         except OSError:
             pass
-        self.sock.bind((bind_host, bind_port))
+        try:
+            self.sock.bind((bind_host, bind_port))
+        except OSError:
+            self.sock.close()
+            raise
         self.last_hello = 0.0
         self.last_rx = 0.0
         self._msg_confirm = getattr(socket, "MSG_CONFIRM", 0)
@@ -209,10 +212,8 @@ class UdpTransport(Transport):
             except socket.timeout:
                 self._send_hello()
                 continue
-            if sender[0] == self.peer[0]:
-                self.peer = sender
+            if sender == self.peer and len(data) >= 8:
                 self.last_rx = time.monotonic()
-            if len(data) >= 8:
                 return data
 
     def recv_msg_timeout(self, timeout_sec: float) -> bytes | None:
@@ -226,10 +227,8 @@ class UdpTransport(Transport):
                 data, sender = self.sock.recvfrom(2048)
             except socket.timeout:
                 return b""
-            if sender[0] == self.peer[0]:
-                self.peer = sender
+            if sender == self.peer and len(data) >= 8:
                 self.last_rx = time.monotonic()
-            if len(data) >= 8:
                 return data
 
     def send_msg(self, payload: bytes) -> None:
@@ -334,6 +333,8 @@ class DmaRequester:
             )
             if status != 0:
                 raise RuntimeError(f"FPGA DMA read error at 0x{addr + offset:x}")
+            if rlen != chunk or len(resp) < 12 + chunk:
+                raise RuntimeError(f"short FPGA DMA read at 0x{addr + offset:x}")
             out.extend(resp[12:12 + rlen])
             offset += chunk
         return bytes(out)

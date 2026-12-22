@@ -1,6 +1,36 @@
 # Raptor Linux: RV32 / RV64
 
-This directory provides the Linux build entry points for Raptor. The base kernel and userspace come from [linux-build rv-v6.18.51](https://github.com/Kingfish404/linux-build/releases/tag/rv-v6.18.51). Download URLs, versions, and SHA256 hashes are centralized in `vars.mk`; the Linux source tarball hash is checked against the release's `kernel-source.json`. The existing tiny/Buildroot download and OpenSBI targets remain available.
+## Official Ubuntu cloud images on RV64
+
+For Ubuntu **26.10** (default) or **26.04 LTS**, follow the
+[mainline EBBR guide](../docs/ebbr.md) for host dependencies and KU15P setup.
+OpenSBI and U-Boot load GRUB from the verified disk. Ubuntu supplies the
+kernel, modules, initrd and root filesystem. NoCloud reads a separate
+read-only seed. The base image stays unchanged.
+
+Run from the repository root with a QEMU that supports `-cpu rva23s64`
+(tested with 10.2.4) and an SSH public key at `~/.ssh/id_ed25519.pub` or
+the absolute path in `UBUNTU_SSH_KEY`.
+
+```sh
+make -C linux ubuntu-ebbr-fetch
+make -C linux ubuntu-ebbr-boot
+# For the LTS release, use its own default state directory
+make -C linux ubuntu-ebbr-boot UBUNTU_SERIES=26.04
+```
+
+The boot target verifies the image itself and saves guest writes in a qcow2
+overlay under `UBUNTU_STATE` (default `~/.local/share/raptor/ubuntu-<series>`).
+Use `boot-qemu-ebbr EBBR_IMAGE="$base"` for a disposable boot check with
+the absolute path of a verified base. The KU15P target serves a writable raw
+copy through the [RQIO bridge](../tools/qemu_io_bridge/README.md).
+
+## Kernel and initramfs builds for simulation and LiteX
+
+The RV32/RV64 payload targets use
+[linux-build rv-v6.18.51](https://github.com/Kingfish404/linux-build/releases/tag/rv-v6.18.51).
+[vars.mk](vars.mk) pins the download URLs, versions and SHA-256 digests.
+The kernel tarball is checked against the release's `kernel-source.json`.
 
 | XLEN | Userspace | sim / NEMU | LiteX FPGA |
 | --- | --- | --- | --- |
@@ -16,16 +46,13 @@ This release does not provide RV32 Alpine/Debian packages; the build entry point
 Ubuntu 26.04 LTS riscv64 userspace (`RVA23`), running each distribution's own
 `/sbin/init` (`systemd` or `OpenRC`) on NEMU (`DISTRO_ENGINE=nemu`), the Verilator
 RTL simulator (`DISTRO_ENGINE=sim` / `sim-distro-check`), or QEMU (`DISTRO_ENGINE=qemu`).
-For RVA23 UEFI U-Boot cloud-image inspection, configuration, and bundling
-(`linux/dts/raptor-rva23-uefi.dts`), see `linux/uboot_efi.py`.
 
 Pinned sources are Debian 13 build `20261123-2671` (SHA512, `DISTRO_BOOT=debian`),
 Alpine Linux `3.24.4` build `20261105` (SHA256, `DISTRO_BOOT=alpine`), Ubuntu 26.10
 build `20261105` (SHA256, `DISTRO_BOOT=ubuntu`), and Ubuntu 26.04 LTS build `20261108`
 (SHA256, `DISTRO_BOOT=ubuntu-lts`), obtained from the official HTTPS image sites.
-Their source URLs and checksums are in `distro_boot.py`. The platform uses an
-upstream Linux kernel built by this repository, not the cloud image's
-distribution kernel or its modules. The initially validated kernel artifact is
+Their source URLs and checksums are in `distro_boot.py`. This test platform pairs the
+distribution userspace with a kernel built by this repository. The initially validated kernel artifact is
 Linux 6.18.51 with VirtIO block/network, ext4, devtmpfs, RV64 floating point/vector
 and systemd prerequisites built in. The artifact manifest is checked before use.
 
@@ -50,7 +77,11 @@ run preparation in an environment where fakeroot works; do not work around it
 with `--no-same-owner`. A failed preparation leaves its output directory for
 inspection, so move it aside or choose a new `DISTRO_WORK` before retrying.
 
-With the existing kernel artifacts, run from the repository root:
+For a fresh checkout, build the RV64 kernel once with
+`make -C linux build-rv64-fpga LINUX_DISTRO=debian`. The distribution
+preparer prefers the matching Alpine build for Alpine and looks for the
+Debian build as a fallback. Set `DISTRO_KERNEL` to select a specific
+artifact directory. Then run from the repository root.
 
 ```sh
 make -C linux nemu-distro-prepare DISTRO_BOOT=debian
@@ -63,7 +94,7 @@ make -C linux nemu-distro-prepare DISTRO_BOOT=ubuntu
 make -C linux nemu-distro-check DISTRO_BOOT=ubuntu
 
 # Independent control run, using the same kernel and rootfs without changing it:
-make -C linux distro-smoke DISTRO_BOOT=alpine
+make -C linux nemu-distro-check DISTRO_BOOT=alpine DISTRO_ENGINE=qemu
 make -C linux nemu-distro-check DISTRO_BOOT=debian DISTRO_ENGINE=qemu
 
 # Interactive serial root console, without the acceptance timer's shutdown:
@@ -259,7 +290,7 @@ When switching releases, update `LINUX_BUILD_RELEASE`, `LINUX_BUILD_VERSION`, an
 
 ## Linux Dependencies
 
-`make opensbi-rv32` and `make opensbi-rv64` use Clang/LLVM and require `ld.lld` for RISC-V PIE firmware. The corresponding GNU targets are `make opensbi-gnu-rv32` and `make opensbi-gnu-rv64`. The unqualified `make opensbi` and `make opensbi-gnu` names remain RV32 compatibility aliases.
+`make -C linux opensbi-rv32` and `make -C linux opensbi-rv64` use Clang/LLVM and require `ld.lld` for RISC-V PIE firmware. The corresponding GNU targets are `make -C linux opensbi-gnu-rv32` and `make -C linux opensbi-gnu-rv64`. The shorter `make -C linux opensbi` and `make -C linux opensbi-gnu` names remain RV32 compatibility aliases.
 
 ```sh
 # Arch Linux
@@ -272,13 +303,13 @@ sudo apt update && sudo apt install clang llvm lld gcc-riscv64-linux-gnu binutil
 sudo dnf install clang llvm lld gcc-riscv64-linux-gnu binutils-riscv64-linux-gnu
 ```
 
-If `make opensbi` reports `Your linker does not support creating PIEs`, check that `ld.lld` is available and rebuild:
+If `make -C linux opensbi` reports `Your linker does not support creating PIEs`, check that `ld.lld` is available and rebuild:
 
 ```sh
 command -v ld.lld
 ld.lld --version
-make opensbi-clean
-make opensbi
+make -C linux opensbi-clean
+make -C linux opensbi
 ```
 
 ## KU15P FPGA OpenSBI-only upload
@@ -286,7 +317,7 @@ make opensbi
 The LiteX FPGA flow can package the standalone RV32 OpenSBI build into a small serialboot image, avoiding the much larger prebuilt OpenSBI+Linux payload when you only need to validate OpenSBI, DTB handoff, SBI console, and the MIG-backed main RAM path:
 
 ```sh
-cd ../fpga/litex
+cd fpga/litex
 make fpga-opensbi-img-rv32
 make opensbi-fpga-rv32-upload
 

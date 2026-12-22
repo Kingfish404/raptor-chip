@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import mmap
 from pathlib import Path
 import struct
@@ -39,6 +40,14 @@ class BuiltinBackend:
         if size == 0:
             return bytearray(default_bytes)
         fh = path.open("rb" if snapshot or read_only else "r+b")
+        try:
+            mode = fcntl.LOCK_SH if snapshot or read_only else fcntl.LOCK_EX
+            fcntl.flock(fh, mode | fcntl.LOCK_NB)
+            if fh.read(4) == b"QFI\xfb":
+                raise ValueError(f"{path} is qcow2. Convert to a separate raw disk first.")
+        except (OSError, ValueError):
+            fh.close()
+            raise
         self._open_files.append(fh)
         acc = (
             mmap.ACCESS_READ

@@ -387,8 +387,10 @@ then `make fpga-netboot-rv32-load`. Replace `rv32` with `rv64` for RV64. These p
 targets use the same Ethernet/CPU settings and isolated output directories; see
 the linked guide for prerequisites, payload paths and TFTP setup.
 
-The KU5P and CU08-KU15P SoCs also provide an RV64 Ubuntu workflow with
-TFTP boot and an NFS root. See the [Ubuntu netboot guide](./docs/linux_kernel.md#ubuntu-on-fpga-socs).
+Boot an unmodified Ubuntu **26.10** or **26.04 LTS** cloud image with
+[mainline EBBR](./docs/ebbr.md) on QEMU or a configured single-hart KU15P.
+Start with `make -C linux ubuntu-ebbr-fetch`. The KU5P and KU15P also support
+[board kernels with TFTP and NFS](./fpga/common/DISTRO.md).
 
 ```shell
 # --- LiteX SoC ---

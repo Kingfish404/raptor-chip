@@ -4,16 +4,39 @@ title: Linux Kernel Boot
 
 # Linux Kernel Boot
 
-Raptor boots Linux through an OpenSBI `fw_payload.bin` image:
+## Official Ubuntu on RV64
+
+The [mainline EBBR guide](./ebbr.md) covers Ubuntu **26.10** and **26.04 LTS**
+on QEMU and the single-hart KU15P. OpenSBI `fw_dynamic` starts U-Boot, which
+loads Ubuntu GRUB from the official disk's EFI System Partition. Ubuntu boots
+its own kernel, modules and initrd and reads a separate NoCloud seed.
+
+After installing the host dependencies and setting up an SSH public key, run
+these commands from the repository root. The boot target also verifies the
+image, so the separate fetch is optional.
+
+```sh
+make -C linux ubuntu-ebbr-fetch
+make -C linux ubuntu-ebbr-boot
+# For a separate LTS guest
+make -C linux ubuntu-ebbr-boot UBUNTU_SERIES=26.04
+```
+
+QEMU saves changes in a per-series overlay. KU15P uses a persistent raw copy
+served by the [RQIO bridge](../tools/qemu_io_bridge/README.md). Both leave the
+downloaded image unchanged.
+
+## Simulator payloads
+
+For RV32 and RV64 CI, NEMU and the RTL simulator use a combined payload.
 
 ```text
 reset/MROM -> OpenSBI (M-mode) -> Linux (S-mode) -> init/userspace
 ```
 
-The top-level Makefile is the preferred entry point. It downloads prebuilt
-OpenSBI + Linux payloads from `Kingfish404/linux-build` and keeps NEMU/NPC
-configuration in sync. By default it fetches `v6.18.51` assets from the
-[`rv-v6.18.51` release](https://github.com/Kingfish404/linux-build/releases/tag/rv-v6.18.51).
+The top-level Makefile downloads prebuilt OpenSBI and Linux payloads from the
+[rv-v6.18.51 release](https://github.com/Kingfish404/linux-build/releases/tag/rv-v6.18.51)
+and keeps the NEMU reference and NPC configuration in sync.
 
 ## Quick Commands
 
@@ -51,8 +74,9 @@ simulator diagnosis, pass `DIFF_REF_SO=` explicitly to disable comparison.
 
 ## Interactive Boot Guide
 
-Use the paths below when you want an interactive serial shell (`ttyS0`) rather
-than batch verification:
+For an interactive serial shell (`ttyS0`), choose one of the simulators below.
+Full distribution runs need the [kernel artifacts and rootfs preparation](../linux/README.md).
+Prepare each distribution once in a fresh work directory.
 
 1. **NEMU (fastest software simulation, seconds to shell):**
 
@@ -62,8 +86,8 @@ make linux-boot-nemu64gc
 # Or RVA23 with 1..4 SMP harts:
 make linux-boot-nemu-rva23 NEMU_RVA23_HARTS=2
 # Or full Alpine 3.24 / Debian 13 / Ubuntu 26.10 userspace:
-make -C linux nemu-distro-smoke DISTRO_BOOT=alpine
-make -C linux nemu-distro-smoke DISTRO_BOOT=debian
+make -C linux nemu-distro-prepare DISTRO_BOOT=alpine
+make -C linux nemu-distro-check DISTRO_BOOT=alpine
 make -C linux nemu-distro-run   DISTRO_BOOT=alpine
 ```
 
@@ -81,49 +105,15 @@ make -C linux sim-distro-smoke DISTRO_BOOT=alpine DISTRO_SIM_MILESTONE="OpenRC "
 make -C linux sim-distro-run   DISTRO_BOOT=alpine
 ```
 
-3. **FPGA Alpine 3.24 / Debian 13 / Ubuntu 26.10 and BSD `.img` (serial and SSH):**
+## Other boot paths
 
-```shell
-make -C fpga/mlk-cu08-ku15p alpine-kernel JOBS=8
-make -C fpga/mlk-cu08-ku15p alpine-rootfs UBUNTU_SSH_KEY=/path/to/your.pub
-make -C fpga/mlk-cu08-ku15p alpine-apps alpine-bundle alpine-check alpine-serve
-make -C fpga/mlk-cu08-ku15p alpine-load HW_TARGET='*/<BOARD-JTAG-ID>'
-make -C fpga/mlk-cu08-ku15p alpine-boot UART_PORT='/dev/serial/by-id/<BOARD-UART>' \
-  UBUNTU_HTTP_PROXY=http://192.168.50.1:7890
-```
+For unmodified BSD disks in QEMU, use `make -C app/netbsd qemu-image-pristine-rv64`
+or `make -C app/freebsd qemu-pristine`. The [image launcher](../tools/qemu_io_bridge/README.md)
+keeps BSD provisioning separate from these snapshot boots.
 
-   `alpine-boot`, `debian-boot`, and `ubuntu-boot` attach to the 115200-baud UART
-   console with root autologin and support persistent NFS, DDR4 `ramroot`, `squashfs`,
-   or block-device roots on both KU15P and KU5P. Unmodified upstream NetBSD 11.1
-   (`app/netbsd/`) and FreeBSD 15.0-RELEASE (`app/freebsd/`) `.img` images also boot
-   directly over the VirtIO/UEFI bridge (`make -C app/netbsd fpga-boot-rv64`,
-   `make -C app/freebsd fpga-boot`).
-
-## Unmodified Upstream Ubuntu `.img` & Mainline U-Boot Netboot (EBBR)
-
-For the **recommended zero-to-SSH setup** using latest stock Ubuntu archive
-OpenSBI (`1.9-1`) and S-mode U-Boot (`2025.10-0ubuntu6`)—covering both
-**U-Boot DHCP/TFTP `boot.scr.uimg` netboot** (replacing custom `netboot.c`) and
-**unmodified upstream Ubuntu `.img` UEFI/GRUB + `cidata` boot**—see the full
-step-by-step guide in [RV64 Mainline EBBR & U-Boot Netboot Guide](./ebbr.md).
-
-Quick local verification commands (no FPGA required):
-
-```shell
-# 1. Fetch pinned LTS OpenSBI + U-Boot and build SMP-capable EBBR BootROM
-make -C linux ebbr-fetch ebbr-verify-upstream ebbr-bootrom ebbr-dtb
-
-# 2. Mainline U-Boot TFTP/PXE netboot (zero netboot.c, boots to systemd + sshd)
-make -C linux ebbr-netboot-prepare EBBR_KERNEL=/path/to/Image EBBR_NETBOOT_MODE=nfs
-# Or verify end-to-end in QEMU with SMP=2:
-make -C linux boot-qemu-netboot EBBR_SMP=1 EBBR_DISK=/path/to/rootfs.ext4
-
-# 3. Unmodified upstream Ubuntu .img (UEFI/GRUB + NoCloud cidata seed)
-make -C linux verify-image EBBR_IMAGE=/path/to/ubuntu-26.04-server-cloudimg-riscv64.img
-python3 linux/uboot_efi.py cidata --format fat16 --ssh-key ~/.ssh/id_ed25519.pub -o /tmp/cidata.img
-make -C linux boot-qemu-ebbr EBBR_IMAGE=/path/to/ubuntu-26.04-server-cloudimg-riscv64.img \
-  EBBR_CIDATA=/tmp/cidata.img
-```
+For a board kernel with NFS, ramroot, SquashFS or block storage, use the
+[FPGA distribution workflow](../fpga/common/DISTRO.md). For LiteX BIOS and
+Buildroot, see [FPGA netboot](#fpga-netboot).
 
 OpenSBI provides the M-mode execution environment. On the default RV64
 configuration Linux can use [RVA23S64](./README.md#rva23s64-support),
@@ -140,10 +130,11 @@ the matching kernel configuration and device tree.
 | RV64 Linux          | Sv39 host translation; H and Sv39x4 for guests | NPC kernel-entry check, NEMU Linux boot and KVM probe |
 | RV32/RV64 hard-float | `*gc` DTB + Buildroot F/D payload    | NPC targets are wired; payloads are built separately  |
 | RV32/RV64 FPGA | LiteX BIOS + MIG DDR4 + OpenSBI/Linux | Ethernet/TFTP netboot targets for KU15P and KU5P |
+| Ubuntu EBBR | RV64 QEMU virt or single-hart KU15P | `ubuntu-ebbr-boot` with a signed cloud image |
 | FPGA Linux Distros | RV64 KU5P and CU08-KU15P SoCs | `alpine-*`, `debian-*`, `ubuntu-*` over TFTP + NFS/DDR4/block |
 | RV64 xv6 smoke path | Sv39 PTW/TLB + Svade (software-managed A/D) | Available via `app/tinyos` helpers               |
 
-See [linux/README.md](https://github.com/Kingfish404/raptor-chip/blob/master/linux/README.md) and [app/tinyos/README.md](https://github.com/Kingfish404/raptor-chip/blob/master/app/tinyos/README.md) for the lower-level payload and xv6/egos helpers.
+See [linux/README.md](../linux/README.md) and [app/tinyos/README.md](../app/tinyos/README.md) for the lower-level payload and xv6/egos helpers.
 
 ## FPGA netboot
 
@@ -160,25 +151,26 @@ bitstream and entering the printed `netboot` command at the BIOS prompt.
 Replace `rv64` with `rv32` for RV32. For KU5P use `FPGA_BOARD=rk_xcku5p_f`
 throughout. KU15P CU08 defaults to `default`; KU5P RK defaults to `small`, so
 select a vector-enabled preset explicitly for RVV on KU5P.
-[LiteX netboot workflow](https://github.com/Kingfish404/raptor-chip/blob/master/fpga/litex/NETBOOT.md)
+[LiteX netboot workflow](../fpga/litex/NETBOOT.md)
 
 <a id="ubuntu-on-native-fpga-socs"></a>
 <a id="ubuntu-on-fpga-socs"></a>
 
 ### Linux Distributions on FPGA SoCs
 
-The KU5P and CU08-KU15P `alpine-*`, `debian-*`, and `ubuntu-*` targets build a
+For stock Ubuntu on KU15P use [EBBR](./ebbr.md). The separate KU5P and KU15P
+`alpine-kernel`, `debian-kernel` and `ubuntu-kernel` targets build a
 board kernel, OpenSBI payload, and device tree for the RV64 `default` preset
 (or non-vector presets such as `small` for Alpine/Debian). The on-board loader
 fetches the firmware and DTB over TFTP, and Linux mounts its root over
 persistent NFS, DDR4 `ramroot`/`squashfs`, or VirtIO/NVMe/SDHCI block storage.
-[FPGA Linux distribution workflow](https://github.com/Kingfish404/raptor-chip/blob/master/fpga/common/DISTRO.md)
+[FPGA Linux distribution workflow](../fpga/common/DISTRO.md)
 
 The FPGA I/O options provide a VirtIO-MMIO NIC with cache-coherent DMA
 and a bridge to host-backed VirtIO block, SDHCI and PCIe/NVMe devices.
 Use the Ethernet transport on the board. NPC can connect to the same host
 bridge through a local Unix socket.
-[QEMU I/O bridge](https://github.com/Kingfish404/raptor-chip/blob/master/tools/qemu_io_bridge/README.md)
+[QEMU I/O bridge](../tools/qemu_io_bridge/README.md)
 
 ## RVA23U64 on Linux
 
@@ -271,28 +263,18 @@ Buildroot then sees `virtio_rng.0` as `/dev/hwrng`.
 
 ## Build From Source
 
-Get the Linux Kernel source code from [The Linux Kernel Archives](https://www.kernel.org/):
+Use the [Linux build tools](../linux/README.md) for reproducible kernel and
+initramfs builds. They verify the selected release and the source tarball from
+[The Linux Kernel Archives](https://www.kernel.org/). Run from the repository root.
 
-```shell
-wget https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.51.tar.xz
-
-tar -xf linux-6.18.51.tar.xz
-cd linux-6.18.51
+```sh
+make -C linux build-rv32-sim
+make -C linux build-rv64-sim
+make -C linux build-rv64-fpga LINUX_DISTRO=debian
 ```
 
-See more details in [linux/README.md](https://github.com/Kingfish404/raptor-chip/blob/master/linux/README.md).
-
-The repository also keeps source-build helpers in `linux/Makefile`:
-
-```shell
-make -C linux build_linux
-make -C linux opensbi-with-kernel
-```
+The separate `build_linux` and `opensbi-with-kernel` targets support the
+minimal RV32 payload. The stock Ubuntu workflow uses the kernel on the disk.
 
 For day-to-day RTL validation, prefer the top-level `linux-boot-*` targets so
 the simulator config, payload path, and difftest reference stay aligned.
-
-## References
-
-- [Build mini linux for your own RISC-V emulator!](https://github.com/CmdBlockZQG/rvcore-mini-linux)
-- [给NEMU移植Linux Kernel!](https://github.com/Seeker0472/rapt-linux)

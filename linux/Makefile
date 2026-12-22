@@ -11,8 +11,10 @@ include $(PWD_DIR)/vars.mk
 
 .PHONY: help download-rv32 download-rv64 download-rv32gc download-rv64gc
 .PHONY: download-rv32gc-fpga download-gc download download-all all build_linux make_initramfs
-.PHONY: build_init install_initramfs check-opensbi-llvm-deps opensbi opensbi-rv32 opensbi-rv64 opensbi-gnu opensbi-gnu-rv32 opensbi-gnu-rv64
-.PHONY: opensbi-with-kernel opensbi-clean opensbi-rv32gc-payload opensbi-rv64gc-payload print-rv32-payload print-rv64-payload
+.PHONY: build_init install_initramfs check-opensbi-llvm-deps opensbi opensbi-rv32 opensbi-rv64
+.PHONY: opensbi-gnu opensbi-gnu-rv32 opensbi-gnu-rv64
+.PHONY: opensbi-with-kernel opensbi-clean opensbi-rv32gc-payload opensbi-rv64gc-payload
+.PHONY: print-rv32-payload print-rv64-payload
 .PHONY: print-opensbi-payload print-rv64gc-release-payload clean force-opensbi-config-check
 
 # Command-line ISA/image/FDT changes are tracked by .raptor-build-config, but
@@ -96,7 +98,7 @@ download: download-rv32 download-rv64 ## Download pre-built Linux (RV32 + RV64)
 	@echo "  RV64: $(LINUX_RV64_DIR)/"
 	@cat $(LINUX_RV32_DIR)/README.md
 
-download-all: download download-gc download-rv32gc-fpga download-rv64-alpine download-rv64-debian ## Download every Linux release asset used by Raptor
+download-all: download download-gc download-rv32gc-fpga download-rv64-alpine download-rv64-debian ## Download all assets
 	@echo "All Linux assets are available under $(LINUX_BUILD_DIR)"
 
 # Helper targets for querying paths from other Makefiles (e.g. fpga/litex/Makefile).
@@ -202,10 +204,12 @@ OPENSBI_RV64_FLAGS = \
 	PLATFORM_RISCV_XLEN=64 PLATFORM=generic O=$(OPENSBI_RV64_BUILD_DIR) -j$(NPROC)
 
 check-opensbi-llvm-deps: ## Check LLVM tools required by OpenSBI
-	@command -v clang >/dev/null || { echo "error: clang not found. See linux/README.md for distro package commands."; exit 1; }
-	@command -v ld.lld >/dev/null || { echo "error: ld.lld not found. See linux/README.md for distro package commands."; exit 1; }
-	@command -v llvm-ar >/dev/null || { echo "error: llvm-ar not found. See linux/README.md for distro package commands."; exit 1; }
-	@command -v llvm-objcopy >/dev/null || { echo "error: llvm-objcopy not found. See linux/README.md for distro package commands."; exit 1; }
+	@for tool in clang ld.lld llvm-ar llvm-objcopy; do \
+		command -v "$$tool" >/dev/null || { \
+			echo "error: $$tool not found. See linux/README.md for distro package commands."; \
+			exit 1; \
+		}; \
+	done
 
 opensbi: opensbi-rv32 ## Compatibility alias: build RV32 OpenSBI
 
@@ -242,19 +246,23 @@ opensbi-with-kernel: $(OPENSBI_SRC_DIR)/Makefile ## Build OpenSBI with Linux ker
 # Keep the simulator-specific FDT layout when re-wrapping the release Image.
 # v6.18.50 already fixes the old release overlap with a +63 MiB offset;
 # these payloads retain the FDT at the top of the simulated 256 MiB DRAM.
-$(LINUX_RV32GC_SIM_PAYLOAD): force-opensbi-config-check $(LINUX_RV32GC_IMAGE) $(OPENSBI_SRC_DIR)/Makefile $(PWD_DIR)/Makefile $(PWD_DIR)/vars.mk
-	$(call prepare_opensbi_build,compiler=gnu mode=gc-payload xlen=32 isa=rv32imafdc_zicntr_zicsr_zifencei fdt=$(OPENSBI_GC_FDT_ADDR) image=$(LINUX_RV32GC_IMAGE),$(OPENSBI_RV32GC_BUILD_DIR))
+_gc_payloads := $(LINUX_RV32GC_SIM_PAYLOAD) $(LINUX_RV64GC_SIM_PAYLOAD)
+_gc_config = force-opensbi-config-check $(OPENSBI_SRC_DIR)/Makefile $(PWD_DIR)/Makefile $(PWD_DIR)/vars.mk
+$(LINUX_RV32GC_SIM_PAYLOAD): private _gc_bits := 32
+$(LINUX_RV64GC_SIM_PAYLOAD): private _gc_bits := 64
+$(LINUX_RV32GC_SIM_PAYLOAD): $(LINUX_RV32GC_IMAGE)
+$(LINUX_RV64GC_SIM_PAYLOAD): $(LINUX_RV64GC_IMAGE)
+_gc_isa = rv$(_gc_bits)imafdc_zicntr_zicsr_zifencei
+_gc_dir = $(OPENSBI_RV$(_gc_bits)GC_BUILD_DIR)
+_gc_image = $(LINUX_RV$(_gc_bits)GC_IMAGE)
+_gc_stamp = compiler=gnu mode=gc-payload xlen=$(_gc_bits) isa=$(_gc_isa) \
+	fdt=$(OPENSBI_GC_FDT_ADDR) image=$(_gc_image)
+$(_gc_payloads): $(_gc_config)
+	$(call prepare_opensbi_build,$(_gc_stamp),$(_gc_dir))
 	make -C $(OPENSBI_SRC_DIR) CROSS_COMPILE=riscv64-linux-gnu- \
-		PLATFORM_RISCV_ISA=rv32imafdc_zicntr_zicsr_zifencei \
-		PLATFORM_RISCV_XLEN=32 PLATFORM=generic O=$(OPENSBI_RV32GC_BUILD_DIR) \
-		FW_PAYLOAD_PATH=$(LINUX_RV32GC_IMAGE) FW_PAYLOAD_FDT_ADDR=$(OPENSBI_GC_FDT_ADDR) -j$(NPROC)
-
-$(LINUX_RV64GC_SIM_PAYLOAD): force-opensbi-config-check $(LINUX_RV64GC_IMAGE) $(OPENSBI_SRC_DIR)/Makefile $(PWD_DIR)/Makefile $(PWD_DIR)/vars.mk
-	$(call prepare_opensbi_build,compiler=gnu mode=gc-payload xlen=64 isa=rv64imafdc_zicntr_zicsr_zifencei fdt=$(OPENSBI_GC_FDT_ADDR) image=$(LINUX_RV64GC_IMAGE),$(OPENSBI_RV64GC_BUILD_DIR))
-	make -C $(OPENSBI_SRC_DIR) CROSS_COMPILE=riscv64-linux-gnu- \
-		PLATFORM_RISCV_ISA=rv64imafdc_zicntr_zicsr_zifencei \
-		PLATFORM_RISCV_XLEN=64 PLATFORM=generic O=$(OPENSBI_RV64GC_BUILD_DIR) \
-		FW_PAYLOAD_PATH=$(LINUX_RV64GC_IMAGE) FW_PAYLOAD_FDT_ADDR=$(OPENSBI_GC_FDT_ADDR) -j$(NPROC)
+		PLATFORM_RISCV_ISA=$(_gc_isa) \
+		PLATFORM_RISCV_XLEN=$(_gc_bits) PLATFORM=generic O=$(_gc_dir) \
+		FW_PAYLOAD_PATH=$(_gc_image) FW_PAYLOAD_FDT_ADDR=$(OPENSBI_GC_FDT_ADDR) -j$(NPROC)
 
 opensbi-rv32gc-payload: $(LINUX_RV32GC_SIM_PAYLOAD) ## Re-wrap RV32GC Linux with a non-overlapping FDT address
 
@@ -288,8 +296,11 @@ LINUX_PYTHON ?= python3
 LINUX_CROSS ?= riscv64-linux-gnu-
 LINUX_DISTRO ?= $(if $(filter 32,$(_linux_bits)),buildroot,alpine)
 LINUX_OUTPUT ?= $(LINUX_BUILD_DIR)/raptor/$(LINUX_BUILD_VERSION)/rv$(_linux_bits)-$(LINUX_DISTRO)-$(_linux_profile)
-LINUX_PACKAGE ?= $(if $(filter buildroot,$(LINUX_DISTRO)),$(if $(filter 32,$(_linux_bits)),$(LINUX_RV32GC_DIST_DIR),$(LINUX_RV64GC_DIST_DIR)),$(LINUX_BUILD_DIR)/linux-riscv-qemu-rv64-$(LINUX_DISTRO)-$(LINUX_BUILD_VERSION))
-_linux_download = $(if $(filter buildroot,$(LINUX_DISTRO)),download-rv$(_linux_bits)gc,download-rv64-$(LINUX_DISTRO))
+_linux_dist_dir = $(LINUX_BUILD_DIR)/linux-riscv-qemu-rv64-$(LINUX_DISTRO)-$(LINUX_BUILD_VERSION)
+_linux_buildroot = $(filter buildroot,$(LINUX_DISTRO))
+LINUX_PACKAGE ?= $(if $(_linux_buildroot),$(LINUX_RV$(_linux_bits)GC_DIST_DIR),$(_linux_dist_dir))
+_linux_download = $(if $(_linux_buildroot),download-rv$(_linux_bits)gc,download-rv64-$(LINUX_DISTRO))
+_linux_package_override = $(filter command line environment,$(origin LINUX_PACKAGE))
 _linux_build_targets := build-rv32-sim build-rv64-sim build-rv32-fpga build-rv64-fpga
 .PHONY: $(_linux_build_targets) run-rv32-sim run-rv64-sim run-rv32-nemu run-rv64-nemu
 build-rv32-sim build-rv32-fpga run-rv32-sim run-rv32-nemu: _linux_bits := 32
@@ -302,7 +313,7 @@ build-rv32-fpga: ## Build RV32 kernel and RAM rootfs with LiteX Ethernet/SD driv
 build-rv64-fpga: ## Build RV64 Alpine kernel and RAM rootfs for LiteX netboot
 $(_linux_build_targets):
 	@test "$(_linux_bits)" = 64 -o "$(LINUX_DISTRO)" = buildroot || { echo 'Alpine/Debian require RV64'; exit 1; }
-	$(if $(filter command line environment,$(origin LINUX_PACKAGE)),@test -f "$(LINUX_PACKAGE)/manifest.json",$(MAKE) $(_linux_download))
+	$(if $(_linux_package_override),@test -f "$(LINUX_PACKAGE)/manifest.json",$(MAKE) $(_linux_download))
 	$(LINUX_PYTHON) $(LINUX_HOME)/build_linux.py --package "$(LINUX_PACKAGE)" \
 		--xlen $(_linux_bits) --distro $(LINUX_DISTRO) --profile $(_linux_profile) \
 		--output "$(LINUX_OUTPUT)" --cross "$(LINUX_CROSS)"
@@ -310,9 +321,11 @@ $(_linux_build_targets):
 run-rv32-sim run-rv32-nemu: build-rv32-sim
 run-rv64-sim run-rv64-nemu: build-rv64-sim
 run-rv32-sim run-rv64-sim: ## Build and boot on RTL sim using existing GC configuration targets
-	$(MAKE) -C $(RAPTOR_HOME) linux-boot-rv$(_linux_bits)gc LINUX_RV$(_linux_bits)GC_PAYLOAD="$(LINUX_OUTPUT)/fw_payload.bin"
+	$(MAKE) -C $(RAPTOR_HOME) linux-boot-rv$(_linux_bits)gc \
+		LINUX_RV$(_linux_bits)GC_PAYLOAD="$(LINUX_OUTPUT)/fw_payload.bin"
 run-rv32-nemu run-rv64-nemu: ## Build and boot on NEMU using existing GC configuration targets
-	$(MAKE) -C $(RAPTOR_HOME) linux-boot-nemu$(_linux_bits)gc LINUX_RV$(_linux_bits)GC_PAYLOAD="$(LINUX_OUTPUT)/fw_payload.bin"
+	$(MAKE) -C $(RAPTOR_HOME) linux-boot-nemu$(_linux_bits)gc \
+		LINUX_RV$(_linux_bits)GC_PAYLOAD="$(LINUX_OUTPUT)/fw_payload.bin"
 
 DISTRO_HARTS ?= 1
 DISTRO_BOOT ?= $(if $(filter 1,$(DISTRO_HARTS)),debian,alpine)
@@ -415,7 +428,8 @@ ebbr-dtb: ## Compile all static EBBR hardware trees (single-hart and SMP2)
 		dtc -I dts -O dtb -o "$(EBBR_DIR)/$$board.dtb" "$(LINUX_HOME)/dts/$$board.dts"; done
 
 ebbr-cidata: $(EBBR_CIDATA) ## Build the reproducible FAT NoCloud seed
-$(PWD_DIR)/build/ebbr-seed/cidata.img: $(LINUX_HOME)/uboot_efi.py
+$(PWD_DIR)/build/ebbr-seed/cidata.img: $(LINUX_HOME)/uboot_efi.py \
+		$(LINUX_HOME)/ebbr_cidata.py $(LINUX_HOME)/ebbr_image.py
 	$(EBBR_TOOL) cidata --format fat16 --report-boot --no-serial-autologin -o "$@"
 
 ebbr-fetch: ## Fetch pinned OpenSBI and S-mode U-Boot binaries and check SHA-256
@@ -467,3 +481,12 @@ boot-qemu-netboot: prepare-ebbr ## Run ebbr_bootrom -> OpenSBI -> U-Boot TFTP ne
 
 ebbr-test: ## Run the EBBR unit tests, including RV64 handoff tests when QEMU is installed
 	cd "$(LINUX_HOME)/.." && $(LINUX_PYTHON) -m unittest linux/test_uboot_efi.py
+
+include $(PWD_DIR)/ubuntu-ebbr.mk
+ubuntu_image_tool = $(LINUX_PYTHON) "$(RAPTOR_HOME)/tools/qemu_io_bridge/os_image_boot.py" ubuntu-ebbr
+.PHONY: ubuntu-ebbr-fetch ubuntu-ebbr-boot
+ubuntu-ebbr-fetch: ## Fetch and verify a signed Ubuntu RISC-V cloud disk
+	$(ubuntu_image_tool) fetch $(ubuntu_image_args)
+
+ubuntu-ebbr-boot: ## Boot stock Ubuntu in QEMU with persistent CoW storage and localhost SSH
+	$(ubuntu_image_tool) qemu $(ubuntu_image_args) --ssh-port "$(UBUNTU_SSH_PORT)" --cpu "$(EBBR_CPU)"

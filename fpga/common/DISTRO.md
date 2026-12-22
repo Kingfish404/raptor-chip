@@ -1,6 +1,18 @@
-# Ubuntu 26.10, Debian 13, and Alpine 3.24 on Raptor FPGA
+# Linux distribution boot with a board kernel
 
-The `ubuntu-*`, `debian-*`, and `alpine-*` targets use each board's SystemVerilog SoC.
+For **Ubuntu 26.10 or 26.04 LTS with its own kernel**, use the
+[mainline EBBR workflow](../../docs/ebbr.md) on QEMU or a configured
+single-hart KU15P. The `ubuntu-ebbr-boot` target verifies the official
+cloud image, starts U-Boot and supplies a separate NoCloud seed. It skips
+kernel builds, rootfs extraction and NFS setup.
+
+Use the board-kernel targets below for KU5P, SMP, custom storage or a
+shared kernel across Ubuntu, Debian and Alpine. For the separate LiteX BIOS
+and Buildroot workflow see [LiteX netboot](../litex/NETBOOT.md).
+
+## Build and boot a board kernel
+
+The `ubuntu-boot`, `debian-boot` and `alpine-boot` targets use each board's SystemVerilog SoC.
 Shared code, Linux sources, and benchmark tools live under `fpga/common/`; board
 profiles select the physical NIC, MAC address, loader IP, and hostname. The boot chain is
 boot ROM → small RAM TFTP loader → OpenSBI/Linux → Ethernet → distribution `/sbin/init`
@@ -8,7 +20,8 @@ boot ROM → small RAM TFTP loader → OpenSBI/Linux → Ethernet → distributi
 Alpine 3.24) over persistent NFS, DDR4 `squashfs` (`OverlayFS`), DDR4 `ramroot`, or
 VirtIO/NVMe/SDHCI block storage. The default preset is RV64 `default` (RVA23U64/RVA23S64;
 Debian 13 and Alpine 3.24 are RV64GC and also run on non-vector presets such as `small`
-and `middle`), 50 MHz, 2 GiB DDR4, a 1 MHz CLINT timebase, and a 115200-baud console.
+and `middle`), 50 MHz, a 1 MHz CLINT timebase and a 115200-baud console. KU5P has
+2 GiB of DDR4 and KU15P has 4 GiB.
 The default CPU NIC on both boards is the RTL VirtIO-MMIO network device at
 `0x10002000`, PLIC IRQ 2. KU5P connects it to the onboard gigabit MAC
 (`02:52:41:50:05:01`). KU15P connects it to the third port of the CM005 switch
@@ -67,14 +80,13 @@ modes. Its default persistent directory is `build/ubuntu/rootfs`. The overlay
 replaces disk-specific fstab entries, disables cloud-init, keeps the kernel's
 network configuration while systemd-networkd starts, and enables root autologin
 on the **serial console**. On KU5P, `UBUNTU_SSH_KEY` defaults to the checked-in
-[`keys/ubuntu-test.pub`](../rk-xcku5p-f/keys/ubuntu-test.pub), the development host's Ed25519
-public key, so rebuilding does not depend on the provisioning user's home
-directory. Its fingerprint is
-`SHA256:j3BFJwDL9RM5l4YcLYD3R2WvWtmqZ0SrKyqZEw7nq2c`.
-It is installed as root's `authorized_keys` with mode 0600 inside a 0700
-`.ssh` directory. Only the public key is included; the private key stays on
-the development host. Override `UBUNTU_SSH_KEY=/path/to/another.pub` to provision
-a different key, or use `UBUNTU_SSH_KEY=` to omit authorized-key provisioning.
+[`keys/ubuntu-test.pub`](../rk-xcku5p-f/keys/ubuntu-test.pub), a test public key.
+Select your own key with `UBUNTU_SSH_KEY=/path/to/your.pub` or set
+`UBUNTU_SSH_KEY=` to omit authorized-key provisioning. KU15P has no
+default key for `ubuntu-rootfs`. This setting is independent of the
+Ubuntu cloud guest's default `~/.ssh/id_ed25519.pub` for `ubuntu-ebbr-boot`.
+The selected public key goes into root's `authorized_keys` with mode 0600
+inside a 0700 `.ssh` directory.
 The rootfs manifest records the key's SHA-256. Different rootfs inputs require
 a new rootfs directory, preserving the existing persistent installation.
 The key enables root SSH; password SSH is disabled when a key is provisioned.
@@ -98,7 +110,7 @@ needrestart and package-maintainer scripts retain their normal behavior.
 
 The Ubuntu rootfs profile retains the fstab and serial-getty generators and
 masks the other cloud-image generators. Their combined startup work exceeds
-systemd 255's fixed 90-second generator-batch deadline on this core. SSH runs
+systemd's 90-second generator-batch deadline on this core. SSH runs
 as `ssh.service`, without socket activation. Service startup waits are ten
 minutes; device waits are thirty minutes to allow serial-device coldplug on the
 50 MHz core. Coldplug prioritizes tty/net, with two workers and a ten-minute
@@ -238,8 +250,9 @@ VirtIO drivers, supply its matching initramfs via `UBUNTU_INITRD` or
 `distro.py --initrd`. TFTP transfers the initramfs alongside the payload.
 UART stages it at the ROM's 115200 baud before starting the kernel.
 An early NFS or block-root boot needs its transport, network or storage drivers
-available before mounting root. Private LiteEth builds also verify the PIO patch
-hash in the kernel manifest.
+available before mounting root. The shared builder uses upstream VirtIO
+or LiteEth. A profile requiring a private NIC driver must supply a compatible
+prebuilt kernel. See the [kernel checks](scripts/distro_lib/kernel.py).
 
 Run the common host checks with `make -C fpga/mlk-cu08-ku15p ubuntu-test` or the
 same target on KU5P. Run CM005 packet/switch/MMIO tests with the configured
@@ -304,15 +317,17 @@ host serves two independent VirtIO-MMIO block slots. The native RTC is at
 | virtio_blk0 | `0x10001000` | 3 | `--disk rootfs.img` |
 | virtio_blk1 | `0x10004000` | 7 | `--cidata cidata.img` or `--blk1 data.img` |
 
-For example, prepare an Ubuntu bundle and run the host bridge serving that
-board. The seed image can be a raw ISO9660 or FAT filesystem labeled `CIDATA`
-with the NoCloud files at its root.
+For a custom bundle, set `ROOT_DISK` to a writable raw root filesystem
+and `SEED` to an absolute path to a raw ISO9660 or FAT filesystem labeled
+`CIDATA`. A NoCloud guest reads the seed files at its root. The board rootfs
+overlay above disables cloud-init. Use `ubuntu-ebbr-boot` to configure
+a stock cloud guest automatically.
 
 ```sh
 make -C fpga/mlk-cu08-ku15p ubuntu-bundle QEMU_BRIDGE=1 \
-  UBUNTU_ROOT_DEVICE=/dev/vda CIDATA=/images/cidata.img
+  UBUNTU_ROOT_DEVICE=/dev/vda CIDATA="$SEED"
 python3 tools/qemu_io_bridge/raptor_qemu_bridge.py --transport udp \
-  --backend builtin --disk /images/rootfs.img --cidata /images/cidata.img
+  --backend builtin --disk "$ROOT_DISK" --cidata "$SEED"
 ```
 
 Use `--backend qemu` for QEMU's block devices, with `--ram-mb` set to the
@@ -320,8 +335,9 @@ guest RAM size so the proxy can address all guest DMA buffers. Both backends exp
 `--cidata` as read-only with VIRTIO_BLK_F_RO. Use `--blk1` for a writable
 second disk or `--blk1-ro` to write-protect it. The bundle records the host
 arguments in `rqio_blk1_args`. Its DTB describes the slots independently of
-the image filenames or root filesystem type. With the root and seed disks in
-slot order, Linux sees `/dev/vda` and `/dev/vdb`. The same hardware also routes
+the image filenames or root filesystem type. Check the root
+device name for the guest's enumeration order. NoCloud discovers the seed by
+volume label. The same hardware also routes
 the RNG, SDHCI and PCIe/NVMe windows. [RQIO host and device map](../../tools/qemu_io_bridge/README.md)
 
 ## 5-OS Footprint, SSH Interactivity, and Microbenchmark Comparison (50 MHz KU15P)
@@ -348,7 +364,7 @@ Controlled measurements on MLK-CU08-KU15P (`rv64-default-w4` @ 50 MHz, no L2,
   retains compact C GNU coreutils (`509 ms`, **6.2x faster**), and Alpine's
   cache-hot `musl` + BusyBox reaches **`294.5 ms`** (**10.8x faster**) with
   **`1.12 s`** multiplexed SSH round-trip latency.
-- **Recommended FPGA daily driver**: Use **Alpine 3.24** (over persistent NFS or
-  `ramroot`) or **NetBSD 11.1** for responsive interactive SSH and low-noise
-  microarchitectural benchmarking (`/opt/raptor/bin`), and pair any 50 MHz board
-  with `ControlMaster auto` in `~/.ssh/config`.
+- **Interactive use** benefited most from Alpine 3.24 and NetBSD 11.1 in
+  these runs. Enable `ControlMaster auto` for repeated SSH commands on a
+  50 MHz board. These measurements cover the listed board-kernel and BSD
+  configurations. They do not measure the stock Ubuntu cloud boot.

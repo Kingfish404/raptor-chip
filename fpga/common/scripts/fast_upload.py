@@ -4,9 +4,7 @@ import array
 import fcntl
 import hashlib
 import json
-import os
 from pathlib import Path
-import select
 import subprocess
 import sys
 import termios
@@ -14,7 +12,7 @@ import time
 
 COMMON = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(COMMON / "scripts"))
-from upload import Serial, ack, load, packet
+from upload import Serial, ack, load, packet, start_stage, stream_console, wait_for_rom
 
 STAGE_ADDRESS = 0x8f000000
 
@@ -77,8 +75,8 @@ SECTIONS {
     subprocess.run([cross + "objcopy", "-O", "binary", str(out / "loader.elf"), str(binary)], check=True)
     if not 0 < binary.stat().st_size <= 65536:
         raise RuntimeError("invalid RAM loader size")
-    (out / "manifest.json").write_text(json.dumps({"inputs": inputs,
-        "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}, indent=2) + "\n")
+    manifest = {"inputs": inputs, "sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     return binary
 
 
@@ -89,15 +87,8 @@ def upload(port, firmware, dtb, stage, baud, *, wait_ready=False, console=False)
     serial = Serial(port)
     try:
         if wait_ready:
-            tail = b""
-            while not tail.endswith(b"RAPT ready\r\n"):
-                value = serial.read(timeout=60)
-                os.write(1, value)
-                tail = (tail + value)[-32:]
-        termios.tcflush(serial.fd, termios.TCIFLUSH)
-        load(serial, STAGE_ADDRESS, stage.read_bytes())
-        serial.write(packet(2, STAGE_ADDRESS, 0))
-        ack(serial)
+            wait_for_rom(serial)
+        start_stage(serial, stage, STAGE_ADDRESS)
         baudrate(serial, baud)
         # Switching the USB UART can straddle the RAM loader's banner. Drain
         # that banner; the framed protocol resynchronizes on the next RAPT.
@@ -116,8 +107,6 @@ def upload(port, firmware, dtb, stage, baud, *, wait_ready=False, console=False)
         baudrate(serial, 115200)
         print("Starting OpenSBI/Linux; console is 115200 baud", flush=True)
         if console:
-            while True:
-                if select.select([serial.fd], [], [], 1)[0]:
-                    os.write(1, os.read(serial.fd, 4096))
+            stream_console(serial)
     finally:
         serial.close()

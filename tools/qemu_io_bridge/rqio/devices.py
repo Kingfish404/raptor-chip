@@ -271,10 +271,12 @@ class VirtioBlkDevice(_VirtioMmioBase):
         self.disk = disk
         self.serial = serial.ljust(20, b"\0")
         self.read_only = read_only
+        self.trace = False
         super().__init__()
 
     def _features(self, sel: int) -> int:
-        return {0: 6 | (int(self.read_only) << 5), 1: 3}.get(sel, 0)
+        # SIZE_MAX, SEG_MAX, RO and FLUSH. Persistent writes use a shared mmap.
+        return {0: 6 | (int(self.read_only) << 5) | (1 << 9), 1: 3}.get(sel, 0)
 
     def _read_config(self, offset: int, size: int) -> int:
         sectors = len(self.disk) // 512
@@ -305,6 +307,9 @@ class VirtioBlkDevice(_VirtioMmioBase):
             used_len = 1
             byte_off = sector * 512
             segments = chain[1:-1]
+            if self.trace:
+                size = sum(length for _, length, _ in segments)
+                print(f"{time.time():.6f} op={req_type} lba={sector} bytes={size}", flush=True)
             if req_type in (0, 1) and (
                 (req_type == 1 and self.read_only)
                 or byte_off + sum(length for _, length, _ in segments) > len(self.disk)
@@ -325,7 +330,13 @@ class VirtioBlkDevice(_VirtioMmioBase):
                     dev_id = self.serial[:chain[1][1]]
                     dma.dma_write(chain[1][0], dev_id)
                     used_len += len(dev_id)
-            elif req_type != 4:  # FLUSH
+            elif req_type == 4:  # VIRTIO_BLK_T_FLUSH
+                if isinstance(self.disk, mmap.mmap) and not self.read_only:
+                    try:
+                        self.disk.flush()
+                    except OSError:
+                        status = 1
+            else:
                 status = 2
             dma.dma_write(status_addr, bytes([status]))
             q.push_used(head, used_len, dma)

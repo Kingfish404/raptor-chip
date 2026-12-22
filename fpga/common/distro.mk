@@ -1,6 +1,6 @@
 # Shared RV64 DDR/NFS/DDR4-RAM Linux distribution targets (Ubuntu, Debian, Alpine).
-# Include after board.mk; the board Makefile selects the NIC by overriding its
-# options on UBUNTU_BITSTREAM_TARGETS. Values left empty fall back to board.json.
+# Included by board.mk. Each board selects its NIC by overriding the relevant
+# options on DISTRO_BITSTREAM_TARGETS. Values left empty fall back to board.json.
 
 CIDATA ?= ## Read-only RQIO NoCloud seed image for the second disk
 BLK1 ?= ## Writable image for the second RQIO disk
@@ -41,7 +41,7 @@ $(foreach v,CIDATA BLK1 UBUNTU_OUTPUT UBUNTU_ROOTFS DEBIAN_OUTPUT DEBIAN_ROOTFS 
 	UBUNTU_KERNEL_DIR UBUNTU_INITRD UBUNTU_BOARD_BUILD UBUNTU_TRANSPORT UBUNTU_BOOT_IP UBUNTU_MAC \
 	UBUNTU_TFTP_PORT UBUNTU_UPLOAD_BAUD UBUNTU_ROOT_DEVICE UBUNTU_SYSTEMD_TARGET \
 	UBUNTU_HTTP_PROXY UBUNTU_APT_MIRROR DISTRO_HTTP_PROXY DISTRO_APT_MIRROR UART_PORT SUDO,\
-	$(eval $(v) := $(strip $($(v)))))
+	$(eval $(v) := $(strip ${$(v)})))
 
 define _distro_runner
 $(PYTHON) $(COMMON_DIR)/scripts/distro.py --board '$(BOARD_DIR)' --distro '$(1)' \
@@ -71,179 +71,66 @@ UBUNTU_BOOT_OPTIONS = --port '$(UART_PORT)' --upload-baud $(UBUNTU_UPLOAD_BAUD) 
 	$(if $(DISTRO_HTTP_PROXY),--http-proxy '$(DISTRO_HTTP_PROXY)') \
 	$(if $(DISTRO_APT_MIRROR),--apt-mirror '$(DISTRO_APT_MIRROR)')
 
-ALPINE_SMP_BITSTREAM_TARGETS := alpine-smp-info alpine-smp-bitstream alpine-smp-load
-ALPINE_SMP_TARGETS := alpine-smp-kernel alpine-smp-rootfs alpine-smp-apps \
-	alpine-smp-bundle alpine-smp-check alpine-smp-serve alpine-smp-boot alpine-smp-unserve
+DISTRO_ACTIONS := kernel rootfs apps bundle check serve boot unserve
+DISTRO_HW_ACTIONS := info bitstream load
+DISTRO_TARGETS := $(addprefix ubuntu-,$(DISTRO_ACTIONS)) $(addprefix debian-,$(DISTRO_ACTIONS)) \
+	$(addprefix alpine-,$(DISTRO_ACTIONS))
+DISTRO_BITSTREAM_TARGETS := $(addprefix ubuntu-,$(DISTRO_HW_ACTIONS)) \
+	$(addprefix debian-,$(DISTRO_HW_ACTIONS)) $(addprefix alpine-,$(DISTRO_HW_ACTIONS))
+ALPINE_SMP_TARGETS := $(addprefix alpine-smp-,$(DISTRO_ACTIONS))
+ALPINE_SMP_BITSTREAM_TARGETS := $(addprefix alpine-smp-,$(DISTRO_HW_ACTIONS))
 
-UBUNTU_BITSTREAM_TARGETS := ubuntu-info ubuntu-bitstream ubuntu-load \
-	debian-info debian-bitstream debian-load \
-	alpine-info alpine-bitstream alpine-load \
-	$(ALPINE_SMP_BITSTREAM_TARGETS)
-UBUNTU_TARGETS := ubuntu-kernel ubuntu-rootfs ubuntu-apps ubuntu-bundle ubuntu-check \
-	ubuntu-serve ubuntu-boot ubuntu-unserve \
-	debian-kernel debian-rootfs debian-apps debian-bundle debian-check \
-	debian-serve debian-boot debian-unserve \
-	alpine-kernel alpine-rootfs alpine-apps alpine-bundle alpine-check \
-	alpine-serve alpine-boot alpine-unserve \
-	$(ALPINE_SMP_TARGETS)
-
-# Default single-hart distros to `default` and multi-hart SMP targets to `$(SMP_RAPT_CONFIG)`.
-$(filter-out $(ALPINE_SMP_BITSTREAM_TARGETS),$(UBUNTU_BITSTREAM_TARGETS)) \
-	$(filter-out $(ALPINE_SMP_TARGETS),$(UBUNTU_TARGETS)): RAPT_CONFIG = default
-$(ALPINE_SMP_BITSTREAM_TARGETS) $(ALPINE_SMP_TARGETS): RAPT_CONFIG = $(SMP_RAPT_CONFIG)
+$(DISTRO_TARGETS) $(DISTRO_BITSTREAM_TARGETS): RAPT_CONFIG = default
+$(ALPINE_SMP_TARGETS) $(ALPINE_SMP_BITSTREAM_TARGETS): RAPT_CONFIG = $(SMP_RAPT_CONFIG)
 $(ALPINE_SMP_TARGETS): UBUNTU_ROOT_DEVICE = $(SMP_ROOT_DEVICE)
-$(UBUNTU_BITSTREAM_TARGETS): override XLEN := 64
-$(UBUNTU_BITSTREAM_TARGETS): override MEMORY := ddr
+DISTRO_BITSTREAM_TARGETS += $(ALPINE_SMP_BITSTREAM_TARGETS)
+$(DISTRO_BITSTREAM_TARGETS): override XLEN := 64
+$(DISTRO_BITSTREAM_TARGETS): override MEMORY := ddr
+
+# Bind after the target-specific preset and root device have been selected.
+$(addprefix ubuntu-,$(DISTRO_ACTIONS)): distro_command = $(UBUNTU)
+$(addprefix debian-,$(DISTRO_ACTIONS)): distro_command = $(DEBIAN)
+$(addprefix alpine-,$(DISTRO_ACTIONS)): distro_command = $(ALPINE)
+$(ALPINE_SMP_TARGETS): distro_command = $(ALPINE_SMP)
 
 # ============================================================================
-# Ubuntu RVA23 (RV64, DDR, Ethernet, NFS / SquashFS / RAM rootfs)
+# Board kernel and rootfs (Ubuntu, Debian, Alpine and multi-hart Alpine)
 # ============================================================================
 
-ubuntu-info: ## Print the Ubuntu bitstream configuration and output directory
+ubuntu-info debian-info alpine-info alpine-smp-info: ## Print RV64 DDR configuration and build directory
 	$(FPGA_BUILD) info
 
-ubuntu-bitstream: ## Build and timing-check the Ubuntu bitstream
+ubuntu-bitstream debian-bitstream alpine-bitstream alpine-smp-bitstream: ## Build and timing-check the bitstream
 	$(FPGA_BUILD) build
 
-ubuntu-load: ## Program the Ubuntu bitstream
+ubuntu-load debian-load alpine-load alpine-smp-load: ## Program the selected bitstream
 	$(FPGA_BUILD) load
 
-ubuntu-kernel: ## Build the Linux kernel and OpenSBI payload
-	$(UBUNTU) kernel
+ubuntu-kernel debian-kernel alpine-kernel alpine-smp-kernel: ## Build or reuse the kernel and OpenSBI payload
+	$(distro_command) kernel
 
-ubuntu-rootfs: ## Create or update the Ubuntu root filesystem (uses sudo)
-	$(SUDO) $(UBUNTU) rootfs
+ubuntu-rootfs debian-rootfs alpine-rootfs alpine-smp-rootfs: ## Prepare the persistent root filesystem (sudo)
+	$(SUDO) $(distro_command) rootfs
 
-ubuntu-apps: ## Build and install static RV64 app/ suites into UBUNTU_ROOTFS
-	$(UBUNTU) apps
+ubuntu-apps debian-apps alpine-apps alpine-smp-apps: ## Install static RV64 apps into the root filesystem
+	$(distro_command) apps
 
-ubuntu-bundle: ## Package the kernel, OpenSBI and DTB for Ubuntu
-	$(UBUNTU) bundle
+ubuntu-bundle debian-bundle alpine-bundle alpine-smp-bundle: ## Package the kernel, OpenSBI and DTB
+	$(distro_command) bundle
 
-ubuntu-check: ## Verify the Ubuntu bundle against the board profile and rootfs
-	$(UBUNTU) check
+ubuntu-check debian-check alpine-check alpine-smp-check: ## Check the bundle against the board and rootfs
+	$(distro_command) check
 
-ubuntu-serve: ## Export the Ubuntu root filesystem over NFS (uses sudo -n)
-	$(UBUNTU) serve
+ubuntu-serve debian-serve alpine-serve alpine-smp-serve: ## Export the root filesystem over NFS (sudo -n)
+	$(distro_command) serve
 
-ubuntu-boot: ## Send the Ubuntu bundle over TFTP or UART, boot and attach console
-	$(UBUNTU) boot $(UBUNTU_BOOT_OPTIONS) --console
+ubuntu-boot debian-boot alpine-boot alpine-smp-boot: ## Boot via TFTP or UART and attach the console
+	$(distro_command) boot $(UBUNTU_BOOT_OPTIONS) --console
 
-ubuntu-unserve: ## Remove the Ubuntu NFS export
-	$(UBUNTU) unserve
-
-# ============================================================================
-# Debian 13 Trixie (RV64GC, DDR, Ethernet, NFS / SquashFS / RAM rootfs)
-# ============================================================================
-
-debian-info: ## Print the Debian bitstream configuration and output directory
-	$(FPGA_BUILD) info
-
-debian-bitstream: ## Build and timing-check the Debian bitstream
-	$(FPGA_BUILD) build
-
-debian-load: ## Program the Debian bitstream
-	$(FPGA_BUILD) load
-
-debian-kernel: ## Build or reuse the verified Linux kernel and OpenSBI payload
-	$(DEBIAN) kernel
-
-debian-rootfs: ## Create or update the Debian 13 root filesystem (uses sudo)
-	$(SUDO) $(DEBIAN) rootfs
-
-debian-apps: ## Build and install static RV64 app/ suites into DEBIAN_ROOTFS
-	$(DEBIAN) apps
-
-debian-bundle: ## Package the kernel, OpenSBI and DTB for Debian
-	$(DEBIAN) bundle
-
-debian-check: ## Verify the Debian bundle against the board profile and rootfs
-	$(DEBIAN) check
-
-debian-serve: ## Export the Debian root filesystem over NFS (uses sudo -n)
-	$(DEBIAN) serve
-
-debian-boot: ## Send the Debian bundle over TFTP or UART, boot and attach console
-	$(DEBIAN) boot $(UBUNTU_BOOT_OPTIONS) --console
-
-debian-unserve: ## Remove the Debian NFS export
-	$(DEBIAN) unserve
-
-# ============================================================================
-# Alpine Linux 3.24 (RV64GC, musl + OpenRC, NFS / SquashFS / RAM rootfs)
-# ============================================================================
-
-alpine-info: ## Print the Alpine bitstream configuration and output directory
-	$(FPGA_BUILD) info
-
-alpine-bitstream: ## Build and timing-check the Alpine bitstream
-	$(FPGA_BUILD) build
-
-alpine-load: ## Program the Alpine bitstream
-	$(FPGA_BUILD) load
-
-alpine-kernel: ## Build or reuse the verified Linux kernel and OpenSBI payload
-	$(ALPINE) kernel
-
-alpine-rootfs: ## Create or update the Alpine 3.24 root filesystem (uses sudo)
-	$(SUDO) $(ALPINE) rootfs
-
-alpine-apps: ## Build and install static RV64 app/ suites into ALPINE_ROOTFS
-	$(ALPINE) apps
-
-alpine-bundle: ## Package the kernel, OpenSBI and DTB for Alpine
-	$(ALPINE) bundle
-
-alpine-check: ## Verify the Alpine bundle against the board profile and rootfs
-	$(ALPINE) check
-
-alpine-serve: ## Export the Alpine root filesystem over NFS (uses sudo -n)
-	$(ALPINE) serve
-
-alpine-boot: ## Send the Alpine bundle over TFTP or UART, boot and attach console
-	$(ALPINE) boot $(UBUNTU_BOOT_OPTIONS) --console
-
-alpine-unserve: ## Remove the Alpine NFS export
-	$(ALPINE) unserve
-
-# ============================================================================
-# Multi-Hart SMP Alpine Linux 3.24 (lightweight OpenRC + DDR4 SquashFS/RAM)
-# ============================================================================
-
-alpine-smp-info: ## Print the multi-hart Alpine SMP bitstream configuration
-	$(FPGA_BUILD) info
-
-alpine-smp-bitstream: ## Build and timing-check the multi-hart Alpine SMP bitstream
-	$(FPGA_BUILD) build
-
-alpine-smp-load: ## Program the multi-hart Alpine SMP bitstream
-	$(FPGA_BUILD) load
-
-alpine-smp-kernel: ## Build or reuse the verified SMP Linux kernel and OpenSBI payload
-	$(ALPINE_SMP) kernel
-
-alpine-smp-rootfs: ## Create or update the shared Alpine 3.24 root filesystem (uses sudo)
-	$(SUDO) $(ALPINE_SMP) rootfs
-
-alpine-smp-apps: ## Build and install static RV64 app/ suites into ALPINE_ROOTFS
-	$(ALPINE_SMP) apps
-
-alpine-smp-bundle: ## Package the multi-hart Alpine SMP kernel, DTB, and DDR4 SquashFS/RAM initrd
-	$(ALPINE_SMP) bundle
-
-alpine-smp-check: ## Verify the multi-hart Alpine SMP bundle against the board profile
-	$(ALPINE_SMP) check
-
-alpine-smp-serve: ## Export ALPINE_ROOTFS over NFS when SMP_ROOT_DEVICE=nfs
-	$(ALPINE_SMP) serve
-
-alpine-smp-boot: ## Boot multi-hart Alpine Linux SMP over TFTP or UART and attach console
-	$(ALPINE_SMP) boot $(UBUNTU_BOOT_OPTIONS) --console
-
-alpine-smp-unserve: ## Remove the Alpine NFS export
-	$(ALPINE_SMP) unserve
+ubuntu-unserve debian-unserve alpine-unserve alpine-smp-unserve: ## Remove the NFS export
+	$(distro_command) unserve
 
 distro-test ubuntu-test: ## Run the shared board and Linux distribution host unit tests
 	$(PYTHON) -m unittest discover -s $(COMMON_DIR)/tests -p 'test_*.py' -v
 
-.PHONY: $(UBUNTU_BITSTREAM_TARGETS) $(UBUNTU_TARGETS) distro-test ubuntu-test
+.PHONY: $(DISTRO_BITSTREAM_TARGETS) $(DISTRO_TARGETS) $(ALPINE_SMP_TARGETS) distro-test ubuntu-test

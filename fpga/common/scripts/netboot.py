@@ -9,13 +9,12 @@ import struct
 import subprocess
 import sys
 import threading
-import termios
 import time
 import zlib
 
 COMMON = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(COMMON / "scripts"))
-from upload import Serial, ack, load, packet
+from upload import Serial, start_stage, stream_console, wait_for_rom
 
 STAGE_ADDRESS = 0x8f000000
 INITRD_ADDRESS = 0x90000000
@@ -72,7 +71,7 @@ def build(directory, firmware, dtb, server, client, port, cross="riscv64-unknown
     config += f'#define NETBOOT_LITEETH {int(network["driver"] == "liteeth")}\n'
     config += f"#define NETBOOT_VIRTIO_NET {int(is_vnet)}\n"
     if is_vnet:
-        vnet_base = network.get("vnet_base", 0x10002000)
+        vnet_base = network.get("virtio_base", network.get("vnet_base", 0x10002000))
         vnet_base = int(vnet_base, 0) if isinstance(vnet_base, str) else int(vnet_base)
         config += f"#define NETBOOT_VNET_BASE {vnet_base}u\n"
     if network["driver"] == "liteeth":
@@ -216,17 +215,10 @@ def upload(port, firmware, dtb, directory, server, client, tftp_port=6969, *, co
         serial = Serial(port)
         try:
             if wait_ready:
-                tail = b""
-                while not tail.endswith(b"RAPT ready\r\n"):
-                    value = serial.read(timeout=60)
-                    os.write(1, value)
-                    tail = (tail + value)[-32:]
+                wait_for_rom(serial)
             print(f"Uploading {stage.stat().st_size}-byte TFTP loader; "
                   f"{server}:{tftp_port} -> {client}", flush=True)
-            termios.tcflush(serial.fd, termios.TCIFLUSH)
-            load(serial, STAGE_ADDRESS, stage.read_bytes())
-            serial.write(packet(2, STAGE_ADDRESS, 0))
-            ack(serial)
+            start_stage(serial, stage, STAGE_ADDRESS)
             started = time.monotonic()
             tail = b""
             while service.completed != set(files):
@@ -242,8 +234,6 @@ def upload(port, firmware, dtb, directory, server, client, tftp_port=6969, *, co
                         raise RuntimeError("TFTP loader reported an error")
             print(f"Network load complete in {time.monotonic() - started:.1f}s", flush=True)
             if console:
-                while True:
-                    if select.select([serial.fd], [], [], 1)[0]:
-                        os.write(1, os.read(serial.fd, 4096))
+                stream_console(serial)
         finally:
             serial.close()

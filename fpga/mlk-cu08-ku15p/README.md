@@ -3,10 +3,9 @@
 Raptor support for `xcku15p-ffva1156-2-e`, using SystemVerilog, XDC and batch
 Vivado. The SoC supports RV32/RV64 with BRAM or DDR4 main memory, a boot
 ROM, scratch SRAM, an 8250-compatible UART, CLINT and PLIC. The default
-build includes DDR4 and the CM005 A↔B Ethernet forwarder. Its two-port forwarding
-path runs independently of CPU execution and DDR calibration; the UART
-provides the CPU console. `CM005_ETHERNET=1` adds a CPU NIC through the
-three-port switch. The `ubuntu-*` targets select that NIC and NFS root boot.
+build includes DDR4, CM005 forwarding, a VirtIO-Net CPU port and RQIO.
+The A/B forwarding path runs independently of CPU execution and DDR
+calibration. For stock Ubuntu, start with the [EBBR guide](../../docs/ebbr.md).
 
 All commands below run from the **repository root**.
 
@@ -21,7 +20,7 @@ All commands below run from the **repository root**.
   to its UART device. Install the cable drivers required by the JTAG adapter.
 
 Generate the instruction decoders from the repository's Scala sources with
-`make verilog` if they are missing. With `CM005_BRIDGE=0`, the Python tools
+`make verilog` if they are missing. With `CM005_BRIDGE=0 CM005_ETHERNET=0 QEMU_BRIDGE=0`, the Python tools
 use the standard library.
 The default CM005 generator additionally uses the repository Migen, LiteX,
 LiteEth and LiteDRAM sources under `third_party/enjoy-digital/` and the Python
@@ -35,9 +34,9 @@ The defaults are RV64, preset `small`, 50 MHz CPU clock, DDR4 and
 and use BRAM to bypass DDR calibration:
 
 ```sh
-make -C fpga/mlk-cu08-ku15p build XLEN=64 MEMORY=bram CM005_BRIDGE=0
-make -C fpga/mlk-cu08-ku15p info XLEN=64 MEMORY=bram CM005_BRIDGE=0
-make -C fpga/mlk-cu08-ku15p load XLEN=64 MEMORY=bram CM005_BRIDGE=0
+make -C fpga/mlk-cu08-ku15p build XLEN=64 MEMORY=bram CM005_BRIDGE=0 CM005_ETHERNET=0 QEMU_BRIDGE=0
+make -C fpga/mlk-cu08-ku15p info XLEN=64 MEMORY=bram CM005_BRIDGE=0 CM005_ETHERNET=0 QEMU_BRIDGE=0
+make -C fpga/mlk-cu08-ku15p load XLEN=64 MEMORY=bram CM005_BRIDGE=0 CM005_ETHERNET=0 QEMU_BRIDGE=0
 ```
 
 `VECTOR=auto` follows the preset: `default`, `default-*`, `large` and
@@ -64,9 +63,8 @@ selects one. Programming is volatile; it does not write configuration flash or
 automatically rebuild stale outputs.
 
 Add `XLEN=32` for RV32. `make -C fpga/mlk-cu08-ku15p help` lists every target
-and variable. The CM005 block forwards traffic between the shared network and
-KU5P while the KU15P CPU uses DDR and UART. Add `CM005_ETHERNET=1` for the CPU
-NIC, or use `ubuntu-*` below.
+and variable. The CM005 block forwards traffic between the two physical ports.
+The CPU NIC connects through a third switch port.
 
 The TFTP helper supports RV32 and RV64. Pass the board's `xlen` to
 `netboot.upload` when running an FPGA test. It prepares a small RAM
@@ -78,11 +76,16 @@ For the LiteX BIOS and DDR4/CM005 Ethernet netboot profile, run
 
 ## Linux (Ubuntu 26.10 / Debian 13 / Alpine 3.24) and BSD (NetBSD 11 / FreeBSD 15)
 
-Follow the [shared Linux distribution workflow](../common/DISTRO.md). `ubuntu-bitstream`,
-`debian-bitstream`, and `alpine-bitstream` default to RV64 `default`, DDR4, 50 MHz,
-`CM005_BRIDGE=1` and `CM005_ETHERNET=1`. The CPU uses the Linux LiteEth ABI (or
-`ETH_DMA=1` AXI4 Ring DMA) on a virtual third CM005 port; CPU queue congestion and
-virtual-PHY reset do not block or reset the A↔B forwarding path.
+For stock Ubuntu 26.10 or 26.04 LTS use `ubuntu-ebbr-boot` with the archive,
+adapter and network settings in the [EBBR guide](../../docs/ebbr.md).
+This boots the official EFI disk with a separate NoCloud seed on a configured
+single-hart KU15P. Guest writes persist in a raw copy on the host.
+
+For [board kernels and custom roots](../common/DISTRO.md), `ubuntu-bitstream`,
+`debian-bitstream` and `alpine-bitstream` select RV64 `default`, DDR4,
+50 MHz, `CM005_BRIDGE=1` and `CM005_ETHERNET=1` by default.
+The CPU uses VirtIO-Net. CPU queue congestion and virtual PHY reset leave
+A/B forwarding independent.
 
 ```sh
 # Persistent NFS Alpine 3.24 (fastest 50 MHz SSH interactivity + apk persistence):
@@ -99,9 +102,9 @@ make -C fpga/mlk-cu08-ku15p ubuntu-rootfs ubuntu-apps ubuntu-bundle ubuntu-check
 make -C fpga/mlk-cu08-ku15p debian-rootfs debian-apps debian-bundle debian-check debian-serve
 
 # Unmodified upstream NetBSD 11.1 and FreeBSD 15.0-RELEASE .img boot (VirtIO + UEFI):
-make -C app/netbsd fetch-image-rv64 prepare-fpga-rv64 fpga-boot-rv64 \
+make -C app/netbsd fpga-boot-pristine-rv64 \
   FPGA_PORT='/dev/serial/by-id/<KU15P-UART>'
-make -C app/freebsd fetch prepare-fpga fpga-boot \
+make -C app/freebsd fpga-boot-pristine \
   FPGA_PORT='/dev/serial/by-id/<KU15P-UART>'
 ```
 
@@ -113,7 +116,8 @@ make -C app/freebsd fetch prepare-fpga fpga-boot \
 | `RAPT_CONFIG` | `small` | CPU preset from `rtl/configs/` |
 | `MEMORY` | `ddr` | `bram` or `ddr` main RAM |
 | `CM005_BRIDGE` | `1` | CM005 A↔B forwarding; requires at least 50 MHz |
-| `CM005_ETHERNET` | `0` | Add the CPU NIC; enabled by `ubuntu-bitstream` |
+| `CM005_ETHERNET` | `1` | Add the CPU NIC to the CM005 switch |
+| `QEMU_BRIDGE` | `CM005_ETHERNET` | Enable RQIO storage |
 | `CLOCK_MHZ` | `50` | CPU clock target: 25, 50, 60, 75, 80, 85, 90, 95, 96 or 100 MHz |
 | `RAM_BYTES` | `131072` | BRAM main RAM size; power of two, 16 KiB–1 MiB |
 | `USE_RESET_BUTTON` | `0` | Set to `1` to enable the active-low reset button |
@@ -124,14 +128,14 @@ make -C app/freebsd fetch prepare-fpga fpga-boot \
 | `PYTHON` | `python3` | Python executable used by Make |
 | `BUILD_ROOT` | This board directory's `build/` | Output root; use a separate root for each board |
 
-`RAM_BYTES` controls BRAM mode only. DDR maps 1 GiB for RV32 and 2 GiB for
+`RAM_BYTES` controls BRAM mode only. DDR maps 1 GiB for RV32 and 4 GiB for
 RV64. Larger CPU presets, RAM sizes and higher clocks require their own
 capacity and timing checks. `CLOCK_MHZ` specifies a constraint, not measured Fmax.
 
 `make info` prints JSON containing the selected configuration and output path.
 Each configuration uses its own directory, protected by a build lock. Outputs
 include ROM files `boot.elf/bin/hex`, a sample `payload.elf/bin`, the board's
-`native.dts/dtb`, source snapshots, `manifest.json`, logs and reports. A successful
+`board.dts/dtb`, source snapshots, `manifest.json`, logs and reports. A successful
 full build also produces `rapt_cu08.bit` and a validated `result.json`.
 
 For software-only updates, `make -C fpga/mlk-cu08-ku15p refresh-software`
@@ -156,10 +160,8 @@ DDR-ready is asserted continuously in BRAM mode. In DDR mode, the CPU remains
 in reset until MIG calibration completes. Calibration status is registered in
 the UI clock domain before crossing a two-stage CPU-domain synchronizer.
 
-For a 100 MHz Ubuntu ring-DMA build, pass `CLOCK_MHZ=100 ETH_DMA=1 RAPT_CONFIG=default-w4-l2`
-to both `ubuntu-bitstream` and `ubuntu-bundle`. The CM005 switch uses 32-bit words in the native
-clock domain. The adapter feeds the DMA engine one byte per cycle, giving its CPU port a raw
-ceiling of 800 Mb/s at 100 MHz before DMA and framing overhead. The A/B PHY clocks are independent.
+The CPU NIC and storage use the [native VirtIO and RQIO map](../../tools/qemu_io_bridge/README.md).
+Use the same preset, clock and I/O options when preparing a board kernel bundle.
 
 The CPU clock is derived by an MMCM. The DDR profile uses a separate 100 MHz
 reference, DDR4-2666 (750 ps memory clock), CL=19/CWL=14 and a 333.333 MHz UI
@@ -195,14 +197,15 @@ Addresses are generated from `rtl/configs/memory_map.json`:
 
 | Region | Base address | Size / behavior |
 |---|---|---|
-| Goldfish RTC | `0x00101000` | 4 KiB wall-clock RTC; PLIC source 6 |
+| Goldfish RTC | `0x10009000` | 4 KiB wall-clock RTC; PLIC source 6 |
 | CLINT | `0x02000000` | Cluster timer; 1 MHz `mtime` |
 | PLIC | `0x0c000000` | Interrupt controller; UART source 1, CM005 NIC source 2 |
 | Scratch SRAM | `0x0f000000` | 8 KiB; includes the ROM monitor's stack |
 | UART | `0x10000000` | Byte-spaced 8250 registers, 115200 baud, 8N1 |
+| VirtIO-Net | `0x10002000` | CPU NIC with PLIC source 2 |
 | CM005 diagnostics | `0x18000000` | 64 KiB MMIO window when enabled; generated register map |
 | Boot ROM / reset vector | `0x20000000` | 64 KiB, initialized from `boot.hex` |
-| Main RAM | `0x80000000` | `RAM_BYTES` in BRAM mode; 1 GiB RV32 / 2 GiB RV64 in DDR mode |
+| Main RAM | `0x80000000` | `RAM_BYTES` in BRAM mode; 1 GiB RV32 / 4 GiB RV64 in DDR mode |
 
 The platform router allows one outstanding read and one outstanding write,
 with FIXED/INCR bursts, byte strobes, IDs and response backpressure. Unsupported
@@ -288,13 +291,13 @@ reported explicitly; they do not establish link status.
 
 Use DDR mode and a matching RV32/RV64 OpenSBI generic-platform `fw_payload.bin`,
 linked at `0x80000000` and containing a kernel with an embedded initramfs.
-Use this build's `native.dtb` for the board description. Build and load the DDR
+Use this build's `board.dtb` for the board description. Build and load the DDR
 configuration, then set `out` to its output directory before uploading:
 
 ```sh
 python3 fpga/common/scripts/upload.py --port /dev/ttyUSB1 \
   --image "0x80000000:/path/to/fw_payload.bin" \
-  --image "0x83f00000:$out/native.dtb" \
+  --image "0x83f00000:$out/board.dtb" \
   --entry 0x80000000 --dtb 0x83f00000 --console
 ```
 
@@ -304,7 +307,7 @@ rejects overlapping supplied files. The ROM executes `fence rw,rw` and `fence.i`
 then enters M-mode with `a0=0`, `a1=DTB`, `satp=0` and interrupts disabled.
 
 Default boot arguments are `console=ttyS0,115200 earlycon=sbi`. For different
-arguments, copy `native.dts`, edit the copy and compile it with `dtc -I dts -O dtb`;
+arguments, copy `board.dts`, edit the copy and compile it with `dtc -I dts -O dtb`;
 upload that DTB instead. UART transfer of large images is slow at 115200 baud.
 
 ## Verification and troubleshooting

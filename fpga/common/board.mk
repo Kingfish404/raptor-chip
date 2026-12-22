@@ -1,11 +1,12 @@
 # Shared targets for a board directory (fpga/<board>/Makefile).
 #
 # The board Makefile sets its own variables and BOARD_OPTIONS, then includes
-# this file. Every target runs fpga/common/scripts/fpga_build.py with
-# --board pointing at the board directory, which holds board.json. Values left
-# empty here fall back to board.json.
+# this file. The build and distribution tools read board.json from the
+# directory supplied through --board.
 
-COMMON_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+.DEFAULT_GOAL := help
+COMMON_MAKEFILE := $(lastword $(MAKEFILE_LIST))
+COMMON_DIR := $(abspath $(dir $(COMMON_MAKEFILE)))
 BOARD_DIR := $(CURDIR)
 BOARD_MAKEFILE := $(abspath $(firstword $(MAKEFILE_LIST)))
 
@@ -36,7 +37,7 @@ $(foreach v,PYTHON XLEN NHARTS RAPT_CONFIG MEMORY CLOCK_MHZ RAM_BYTES USE_RESET_
 	WITH_JTAG_DEBUG WITH_JTAG_PINS DDR_PART CROSS VIVADO JOBS BUILD_ROOT HW_TARGET TRACE \
 	VECTOR VIRTIO_NET QEMU_BRIDGE COHERENT_DMA VECTOR_DEVICE_TEST \
 	$(BOARD_VARIABLES),\
-	$(eval $(v) := $(strip $($(v)))))
+	$(eval $(v) := $(strip ${$(v)})))
 
 IO_OPTIONS = $(if $(VIRTIO_NET),--virtio-net $(VIRTIO_NET)) \
     $(if $(filter 1,$(QEMU_BRIDGE)),--qemu-bridge 1) \
@@ -96,3 +97,5 @@ refresh-software: ## Rebuild the ROM and DTB of a built bitstream if its hardwar
 
 .PHONY: help info prepare lint test sim ip-check peripheral-synth synth build load \
 	refresh-software
+
+include $(COMMON_DIR)/distro.mk

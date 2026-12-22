@@ -6,27 +6,25 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 
 COMMON = Path(__file__).resolve().parents[1]
 REPO = COMMON.parents[1]
+from board_dtb import render_board_dts
 from rtl_pack import pack
 from sampling_overlay import sampling_sources
 sys.path.insert(0, str(REPO / "sim/gsim"))
 from raptor_dse import parse_rapt_config
-sys.path.insert(0, str(REPO / "sim/scripts"))
-from paddr_config import extend_isa, rva23_extensions
 
 BOARD = PROFILE = None
 
 
 def resolve_vector(args):
     """Resolve hardware, firmware and DT ISA from the same preset/override."""
-    preset = parse_rapt_config(REPO / "rtl/configs" / args.preset / "rapt_config.svh",
-                              args.xlen == 64)
+    header = REPO / "rtl/configs" / args.preset / "rapt_config.svh"
+    preset = parse_rapt_config(header, args.xlen == 64)
     requested = getattr(args, "vector", "auto")
     enabled = bool(preset.get("RAPT_V_EXTENSION")) if requested == "auto" else bool(int(requested))
     if enabled and preset.get("RAPT_NO_FPU"):
@@ -253,327 +251,8 @@ def firmware(args, out, values):
     (out / "payload.hex").write_text("".join(f"{b:02x}\n" for b in (out / "payload.bin").read_bytes()))
 
 
-def upgrade_rqio_dts(dts, *, blk1):
-    """Bring a decompiled FPGA I/O DTB to the current RTC and block slot map."""
-    def set_irq(node, irq):
-        prop = f"interrupts = <{irq}>;"
-        if re.search(r"\binterrupts\s*=", node):
-            return re.sub(r"\binterrupts\s*=\s*<[^>]+>;", prop, node)
-        return node.replace("};", f"\t{prop}\n\t\t}};")
-
-    # Older FPGA DTBs put a second RTC at the new disk address. Both peripherals
-    # use the same PLIC as the root disk. Preserve its declared DMA coherency.
-    old_rtc = r"\n\s*rtc@(?:101000|10004000)\s*\{[^{}]*\};"
-    if "rtc@10009000" not in dts:
-        # Retain the original clock and phandle when relocating a legacy RTC.
-        def move_rtc(match):
-            node = re.sub(r"rtc@[0-9a-f]+", "rtc@10009000", match[0], count=1)
-            node = re.sub(r"(reg\s*=\s*<[^ >]+\s+)\S+", r"\g<1>0x10009000", node, count=1)
-            return set_irq(node, 6)
-
-        dts = re.sub(old_rtc, move_rtc, dts, count=1)
-    dts = re.sub(old_rtc, "", dts)
-    dts = re.sub(r'/rtc@(?:101000|10004000)"', '/rtc@10009000"', dts)
-    root_disk = re.search(r"\n\s*[\w,-]+@10001000\s*\{([^{}]*)\};", dts)
-    if blk1 and not root_disk:
-        raise ValueError("the second RQIO disk requires a base DTB with the root disk at 0x10001000")
-    anchor = root_disk or re.search(r"\n\s*[\w,-]+@10003000\s*\{([^{}]*)\};", dts)
-    if not anchor:
-        return dts
-    parent = re.search(r"interrupt-parent\s*=\s*<[^>]+>;", anchor[1])
-    parent_prop = parent[0] if parent else ""
-    nodes = ""
-    if "rtc@10009000" not in dts:
-        nodes += f"""
-        rtc@10009000 {{
-            compatible = "google,goldfish-rtc";
-            reg = <0 0x10009000 0 0x1000>;
-            {parent_prop}
-            interrupts = <6>;
-        }};"""
-    if blk1:
-        seed = re.search(r"\n\s*[\w,-]+@10004000\s*\{[^{}]*\};", dts)
-        if seed:
-            # Keep phandles and place the root disk first, even for QEMU DTBs
-            # whose MMIO transports were listed in descending address order.
-            nodes += set_irq(seed[0], 7)
-            dts = dts[:seed.start()] + dts[seed.end():]
-        else:
-            coherency = re.search(r"dma-(?:non)?coherent;", anchor[1])
-            nodes += f"""
-        virtio_mmio@10004000 {{
-            compatible = "virtio,mmio";
-            reg = <0 0x10004000 0 0x1000>;
-            {parent_prop}
-            interrupts = <7>;
-            {coherency[0] if coherency else ""}
-        }};"""
-    primary = set_irq(anchor[0], 3) if root_disk else anchor[0]
-    return dts.replace(anchor[0], primary + nodes, 1)
-
-
 def device_tree(args, out, ram_bytes):
-    reg = region_map()
-    io_soc = bool(getattr(args, "virtio_net", 0) or getattr(args, "qemu_bridge", 0))
-    ethernet = ""
-    # With VirtIO-Net / RQIO enabled, the stream bridge owns the board MAC; Linux must not bind it.
-    if getattr(args, "ethernet", 0) and not io_soc:
-        ethernet = '''
-        ethernet@18000000 {
-            compatible = "raptor,ethernet-v1";
-            reg = <0 0x18000000 0 0x10000>;
-            interrupt-parent = <&plic>; interrupts = <2>;
-            local-mac-address = [02 52 41 50 05 01];
-            phy-mode = "rgmii-txid";
-            phy-handle = <&eth_phy>;
-            mdio {
-                #address-cells = <1>; #size-cells = <0>;
-                eth_phy: ethernet-phy@1 { reg = <1>; };
-            };
-        };
-'''
-    if getattr(args, "cm005_bridge", 0):
-        ethernet = '''
-        bridge@18000000 {
-            compatible = "raptor,cm005-forwarder-v1";
-            reg = <0 0x18000000 0 0x1000>;
-        };
-'''
-    if getattr(args, "cm005_ethernet", 0) and not io_soc:
-        layout = PROFILE["cm005_cpu_ethernet"]
-        base = {key: int(layout[key], 0) for key in ("phy_base", "csr_base", "buffer_base")}
-        mac = layout["mac"].replace(":", " ")
-        buffer_bytes = (layout["rx_slots"] + layout["tx_slots"]) * layout["slot_size"]
-        ethernet += f'''
-        ethernet@{base['csr_base']:x} {{
-            compatible = "litex,liteeth";
-            reg = <0 0x{base['csr_base']:x} 0 0x100>,
-                  <0 0x{base['phy_base']:x} 0 4>,
-                  <0 0x{base['buffer_base']:x} 0 0x{buffer_bytes:x}>;
-            reg-names = "mac", "mdio", "buffer";
-            interrupt-parent = <&plic>; interrupts = <2>;
-            local-mac-address = [{mac}];
-            litex,rx-slots = <{layout['rx_slots']}>;
-            litex,tx-slots = <{layout['tx_slots']}>;
-            litex,slot-size = <{layout['slot_size']}>;
-        }};
-'''
-    io_dma_prop = ""
-    if io_soc:
-        prop = "dma-coherent;" if coherent_dma(args) else "dma-noncoherent;"
-        io_dma_prop = "\n            " + prop
-    clk_nodes = f"""        wdt_clk: wdt-clock {{
-            compatible = "fixed-clock";
-            #clock-cells = <0>;
-            clock-frequency = <1000000>;
-        }};
-"""
-    if getattr(args, "qemu_bridge", 0):
-        clk_nodes += """        sdhci_clk: sdhci-clock {
-            compatible = "fixed-clock";
-            #clock-cells = <0>;
-            clock-frequency = <50000000>;
-        };
-"""
-    root_clocks = f"    clocks {{\n{clk_nodes}    }};\n"
-    io_dts = """
-        rtc@10009000 {
-            compatible = "google,goldfish-rtc";
-            reg = <0 0x10009000 0 0x1000>;
-            interrupt-parent = <&plic>;
-            interrupts = <6>;
-        };
-        watchdog@1000a000 {
-            compatible = "snps,dw-wdt";
-            reg = <0 0x1000a000 0 0x1000>;
-            clocks = <&wdt_clk>;
-            interrupt-parent = <&plic>;
-            interrupts = <8>;
-            timeout-sec = <120>;
-        };
-"""
-    if io_soc:
-        io_dts += f"""
-        virtio_net: virtio_mmio@10002000 {{
-            compatible = "virtio,mmio";
-            reg = <0 0x10002000 0 0x1000>;
-            interrupt-parent = <&plic>;
-            interrupts = <2>;{io_dma_prop}
-        }};
-"""
-    if getattr(args, "qemu_bridge", 0):
-        io_dts += f"""
-        virtio_blk0: virtio_mmio@10001000 {{
-            compatible = "virtio,mmio";
-            reg = <0 0x10001000 0 0x1000>;
-            interrupt-parent = <&plic>;
-            interrupts = <3>;{io_dma_prop}
-        }};
-        virtio_mmio@10003000 {{
-            compatible = "virtio,mmio";
-            reg = <0 0x10003000 0 0x1000>;
-            interrupt-parent = <&plic>;
-            interrupts = <5>;{io_dma_prop}
-        }};
-        virtio_blk1: virtio_mmio@10004000 {{
-            compatible = "virtio,mmio";
-            reg = <0 0x10004000 0 0x1000>;
-            interrupt-parent = <&plic>;
-            interrupts = <7>;{io_dma_prop}
-        }};
-        sdhci@42000000 {{
-            compatible = "arasan,sdhci-8.9a", "generic-sdhci";
-            reg = <0 0x42000000 0 0x1000>;
-            interrupt-parent = <&plic>;
-            interrupts = <4>;
-            clocks = <&sdhci_clk>, <&sdhci_clk>;
-            clock-names = "clk_xin", "clk_ahb";
-            clock-frequency = <50000000>;{io_dma_prop}
-        }};
-        pci@41000000 {{
-            compatible = "pci-host-ecam-generic";
-            device_type = "pci";
-            #address-cells = <3>;
-            #size-cells = <2>;
-            #interrupt-cells = <1>;
-            bus-range = <0x00 0x00>;
-            reg = <0 0x41000000 0 0x01000000>;
-            ranges = <0x02000000 0x0 0x50000000 0 0x50000000 0 0x10000000>;{io_dma_prop}
-            interrupt-map-mask = <0x0 0x0 0x0 0x7>;
-            interrupt-map =
-                <0x0 0x0 0x0 0x1 &plic 11>,
-                <0x0 0x0 0x0 0x2 &plic 12>,
-                <0x0 0x0 0x0 0x3 &plic 13>,
-                <0x0 0x0 0x0 0x4 &plic 14>;
-        }};
-"""
-    def cells(name):
-        return f"0 0x{reg[name]['base']:x} 0 0x{reg[name]['size']:x}"
-    vector = bool(getattr(args, "vector", 0))
-    profile = getattr(args, "rva23u64", args.xlen == 64 and vector)
-    extra_extensions = rva23_extensions() if profile else []
-    if vector:
-        extra_extensions.append("v")
-    isa = extend_isa(f"rv{args.xlen}imafdc_zicsr_zifencei_zicntr", extra_extensions)
-    base, *suffixes = isa.split("_")
-    extensions = ", ".join(f'"{extension}"' for extension in (*base[4:], *suffixes))
-    cache_block_sizes = "".join(f"            riscv,{name}-block-size = <64>;\n"
-                                for name in ("cbom", "cbop", "cboz")) if profile else ""
-    nharts = getattr(args, "nharts", 1)
-    if nharts == 1:
-        cpu_nodes = f"""        cpu@0 {{
-            device_type = "cpu"; reg = <0>; status = "okay"; compatible = "riscv";
-            riscv,isa = "{isa}";
-            riscv,isa-base = "rv{args.xlen}i";
-            riscv,isa-extensions = {extensions};
-{cache_block_sizes}            mmu-type = "riscv,sv{'32' if args.xlen == 32 else '48'}";
-            clock-frequency = <{args.clock_mhz * 1_000_000}>;
-            cpu_intc: interrupt-controller {{
-                #address-cells = <0>; #interrupt-cells = <1>;
-                interrupt-controller; compatible = "riscv,cpu-intc";
-            }};
-        }};"""
-        clint_irqs = "<&cpu_intc 3 &cpu_intc 7>"
-        plic_irqs = "<&cpu_intc 11 &cpu_intc 9>"
-    else:
-        cpu_list = []
-        clint_entries = []
-        plic_entries = []
-        for h in range(nharts):
-            lbl = f"cpu{h}_intc"
-            cpu_list.append(f"""        cpu@{h} {{
-            device_type = "cpu"; reg = <{h}>; status = "okay"; compatible = "riscv";
-            riscv,isa = "{isa}";
-            riscv,isa-base = "rv{args.xlen}i";
-            riscv,isa-extensions = {extensions};
-{cache_block_sizes}            mmu-type = "riscv,sv{'32' if args.xlen == 32 else '48'}";
-            clock-frequency = <{args.clock_mhz * 1_000_000}>;
-            {lbl}: interrupt-controller {{
-                #address-cells = <0>; #interrupt-cells = <1>;
-                interrupt-controller; compatible = "riscv,cpu-intc";
-            }};
-        }};""")
-            clint_entries.append(f"&{lbl} 3 &{lbl} 7")
-            plic_entries.append(f"&{lbl} 11 &{lbl} 9")
-        cpu_nodes = "\n".join(cpu_list)
-        clint_irqs = "<" + " ".join(clint_entries) + ">"
-        plic_irqs = "<" + " ".join(plic_entries) + ">"
-    ram_base = reg["main_ram"]["base"]
-    ram_reg = (f"0x{ram_base >> 32:x} 0x{ram_base & 0xffffffff:x} "
-               f"0x{ram_bytes >> 32:x} 0x{ram_bytes & 0xffffffff:x}")
-    pmu_raw = (
-        "\n        riscv,raw-event-to-mhpmcounters =\n"
-        "            <0x0 0x1 0xffffffff 0xffffffff 0x00000008>;"
-    ) if profile else ""
-    pmu_node = f"""    pmu {{
-        compatible = "riscv,pmu";
-        riscv,event-to-mhpmcounters =
-            <0x00001 0x00001 0x00000001>,
-            <0x00002 0x00002 0x00000004>;{pmu_raw}
-    }};"""
-    reserved_mem = """    reserved-memory {
-        #address-cells = <2>;
-        #size-cells = <2>;
-        ranges;
-        warm_reboot@bfc00000 {
-            reg = <0 0xbfc00000 0 0x400000>;
-            no-map;
-        };
-    };
-""" if ram_bytes >= 0x40000000 else ""
-    text = f"""/dts-v1/;
-/ {{
-    #address-cells = <2>;
-    #size-cells = <2>;
-    compatible = "{PROFILE['compatible']}";
-    model = "{PROFILE['model']}";
-    aliases {{ serial0 = &uart; }};
-    chosen {{ stdout-path = "serial0:115200n8";
-              bootargs = "console=ttyS0,115200 earlycon=sbi"; }};
-    cpus {{
-        #address-cells = <1>;
-        #size-cells = <0>;
-        timebase-frequency = <{10000000 if getattr(args, 'sampling', False) else 1000000}>;
-{cpu_nodes}
-    }};
-{pmu_node}
-    memory@{ram_base:x} {{ device_type = "memory";
-        reg = <{ram_reg}>; }};
-{reserved_mem}    reboot {{
-        compatible = "syscon-reboot";
-        regmap = <&finisher>;
-        offset = <0>;
-        value = <0x7777>;
-    }};
-    poweroff {{
-        compatible = "syscon-poweroff";
-        regmap = <&finisher>;
-        offset = <0>;
-        value = <0x5555>;
-    }};
-{root_clocks}    soc {{
-        #address-cells = <2>; #size-cells = <2>; compatible = "simple-bus"; ranges;
-        finisher: syscon@100000 {{
-            compatible = "sifive,test1", "sifive,test0", "syscon";
-            reg = <{cells('finisher')}>;
-        }};
-        clint@{reg['clint']['base']:x} {{ compatible = "riscv,clint0";
-            reg = <{cells('clint')}>; interrupts-extended = {clint_irqs}; }};
-        plic: interrupt-controller@{reg['plic']['base']:x} {{
-            compatible = "riscv,plic0"; reg = <{cells('plic')}>;
-            #address-cells = <0>; #interrupt-cells = <1>; interrupt-controller;
-            interrupts-extended = {plic_irqs}; riscv,ndev = <31>;
-        }};
-        uart: serial@{reg['ns16550']['base']:x} {{ compatible = "ns16550a";
-            reg = <{cells('ns16550')}>; clock-frequency = <{args.clock_mhz * 1_000_000}>;
-            current-speed = <115200>; reg-shift = <0>; reg-io-width = <1>;
-            interrupt-parent = <&plic>; interrupts = <1>;
-            fifo-size = <1>; tx-threshold = <0>; no-loopback-test;
-        }};
-{ethernet}{io_dts}
-    }};
-}};
-"""
+    text = render_board_dts(args, ram_bytes, PROFILE, region_map(), coherent_dma(args))
     (out / "board.dts").write_text(text)
     run(["dtc", "-I", "dts", "-O", "dtb", "-o", out / "board.dtb", out / "board.dts"])
 
@@ -1062,8 +741,9 @@ def main():
                     artifacts = {name: sha(out / name) for name in (
                         PROFILE["bitstream"], "timing.pass", "timing_summary.rpt", "utilization.rpt", "manifest.json"
                     )}
-                    (out / "result.json").write_text(json.dumps({"identity": manifest["sha256"],
-                        "timing_pass": True, "artifacts": artifacts}, indent=2) + "\n")
+                    result = {"identity": manifest["sha256"], "timing_pass": True,
+                              "artifacts": artifacts}
+                    (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
                     if drifted:
                         refresh_software(args, out)
             except Exception:
