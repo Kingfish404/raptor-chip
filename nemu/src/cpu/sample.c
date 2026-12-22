@@ -118,15 +118,28 @@ static void save_state(const char *directory)
   }
   static const struct { unsigned address; const char *name; } csrs[] = {
     {0x003, "fcsr"}, {0x100, "sstatus"}, {0x104, "sie"}, {0x105, "stvec"},
-    {0x106, "scounteren"}, {0x140, "sscratch"}, {0x141, "sepc"},
+    {0x106, "scounteren"}, {0x10a, "senvcfg"},
+    {0x10c, "sstateen0"}, {0x10d, "sstateen1"},
+    {0x10e, "sstateen2"}, {0x10f, "sstateen3"},
+    {0x140, "sscratch"}, {0x141, "sepc"},
     {0x142, "scause"}, {0x143, "stval"}, {0x144, "sip"}, {0x180, "satp"},
     {0x300, "mstatus"}, {0x302, "medeleg"}, {0x303, "mideleg"}, {0x304, "mie"},
     {0x305, "mtvec"}, {0x306, "mcounteren"}, {0x30a, "menvcfg"},
+    {0x30c, "mstateen0"}, {0x30d, "mstateen1"},
+    {0x30e, "mstateen2"}, {0x30f, "mstateen3"},
+    {0x320, "mcountinhibit"},
     {0x340, "mscratch"}, {0x341, "mepc"}, {0x342, "mcause"},
     {0x343, "mtval"}, {0x344, "mip"}, {0xb00, "mcycle"}, {0xb02, "minstret"},
     {0x14d, "stimecmp"},
-#ifndef CONFIG_ISA64
-    {0x310, "mstatush"}, {0x31a, "menvcfgh"}, {0x15d, "stimecmph"},
+#ifdef CONFIG_ISA64
+    {0x60a, "henvcfg"},
+    {0x60c, "hstateen0"}, {0x60d, "hstateen1"},
+    {0x60e, "hstateen2"}, {0x60f, "hstateen3"},
+#else
+    {0x310, "mstatush"}, {0x31a, "menvcfgh"},
+    {0x31c, "mstateen0h"}, {0x31d, "mstateen1h"},
+    {0x31e, "mstateen2h"}, {0x31f, "mstateen3h"},
+    {0x15d, "stimecmph"},
     {0xb80, "mcycleh"}, {0xb82, "minstreth"},
 #endif
   };

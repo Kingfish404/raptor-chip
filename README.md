@@ -463,9 +463,10 @@ cd "$NSIM_HOME" && make pack
 
 See [Linux Kernel](./docs/linux_kernel.md)
 
-## Reference
+## Reference & Acknowledgements
 
 - [Specifications - RISC-V International](https://riscv.org/technical/specifications/)
 - [riscv/riscv-isa-manual: RISC-V Instruction Set Manual](https://github.com/riscv/riscv-isa-manual)
 - [riscv-software-src/riscv-unified-db: Machine-readable database of the RISC-V specification, and tools to generate various views](https://github.com/riscv-software-src/riscv-unified-db)
 - ["一生一芯"](https://ysyx.oscc.cc/)
+- [The Evolving RISC-V Architectures](https://riscv100.top/)

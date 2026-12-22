@@ -349,6 +349,26 @@ rva22s64-clint-time-checkpoint-run: $(RVA22S64_MROM)
 		--image "$(RVA22S64_TIME_CHECKPOINT_DIR)/test.bin" \
 		--output "$(RVA22S64_TIME_CHECKPOINT_DIR)/runs"
 
+# Smstateen + senvcfg + Zicbom U-mode cbo.flush persistence across save/load.
+.PHONY: rva22s64-stateen-senvcfg-checkpoint-run
+RVA22S64_STATEEN_CHECKPOINT_DIR = $(BUILD_DIR)/stateen-senvcfg-checkpoint-rv$(RVA22S64_XLEN)
+rva22s64-stateen-senvcfg-checkpoint-run: $(RVA22S64_MROM)
+	@rm -rf "$(RVA22S64_STATEEN_CHECKPOINT_DIR)/runs"
+	@mkdir -p "$(RVA22S64_STATEEN_CHECKPOINT_DIR)"
+	$(CC) $(GUEST_CPPFLAGS) \
+		-march=rv$(RVA22S64_XLEN)imac_zicsr_zifencei \
+		-mabi=$(if $(filter 64,$(RVA22S64_XLEN)),lp64,ilp32) -nostdlib -nostartfiles -static \
+		-Wl,--no-relax -T "$(VERIFY_HOME)/scripts/fuzz_link.ld" \
+		"$(RAPTOR_HOME)/app/tests/baremetal/stateen_senvcfg_checkpoint.S" \
+		-o "$(RVA22S64_STATEEN_CHECKPOINT_DIR)/test.elf"
+	$(OBJCOPY) -O binary "$(RVA22S64_STATEEN_CHECKPOINT_DIR)/test.elf" "$(RVA22S64_STATEEN_CHECKPOINT_DIR)/test.bin"
+	$(PYTHON) "$(VERIFY_HOME)/scripts/stateen_senvcfg_checkpoint.py" --xlen "$(RVA22S64_XLEN)" \
+		--nm "$(CROSS_COMPILE)nm" \
+		--npc "$(RVA22S64_NPC)" --reference "$(NEMU_SO_$(RVA22S64_XLEN))" --mrom "$(MROM_IMG)" \
+		--elf "$(RVA22S64_STATEEN_CHECKPOINT_DIR)/test.elf" \
+		--image "$(RVA22S64_STATEEN_CHECKPOINT_DIR)/test.bin" \
+		--output "$(RVA22S64_STATEEN_CHECKPOINT_DIR)/runs"
+
 HOST_CXX ?= c++
 .PHONY: mmio-alignment-check
 mmio-alignment-check: $(MROM_IMG)

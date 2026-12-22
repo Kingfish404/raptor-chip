@@ -1,5 +1,6 @@
 /* Architectural state serialization and parsing for checkpoints. */
 #include "checkpoint_internal.h"
+#include <difftest-hypervisor.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,11 +76,55 @@ void checkpoint_write_state_txt(const char *path, const ckpt_state_meta_t *meta)
   fprintf(fp, "csr_satp=" FMT_WORD "\n", *npc.satp___);
   fprintf(fp, "csr_mstatus=" FMT_WORD "\n", *npc.mstatus);
   fprintf(fp, "csr_menvcfg=" FMT_WORD "\n", *npc.menvcfg);
+  if (npc.senvcfg != NULL)
+    fprintf(fp, "csr_senvcfg=" FMT_WORD "\n", *npc.senvcfg);
   fprintf(fp, "csr_stimecmp=" FMT_WORD "\n", (word_t)*npc.stimecmp);
-#ifndef CONFIG_ISA64
+#ifdef CONFIG_ISA64
+  for (unsigned i = 0; i < 4; i++)
+  {
+    word_t v = npc.hypervisor_csrs != NULL
+                   ? (word_t)npc.hypervisor_csrs[NEMU_DIFF_HCSR_MSTATEEN0 + i]
+                   : (word_t)0;
+    fprintf(fp, "csr_mstateen%u=" FMT_WORD "\n", i, v);
+  }
+  for (unsigned i = 0; i < 4; i++)
+    fprintf(fp, "csr_sstateen%u=" FMT_WORD "\n", i, (word_t)0);
+  fprintf(fp, "csr_henvcfg=" FMT_WORD "\n",
+          npc.hypervisor_csrs != NULL
+              ? (word_t)npc.hypervisor_csrs[NEMU_DIFF_HCSR_HENVCFG]
+              : (word_t)0);
+  for (unsigned i = 0; i < 4; i++)
+  {
+    word_t v = npc.hypervisor_csrs != NULL
+                   ? (word_t)npc.hypervisor_csrs[NEMU_DIFF_HCSR_HSTATEEN0 + i]
+                   : (word_t)0;
+    fprintf(fp, "csr_hstateen%u=" FMT_WORD "\n", i, v);
+  }
+#else
   fprintf(fp, "csr_menvcfgh=" FMT_WORD "\n", *npc.menvcfgh);
   fprintf(fp, "csr_stimecmph=" FMT_WORD "\n", (word_t)(*npc.stimecmp >> 32));
+  {
+    const uint8_t se0 = npc.mstateen_se0 != NULL ? *npc.mstateen_se0 : 0u;
+    const uint8_t envcfg =
+        npc.mstateen0_envcfg != NULL ? *npc.mstateen0_envcfg : 0u;
+    for (unsigned i = 0; i < 4; i++)
+    {
+      fprintf(fp, "csr_mstateen%u=" FMT_WORD "\n", i, (word_t)0);
+#ifdef RAPT_DUT_SMSTATEEN
+      word_t vh = (((word_t)((se0 >> i) & 1u)) << 31) |
+                  (i == 0 ? (((word_t)(envcfg & 1u)) << 30) : (word_t)0);
+#else
+      word_t vh = 0;
 #endif
+      fprintf(fp, "csr_mstateen%uh=" FMT_WORD "\n", i, vh);
+    }
+    for (unsigned i = 0; i < 4; i++)
+      fprintf(fp, "csr_sstateen%u=" FMT_WORD "\n", i, (word_t)0);
+  }
+#endif
+  if (npc.mcountinhibit != NULL)
+    fprintf(fp, "csr_mcountinhibit=" FMT_WORD "\n",
+            (word_t)(*npc.mcountinhibit & 0xfu));
   fprintf(fp, "csr_medeleg=" FMT_WORD "\n", *npc.medeleg);
   fprintf(fp, "csr_mideleg=" FMT_WORD "\n", *npc.mideleg);
   fprintf(fp, "csr_mie=" FMT_WORD "\n", *npc.mie____);
@@ -403,6 +448,53 @@ int checkpoint_read_state_txt(const char *path, arch_snapshot_t *s)
       parse_word(val, &s->menvcfg);
     else if (strcmp(key, "csr_menvcfgh") == 0)
       parse_word(val, &s->menvcfgh);
+    else if (strcmp(key, "csr_senvcfg") == 0)
+    {
+      if (parse_word(val, &s->senvcfg) == 0)
+        s->has_senvcfg = true;
+    }
+    else if (strcmp(key, "csr_mstateen0") == 0)
+    {
+      if (parse_word(val, &s->mstateen0) == 0)
+        s->has_mstateen0 = true;
+    }
+    else if (strcmp(key, "csr_mstateen1") == 0)
+      parse_word(val, &s->mstateen1);
+    else if (strcmp(key, "csr_mstateen2") == 0)
+      parse_word(val, &s->mstateen2);
+    else if (strcmp(key, "csr_mstateen3") == 0)
+      parse_word(val, &s->mstateen3);
+    else if (strcmp(key, "csr_mstateen0h") == 0)
+    {
+      if (parse_word(val, &s->mstateen0h) == 0)
+        s->has_mstateen0h = true;
+    }
+    else if (strcmp(key, "csr_mstateen1h") == 0)
+      parse_word(val, &s->mstateen1h);
+    else if (strcmp(key, "csr_mstateen2h") == 0)
+      parse_word(val, &s->mstateen2h);
+    else if (strcmp(key, "csr_mstateen3h") == 0)
+      parse_word(val, &s->mstateen3h);
+    else if (strcmp(key, "csr_sstateen0") == 0)
+      parse_word(val, &s->sstateen0);
+    else if (strcmp(key, "csr_sstateen1") == 0)
+      parse_word(val, &s->sstateen1);
+    else if (strcmp(key, "csr_sstateen2") == 0)
+      parse_word(val, &s->sstateen2);
+    else if (strcmp(key, "csr_sstateen3") == 0)
+      parse_word(val, &s->sstateen3);
+    else if (strcmp(key, "csr_henvcfg") == 0)
+      parse_word(val, &s->henvcfg);
+    else if (strcmp(key, "csr_hstateen0") == 0)
+      parse_word(val, &s->hstateen0);
+    else if (strcmp(key, "csr_hstateen1") == 0)
+      parse_word(val, &s->hstateen1);
+    else if (strcmp(key, "csr_hstateen2") == 0)
+      parse_word(val, &s->hstateen2);
+    else if (strcmp(key, "csr_hstateen3") == 0)
+      parse_word(val, &s->hstateen3);
+    else if (strcmp(key, "csr_mcountinhibit") == 0)
+      parse_word(val, &s->mcountinhibit);
     else if (strcmp(key, "csr_stimecmp") == 0)
       parse_word(val, &s->stimecmp);
     else if (strcmp(key, "csr_stimecmph") == 0)

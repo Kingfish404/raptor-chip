@@ -23,7 +23,13 @@ typedef struct
   /* CSRs -- keep in same logical groups as the live npc struct. */
   word_t sstatus, sie_, stvec, sscratch, sepc, scause, stval, sip, satp;
   word_t mstatus, medeleg, mideleg, mie_, mtvec;
-  word_t menvcfg, menvcfgh, stimecmp, stimecmph;
+  word_t menvcfg, menvcfgh, senvcfg, stimecmp, stimecmph;
+  word_t mstateen0, mstateen1, mstateen2, mstateen3;
+  word_t mstateen0h, mstateen1h, mstateen2h, mstateen3h;
+  word_t sstateen0, sstateen1, sstateen2, sstateen3;
+  word_t henvcfg, hstateen0, hstateen1, hstateen2, hstateen3;
+  word_t mcountinhibit;
+  bool has_mstateen0, has_mstateen0h, has_senvcfg;
   word_t mscratch, mepc, mcause, mtval, mip;
   word_t mberr_status, mberr_addr;
   /* Additional CSRs (see follow-up audit 2026-04-30):

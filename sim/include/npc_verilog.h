@@ -108,6 +108,10 @@ static inline void verilog_connect(TOP_NAME *top, NPCState *npc)
   npc->mtvec__ = csr + MTVEC__;
   npc->menvcfg = csr + MENVCFG;
   npc->menvcfgh = csr + MENVCFGH;
+  npc->senvcfg = csr + SENVCFG;
+  npc->mcountinhibit = (uint8_t *)&VERILOG_BACKEND(csrs__DOT__mcountinhibit_q);
+  npc->mstateen_se0 = (uint8_t *)&VERILOG_BACKEND(csrs__DOT__mstateen_se0_q);
+  npc->mstateen0_envcfg = (uint8_t *)&VERILOG_BACKEND(csrs__DOT__mstateen0_envcfg_q);
   npc->stimecmp = (uint64_t *)&VERILOG_BACKEND(csrs__DOT__stimecmp);
   npc->bus_error_pending = (uint8_t *)&VERILOG_BACKEND(csrs__DOT__bus_error_pending);
   npc->bus_error_overflow = (uint8_t *)&VERILOG_BACKEND(csrs__DOT__bus_error_overflow);

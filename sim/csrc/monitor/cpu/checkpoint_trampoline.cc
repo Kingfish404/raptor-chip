@@ -115,6 +115,36 @@ static const csr_entry_t kCsrRestoreList[] = {
 #ifndef CONFIG_ISA64
     {0x31a, &arch_snapshot_t::menvcfgh, "menvcfgh"},
 #endif
+    /* Restore mstateen before hstateen, henvcfg, sstateen, and senvcfg:
+     * hstateen writes are masked against mstateen in RTL, and S/U access
+     * to senvcfg and sstateen is gated by mstateen0. */
+#ifdef RAPT_DUT_SMSTATEEN
+    {0x30c, &arch_snapshot_t::mstateen0, "mstateen0"},
+    {0x30d, &arch_snapshot_t::mstateen1, "mstateen1"},
+    {0x30e, &arch_snapshot_t::mstateen2, "mstateen2"},
+    {0x30f, &arch_snapshot_t::mstateen3, "mstateen3"},
+#ifndef CONFIG_ISA64
+    {0x31c, &arch_snapshot_t::mstateen0h, "mstateen0h"},
+    {0x31d, &arch_snapshot_t::mstateen1h, "mstateen1h"},
+    {0x31e, &arch_snapshot_t::mstateen2h, "mstateen2h"},
+    {0x31f, &arch_snapshot_t::mstateen3h, "mstateen3h"},
+#endif
+#if defined(CONFIG_ISA64) && defined(RAPT_DUT_H_EXTENSION)
+    {0x60c, &arch_snapshot_t::hstateen0, "hstateen0"},
+    {0x60d, &arch_snapshot_t::hstateen1, "hstateen1"},
+    {0x60e, &arch_snapshot_t::hstateen2, "hstateen2"},
+    {0x60f, &arch_snapshot_t::hstateen3, "hstateen3"},
+#endif
+    {0x10c, &arch_snapshot_t::sstateen0, "sstateen0"},
+    {0x10d, &arch_snapshot_t::sstateen1, "sstateen1"},
+    {0x10e, &arch_snapshot_t::sstateen2, "sstateen2"},
+    {0x10f, &arch_snapshot_t::sstateen3, "sstateen3"},
+#endif
+#if defined(CONFIG_ISA64) && defined(RAPT_DUT_H_EXTENSION)
+    {0x60a, &arch_snapshot_t::henvcfg, "henvcfg"},
+#endif
+    {0x10a, &arch_snapshot_t::senvcfg, "senvcfg"},
+    {0x320, &arch_snapshot_t::mcountinhibit, "mcountinhibit"},
     {CSR_MTVEC, &arch_snapshot_t::mtvec, "mtvec"},
     {CSR_MSCRATCH, &arch_snapshot_t::mscratch, "mscratch"},
     {CSR_MCAUSE, &arch_snapshot_t::mcause, "mcause"},

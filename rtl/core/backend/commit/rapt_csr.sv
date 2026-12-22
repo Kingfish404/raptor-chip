@@ -262,8 +262,8 @@ module rapt_csr #(
   logic [XLEN-1:0] mstatus_write, sstatus_write, vsstatus_write, hstatus_write, henvcfg_write;
   logic [XLEN-1:0] senvcfg_write, menvcfg_write;
   logic [XLEN-1:0] henvcfg_eff;
-  logic [3:0] mstateen_se0_q;
-  logic mstateen0_envcfg_q;
+  logic [3:0] mstateen_se0_q  /* verilator public_flat_rd */;
+  logic mstateen0_envcfg_q  /* verilator public_flat_rd */;
   logic eff_data_guest;
   logic vsatp_en, hgatp_en;
   localparam logic [XLEN-1:0] SscofpmfIrqMask =
@@ -273,7 +273,7 @@ module rapt_csr #(
   // Priv v1.11 mcountinhibit: CY(0), IR(2), and HPM3(3) when Sscofpmf is enabled;
   // bit 1 (time) and unimplemented HPM bits [31:4] are hardwired zero.
   localparam logic [3:0] McountinhibitWmask = rapt_pkg::SscofpmfEnable ? 4'b1101 : 4'b0101;
-  logic [3:0] mcountinhibit_q;
+  logic [3:0] mcountinhibit_q  /* verilator public_flat_rd */;
   logic aux_read_hit, hpm3_overflow_pulse;
   logic [XLEN-1:0] aux_rdata;
   rapt_csr_aux #(

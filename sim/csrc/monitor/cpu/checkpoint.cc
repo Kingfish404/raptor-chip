@@ -317,6 +317,35 @@ void checkpoint_configure_load(const char *dir)
   }
   Assert(!loaded_snap.vector_vlenb || RAPT_VECTOR_ENABLED,
          "checkpoint: vector snapshot requires a simulator with V enabled");
+#ifdef RAPT_DUT_SMSTATEEN
+  {
+#ifdef CONFIG_ISA64
+    const bool has_mstateen0 = loaded_snap.has_mstateen0;
+    const word_t mstateen0_val = loaded_snap.mstateen0;
+    const char *mstateen0_key = "csr_mstateen0";
+#else
+    const bool has_mstateen0 = loaded_snap.has_mstateen0h;
+    const word_t mstateen0_val = loaded_snap.mstateen0h;
+    const char *mstateen0_key = "csr_mstateen0h";
+#endif
+    if (!has_mstateen0)
+    {
+      Log("checkpoint: WARNING: snapshot '%s' is missing %s (legacy format); "
+          "Smstateen is enabled in this RTL so %s defaults to 0 and S-mode "
+          "accesses to senvcfg/sstateen* will trap. Re-capture with "
+          "--isa-extensions=rva23 (or a current simulator).",
+          path, mstateen0_key, mstateen0_key);
+    }
+    else if (mstateen0_val == 0 && loaded_snap.senvcfg != 0)
+    {
+      Log("checkpoint: WARNING: snapshot '%s' has %s=0 with csr_senvcfg=" FMT_WORD
+          " on an Smstateen-enabled RTL; S-mode accesses to senvcfg will trap as "
+          "illegal instruction. If captured with NEMU, re-capture with "
+          "--isa-extensions=rva23.",
+          path, mstateen0_key, loaded_snap.senvcfg);
+    }
+  }
+#endif
   Log("checkpoint: loaded arch state from %s (saved at cycle %llu, pc=" FMT_WORD_NO_PREFIX ")",
       path, (unsigned long long)loaded_snap.cycle, loaded_snap.pc);
 

@@ -272,6 +272,11 @@ typedef struct
   uint32_t vector_vlenb;
   uint8_t *virt;
   uint64_t *hypervisor_csrs;
+  // Append-only checkpoint observations for senvcfg/Smstateen/mcountinhibit.
+  word_t *senvcfg;
+  uint8_t *mcountinhibit;
+  uint8_t *mstateen_se0;
+  uint8_t *mstateen0_envcfg;
 } NPCState;
 
 typedef struct
