@@ -5,43 +5,44 @@
 /* verilator lint_off UNUSEDSIGNAL */
 module rapt_l2_release_ctrl #(
     parameter int XLEN = 64,
+    parameter int DataW = XLEN,
     parameter int L2_LINE_LEN = 3,
     parameter int L2_N_WAYS = 8,
     parameter bit BoomBankedStore = 1'b1,
     parameter int BoomNormalMshrs = 5,
-    parameter int BoomMshrs = BoomNormalMshrs + 2,
     parameter int TagBits = 18,
     parameter int WayBits = (L2_N_WAYS <= 1) ? 1 : $clog2(L2_N_WAYS),
     parameter int DirResBusW = WayBits + TagBits + 6,
-    parameter int RelBusW = 2 * XLEN + L2_LINE_LEN + WayBits + 19
+    parameter int RelBusW = XLEN + DataW + L2_LINE_LEN + WayBits + 19
 ) (
     input  logic                          clock,
     input  logic                          reset,
     input  logic                          release_valid_i,
     input  logic [XLEN-1:0]               release_addr_i,
-    input  logic [XLEN-1:0]               release_data_i,
+    input  logic [DataW-1:0]               release_data_i,
     input  logic                          release_has_data_i,
-    input  logic                          release_mask_i,
+    input  logic [DataW/XLEN-1:0] release_mask_i,
     input  logic                          release_last_i,
     input  logic [DirResBusW-1:0]         dir_res_bus_i,
-    input  logic [BoomMshrs-1:0]          ms_slot_valid_i,
-    input  logic [BoomMshrs-1:0]          ms_slot_done_i,
-    input  logic [1:0]                    ms_slot_resp_i[BoomMshrs],
+    input  logic [BoomNormalMshrs-1:0]          ms_slot_valid_i,
+    input  logic [BoomNormalMshrs-1:0]          ms_slot_done_i,
+    input  logic [1:0]                    ms_slot_resp_i[BoomNormalMshrs],
     input  logic [BoomNormalMshrs-1:0]    ms_installed_i,
     input  logic [BoomNormalMshrs-1:0]    ms_early_sent_i,
     input  logic [BoomNormalMshrs-1:0]    ms_prefetch_i,
     input  logic [XLEN-1:0]               ms_line_addr_i[BoomNormalMshrs],
     input  logic [WayBits-1:0]            ms_way_i[BoomNormalMshrs],
-    input  logic [(1 << L2_LINE_LEN)-1:0] ms_beat_valid_i[BoomMshrs],
+    input  logic [(1 << L2_LINE_LEN)-1:0] ms_beat_valid_i[BoomNormalMshrs],
     input  logic                          sched_grant_i,
     input  logic                          lookup_gate_i,
     input  logic                          dir_write_gate_i,
     output logic                          release_ready_o,
     output logic                          release_ack_o,
+    output logic [DataW/XLEN-1:0] head_mask_o,
     output logic [RelBusW-1:0]            rel_bus_o
 );
   localparam int LineSize   = 1 << L2_LINE_LEN;
-  localparam int WordBytes  = XLEN / 8;
+  localparam int WordBytes  = DataW / 8;
   localparam int OffsetBits = L2_LINE_LEN + $clog2(WordBytes);
 
   logic dir_result_valid_i, dir_result_hit_i, dir_result_dirty_i, dir_result_clients_u;
@@ -62,8 +63,10 @@ module rapt_l2_release_ctrl #(
   logic release_head_valid, release_head_complete, release_head_pop, release_head_has_data;
   logic release_head_word_valid;
   logic release_buffer_busy, release_buffer_push_ready;
-  logic [XLEN-1:0] release_head_addr, release_head_data;
-  logic release_head_mask;
+  logic [XLEN-1:0] release_head_addr;
+  logic [DataW-1:0] release_head_data;
+  logic [DataW/XLEN-1:0] release_head_mask;
+  assign head_mask_o = release_head_mask;
   logic [L2_LINE_LEN-1:0] release_word;
   logic [WayBits-1:0] release_way_q;
   logic [1:0] release_dir_state_q;
@@ -86,6 +89,7 @@ module rapt_l2_release_ctrl #(
 
   rapt_l2_release_buffer #(
       .Xlen(XLEN),
+      .DataW(DataW),
       .LineBytes(LineSize * WordBytes),
       .BypassFirstBeat(1'b0)
   ) u_release_buffer (
@@ -136,12 +140,12 @@ module rapt_l2_release_ctrl #(
   // SinkC has priority over line installs and resident store writes. Different
   // SRAM banks can write on the same edge; a displaced install bank retries.
   assign release_word_request = release_state == REL_DATA && release_head_has_data
-      && release_head_word_valid && release_head_mask
+      && release_head_word_valid && (|release_head_mask)
       && (!release_nested_q
           || ms_beat_valid_i[int'(release_nested_slot_q)][release_word]);
   assign release_word_fire = release_word_request;
   assign release_word_step = release_state == REL_DATA
-      && release_head_word_valid && (!release_head_mask || release_word_fire);
+      && release_head_word_valid && ((release_head_mask == '0) || release_word_fire);
 
   assign release_dir_write_candidate = release_state == REL_DIRECTORY
       && release_head_complete && dir_write_gate_i

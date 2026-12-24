@@ -35,7 +35,7 @@ module tb_warm_reboot;
   end
   always #5 clk = ~clk;
 
-  axi4_if ddr ();
+  axi4_if #(.DataW(`RAPT_XLEN)) ddr ();
   rapt_fpga_soc #(
       .WithDdr(1),
       .RamBytes(`FPGA_RAM_BYTES),

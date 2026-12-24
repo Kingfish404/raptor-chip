@@ -17,6 +17,8 @@ module rapt_l1d_hum_b #(
     parameter int L1dLineOffset = 6,
     parameter int DataChunks = 8,
     parameter int DataBanks = 8,
+    parameter int WayStride = 1,
+    parameter int WaysPerGroup = DataChunks / WayStride,
     parameter bit WriteBack = 1'b0,
     parameter bit L2Inclusive = 1'b0
 ) (
@@ -71,6 +73,12 @@ module rapt_l1d_hum_b #(
   localparam logic [3:0] WB_IDLE = 4'd0;
   localparam int VUniform = 0, VRead = 1, VMapped = 3, VCacheable = 5, VDevice = 6,
       VWidth32 = 8, VRefill = 9;
+
+  // Each way in a group must have a distinct starting lane in the SRAM.
+  if (WayStride <= 0 || WaysPerGroup <= 0
+      || WaysPerGroup * WayStride != DataChunks) begin : g_invalid_group
+    $error("L1D B-port way groups must cover one complete set of data lanes");
+  end
 
   wire l1d_is_idle = ld_i.state == IDLE;
   wire l1d_is_ld_a = ld_i.state == LD_A;
@@ -135,8 +143,8 @@ module rapt_l1d_hum_b #(
   assign b_off = b_addr_r[L1D_LINE_LEN+L1dOffsetBits-1:L1dOffsetBits];
   logic [L1D_N_WAYS-1:0] b_way_data_ready;
   for (genvar way = 0; way < L1D_N_WAYS; way++) begin : g_b_bank_ready
-    wire bank_ready = sram_bank_valid[(way / DataChunks) * DataChunks
-        + ((way + int'(b_off) / (64 / XLEN)) % DataChunks)];
+    wire bank_ready = sram_bank_valid[(way / WaysPerGroup) * DataChunks
+        + ((way * WayStride + int'(b_off) / (64 / XLEN)) % DataChunks)];
     assign b_way_data_ready[way] = bank_ready && sram_read_idx_r == b_idx
         && int'(sram_read_word_r) / (64 / XLEN) == int'(b_off) / (64 / XLEN)
         && sram_read_authorized_r;
@@ -150,12 +158,12 @@ module rapt_l1d_hum_b #(
     always_comb begin
       selected = 1'b0;
       for (
-          int way = (bank / DataChunks) * DataChunks;
-          way < L1D_N_WAYS && way < (bank / DataChunks + 1) * DataChunks;
+          int way = (bank / DataChunks) * WaysPerGroup;
+          way < L1D_N_WAYS && way < (bank / DataChunks + 1) * WaysPerGroup;
           way++
       ) begin
         selected |= b_way_hit[way] && b_way_data_ready[way]
-            && (way + int'(b_off) / (64 / XLEN)) % DataChunks == bank % DataChunks;
+            && (way * WayStride + int'(b_off) / (64 / XLEN)) % DataChunks == bank % DataChunks;
       end
     end
     assign b_bank_data_masked[bank] = selected

@@ -50,6 +50,12 @@ module rapt_debug_l1d #(
   assign cache.walu = selected ? mask : core.walu;
   assign cache.wdata = selected ? wdata_q : core.wdata;
   assign cache.wvalid = selected ? write_q && !denied_q : core.wvalid;
+  assign cache.rpair = !selected && core.rpair;
+  assign cache.wpair = !selected && core.wpair;
+  assign cache.wdata_hi = core.wdata_hi;
+  assign core.rpair_hit = !selected && cache.rpair_hit;
+  assign core.rdata_hi = cache.rdata_hi;
+  assign core.wpair_retry = !selected && cache.wpair_retry;
   assign cache.rprobe = !selected && core.rprobe;
   assign cache.rmisaligned = !selected && core.rmisaligned;
   assign cache.rcheck_valid = !selected && core.rcheck_valid;

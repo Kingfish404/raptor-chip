@@ -28,6 +28,7 @@ module rapt_vpu_muldiv_core #(
     output logic [63:0] result,
     output logic [127:0] full_product,
     input logic simd_valid,
+    input logic simd_stall,
     input logic [2:0] simd_op,
     input logic [1:0] simd_sew,
     input logic simd_widen,
@@ -159,16 +160,19 @@ module rapt_vpu_muldiv_core #(
 
     // Shared multiplier launch mux (SIMD and scalar never fire concurrently)
     m_launch = simd_valid || (req_valid && req_ready && op[2]);
-    m_in_simd = simd_valid;
-    m_in_op = simd_valid ? simd_op : op;
-    m_in_sew = simd_valid ? simd_sew : sew;
-    m_in_mac = simd_valid && simd_mac;
-    m_in_sub = simd_valid && simd_sub;
-    m_in_a = simd_valid ? simd_a : a;
-    m_in_b = simd_valid ? simd_b : b;
-    m_in_addend = simd_valid ? simd_addend : 64'd0;
-    m_sext_a = simd_valid && simd_widen ? simd_op[1] : m_in_op inside {3'd6, 3'd7};
-    m_sext_b = simd_valid && simd_widen ? simd_op[0] : m_in_op == 3'd7;
+    // A scalar start and a SIMD launch are mutually exclusive. Use the
+    // registered scalar state for the DSP input mux. The SIMD grant can
+    // arrive late from VRF arbitration and only qualifies pipeline capture.
+    m_in_simd = !req_valid;
+    m_in_op = m_in_simd ? simd_op : op;
+    m_in_sew = m_in_simd ? simd_sew : sew;
+    m_in_mac = m_in_simd && simd_mac;
+    m_in_sub = m_in_simd && simd_sub;
+    m_in_a = m_in_simd ? simd_a : a;
+    m_in_b = m_in_simd ? simd_b : b;
+    m_in_addend = m_in_simd ? simd_addend : 64'd0;
+    m_sext_a = m_in_simd && simd_widen ? simd_op[1] : m_in_op inside {3'd6, 3'd7};
+    m_sext_b = m_in_simd && simd_widen ? simd_op[0] : m_in_op == 3'd7;
 
     ma0_c = 33'sd0;
     mb0_c = 33'sd0;
@@ -397,8 +401,9 @@ module rapt_vpu_muldiv_core #(
       s7_q <= 16'd0;
       simd_rsp_valid <= 1'b0;
       simd_result <= 64'd0;
-    end else begin
-      // Stage 0 -> Stage 1 -> Stage 2 multiplier pipeline
+    end else if (!simd_stall) begin
+      // A blocked high word holds both in-flight stages and the output.
+      // Scalar and SIMD requests are mutually exclusive.
       m0_valid_q <= m_launch;
       if (m_launch) begin
         m0_simd_q <= m_in_simd;
@@ -502,6 +507,9 @@ module rapt_vpu_muldiv_core #(
     end
   end
 
+  `RAPT_SVA_IMPLY(clock, reset, VPU_MUL_DISTINCT_PORTS, simd_valid, !req_valid)
+  `RAPT_SVA_NEXT(clock, reset, VPU_MUL_SIMD_HOLD, simd_stall, simd_rsp_valid && $stable
+                 ({simd_result, simd_saturated}))
   `RAPT_SVA_NEXT(clock, reset, VPU_MULDIV_RESULT_HOLD, rsp_valid && !rsp_ready,
                  rsp_valid && $stable({result, full_product}))
   `RAPT_SVA_IMPLY(clock, reset, VPU_MULDIV_COUNT, state == DIVIDE,
@@ -549,6 +557,7 @@ module rapt_vpu_muldiv #(
       .result(result),
       .full_product(full_product),
       .simd_valid(1'b0),
+      .simd_stall(1'b0),
       .simd_op(3'd0),
       .simd_sew(2'd0),
       .simd_widen(1'b0),

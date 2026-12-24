@@ -72,6 +72,9 @@ if {$action eq "ip-check"} {
     exit 0
 }
 set is_high_density [expr {[info exists high_density] && $high_density}]
+if {$is_high_density && [string match "xcku5p-*" $part]} {
+    set_property STEPS.SYNTH_DESIGN.ARGS.DIRECTIVE AreaOptimized_high [get_runs synth_1]
+}
 set synth_more_opts [list -fanout_limit [expr {$is_high_density ? 128 : 24}]]
 if {[info exists no_timing_driven] && $no_timing_driven} {
     lappend synth_more_opts -no_timing_driven
@@ -111,7 +114,7 @@ if {$with_ddr} {
 write_checkpoint -force [file join $out synthesized.dcp]
 report_utilization -hierarchical -file [file join $out synth_utilization.rpt]
 report_utilization -file [file join $out synth_utilization_summary.rpt]
-report_timing_summary -file [file join $out synth_timing.rpt]
+report_timing_summary -max_paths 10 -file [file join $out synth_timing.rpt]
 if {$action eq "synth"} {close_project; exit 0}
 if {$action ne "build"} {error "Unknown action: $action"}
 file delete -force [file join $out timing.pass]
@@ -130,12 +133,24 @@ if {$is_high_density} {
 if {$with_ethernet} {source [file join $sources ethernet_cdc.tcl]}
 set board_placement [file join $sources board_placement.tcl]
 if {[file isfile $board_placement]} {source $board_placement}
-if {$is_high_density} {
-    place_design -directive Explore
-    phys_opt_design -directive Explore
-} else {
-    place_design -directive ExtraPostPlacementOpt
-    phys_opt_design -directive AggressiveExplore
+place_design -directive Explore
+# Measure the worst setup path across all clocks with the placement margin
+# still applied. Limit dense designs to one Explore pass, including the MIG.
+set placed_paths [get_timing_paths -quiet -delay_type max -max_paths 1]
+if {![llength $placed_paths]} {error "No post-place setup paths found"}
+set placed_wns [get_property SLACK [lindex $placed_paths 0]]
+if {![string is double -strict $placed_wns] || !(abs($placed_wns) < Inf)} {
+    error "Invalid post-place setup slack: $placed_wns"
+}
+set placed_opt skip
+if {$placed_wns < -0.15 && !$is_high_density} {
+    set placed_opt AggressiveExplore
+} elseif {$placed_wns < 0.20} {
+    set placed_opt Explore
+}
+puts "INFO: post-place WNS $placed_wns ns, physical optimization: $placed_opt"
+if {$placed_opt ne "skip"} {
+    phys_opt_design -directive $placed_opt
 }
 if {$use_sys_margin} {
     set route_margin [expr {$sys_setup_margin_ns < 0.2 ? $sys_setup_margin_ns : 0.2}]

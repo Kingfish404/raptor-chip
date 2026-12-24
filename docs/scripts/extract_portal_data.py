@@ -890,7 +890,7 @@ def buffer_model(values: dict[str, Any], extra: dict[str, int]) -> dict[str, dic
         "rapt_l2tlb": tile(
             0.95, 0.9, values.get("l2tlb_entries") or 0, 1,
             "shared translation cache for host instruction and data TLB misses", "cache"),
-        "rapt_ptw": tile(0.9, 0.85, 1, 1, "Sv32/Sv39 page-table walk", "stage"),
+        "rapt_ptw": tile(0.9, 0.85, 1, 1, "Sv32/Sv39/Sv48 page-table walk", "stage"),
         "rapt_pmp_state": tile(0.85, 0.8, pmp, 1, f"{pmp} usable PMP entries; checks fetch, data, and PTW", "stage"),
         "rapt_bus": tile(1.0, 0.95, 8, 2, "private L1/PTW arbitration to l2_client_if", "bus"),
         "rapt_l2": tile(

@@ -235,6 +235,7 @@ module rapt_ioq_operands #(
       automatic logic port_is_alloc, alloc_accepted;
       automatic logic prefer_store;
       automatic logic [IndexBits-1:0] win_age;
+      automatic logic [IndexBits-1:0] resident_idx;
       automatic logic [IndexBits-1:0] win_idx;
       automatic logic [11:0] win_imm;
       automatic logic [PhysBits-1:0] win_alloc_src;
@@ -282,7 +283,10 @@ module rapt_ioq_operands #(
           win_alloc_src |= alloc_sources[s][0];
         end
       end
-      if (!port_is_alloc) win_idx = port_found ? age_index(head, win_age) : head;
+      // Read resident sources in parallel with dispatch arbitration. The
+      // allocation index never addresses the resident operand table.
+      resident_idx = age_index(head, win_age);
+      if (!port_is_alloc) win_idx = port_found ? resident_idx : head;
       if (port_found && !port_is_addr) data_ports++;
       request_valid[p] = port_found && (!port_is_alloc || alloc_accepted);
       request_addr[p] = port_found && port_is_addr;
@@ -295,9 +299,9 @@ module rapt_ioq_operands #(
       end else if (port_is_alloc) begin
         read_address[p] = win_alloc_src;
       end else if (port_is_addr) begin
-        read_address[p] = base_source[win_idx];
+        read_address[p] = base_source[resident_idx];
       end else begin
-        read_address[p] = data_source[win_idx];
+        read_address[p] = data_source[resident_idx];
       end
     end
   end

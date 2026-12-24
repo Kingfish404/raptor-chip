@@ -10,11 +10,34 @@ module tb_qemu_io_bridge;
   logic clk = 0, reset = 1;
   always #5 clk = ~clk;
 
-  axi4_if #(.XLEN(X)) cpu ();
-  axi4_if #(.XLEN(X)) dma_vnet ();
-  axi4_if #(.XLEN(X)) dma_bridge ();
-  axi4_if #(.XLEN(X)) dma_bus ();
-  axi4_if #(.XLEN(X)) ddr ();
+  axi4_if #(
+      .XLEN(X),
+      .DataW(X)
+  ) dma_blitter ();
+  axi4_if #(
+      .XLEN(X),
+      .DataW(X)
+  ) dma_vblk ();
+  axi4_if #(
+      .XLEN(X),
+      .DataW(X)
+  ) cpu ();
+  axi4_if #(
+      .XLEN(X),
+      .DataW(X)
+  ) dma_vnet ();
+  axi4_if #(
+      .XLEN(X),
+      .DataW(X)
+  ) dma_bridge ();
+  axi4_if #(
+      .XLEN(X),
+      .DataW(X)
+  ) dma_bus ();
+  axi4_if #(
+      .XLEN(X),
+      .DataW(X)
+  ) ddr ();
 
   logic use_slip = 0;
   logic [7:0] mac_rx_data, mac_tx_data;
@@ -167,6 +190,10 @@ module tb_qemu_io_bridge;
       .uart_tx(),
       .uart_irq(),
       .rtc_irq(),
+      .blitter_irq_o(),
+      .vblk_irq_o(),
+      .dma_blitter,
+      .dma_vblk,
       .sw_reset_req_o(),
       .sw_poweroff_o(),
       .peripheral_rd(),
@@ -216,20 +243,36 @@ module tb_qemu_io_bridge;
 
   // Capture outgoing Ethernet & SLIP frames from bridge
   logic [7:0] eth_cap[0:511];
-  int eth_cap_len = 0;
-  logic eth_cap_done = 0;
+  int eth_cap_len;
+  logic eth_cap_done;
+  bit clear_eth;
+
+  task automatic clear_capture;
+    @(negedge clk);
+    clear_eth = 1;
+    @(negedge clk);
+    clear_eth = 0;
+  endtask
 
   logic [7:0] slip_cap[0:511];
-  int slip_cap_len = 0;
-  logic slip_cap_done = 0, slip_in_frame = 0, slip_esc = 0;
+  int slip_cap_len;
+  logic slip_cap_done, slip_in_frame, slip_esc;
 
   always_ff @(posedge clk) begin
-    if (!reset && mac_tx_valid && mac_tx_ready) begin
+    if (reset || clear_eth) begin
+      eth_cap_len <= 0;
+      eth_cap_done <= 0;
+    end else if (mac_tx_valid && mac_tx_ready) begin
       eth_cap[eth_cap_len] <= mac_tx_data;
       eth_cap_len <= eth_cap_len + 1;
       if (mac_tx_last) eth_cap_done <= 1'b1;
     end
-    if (!reset && slip_tx_valid && slip_tx_ready) begin
+    if (reset || !use_slip) begin
+      slip_cap_len <= 0;
+      slip_cap_done <= 0;
+      slip_in_frame <= 0;
+      slip_esc <= 0;
+    end else if (slip_tx_valid && slip_tx_ready) begin
       if (slip_tx_data == 8'hc0) begin
         if (slip_in_frame && slip_cap_len > 0) slip_cap_done <= 1'b1;
         slip_in_frame <= 1'b1;
@@ -420,8 +463,7 @@ module tb_qemu_io_bridge;
     if (vnet_rx_bytes != 34) $fatal(1, "Expected 34B routed to vnet, got %0d", vnet_rx_bytes);
 
     // Probe the end of the second block aperture through the native CPU bus.
-    eth_cap_len = 0;
-    eth_cap_done = 0;
+    clear_capture();
     fork
       begin
         cpu_read32(X'(64'h1000_4ffc), rval);
@@ -449,8 +491,7 @@ module tb_qemu_io_bridge;
     // Fork a CPU MMIO write to NVMe Doorbell (0x5000_1000). While CPU waits on
     // bridge_resp_valid, host QEMU issues DMA_READ(0x8000_0100, 4B) +
     // DMA_WRITE(0x8000_0200, 4B = 0xcafe_babe) + MMIO_RESP(irq=1<<11)!
-    eth_cap_len  = 0;
-    eth_cap_done = 0;
+    clear_capture();
     fork
       begin
         cpu_write32(X'(64'h5000_1000), 32'h0000_0001);
@@ -463,8 +504,7 @@ module tb_qemu_io_bridge;
         req_seq = {eth_cap[19], eth_cap[18]};
 
         // Host sends MSG_DMA_READ_REQ(seq=0x10, len=4, addr=0x8000_0100)
-        eth_cap_len  = 0;
-        eth_cap_done = 0;
+        clear_capture();
         pkt[0] = 8'h52;
         pkt[1] = 8'h51;
         pkt[2] = 8'h01;
@@ -489,8 +529,7 @@ module tb_qemu_io_bridge;
           $fatal(1, "DMA read data mismatch");
 
         // Host sends MSG_DMA_WRITE_REQ(seq=0x11, len=4, addr=0x8000_0200, data=0xcafe_babe)
-        eth_cap_len  = 0;
-        eth_cap_done = 0;
+        clear_capture();
         pkt[0] = 8'h52;
         pkt[1] = 8'h51;
         pkt[2] = 8'h01;
@@ -541,9 +580,6 @@ module tb_qemu_io_bridge;
 
     // Now switch to SLIP + CRC16 fallback mode and test SDHCI MMIO read (0x4200_00fe)
     use_slip = 1'b1;
-    slip_cap_len  = 0;
-    slip_cap_done = 0;
-    slip_in_frame = 0;
     fork
       begin
         cpu_read32(X'(64'h4200_00fc), rval);
@@ -627,8 +663,7 @@ module tb_qemu_io_bridge;
         $fatal(1, "expected >=4 in-flight CPU DDR4 reads, got %0d", u_bus.ddr_rd_count);
 
       // Concurrently launch a host DMA_READ_REQ while draining the 5 CPU bursts + MMIO!
-      eth_cap_len  = 0;
-      eth_cap_done = 0;
+      clear_capture();
       fork
         begin
           @(negedge clk);

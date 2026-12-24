@@ -21,19 +21,19 @@ Values below describe `rtl/configs/default/rapt_config.svh` and the integrated
 | Block | Default configuration |
 | --- | --- |
 | Pipeline | Decode / rename / dispatch / commit: 2 each; 2 integer issue ports |
-| In-flight state | 32-entry ROB, 64 integer physical registers, 16 branch checkpoints |
-| Execution queues | ALQ 8, BRQ 8, MDQ 4, FPQ 8, IOQ 8; unified store queue 16 |
-| Floating point | F/D/Zfhmin and RV64 Zfa with 32 FPRs mapped into 64 physical registers |
-| Vector | V 1.0, 32 registers, VLEN=128, ELEN=64; ROB-head authorization and precise restart |
+| In-flight state | 32-entry ROB, 64 integer physical registers, 12 branch checkpoints |
+| Execution queues | ALQ 8, BRQ 8, MDQ 4, FPQ 8, IOQ 8; unified store queue 8; 32-entry Store-Set Lite MDP |
+| Floating point | F/D/Zfhmin and RV64 Zfa with 4-stage FMA and 32 FPRs mapped into 64 physical registers |
+| Vector | V 1.0, 32 registers, VLEN=128, ELEN=64, 1R1W banked VRF; ROB-head authorization (4-entry VIQ + VLSU/VALU chaining on `default-w4*`/`large`/`chip64-rva23`) |
 | Completion | 6 registered endpoints; the VPU shares the integer system port |
-| Prediction | TAGE: 1024 bimodal + 3 x 1024 tagged; 512-entry four-way BTB; 32-entry ITT; 32-entry loop predictor; RAS 16 |
-| L1 caches | 16 KiB each, four-way, 64-byte lines; L1I hit-under-prefetch + 8-entry FDIP; L1D write-back, 4 MSHRs (8 in `default-w4`), 2 writeback buffers, 16-entry best-offset load prefetcher |
+| Prediction | TAGE: 1024 bimodal + 3 x 1024 tagged (5/18/64 hist); 512-entry four-way BTB; 32-entry ITT; 32-entry loop predictor; RAS 8 |
+| L1 caches | 16 KiB each, four-way, 64-byte lines; L1I hit-under-prefetch + 8-entry FDIP; L1D write-back, 4 MSHRs (6 in `default-w4` / `default-w4-l2`), 2 writeback buffers, 16-entry best-offset load prefetcher |
 | Translation | ITLB 16, fully associative; DTLB 64, two-way, replicated for load/store; shared L2 TLB 512 (four-way) |
 | Core boundary | `l2_client_if` (via `rapt_coherence_hub` when `NHARTS >= 2`) to the always-present `rapt_l2_subsystem` |
-| L2 cache | Disabled; `default-l2` / `default-l2-smp2` / `default-w4-l2` / `chip64-rva23` enable 512 KiB (`default-w4-l2-smp2`: 256 KiB), eight-way write-back (non-inclusive when `NHARTS > 1`) |
-| Addresses | Physical: 32 bits by default; RV64 allows 32-38. RV64 stored PC: 64 bits with H enabled (40 bits when H is off) |
-| Platform | M/S/U, HS/VS/VU on RV64, Sv32/Bare or Sv39/Bare, Sv39x4 for guests, 8 usable PMP entries |
-| Interrupts / debug | CLINT; PLIC with 31 sources and M/S contexts; Debug Module / JTAG DTM bring-up path |
+| L2 cache | Disabled; `default-l2` / `default-l2-smp2` / `default-w4-l2` / `chip64-rva23` enable 512 KiB (`default-w4-l2-smp2`: 256 KiB), eight-way write-back (non-inclusive on `default-l2`, `default-w4-l2`, and `NHARTS > 1`) |
+| Addresses | Physical: 32 bits by default; RV64 allows 32-38. RV64 stored PC: 64 bits with H enabled (49 bits when H is off) |
+| Platform | M/S/U, HS/VS/VU on RV64, Sv32/Bare or Sv39/Sv48/Bare, Sv39x4/Sv48x4 for guests, 8 usable PMP entries |
+| Interrupts / debug | CLINT; PLIC with 31 sources and M/S contexts; DesignWare WDT; Debug Module / JTAG DTM |
 | Bus | Cluster AXI4, XLEN-bit data/address containers, 4-bit ID, up to 8 reads; buffered writebacks wait for B |
 
 See [pipeline contracts and configuration](./uarch.md) for forwarding, recovery,
@@ -115,11 +115,11 @@ the Sha hypervisor facilities. [RISC-V RVA23S64 profile][rva23s64-spec]
 | Area | RV64 supervisor implementation |
 | --- | --- |
 | Sha / H | HS/VS/VU execution, guest CSRs, delegated traps and virtual interrupt state |
-| Guest translation | VS-stage Sv39 through `vsatp`, G-stage Sv39x4 through `hgatp`, and Bare at either stage |
+| Guest translation | VS-stage Sv39/Sv48 through `vsatp`, G-stage Sv39x4/Sv48x4 through `hgatp`, and Bare at either stage |
 | Guest access and fences | HLV/HLVX/HSV, HFENCE/HINVAL and guest page-fault metadata |
-| Page tables | Svade, Svpbmt, Svinval, Svvptc, and Svnapot 64 KiB leaf mappings |
+| Page tables | Sv39/Sv48 (including 512 GiB terapages), Svade, Svpbmt, Svinval, Svvptc, and Svnapot 64 KiB leaf mappings |
 | Timers | Sstc with `stimecmp` and `vstimecmp`, including `htimedelta` in guest time |
-| Counters | Sscofpmf overflow interrupt and privilege filtering for `mhpmcounter3` |
+| Counters | Sscofpmf overflow interrupt, Priv v1.11 `mcountinhibit`, and privilege filtering for `mhpmcounter3` |
 | State and addressing | Smstateen/Ssstateen, Ssu64xl, and Smnpm/Ssnpm pointer masking |
 
 The shared L2 TLB serves host translations. Guest misses take the two-stage
@@ -144,7 +144,7 @@ include the facilities below. [RISC-V RVA22 specification][rva22-spec]
 | --- | --- |
 | Scalar ISA | RV64IMAFDC, Zfhmin, Zba/Zbb/Zbs, counters, CSR/fence instructions, PAUSE, and Zkt |
 | Memory | 64-byte cache blocks; Zicbom/Zicbop/Zicboz; misaligned loads/stores in cacheable coherent main memory; LR/SC and AMOs |
-| Supervisor | S/U execution, Sv39 and Bare, software-managed A/D bits (Svade), Svpbmt, and Svinval |
+| Supervisor | S/U execution, Sv39/Sv48 and Bare, software-managed A/D bits (Svade), Svpbmt, and Svinval |
 
 The RV64 supervisor verification guide records the mapping of baseline
 requirements to RTL and tests. [RVA22S64 verification guide][rva22-verification]
@@ -169,6 +169,8 @@ simulation, open-PDK STA, FPGA timing and physical board runs.
 [Current performance evaluation](./performance.md) tracks the active RTL and
 aligned gem5 O3 model using Top-Down Microarchitecture Analysis; [Performance
 history](./perf-iterations.md) preserves earlier measurements.
+The [P0 integration report](./p0-full-combined.md) compares full-core
+benchmarks, coherent DMA traffic and pre-layout timing against the shared base.
 Compare results only with matching revision, preset, XLEN, workload, memory
 model, and constraints. The homepage and Explorer share one interactive architecture diagram and
 illustrative queue-occupancy model. Animation cycles are not RTL measurements.

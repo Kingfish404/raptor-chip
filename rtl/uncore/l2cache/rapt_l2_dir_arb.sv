@@ -5,6 +5,7 @@
 /* verilator lint_off UNUSEDSIGNAL */
 module rapt_l2_dir_arb #(
     parameter int XLEN = 64,
+    parameter int DataW = XLEN,
     parameter int ID_W = 4,
     parameter int L2_LEN = 10,
     parameter int L2_LINE_LEN = 3,
@@ -18,27 +19,25 @@ module rapt_l2_dir_arb #(
     parameter int NSets = 1 << L2_LEN,
     parameter int WayBits = (L2_N_WAYS <= 1) ? 1 : $clog2(L2_N_WAYS),
     parameter int WbufPtrW = $clog2(WbufDepth),
-    parameter int WordBytes = XLEN / 8,
+    parameter int WordBytes = DataW / 8,
     parameter int OffsetBits = L2_LINE_LEN + $clog2(WordBytes),
     parameter int ForwardLogAddrBits = OffsetBits + L2_LEN + TagBits,
-    parameter int BoomNormalMshrs = (40 + LineSize - 1) / LineSize > 3
-                                    ? (40 + LineSize - 1) / LineSize : 3,
     parameter int ReadWrapBits = $clog2(16 * WordBytes),
     parameter int SecondaryPayloadBits = XLEN + ID_W + 18,
     parameter int SArBusW = XLEN + ID_W + 19,
     parameter int DirResBusW = WayBits + TagBits + 6,
-    parameter int DirLkpBusW = WayBits + TagBits + 6,
+    parameter int DirLkpBusW = WayBits + TagBits + 5,
     parameter int DirWrBusW = L2_LEN + WayBits + TagBits + 6,
     parameter int RReqBusW = XLEN + ID_W + ReadWrapBits + 2 * L2_LINE_LEN + 24,
     parameter int InstallBusW = 2 * L2_LEN + TagBits + WayBits + 4,
     parameter int VictimBusW = WayBits + TagBits + L2_LINE_LEN + 2,
     parameter int MsMetaBusW = XLEN + ID_W + L2_LEN + 2 * WayBits + TagBits + 5,
     parameter int BurstBusW = 2 * XLEN + ID_W + WayBits + TagBits + L2_LINE_LEN + 20,
-    parameter int FwdBusW = ForwardLogAddrBits + 3 * WayBits + XLEN + WordBytes + 24,
+    parameter int FwdBusW = ForwardLogAddrBits + 3 * WayBits + DataW + WordBytes + 24,
     parameter int BankPortBusW = 3 * L2_LEN + 3 * WayBits + 3 * L2_LINE_LEN + 5,
     parameter int MsCtrlBusW = 44,
     parameter int WStatBusW = XLEN + WayBits + ID_W + 17,
-    parameter int RelBusW = 2 * XLEN + L2_LINE_LEN + WayBits + 19,
+    parameter int RelBusW = XLEN + DataW + L2_LINE_LEN + WayBits + 19,
     parameter int CboBusW = 2 * L2_LEN + WayBits + L2_LINE_LEN + 50
 ) (
     input  logic                            clock,
@@ -193,7 +192,8 @@ module rapt_l2_dir_arb #(
   logic release_pending_i, rel_hv_u, rel_hc_u, release_head_has_data_i, release_dir_dirty_i;
   logic rel_nst_u, release_nested_candidate_i, rel_nr_u, release_lookup_fire_i;
   logic release_word_request_i, release_word_fire_i, release_dir_write_fire_i;
-  logic [XLEN-1:0] release_head_addr_i, rel_hd_u;
+  logic [XLEN-1:0] release_head_addr_i;
+  logic [DataW-1:0] rel_hd_u;
   logic [L2_LINE_LEN-1:0] release_word_i;
   logic [WayBits-1:0] release_way_i;
   logic [2:0] rel_ns_u;
@@ -234,9 +234,9 @@ module rapt_l2_dir_arb #(
   logic [ReadWrapBits-1:0] r_wrap_mask_unused;
   logic [3:0] r_cache_i;
   logic [L2_LINE_LEN-1:0] r_word_i, r_fill_cnt_i;
-  logic r_up_done_unused, r_store_fill_unused, r_burst_fill_i, r_prefetch_i, r_client_marked_i;
+  logic r_up_done_unused, r_store_fill_i, r_burst_fill_i, r_prefetch_i, r_client_marked_i;
   assign {r_addr_i, r_id_i, r_len_i, r_size_i, r_burst_i, r_wrap_mask_unused, r_cache_i, r_word_i,
-          r_fill_cnt_i, r_resp_i, r_up_done_unused, r_store_fill_unused, r_burst_fill_i,
+          r_fill_cnt_i, r_resp_i, r_up_done_unused, r_store_fill_i, r_burst_fill_i,
           r_prefetch_i, r_client_marked_i} = r_req_bus_i;
 
   logic [WayBits-1:0] victim_way_i;
@@ -299,7 +299,7 @@ module rapt_l2_dir_arb #(
   logic [8:0] forward_log_count_unused;
   logic [ForwardLogAddrBits-1:0] forward_log_addr_i;
   logic [WayBits-1:0] forward_log_way_i, error_lookup_way_i, dir_error_way_i;
-  logic [XLEN-1:0] forward_log_data_unused;
+  logic [DataW-1:0] forward_log_data_unused;
   logic [WordBytes-1:0] forward_log_mask_unused;
   assign {forward_replay_state_i, forward_cache_pending_unused, forward_log_count_unused,
           forward_log_addr_i, forward_log_way_i, forward_log_data_unused, forward_log_mask_unused,
@@ -609,13 +609,14 @@ module rapt_l2_dir_arb #(
   wire stream_next_word = r_len_i != 8'd0 && r_burst_i == 2'b01 && r_size_i == 3'(ByteOffsetBits)
       && r_word_i != L2_LINE_LEN'(LineSize - 1);
   wire stream_client_ready = !d_client_read_id(r_id_i) || dir_lookup_clients_o || r_client_marked_i;
-  assign stream_next_chunk_o = 3'((int'(r_word_i) + 1) / (64 / XLEN));
-  assign bank_sinkd_chunk_o = 3'(int'(bank_sinkd_word_o) / (64 / XLEN));
+  assign stream_next_chunk_o = 3'((int'(r_word_i) + 1) / (DataW == 32 ? 2 : 1));
+  assign bank_sinkd_chunk_o = 3'(int'(bank_sinkd_word_o) / (DataW == 32 ? 2 : 1));
+  localparam int BankBits = DataW == 128 ? 1 : 2;
   wire stream_sinkd_conflict = bank_sinkd_valid_o
-      && bank_sinkd_chunk_o[1:0] == stream_next_chunk_o[1:0];
-  wire [2:0] w_chunk = 3'(int'(w_word_now) / (64 / XLEN));
+      && bank_sinkd_chunk_o[BankBits-1:0] == stream_next_chunk_o[BankBits-1:0];
+  wire [2:0] w_chunk = 3'(int'(w_word_now) / (DataW == 32 ? 2 : 1));
   assign stream_put_conflict_o = s_wvalid_i && wbuf_w_pending_i
-      && w_chunk[1:0] == stream_next_chunk_o[1:0];
+      && w_chunk[BankBits-1:0] == stream_next_chunk_o[BankBits-1:0];
   assign stream_hit_o = BoomBankedStore && rs_i == R_HIT_DATA && r_selected_resident_o
       && (!rs_rvalid_i || s_rready_i) && stream_next_word && stream_client_ready
       && (!any_write_in_flight_i
@@ -641,14 +642,24 @@ module rapt_l2_dir_arb #(
   assign burst_direct_commit_o = burst_direct_hit_i && burst_segment_ready_i && rs_i == R_IDLE
       && !ms_busy_i && !rs_rvalid_i && !cache_install_i && dir_write_ready_i
       && !dir_error_inv_i && !release_dir_write_fire_i && !cbo_exact_invalidate_i;
+  // A Put owns the directory while evicting. Transfer responsibility for
+  // the probed line to L2 before B, so a failed writeback leaves a dirty,
+  // retryable victim without a stale client. Hit probes also save the tag.
+  wire put_probe_commit = BoomBankedStore && Inclusive && (r_store_fill_i || r_burst_fill_i)
+      && victim_clients_i && rs_i == R_EVICT_W && evict_word_i == '0 && m_w_fire_i;
+  wire probe_commit = hit_probe_commit_o || put_probe_commit;
+  `RAPT_SVA_IMPLY(clock, reset, L2_PUT_PROBE_COMMIT, put_probe_commit,
+                  dir_write_ready_i && victim_dirty_i)
+  `RAPT_SVA_IMPLY(clock, reset, L2_PUT_PROBE_EXCLUSIVE, put_probe_commit,
+                  !release_dir_write_fire_i && !cache_install_i && !ms_direct_complete_i)
   assign dir_write_valid_o = BoomBankedStore
-      && (release_dir_write_fire_i || hit_probe_commit_o || cache_install_i || ms_direct_complete_i
+      && (release_dir_write_fire_i || probe_commit || cache_install_i || ms_direct_complete_i
           || blocking_refill_invalidate || dir_error_inv_i
           || w_hit_update_i || burst_direct_commit_o || forward_scalar_commit_i
           || forward_replay_commit_i
           || cbo_exact_invalidate_i || dir_client_mark_o || ms_alloc_invalidate_i);
   assign dir_write_set_o = release_dir_write_fire_i ? release_head_addr_i[IndexMsb:IndexLsb]
-      : hit_probe_commit_o ? r_idx_q
+      : probe_commit ? r_idx_q
       : cache_install_i ? install_idx_i
       : ms_direct_complete_i ? ms_complete_set_i
       : blocking_refill_invalidate ? r_idx_q
@@ -659,7 +670,7 @@ module rapt_l2_dir_arb #(
       : burst_direct_commit_o ? burst_start_i[IndexMsb:IndexLsb]
       : dir_client_mark_o || ms_alloc_invalidate_i ? r_idx_q : bank_write_set_o;
   assign dir_write_way_o = release_dir_write_fire_i ? release_way_i
-      : hit_probe_commit_o ? victim_way_i
+      : probe_commit ? victim_way_i
       : cache_install_i ? install_way_i
       : ms_direct_complete_i ? ms_complete_way_i
       : blocking_refill_invalidate ? victim_way_i
@@ -671,7 +682,7 @@ module rapt_l2_dir_arb #(
       : dir_client_mark_o || ms_alloc_invalidate_i ? dir_lookup_way_o : bank_write_way_o;
   assign dir_write_tag_o = release_dir_write_fire_i
       ? TagBits'(rapt_pkg::canonical_addr(release_head_addr_i) >> TagLsb)
-      : hit_probe_commit_o ? r_tag_q
+      : probe_commit ? victim_tag_i
       : cache_install_i ? install_tag_i
       : ms_direct_complete_i
       ? TagBits'(rapt_pkg::canonical_addr(ms_complete_line_addr_i) >> TagLsb)
@@ -685,7 +696,7 @@ module rapt_l2_dir_arb #(
       : ms_alloc_invalidate_i ? dir_lookup_tag_o : w_tag_q;
   assign dir_write_dirty_o = release_dir_write_fire_i
       ? release_dir_dirty_i || release_head_has_data_i
-      : hit_probe_commit_o ? victim_dirty_i || dir_lookup_dirty_o
+      : probe_commit ? victim_dirty_i || dir_lookup_dirty_o
       : ms_direct_complete_i || ms_alloc_invalidate_i || blocking_refill_invalidate ? 1'b0
       : dir_client_mark_o ? dir_lookup_dirty_o
       : cache_install_dirty_i || w_hit_update_i || burst_direct_commit_o
@@ -696,7 +707,7 @@ module rapt_l2_dir_arb #(
           || blocking_refill_invalidate ? 2'b00
       : dir_write_clients_o ? 2'b10 : 2'b11;
   assign dir_write_clients_o = !Inclusive || release_dir_write_fire_i ? 1'b0
-      : hit_probe_commit_o ? 1'b0
+      : probe_commit ? 1'b0
       : cache_install_i ? (!r_burst_fill_i && !r_prefetch_i && d_client_read_id(r_id_i))
       : ms_direct_complete_i ? (!ms_complete_prefetch_i && d_client_read_id(ms_complete_id_i))
       : dir_error_inv_i || cbo_exact_invalidate_i || ms_alloc_invalidate_i

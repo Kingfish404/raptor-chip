@@ -10,8 +10,10 @@ module formal_l1d_data #(
     parameter int WordBytes = Xlen / 8,
     parameter int ChunkWords = 64 / Xlen,
     parameter int Chunks = LineWords / ChunkWords,
-    parameter int Banks = ((Ways + Chunks - 1) / Chunks) * Chunks,
-    parameter int GroupWays = Ways < Chunks ? Ways : Chunks,
+    parameter int WayStride = 1,
+    parameter int WaysPerGroup = Chunks / WayStride,
+    parameter int Banks = ((Ways + WaysPerGroup - 1) / WaysPerGroup) * Chunks,
+    parameter int GroupWays = Ways < WaysPerGroup ? Ways : WaysPerGroup,
     parameter int RowBits = $clog2(GroupWays),
     parameter int AddrBits = SetBits + RowBits
 ) (
@@ -46,6 +48,7 @@ module formal_l1d_data #(
       .Xlen(Xlen),
       .SetBits(SetBits),
       .WordBits(WordBits),
+      .WayStride(WayStride),
       .Ways(Ways)
   ) dut (
       .sram_ctrl_i(rapt_pkg::SramCtrlReset),
@@ -55,10 +58,10 @@ module formal_l1d_data #(
   // Forward map from architectural way/chunk, independently of the DUT's
   // inverse lane-to-chunk arithmetic and compact-row addressing.
   function automatic int bank_of(input int way, chunk);
-    return (way / Chunks) * Chunks + (way + chunk) % Chunks;
+    return (way / WaysPerGroup) * Chunks + (way * WayStride + chunk) % Chunks;
   endfunction
   wire [AddrBits-1:0] observed_row = AddrBits'(
-      int'(watched_set) * GroupWays + (int'(watched_word) / ChunkWords) % GroupWays);
+      int'(watched_set) * GroupWays + (int'(watched_word) / (ChunkWords * WayStride)) % GroupWays);
   wire [2:0] observed_byte_lane = 3'(
       (int'(watched_word) % ChunkWords) * WordBytes + int'(watched_byte));
   wire [7:0] physical_byte[Banks];
@@ -90,7 +93,8 @@ module formal_l1d_data #(
   wire bank_reserved = intended_write[bank_of(int'(watched_way), int'(watched_word)/ChunkWords)];
   wire reading_owner = read_addr == watched_set && (read_line
       ? read_way == watched_way
-      : int'(read_word) / ChunkWords == int'(watched_word) / ChunkWords);
+      : int'(read_word) / (ChunkWords * WayStride) == int'(watched_word)
+          / (ChunkWords * WayStride));
 
   logic [7:0] expected_byte, expected_output, previous_output;
   logic known = 0, output_known = 0, read_owned = 0;
@@ -140,7 +144,7 @@ module formal_l1d_data #(
     expected_line_valid <= !reset && read_line && !line_conflict;
     previous_read_way <= read_way;
     cross_group_q <= read_line && write_valid && !write_blocked && |intended_write
-        && int'(read_way) / Chunks != int'(write_way) / Chunks;
+        && int'(read_way) / WaysPerGroup != int'(write_way) / WaysPerGroup;
 
     if (known) tracked_storage : assert (actual_byte == expected_byte);
     if (read_owned && output_known) tracked_read : assert (output_byte == expected_output);
@@ -162,7 +166,7 @@ module formal_l1d_data #(
     blocked_write_read : cover (read_owned && output_known && blocked_seen && !reset);
     reset_preserves_written_data : cover (read_owned && output_known && reset_write_seen && !reset);
     held_on_reserved_bank : cover (read_owned && output_known && held_q && !reset);
-    if (Ways > Chunks)
+    if (Ways > WaysPerGroup)
       independent_group_read_write :
       cover (read_owned && output_known && read_line_valid && cross_group_q && !reset);
   end
@@ -177,6 +181,11 @@ module formal_l1d_data #(
     always_ff @(posedge clock)
       all_byte_lanes :
       cover (read_owned && output_known && int'(watched_byte) == byte_lane && !reset);
+  end
+  if (WayStride == 2) begin : g_pair_cover
+    always_ff @(posedge clock)
+      adjacent_sector :
+      cover (read_owned && output_known && !read_word_index[0] && watched_word[0] && !reset);
   end
   if (ChunkWords == 2) begin : g_half_cover
     for (genvar half = 0; half < 2; half++) begin : g_half

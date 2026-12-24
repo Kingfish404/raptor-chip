@@ -367,6 +367,27 @@ class ActivationExtensionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'proof artifact changed'):
                 reuse_proof(root / 'wrong-proof', row, model_dir, proof, report_hash)
 
+    def test_speculative_handoff_keeps_combinational_sampling(self):
+        rtl = [ROOT / 'rtl/rapt_pkg.sv']
+        rtl += sorted(p for p in (ROOT / 'rtl').rglob('*.sv') if p not in rtl)
+        with tempfile.TemporaryDirectory(prefix='raptor-ioq-handoff-') as name:
+            case = dict(id='handoff', preset='default', xlen=32, memory='dff',
+                        response_stage=0, lutram=0, synthesis=True, metadata='functional',
+                        late_operands=True, operand_read_ports=1)
+            directory = Path(name) / 'model'
+            row = compile_case(directory, case, rtl, 60, YOSYS)
+            self.assertTrue(row['complete'])
+            model = json.loads(gzip.decompress((directory / 'frontend.json.gz').read_bytes()))
+            augment(model, row['canonical_sha256'])
+            cells = model['modules'][TOP]['cells']
+            for signal in ('no_sq_intercept', 'no_store_pop'):
+                observer = cells[PREFIX + 'g_spec_handoff.' + signal]
+                self.assertEqual(observer['connections']['TRG'], [])
+                self.assertEqual(int(observer['parameters']['TRG_ENABLE'], 2), 0)
+            observer['parameters']['TRG_ENABLE'] = format(1, '032b')
+            with self.assertRaisesRegex(ValueError, 'sampling'):
+                audit_extension(model, row['canonical_sha256'])
+
     def test_native_extension_preserves_state_and_rejects_changed_guards_or_assumptions(self):
         with tempfile.TemporaryDirectory(prefix='raptor-ioq-activation-') as name:
             root = Path(name)

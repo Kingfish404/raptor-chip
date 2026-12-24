@@ -598,6 +598,8 @@ module tb_vector_move_rtl #(
   logic [6:0] cmd_vstart;
   logic done_valid, done_ready = 0, done_trap;
   logic vr_valid, vr_ready, vr_write, vr_rsp_valid, vr_rsp_ready;
+  logic row_access, row_write, row_rd_valid;
+  logic [8:0] unused_row_rd_addr;
   logic [8:0] vr_addr;
   logic [1:0] vr_size;
   logic [63:0] vr_wdata, vr_rdata;
@@ -625,6 +627,10 @@ module tb_vector_move_rtl #(
       .done_valid,
       .done_ready,
       .done_trap,
+      .row_access,
+      .row_write,
+      .row_rd_valid,
+      .row_rd_addr(unused_row_rd_addr),
       .vr_valid,
       .vr_ready,
       .vr_write,
@@ -641,6 +647,7 @@ module tb_vector_move_rtl #(
       vr_rsp_valid <= 0;
       vr_rdata <= 0;
     end else begin
+      if (row_access || row_write || row_rd_valid) $fatal(1, "Unexpected row copy");
       vr_rsp_valid <= vr_valid && vr_ready;
       if (vr_rsp_valid && !vr_rsp_ready) $fatal(1, "Unaccepted vector response");
     end

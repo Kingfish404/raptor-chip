@@ -1,12 +1,14 @@
 `include "rapt_sva.svh"
 
 // Formal verification of W5-1/W5-2 VPU VIQ, Scoreboard, and VRF Arbiter:
-//   1. RAW / WAW / WAR register ordering under 4-entry VIQ + Chaining={0,1}
+//   1. RAW / WAW / WAR register ordering under 2/4-entry VIQ + Chaining={0,1}
 //   2. Speculative kill / rewind / flush cancellation never launches or writes VRF
 //   3. Zero VRF same-address RW collisions and lossless write-skid arbitration
 //   4. Older-pipe deadlock freedom and bounded skid drain
 //   5. Non-vacuous covers proving concurrent VLSU+VALU row-level chaining fires
 module formal_vpu_viq_chaining #(
+    parameter int XLEN = 64,
+    parameter int Entries = 4,
     parameter bit Chaining = 1'b1
 ) (
     input logic        clock,
@@ -39,11 +41,9 @@ module formal_vpu_viq_chaining #(
     input logic        vlsu_step_wr,
     input logic        vlsu_finish_req
 );
-  localparam int Entries = 4;
   localparam int RobBits = 3;
   localparam int GenBits = 2;
   localparam int TagBits = RobBits + GenBits;
-  localparam int XLEN = 64;
   localparam int VLEN = 128;
   localparam int ELEN = 64;
   localparam int BankBits = 64;
@@ -55,8 +55,8 @@ module formal_vpu_viq_chaining #(
   localparam int ResultBits = 80;
 
   // Fixed architectural CSR configuration: e32, m4 (vl = 16 => 4 rows/group).
-  localparam logic [XLEN-1:0] ArchVtype = 64'h0000_0000_0000_0012;  // SEW=32, LMUL=4
-  localparam logic [XLEN-1:0] ArchVl    = 64'd16;
+  localparam logic [XLEN-1:0] ArchVtype = XLEN'(18);  // SEW=32, LMUL=4
+  localparam logic [XLEN-1:0] ArchVl    = XLEN'(16);
 
   // Construct legal LMUL=4-aligned register indices (v0, v4, v8, v12, v16, v20, v24, v28).
   wire [4:0] enc_vd  = {cmd_vd_grp, 2'b00};
@@ -69,8 +69,9 @@ module formal_vpu_viq_chaining #(
   //   1: vxor.vv vd, vs2, vs1 [, v0.t]  (fast-commit, chain_ok, chain_wr)
   //   2: vle32.v vd, (x1) [, v0.t]      (VLSU load, chain_ok, chain_wr)
   //   3: vse32.v vs3, (x1) [, v0.t]     (VLSU store, chain_ok, chain_rd)
-  //   4: vmul.vv vd, vs2, vs1           (VALU non-chaining consumer, chain_wr)
+  //   4: vmul.vv vd, vs2, vs1           (chain_ok, chain_wr)
   //   5: vsetvli x0, x0, e32, m4        (serial CSR op)
+  //   6: vsaddu.vv vd, vs2, vs1         (fast fixed-point)
   logic [31:0] enc_insn;
   always_comb begin
     case (cmd_kind)
@@ -79,6 +80,7 @@ module formal_vpu_viq_chaining #(
       3'd2: enc_insn = {3'b000, 1'b0, 2'b00, vm_bit, 5'd0, 5'd1, 3'b110, enc_vd, 7'h07};
       3'd3: enc_insn = {3'b000, 1'b0, 2'b00, vm_bit, 5'd0, 5'd1, 3'b110, enc_vd, 7'h27};
       3'd4: enc_insn = {6'h25, 1'b1, enc_vs2, enc_vs1, 3'b010, enc_vd, 7'h57};
+      3'd6: enc_insn = {6'h20, vm_bit, enc_vs2, enc_vs1, 3'b000, enc_vd, 7'h57};
       default: enc_insn = {1'b0, 11'h012, 5'd0, 3'b111, 5'd0, 7'h57};
     endcase
   end
@@ -122,7 +124,8 @@ module formal_vpu_viq_chaining #(
 
   // Abstract VALU and VLSU execution state
   logic valu_active_q, vlsu_active_q;
-  logic valu_fast_q, valu_csr_q, vlsu_csr_q;
+  logic valu_fast_q, valu_fixed_q, valu_csr_q, vlsu_csr_q;
+  wire valu_fast_done, fixed_pending;
   logic [TagBits-1:0] valu_tag_q, vlsu_tag_q;
   logic [4:0] valu_vd_q, valu_vs2_q, vlsu_vd_q;
   logic [2:0] valu_row_rd_q, valu_row_wr_q;
@@ -177,8 +180,8 @@ module formal_vpu_viq_chaining #(
       .cmd_tag(cmd_tag_in),
       .cmd_metadata(cmd_tag_in[MetaBits-1:0]),
       .cmd_insn(enc_insn),
-      .cmd_rs1(64'h1000),
-      .cmd_rs2(64'd0),
+      .cmd_rs1(XLEN'(4096)),
+      .cmd_rs2('0),
       .cmd_frs1(64'd0),
       .cmd_frm(3'd0),
       .cmd_fp_enabled(1'b1),
@@ -203,6 +206,8 @@ module formal_vpu_viq_chaining #(
       .valu_active(valu_active_q),
       .vlsu_active(vlsu_active_q),
       .valu_changes_csr(valu_active_q && valu_csr_q),
+      .fast_fixed_done(valu_fast_done && valu_fixed_q),
+      .fixed_pending(fixed_pending),
       .vlsu_changes_csr(vlsu_active_q && vlsu_csr_q),
       .valu_active_tag(valu_tag_q),
       .vlsu_active_tag(vlsu_tag_q),
@@ -215,6 +220,8 @@ module formal_vpu_viq_chaining #(
       .cand_uses_v0(cand_uses_v0),
       .cand_wr_mask(cand_wr_mask),
       .cand_rd_mask(cand_rd_mask),
+      .fp_pending(),
+      .fp_cancel(),
       .valu_issue_valid(valu_issue_valid),
       .valu_issue_ready(valu_issue_ready),
       .vlsu_issue_valid(vlsu_issue_valid),
@@ -299,7 +306,8 @@ module formal_vpu_viq_chaining #(
   wire vlsu_rd_fire_all = vlsu_can_rd && (&vlsu_rd_ready);
   wire vlsu_wr_fire_all = vlsu_can_wr && (&vlsu_wr_ready);
 
-  wire valu_fast_done = valu_active_q && valu_fast_q && (valu_row_wr_q == 3'd4) && valu_finish_req;
+  assign valu_fast_done = valu_active_q && valu_fast_q && (valu_row_wr_q == 3'd4)
+      && valu_finish_req;
   wire valu_done_now = (valu_rsp_pend_q && valu_rsp_ready) || valu_fast_done;
   wire vlsu_done_now = vlsu_rsp_pend_q && vlsu_rsp_ready;
 
@@ -322,6 +330,7 @@ module formal_vpu_viq_chaining #(
       .cand_wr_mask(cand_wr_mask),
       .cand_rd_mask(cand_rd_mask),
       .cand_can_launch(sb_can_launch),
+      .valu_speculative(1'b0),
       .valu_launch(valu_launch_fire),
       .valu_launch_chain_wr(issue_chain_wr),
       .valu_launch_vd(issue_insn[11:7]),
@@ -421,6 +430,7 @@ module formal_vpu_viq_chaining #(
       valu_active_q <= 1'b0;
       vlsu_active_q <= 1'b0;
       valu_fast_q <= 1'b0;
+      valu_fixed_q <= 1'b0;
       valu_csr_q <= 1'b0;
       vlsu_csr_q <= 1'b0;
       valu_tag_q <= '0;
@@ -464,6 +474,7 @@ module formal_vpu_viq_chaining #(
       if (valu_launch_fire) begin
         valu_active_q <= 1'b1;
         valu_fast_q <= issue_fast_committed;
+        valu_fixed_q <= issue_insn[31:26] == 6'h20 && issue_insn[6:0] == 7'h57;
         valu_csr_q <= issue_changes_csr;
         valu_tag_q <= issue_tag;
         valu_vd_q <= issue_insn[11:7];
@@ -531,6 +542,9 @@ module formal_vpu_viq_chaining #(
     end
 
     if (!reset) begin
+      if (valu_active_q && valu_fast_q && valu_fixed_q) assert (fixed_pending);
+      if (valu_launch_fire && issue_insn[14:12] == 3'b111) assert (!fixed_pending);
+
       // 1. Speculative isolation: only authorized (never killed) tags launch
       if (valu_launch_fire || vlsu_launch_fire) begin
         assert (tag_auth_q[issue_tag] || (authorize_valid && authorize_ready
@@ -613,7 +627,7 @@ module formal_vpu_viq_chaining #(
       end
 
       // 7. Non-vacuous covers proving real W5-1 + W5-2 concurrency & chaining
-      cover_viq_full : cover (viq_count == 3'd4);
+      cover_viq_full : cover (viq_count == 3'(Entries));
       cover_spec_kill : cover (cancelled && authorized);
       cover_dual_pipe : cover (valu_active_q && vlsu_active_q);
       cover_vrf_skid : cover (valu_wr_fire_all && vlsu_wr_fire_all);

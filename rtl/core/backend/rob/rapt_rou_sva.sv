@@ -100,7 +100,7 @@ module rapt_rou_sva #(
     input logic [PcW-1:0] commit_npc_q,
     input logic [PcW-1:0] youngest_npc,
     input logic async_trap_pending,
-    input logic recieved_trap,
+    input logic interrupt_q,
     input logic [PcW-1:0] trap_pc,
     input logic reset
     /* verilator lint_on UNUSEDSIGNAL */
@@ -235,9 +235,9 @@ module rapt_rou_sva #(
                  rob_empty && commit_npc_q == $past(youngest_npc))
   `RAPT_SVA_NEXT(clock, reset, ROB_VECTOR_INTERRUPT_PC,
                  sva_vector_commit && !flush_pipe && async_trap_pending,
-                 recieved_trap && trap_pc == $past(youngest_npc))
+                 interrupt_q && trap_pc == $past(youngest_npc))
   `RAPT_SVA_NEXT(clock, reset, ROB_IDLE_INTERRUPT_CAPTURE,
-                 rob_empty && async_trap_pending && !head0_valid, recieved_trap && trap_pc == $past
+                 rob_empty && async_trap_pending && !head0_valid, interrupt_q && trap_pc == $past
                  (commit_npc_q))
   `RAPT_SVA_NEXT(clock, reset, ROB_ORPHAN_SERIALIZE_LOCK_CLEARS, serialize_in_flight && rob_empty,
                  !serialize_in_flight)

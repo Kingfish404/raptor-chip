@@ -12,7 +12,7 @@ module formal_l2_rw_order (
     wlast,
     input logic [`RAPT_XLEN-1:0] araddr,
     awaddr,
-    wdata,
+    input logic [`RAPT_MEM_DATA_W-1:0] wdata,
     input logic [7:0] arlen,
     awlen,
     input logic [3:0] arid,
@@ -23,7 +23,7 @@ module formal_l2_rw_order (
     awsize,
     input logic [1:0] arburst,
     awburst,
-    input logic [`RAPT_XLEN/8-1:0] wstrb,
+    input logic [`RAPT_MEM_DATA_W/8-1:0] wstrb,
     input logic outer_arready,
     outer_awready,
     outer_wready,
@@ -37,8 +37,9 @@ module formal_l2_rw_order (
     input logic [`RAPT_XLEN-1:6] cbo_block,
     input logic [1:0] outer_rresp,
     outer_bresp,
-    input logic [`RAPT_XLEN-1:0] outer_rdata
+    input logic [`RAPT_MEM_DATA_W-1:0] outer_rdata
 );
+  localparam int BankBits = `RAPT_MEM_DATA_W == 128 ? 1 : 2;
   localparam int WriteSlots = `RAPT_L2_WBUF_DEPTH;
   localparam int Xlen = `RAPT_XLEN;
   axi4_if #(.XLEN(Xlen)) axi_s ();
@@ -92,7 +93,7 @@ module formal_l2_rw_order (
       .release_addr_i('0),
       .release_data_i('0),
       .release_has_data_i(1'b0),
-      .release_mask_i(1'b0),
+      .release_mask_i('0),
       .release_last_i(1'b0),
       .l1d_writeback_pending_i(wb_pending),
       .probe_valid_o(),
@@ -125,10 +126,11 @@ module formal_l2_rw_order (
       assert (!dut.release_dir_write_fire && !dut.cbo_exact_invalidate);
     end
     if (dut.stream_hit && dut.w_hit_update) begin
-      assert (2'(int'(dut.bank_write_word) / (64 / Xlen)) != dut.stream_next_chunk[1:0]);
+      assert (BankBits'(int'(dut.bank_write_word) / (64 / Xlen))
+              != dut.stream_next_chunk[BankBits-1:0]);
     end
     if (dut.stream_hit && dut.bank_sinkd_valid)
-      assert (dut.bank_sinkd_chunk[1:0] != dut.stream_next_chunk[1:0]);
+      assert (dut.bank_sinkd_chunk[BankBits-1:0] != dut.stream_next_chunk[BankBits-1:0]);
     if (dut.ar_before_aw) begin
       assert (!dut.aw_bypassed_q && axi_s.awaddr[6+:`RAPT_L2_LEN] != axi_s.araddr[6+:`RAPT_L2_LEN]);
     end

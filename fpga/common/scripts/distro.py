@@ -248,6 +248,8 @@ def main():
         "--virtio-net", type=int, choices=(0, 1),
         help="select the standard RTL NIC (default 1)",
     )
+    parser.add_argument("--blitter", type=int, choices=(0, 1))
+    parser.add_argument("--virtio-blk", type=int, choices=(0, 1))
     parser.add_argument(
         "--coherent-dma", type=int, choices=(0, 1),
         help="declare hardware I/O DMA coherency in DT (default follows the preset)",

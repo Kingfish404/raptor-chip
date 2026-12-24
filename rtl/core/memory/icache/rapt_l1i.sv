@@ -4,6 +4,7 @@
 
 /* verilator lint_off PINCONNECTEMPTY */
 module rapt_l1i #(
+    localparam int InstallW = `RAPT_MEM_DATA_W > 64 ? `RAPT_MEM_DATA_W : 64,
     parameter int XLEN = `RAPT_XLEN,
     parameter unsigned IFQ_SIZE = `RAPT_L1I_REFILL_WORDS,
     parameter int L1I_LINE_LEN = `RAPT_L1I_LINE_LEN,
@@ -134,7 +135,7 @@ module rapt_l1i #(
   logic [L1I_LINE_LEN-1:0] install_valid_off_q;
   logic [XLEN-1:0] cache_refill_addr;
   logic [L1iWayW-1:0] install_way_q;
-  logic [63:0] install_data_q, prev_install_data_q;
+  logic [InstallW-1:0] install_data_q, prev_install_data_q;
   logic install_pair_q, prev_install_valid_q, prev_install_pair_q;
   logic [PendingBits-1:0] cache_pending;
   logic cache_return, cache_orphan, cache_cancel;
@@ -223,6 +224,7 @@ module rapt_l1i #(
 
   // --- Tag Arrays, Word-Valid Masks, Way Hit & Fill-Way Selection ---
   rapt_l1i_tag_array #(
+      .InstallW(InstallW),
       .L1I_LEN(L1I_LEN),
       .L1I_LINE_LEN(L1I_LINE_LEN),
       .L1I_LINE_SIZE(L1I_LINE_SIZE),
@@ -334,7 +336,7 @@ module rapt_l1i #(
       slow_active <= 0;
   end
 `ifdef RAPT_RV64
-  assign slow_data = slow_read_addr[2] ? l1i_bus.rdata[63:32] : l1i_bus.rdata[31:0];
+  assign slow_data = l1i_bus.rdata[slow_read_addr[$clog2(InstallW/8)-1:2]*32+:32];
 `else
   assign slow_data = l1i_bus.rdata[31:0];
 `endif
@@ -381,6 +383,12 @@ module rapt_l1i #(
 `endif
       .result_tval(slow_tval)
   );
+  logic ptw_upper;
+  always_ff @(posedge clock)
+    if (l1i_bus.arvalid && l1i_bus.ar_ptw && l1i_bus.rready)
+      ptw_upper <= l1i_bus.araddr[$clog2(XLEN/8)];
+  wire [XLEN-1:0] ptw_data = l1i_bus.rdata[(int'(ptw_upper)%(`RAPT_MEM_DATA_W/XLEN))*XLEN+:XLEN];
+
   rapt_ifetch_translate #(
       .XLEN(XLEN),
       .ExternalPmp(SharedFetchPmp)
@@ -429,7 +437,7 @@ module rapt_l1i #(
       .bus_arready(slow_active && slow_ptw && l1i_bus.rready),
       .bus_rvalid(slow_active && l1i_bus.ptw_rvalid),
       .bus_rerror(l1i_bus.ptw_rerr),
-      .bus_rdata(l1i_bus.rdata)
+      .bus_rdata(ptw_data)
   );
 
   // Bus mux: PTW takes priority over cache fill.
@@ -571,6 +579,7 @@ module rapt_l1i #(
 
   // --- Refill Queue (IFQ), Install Pipeline & Error Attribution ---
   rapt_l1i_install #(
+      .InstallW(InstallW),
       .XLEN(XLEN),
       .PADDR_BITS(PADDR_BITS),
       .IFQ_SIZE(IFQ_SIZE),
@@ -733,7 +742,7 @@ module rapt_l1i #(
       .bus_araddr(ptw_araddr),
       .bus_arready(!slow_active && l1i_bus.rready),
       .bus_rvalid(!slow_active && l1i_bus.ptw_rvalid),
-      .bus_rdata(l1i_bus.rdata),
+      .bus_rdata(ptw_data),
       .done(ptw_done),
       .fault(ptw_fault),
       .access_fault(ptw_access_fault),
@@ -922,6 +931,7 @@ module rapt_l1i #(
       && rec_addr[PcW-1:L1I_LINE_LEN+2] == ifu_l1i.pc[PcW-1:L1I_LINE_LEN+2];
 
   rapt_l1i_data #(
+      .InstallW(InstallW),
       .SetBits(L1I_LEN),
       .WordBits(L1I_LINE_LEN),
       .Ways(L1I_N_WAYS)
@@ -951,6 +961,7 @@ module rapt_l1i #(
 
   // --- Fetch Window, Refill Bypass & Lookahead ---
   rapt_l1i_window #(
+      .InstallW(InstallW),
       .XLEN(XLEN),
       .PADDR_BITS(PADDR_BITS),
       .L1I_LEN(L1I_LEN),

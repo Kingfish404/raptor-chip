@@ -159,7 +159,9 @@ module rapt_l1d_prefetcher #(
       && pf_4k_priv_valid && pf_4k_no_wrap;
   wire pf_4k_flush = reset || mshr_invalidate || pmp_flush || cmu_bcast.sfence_valid
       || cmu_bcast.fence_time || cmu_bcast.mem_context_invalidate || hgatp_dtlb_flush;
-  wire use_4k_pf = !load_pf_valid && pf_4k_phys_valid_q && !pf_4k_flush;
+  // Pick the tag port and payload from registered candidates. A concurrent
+  // invalidation vetoes issue, without redirecting the lookup to a store.
+  wire use_4k_pf = !load_pf_valid && pf_4k_phys_valid_q;
 
   always_ff @(posedge clock) begin
     if (pf_4k_flush || cmu_bcast.flush_pipe) begin
@@ -211,8 +213,7 @@ module rapt_l1d_prefetcher #(
     end else if (!load_pf_valid && !use_4k_pf && (pf_accept || pf_drop)) store_pf_valid_q <= 1'b0;
   end
 
-  assign pf_valid = load_pf_valid || use_4k_pf
-      || (store_pf_valid_q && !pmp_flush && !cmu_bcast.mem_context_invalidate);
+  assign pf_valid = load_pf_valid || pf_4k_phys_valid_q || store_pf_valid_q;
   assign pf_addr = load_pf_valid ? load_pf_addr
       : use_4k_pf ? pf_4k_phys_addr_q : store_pf_addr_q;
   assign pf_version = load_pf_valid ? load_pf_version
@@ -279,6 +280,7 @@ module rapt_l1d_prefetcher #(
   assign pf_probe_addr_en = idle_pf_probe;
 `endif
   assign pf_probe_en = pf_probe_addr_en && !cmu_bcast.flush_pipe && !mshr_invalidate
+      && !(use_4k_pf && pf_4k_flush) && !pmp_flush && !cmu_bcast.mem_context_invalidate
       && !wb_i.fence_clear_busy && !external_write_valid_i && !st_i.l1d_update && !mshr_fill_valid
       && !wb_busy && !(req_i.rvalid && req_i.atomic_lock);
   wire pf_tag_hit = |tag_probe_line_hit;

@@ -101,7 +101,7 @@ module rapt_l1i_prefetcher #(
   localparam bit L1iPrefetchEnable = (`RAPT_L1I_PREFETCH != 0) && (L1I_LINE_LEN >= 3);
   localparam bit L1iViptSafe = (L1I_LEN + L1I_LINE_LEN + 2) <= 12;
 
-  // --- Lightweight 8-entry pure-DFF FDIP Target Prefetch Queue ---
+  // --- Eight-entry FDIP target prefetch queue ---
   // Captures predicted cross-line branch/jump targets from IFU and probes L1I
   // tags via the idle next4 port when !quad_end, launching background refills
   // with hit-under-prefetch enabled.
@@ -116,13 +116,24 @@ module rapt_l1i_prefetcher #(
 
   logic [PcW-1:SectorOffBits] fdip_q_line[FdipDepth];
   logic [FdipBits-1:0] fdip_head, fdip_tail;
-  logic [FdipBits:0] fdip_count;
+  logic [FdipBits:0] fdip_stored_q;
   logic [PcW-1:SectorOffBits] fdip_last_line_q;
   logic fdip_last_valid_q;
+  logic fdip_offer_q;
+  logic [PcW-1:SectorOffBits] fdip_origin_q, fdip_mask_q;
 
   wire fdip_burst_align = Burst64Capable && bus_burst_capable && (SectorOffBits < 6);
   wire [PcW-1:SectorOffBits] fdip_unit_mask = fdip_burst_align
       ? ~FdipTagW'(63 >> SectorOffBits) : '1;
+  // Write each offer into a free tail slot before comparing addresses. At
+  // the next edge an accepted offer advances the tail, while a duplicate
+  // can be overwritten in place. Include the decision in live occupancy so
+  // an empty queue can still probe the new target on the very next cycle.
+  wire [PcW-1:SectorOffBits] pending_line = fdip_q_line[fdip_tail];
+  wire fdip_enq = fdip_offer_q && pending_line != fdip_origin_q
+      && (!fdip_last_valid_q || pending_line != (fdip_last_line_q & fdip_mask_q));
+  wire [FdipBits-1:0] write_slot = fdip_tail + FdipBits'(fdip_enq);
+  wire [FdipBits:0] fdip_count = fdip_stored_q + (FdipBits + 1)'(fdip_enq);
   wire room = fdip_count < (FdipBits + 1)'(FdipDepth);
   assign fdip_ready = L1iPrefetchEnable && room && in_refill_busy;
 
@@ -131,10 +142,7 @@ module rapt_l1i_prefetcher #(
       : ifu_prefetch_pc[PcW-1:SectorOffBits];
   wire [PcW-1:SectorOffBits] fdip_in_line = fdip_hint & fdip_unit_mask;
   wire [PcW-1:SectorOffBits] curr_v_line = ifu_pc[PcW-1:SectorOffBits] & fdip_unit_mask;
-  wire fdip_enq = L1iPrefetchEnable && (walk_valid || ifu_prefetch_valid)
-      && (fdip_in_line != curr_v_line)
-      && (!fdip_last_valid_q || (fdip_in_line != (fdip_last_line_q & fdip_unit_mask)))
-      && room;
+  wire fdip_capture = L1iPrefetchEnable && (walk_valid || ifu_prefetch_valid) && room;
   wire fdip_head_valid = (fdip_count != '0);
   wire [PcW-1:SectorOffBits] fdip_head_sec = fdip_q_line[fdip_head] & fdip_unit_mask;
   wire [PcW-1:0] fdip_head_pc = {fdip_head_sec, {SectorOffBits{1'b0}}};
@@ -207,12 +215,15 @@ module rapt_l1i_prefetcher #(
     logic b64_inflight_q, b64_first_q;
     logic [XLEN-1:6] b64_base_q;
     logic [L1iWayW-1:0] b64_way_q;
-    logic [3:0] b64_rx_cnt_q;
+    localparam int ByteBits = $clog2(`RAPT_MEM_DATA_W / 8);
+    localparam int IndexBits = 6 - ByteBits;
+    localparam int Beats = 1 << IndexBits;
+    logic [IndexBits:0] b64_rx_cnt_q;
     logic next_valid_q, background_q;
     // The immediate SRAM steering hint may be a cold packet fallthrough.
     // Only predictions admitted by the lookahead walker can overlap demand.
     logic [FdipDepth-1:0] fdip_walk_entry;
-    always_ff @(posedge clock) if (fdip_enq) fdip_walk_entry[fdip_tail] <= walk_valid;
+    always_ff @(posedge clock) if (fdip_capture) fdip_walk_entry[write_slot] <= walk_valid;
     logic [PADDR_BITS-1:6] next_base_q;
     logic [L1iWayW-1:0] next_way_q;
     wire b64_start = cache_ar_accept && bus_arburst && !overlap_request;
@@ -224,11 +235,11 @@ module rapt_l1i_prefetcher #(
         || b64_base_q == pc_ifu[XLEN-1:6];
     assign overlap_request = `RAPT_FDIP_RUNAHEAD != 0 && `RAPT_FDIP_OVERLAP != 0
         && BurstLineGuard <= `RAPT_PMP_GRANULARITY_LOG2 && bus_burst_capable
-        && in_fina && b64_inflight_q && b64_rx_cnt_q < 7 && !next_valid_q
+        && in_fina && b64_inflight_q && int'(b64_rx_cnt_q) < Beats - 1 && !next_valid_q
         && !cache_detached_q && !slow_select && !slow_active && !ptw_arvalid && other_set
         && fdip_walk_entry[fdip_head] && demand_served && l1i_fdip_trigger
         && rapt_pkg::refill_ram_span(fdip_head_pa, pf_end);
-    assign overlap_handoff = next_valid_q && cache_return && b64_rx_cnt_q == 7;
+    assign overlap_handoff = next_valid_q && cache_return && int'(b64_rx_cnt_q) == Beats - 1;
     wire reserve = overlap_request && cache_ar_accept;
     always_ff @(posedge clock) begin
       if (reset || overlap_handoff) next_valid_q <= 1'b0;
@@ -238,20 +249,19 @@ module rapt_l1i_prefetcher #(
         next_way_q <= fill_way_pf_calc;
       end
     end
-    wire b64_beat_fire = cache_return && b64_inflight_q && (b64_rx_cnt_q < 4'd8);
-    wire [2:0] b64_beat_idx = b64_rx_cnt_q[2:0];
-    // Each 64-bit response fits one diagonal SRAM row. Publish both word
-    // valid bits on the same edge as that row's byte-enabled write.
+    wire b64_beat_fire = cache_return && b64_inflight_q && (int'(b64_rx_cnt_q) < Beats);
+    wire [IndexBits-1:0] b64_beat_idx = b64_rx_cnt_q[IndexBits-1:0];
+    // Publish all word valid bits on the same edge as the beat's SRAM write.
     assign burst_inflight_q = b64_inflight_q;
-    assign burst_finishing = !b64_inflight_q || b64_rx_cnt_q == 4'd8;
+    assign burst_finishing = !b64_inflight_q || int'(b64_rx_cnt_q) == Beats;
     assign burst_install_en = b64_beat_fire && !bus_rerr && !invalid_l1i && !install_stale_q;
-    assign burst_install_paddr = {b64_base_q[PADDR_BITS-1:6], b64_beat_idx, 1'b0};
+    assign burst_install_paddr = {b64_base_q[PADDR_BITS-1:6], b64_beat_idx, {(ByteBits-2){1'b0}}};
     assign burst_first_q = b64_first_q;
     assign burst_way_q = b64_way_q;
     assign burst_resp_owned = !slow_active && !background_q && b64_inflight_q && !cache_cancel
-        && !cache_detached_q && bus_rvalid && (b64_rx_cnt_q < 4'd8);
-    assign burst_req_match_curr = ({b64_base_q, b64_beat_idx} == pc_ifu[XLEN-1:3]);
-    assign burst_req_match_next = ({b64_base_q, b64_beat_idx} == pc_ifu_next[XLEN-1:3]);
+        && !cache_detached_q && bus_rvalid && (int'(b64_rx_cnt_q) < Beats);
+    assign burst_req_match_curr = ({b64_base_q, b64_beat_idx} == pc_ifu[XLEN-1:ByteBits]);
+    assign burst_req_match_next = ({b64_base_q, b64_beat_idx} == pc_ifu_next[XLEN-1:ByteBits]);
 
     always_ff @(posedge clock) begin
       if (reset) begin
@@ -260,14 +270,14 @@ module rapt_l1i_prefetcher #(
         b64_first_q    <= 1'b0;
         b64_base_q     <= '0;
         b64_way_q      <= '0;
-        b64_rx_cnt_q   <= 4'd0;
+        b64_rx_cnt_q   <= '0;
       end else if (b64_start) begin
         b64_inflight_q <= 1'b1;
         background_q   <= l1i_prefetch_active;
         b64_first_q    <= 1'b1;
         b64_base_q     <= l1i_addr[XLEN-1:6];
         b64_way_q      <= fill_way_r;
-        b64_rx_cnt_q   <= 4'd0;
+        b64_rx_cnt_q   <= '0;
       end else if (overlap_handoff) begin
         background_q <= 1'b1;
         b64_base_q <= (XLEN - 6)'(next_base_q);
@@ -275,9 +285,9 @@ module rapt_l1i_prefetcher #(
         b64_first_q <= 1'b1;
         b64_rx_cnt_q <= '0;
       end else if (b64_inflight_q) begin
-        if (b64_beat_fire) b64_rx_cnt_q <= b64_rx_cnt_q + 4'd1;
+        if (b64_beat_fire) b64_rx_cnt_q <= b64_rx_cnt_q + 1'b1;
         if (burst_install_en) b64_first_q <= 1'b0;
-        if (b64_rx_cnt_q == 4'd8) b64_inflight_q <= 1'b0;
+        if (int'(b64_rx_cnt_q) == Beats) b64_inflight_q <= 1'b0;
       end
     end
   end else begin : g_no_burst64
@@ -377,20 +387,33 @@ module rapt_l1i_prefetcher #(
     if (reset || fdip_kill) begin
       fdip_head <= '0;
       fdip_tail <= '0;
-      fdip_count <= '0;
+      fdip_stored_q <= '0;
+      fdip_offer_q <= 1'b0;
       fdip_last_valid_q <= 1'b0;
     end else begin
+      fdip_offer_q <= fdip_capture;
+      if (fdip_capture) begin
+        fdip_q_line[write_slot] <= fdip_in_line;
+        fdip_origin_q <= curr_v_line;
+        fdip_mask_q <= fdip_unit_mask;
+      end
       if (fdip_enq) begin
-        fdip_q_line[fdip_tail] <= fdip_in_line;
-        fdip_tail <= fdip_tail + FdipBits'(1);
-        fdip_last_line_q <= fdip_in_line;
+        fdip_tail <= write_slot;
+        fdip_last_line_q <= pending_line;
         fdip_last_valid_q <= 1'b1;
       end
       if (fdip_pop) begin
         fdip_head <= fdip_head + FdipBits'(1);
       end
-      fdip_count <= fdip_count + (FdipBits + 1)'(fdip_enq) - (FdipBits + 1)'(fdip_pop);
+      fdip_stored_q <= fdip_count - (FdipBits + 1)'(fdip_pop);
     end
   end
+`ifdef RAPT_SVA_ACTIVE
+  wire [PcW-1:SectorOffBits] latest = fdip_enq ? pending_line : fdip_last_line_q;
+  wire accept_now = fdip_capture && fdip_in_line != curr_v_line
+      && (!(fdip_last_valid_q || fdip_enq) || fdip_in_line != (latest & fdip_unit_mask));
+  `RAPT_SVA_NEXT(clock, reset || fdip_kill, L1I_FDIP_ADMISSION, 1'b1, fdip_enq == $past(accept_now))
+  `RAPT_SVA(clock, reset, L1I_FDIP_CAPACITY, int'(fdip_count) <= FdipDepth)
+`endif
 endmodule
 /* verilator lint_on PINCONNECTEMPTY */

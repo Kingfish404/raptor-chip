@@ -84,9 +84,9 @@ with each timing or area measurement.
 
 The default physical address width is 32 bits for both XLEN modes. RV64 permits
 `RAPT_PADDR_BITS=32..38` (`default-pa38` selects 38); RV32 requires 32. The
-architectural Sv39 PPN encoding stays intact, and unsupported addresses fault
+architectural Sv39/Sv48 PPN encoding stays intact, and unsupported addresses fault
 before cache lookup can alias. RV64 stores PCs/fetch targets in 64 bits when H
-is enabled (default RVA23S64), or in 40 bits sign-extended to XLEN when H is off
+is enabled (default RVA23S64), or in 49 bits sign-extended to XLEN when H is off
 unless `RAPT_PC_FULL_WIDTH` is set.
 These storage choices do not enlarge the platform PMA windows below.
 

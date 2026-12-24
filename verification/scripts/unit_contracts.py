@@ -397,23 +397,27 @@ def sram_shapes():
     result = [(int(d), int(w), int(s)) for _, d, w, s in rows]
     if not result or len(set(result)) != len(result):
         raise ValueError("Empty or duplicate SRAM shape registry")
-    # The largest behavioral memory is implemented by four 4096x64 macros.
-    result.append((16384, 64, 8))
+    # The two largest logical memories use two or four 4096x64 macros.
+    result.extend([(8192, 64, 8), (16384, 64, 8)])
     return result
 
 
 def sram_observation(depth, width, macro):
     if not macro:
         expression = "dut.mem[watched_address]"
-    elif depth == 16384:
+    elif depth in (8192, 16384):
+        segments = depth // 4096
+        bits = (segments - 1).bit_length()
+        banks = [f"dut.g_segmented.g_segment[{i}].u_sram.mem[watched_address[11:0]]"
+                 for i in range(segments)]
         expression = " : ".join(
-            f"(watched_address[13:12] == 2'd{i}) ? "
-            f"dut.g_16384x64.g_segment[{i}].u_sram.mem[watched_address[11:0]]"
-            for i in range(3)
+            [f"(watched_address[{11 + bits}:12] == {bits}'d{i}) ? {banks[i]}"
+             for i in range(segments - 1)] + [banks[-1]]
         )
-        expression += " : dut.g_16384x64.g_segment[3].u_sram.mem[watched_address[11:0]]"
     else:
-        branch = f"g_{depth}x{width}." + ("g_full_word." if width == 22 else "")
+        branch = f"g_{depth}x{width}."
+        if (depth, width) == (1024, 22):
+            branch += "g_full_word."
         expression = f"dut.{branch}u_sram.mem[watched_address]"
     return "wire [DataBits-1:0] observed_word =\n    " + expression + ";\n"
 
@@ -435,7 +439,7 @@ def sram_frontend(case, directory, timeout, model_generator, *, mutant=None, pro
     files = [str(ROOT / "rtl/rapt_pkg.sv"), "formal_sram_word.sv", "rapt_sram_1rw.sv",
              "formal_sram_observe.svh"]
     if macro:
-        macro_depth = 4096 if depth == 16384 else depth
+        macro_depth = 4096 if depth in (8192, 16384) else depth
         model = model_generator.emit_v(
             f"rapt_openram_1rw_{macro_depth}x{width}", macro_depth, width, write_size)
         (directory / "macro.v").write_text(model)
@@ -448,7 +452,7 @@ def sram_frontend(case, directory, timeout, model_generator, *, mutant=None, pro
     flags = ' '.join(('-D' if value else '-U') + name for name, value in defines.items())
     parameters = dict(AddrBits=int(math.log2(depth)), DataBits=width, UseBwe=bwe)
     params = ' '.join(f'-G{name}={value}' for name, value in parameters.items())
-    memories = 4 if macro and depth == 16384 else 1
+    memories = depth // 4096 if macro and depth in (8192, 16384) else 1
     script = ('plugin -i slang\nread_slang --threads 1 --single-unit '
         + f'{flags} -I{ROOT}/rtl/configs/{preset} -I{ROOT}/rtl/include '
         + f'--top formal_sram_word {params} '
@@ -661,8 +665,9 @@ L1D_DATA_RTL = ROOT / "rtl/core/memory/dcache/rapt_l1d_data.sv"
 L1D_DATA_HARNESS = FORMAL / "formal_l1d_data.sv"
 L1D_DATA_MUTATIONS = {
     "byte-mask": [(" : write_strobe);", " : {WordBytes{write_strobe[0]}});")],
-    "read-bank": [("ChunkBits'(lane - int'(read_way) % Chunks)", "ChunkBits'(lane)")],
-    "read-row": [("BankAddrBits'(int'(read_chunk) % GroupWays)", "BankAddrBits'(0)")],
+    "read-bank": [("ChunkBits'(lane - int'(read_way) * WayStride % Chunks)", "ChunkBits'(lane)")],
+    "read-row": [("BankAddrBits'(int'(read_chunk) / WayStride % GroupWays)", "BankAddrBits'(0)")],
+    "pair-row": [("int'(read_chunk) / WayStride % GroupWays", "int'(read_chunk) % GroupWays")],
     "late-block": [(".en(!bank_write || !write_blocked)", ".en(1'b1)"),
                    (".wen(bank_write && !write_blocked)", ".wen(bank_write)")],
     "read-valid": [("if (reset || bank_write)", "if (reset || (bank_write && !write_blocked))")],
@@ -671,19 +676,20 @@ L1D_DATA_MUTATIONS = {
 
 
 def l1d_label(geometry, macro):
-    xlen, sets, words, ways = geometry
-    return f"x{xlen}-s{sets}-w{words}-a{ways}-" + ("macro" if macro else "behavioral")
+    xlen, sets, words, ways, stride = geometry
+    return f"x{xlen}-s{sets}-w{words}-a{ways}-stride{stride}-" + ("macro" if macro else "behavioral")
 
 
 def l1d_discover(preset, xlen, directory, defines=()):
     directory.mkdir()
     source = directory / "geometry.sv"
     source.write_text("""`include "rapt.svh"
-module formal_l1d_geometry(output wire [31:0] xlen, set_bits, word_bits, ways);
+module formal_l1d_geometry(output wire [31:0] xlen, set_bits, word_bits, ways, stride);
   assign xlen = `RAPT_XLEN;
   assign set_bits = `RAPT_L1D_LEN;
   assign word_bits = `RAPT_L1D_LINE_LEN;
   assign ways = `RAPT_L1D_N_WAYS;
+  assign stride = `RAPT_VLSU_MEM_BITS == 128 && `RAPT_L1D_LINE_LEN >= 1 ? 2 : 1;
 endmodule
 """)
     define = ("-DRAPT_RV64 " if xlen == 64 else "")
@@ -696,7 +702,7 @@ endmodule
     run_yosys(command, log, 60)
     module = json.loads(result.read_text())["modules"]["formal_l1d_geometry"]
     values = []
-    for name in ("xlen", "set_bits", "word_bits", "ways"):
+    for name in ("xlen", "set_bits", "word_bits", "ways", "stride"):
         bits = module["ports"][name]["bits"]
         if not bits or any(b not in ("0", "1") for b in bits):
             raise ValueError("Geometry output is not a constant: " + name)
@@ -782,19 +788,20 @@ def l1d_data(parser, args):
                     geometry=geometry, directory="geometry/" + name, artifacts=artifacts,
                     bindings={m: l1d_label(geometry, m == "sram") for m in ("dff", "sram")}))
     if not args.production_only:
-        geometries.update((x, 1, w, a) for x in (32, 64) for w in (1, 2, 3, 4)
+        geometries.update((x, 1, w, a, 1) for x in (32, 64) for w in (1, 2, 3, 4)
                           for a in (1, 2, 4, 8))
-        geometries.update(((32, 1, 4, 16), (64, 1, 3, 16)))
+        geometries.update(((32, 1, 4, 16, 1), (64, 1, 3, 16, 1), (64, 1, 3, 8, 2)))
     generator = load_sram_generator()
     shapes = {(int(d), int(w)) for d, w in re.findall(
         r"rapt_openram_1rw_\d+x\d+,(\d+),(\d+),\d+", (SRAM_DIR / "Makefile").read_text())}
 
     def run(case):
         geometry, macro, mutation = case
-        xlen, sets, words, ways = geometry
+        xlen, sets, words, ways, stride = geometry
         chunks = (2 ** words) * xlen // 64
-        banks = ((ways + chunks - 1) // chunks) * chunks
-        rows = 2 ** sets * min(ways, chunks)
+        group = chunks // stride
+        banks = ((ways + group - 1) // group) * chunks
+        rows = 2 ** sets * min(ways, group)
         name = "negative-" + mutation if mutation else l1d_label(geometry, macro)
         directory = output / name
         directory.mkdir()
@@ -820,7 +827,7 @@ def l1d_data(parser, args):
             files.append(stub)
             defines += "-DRAPT_USE_SRAM_MACRO "
         read = ("read_slang --threads 1 --single-unit --top formal_l1d_data -DSYNTHESIS "
-                + defines + f"-GXlen={xlen} -GSetBits={sets} -GWordBits={words} -GWays={ways} "
+                + defines + f"-GXlen={xlen} -GSetBits={sets} -GWordBits={words} -GWays={ways} -GWayStride={stride} "
                 + f"-I{ROOT}/rtl/configs/formal -I{ROOT}/rtl/include -I{directory} "
                 + " ".join(map(str, files)))
         tasks = "[tasks]\nprove\n" + ("" if mutation else "cover\n")
@@ -879,7 +886,9 @@ def l1d_data(parser, args):
     save()
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         passed = list(pool.map(run, [(g, m, None) for g in sorted(geometries) for m in (0, 1)]))
-        passed += list(pool.map(run, [((32, 1, 2, 2), 0, m) for m in L1D_DATA_MUTATIONS]))
+        controls = [((64, 1, 2, 2, 2) if m == "pair-row" else (32, 1, 2, 2, 1), 0, m)
+                    for m in L1D_DATA_MUTATIONS]
+        passed += list(pool.map(run, controls))
     if fingerprints != fingerprint(sources):
         raise RuntimeError("L1D data contract inputs changed during execution")
     result["complete"] = all(passed)

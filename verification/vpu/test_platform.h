@@ -672,9 +672,24 @@ static void test_vector_store_completion() {
                     auto r = command(mem_insn(true, 0, fields), data_base);
                     require(r.trap && r.cause == 7 && r.tval == fault_addr,
                             "late store fault metadata");
-                    unsigned writes = 0;
+                    // A two-field segment may first try the aligned 8-byte chunk.
+                    // On failure it replays at EEW to locate the precise fault.
+                    // Validate the wide attempts separately from the byte prefix.
+                    unsigned writes = 0, wide_bytes = 0;
+                    bool wide_failed = false;
                     for (const auto &req : bus_log)
                         if (!req.probe) {
+                            if (req.size != 0) {
+                                const unsigned beat = TEST_XLEN == 64 && TEST_ELEN == 64 ? 8 : 4;
+                                require(fields == 2 && req.write && !writes && !wide_failed
+                                            && req.addr == data_base + wide_bytes
+                                            && (1u << req.size) == beat && wide_bytes < 8,
+                                        "segment store attempt order");
+                                wide_bytes += beat;
+                                wide_failed = bus_failed(req);
+                                continue;
+                            }
+                            require(!wide_bytes || wide_failed, "replay without a wide fault");
                             require(req.write && req.addr == data_base + writes,
                                     "store ordered prefix");
                             ++writes;

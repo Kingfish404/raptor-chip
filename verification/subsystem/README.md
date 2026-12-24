@@ -38,6 +38,31 @@ build to compare all vector registers and CSRs. Override `VECTOR_NPC` and
 `VECTOR_REFERENCE` for isolated builds. The VPU/Spike suites cover additional
 operand geometry and numerical cases.
 
+`vector-pair-diff` exercises adjacent load and store sectors, fallback and
+ordering. Its stream program reports warm `rdcycle` windows in hexadecimal.
+It checks e32 m4 unordered sum and reversed e8/e32 m4 gathers alongside
+memory and segment operations. See [Pass 1B](../../docs/rvv_pass1b.md)
+for the measurement windows and full-core comparisons.
+
+`vector-gather-diff` runs `vrgather.vv` and `vrgatherei16.vv` on an existing
+NPC/NEMU build with vector comparison enabled. The eight independent programs
+cover e8 through e64, mf8 through m8, both mask modes, all four tail and mask
+policies, short and zero VL, restart, and out-of-range indices. Each XLEN runs
+2,064 legal gathers and checks 104 expected illegal instructions, including
+e8,m8 for `vrgatherei16.vv` where the index group would need 16 registers.
+
+```sh
+for xlen in 32 64; do
+  make -C verification/subsystem -j8 vector-gather-diff CONFIG=default-w4 \
+    XLEN="$xlen" RISCV_CC=riscv64-elf-gcc RISCV_OBJCOPY=riscv64-elf-objcopy
+done
+```
+
+For command latency, run the `verilator-vpu-seg-gather-rv32` and
+`verilator-vpu-seg-gather-rv64` targets in `verification` with
+`XSIM_RAPT_CONFIG=default-w4`. Each `GATHER` line measures a full-length,
+unmasked gather with in-range indices from command acceptance through response.
+
 `verilator-chip-xspi-vector-rv32` and `verilator-chip-xspi-vector-rv64` in
 `verification/Makefile` check error propagation and restart through the chip's
 serial link. Use `XSIM_RAPT_CONFIG=default`, `XSPI_VECTOR_ACCESS=load|store`,

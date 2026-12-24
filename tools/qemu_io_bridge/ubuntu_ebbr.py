@@ -98,6 +98,39 @@ def prop(dtb, node, name, kind="s"):
     return subprocess.check_output(["fdtget", "-t", kind, dtb, node, name], text=True).strip()
 
 
+def subnodes(dtb, path):
+    proc = subprocess.run(["fdtget", "-l", dtb, path], text=True, capture_output=True)
+    return proc.stdout.split() if proc.returncode == 0 else []
+
+
+def has_prop(dtb, node, name):
+    return subprocess.run(["fdtget", dtb, node, name], capture_output=True).returncode == 0
+
+
+def copy_local_dma_nodes(board, dtb):
+    """Propagate optional local blitter and VirtIO block nodes from the board DTB."""
+    soc_nodes = set(subnodes(board, "/soc"))
+    for name in ("blitter@1000b000", "virtio_blk@1000c000"):
+        if name not in soc_nodes:
+            continue
+        node = f"/soc/{name}"
+        subprocess.run(["fdtput", "-c", dtb, node], check=True)
+        for key, kind in (("compatible", "s"), ("reg", "x"), ("interrupts", "u")):
+            values = prop(board, node, key, kind).split()
+            subprocess.run(["fdtput", "-t", kind, dtb, node, key, *values], check=True)
+        if has_prop(board, node, "dma-coherent"):
+            subprocess.run(["fdtput", dtb, node, "dma-coherent"], check=True)
+    for name in subnodes(board, "/reserved-memory"):
+        if not name.startswith("virtio_blk_backing@"):
+            continue
+        node = f"/reserved-memory/{name}"
+        subprocess.run(["fdtput", "-c", dtb, node], check=True)
+        values = prop(board, node, "reg", "x").split()
+        subprocess.run(["fdtput", "-t", "x", dtb, node, "reg", *values], check=True)
+        if has_prop(board, node, "no-map"):
+            subprocess.run(["fdtput", dtb, node, "no-map"], check=True)
+
+
 def warm_image(bundle, board, dtb):
     fw.verify_bundle(bundle)
     dtb.write_bytes((bundle / "ebbr.dtb").read_bytes())
@@ -108,6 +141,7 @@ def warm_image(bundle, board, dtb):
         subprocess.run(["fdtput", "-t", kind, dtb, node, name, *values], check=True)
     for node in ("/soc/pcie@41000000", "/soc/sdhci@42000000"):
         subprocess.run(["fdtput", "-r", dtb, node], check=True)
+    copy_local_dma_nodes(board, dtb)
     paths, header = fw.firmware_slots(bundle, dtb)
     files = [(addr, paths[name].read_bytes()) for name, addr in fw.SLOTS.items()]
     files.extend([(fw.HEADER_ADDR, header), (ENTRY, (bundle / "ebbr_bootrom.bin").read_bytes())])

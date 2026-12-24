@@ -2,7 +2,7 @@
 
 [![Benchmark](https://github.com/Kingfish404/raptor-chip/actions/workflows/benchmark.yaml/badge.svg)](https://github.com/Kingfish404/raptor-chip/actions/workflows/benchmark.yaml) [![App](https://github.com/Kingfish404/raptor-chip/actions/workflows/app.yaml/badge.svg)](https://github.com/Kingfish404/raptor-chip/actions/workflows/app.yaml) [![STA](https://github.com/Kingfish404/raptor-chip/actions/workflows/sta.yaml/badge.svg)](https://github.com/Kingfish404/raptor-chip/actions/workflows/sta.yaml)
 
-[![ISA](https://img.shields.io/badge/ISA-RV32%2FRV64%20%2B%20V%201.0-192f60?style=flat&logo=riscv&logoColor=white)](./docs/README.md#isa-scope) [![RVA23S64](https://img.shields.io/badge/RV64-RVA23S64-660874?style=flat)](./docs/README.md#rva23s64-support) [![marchID](https://img.shields.io/badge/marchID-0x32-660874?longCache=true&style=flat&colorA=192f60&colorB=660874)](https://github.com/riscv/riscv-isa-manual) [![Privilege](https://img.shields.io/badge/Priv-M%2FS%2FU%20%2B%20Sv32%2FSv39%20%2B%20PMP-660874?longCache=true&style=flat&colorA=192f60&colorB=660874)](./docs/uarch.md) [![FPGA](https://img.shields.io/badge/FPGA-LiteX-192f60?longCache=true&style=flat&colorA=192f60&colorB=660874)](./fpga/) [![License](https://img.shields.io/github/license/Kingfish404/raptor-chip?label=License&longCache=true&style=flat&logo=apache&logoColor=white&colorA=192f60&colorB=660874)](./LICENSE)
+[![ISA](https://img.shields.io/badge/ISA-RV32%2FRV64%20%2B%20V%201.0-192f60?style=flat&logo=riscv&logoColor=white)](./docs/README.md#isa-scope) [![RVA23S64](https://img.shields.io/badge/RV64-RVA23S64-660874?style=flat)](./docs/README.md#rva23s64-support) [![marchID](https://img.shields.io/badge/marchID-0x32-660874?longCache=true&style=flat&colorA=192f60&colorB=660874)](https://github.com/riscv/riscv-isa-manual) [![Privilege](https://img.shields.io/badge/Priv-M%2FS%2FU%20%2B%20Sv32%2FSv39%2FSv48%20%2B%20PMP-660874?longCache=true&style=flat&colorA=192f60&colorB=660874)](./docs/uarch.md) [![FPGA](https://img.shields.io/badge/FPGA-LiteX-192f60?longCache=true&style=flat&colorA=192f60&colorB=660874)](./fpga/) [![License](https://img.shields.io/github/license/Kingfish404/raptor-chip?label=License&longCache=true&style=flat&logo=apache&logoColor=white&colorA=192f60&colorB=660874)](./LICENSE)
 
 > It is possible to invent a single machine which can be used to compute any computable sequence. -- Alan Turing, 1936
 
@@ -17,7 +17,7 @@ boot, FPGA integration and open-PDK synthesis and timing flows.
 | XLEN with the `default` preset | ISA | Application profiles | Virtual memory |
 | --- | --- | --- | --- |
 | RV32 | RV32IMAFDC + V 1.0 | RVI20U32 | Sv32 / Bare |
-| RV64 (`-DRAPT_RV64`) | RV64IMAFDC + V 1.0 + H | [RVA23U64] user mode, [RVA23S64] supervisor mode | Sv39 / Bare, with Sv39x4 guest-physical translation |
+| RV64 (`-DRAPT_RV64`) | RV64IMAFDC + V 1.0 + H | [RVA23U64] user mode, [RVA23S64] supervisor mode | Sv39 / Sv48 / Bare, with Sv39x4 / Sv48x4 guest-physical translation |
 
 [RVA23U64]: ./docs/README.md#rva23u64-support
 [RVA23S64]: ./docs/README.md#rva23s64-support
@@ -34,9 +34,9 @@ configuration. `RAPT_NO_RVA23U64` selects baseline V, and `RAPT_NO_VPU`
 selects scalar execution. See the [ISA scope](./docs/README.md#isa-scope).
 
 ```
-Core:       raptor-falcon (M/S/U, with HS/VS/VU in the RV64 hypervisor configuration)
+Core:       raptor (M/S/U, with HS/VS/VU in the RV64 hypervisor configuration)
 PMP:        8 usable entries, TOR / NAPOT, 4 KiB granularity, L-bit lockable
-Interrupts: CLINT (mtime, mtimecmp, msip) + PLIC (31 sources, M/S contexts)
+Interrupts: CLINT (mtime, mtimecmp, msip) + PLIC (31 sources, M/S contexts) + DW WDT
 
 Core boundary: l2_client_if via rapt_coherence_hub (snoop coherence for NHARTS >= 2;
                zero-overhead bypass when NHARTS = 1) to cluster-level rapt_l2_subsystem.
@@ -46,23 +46,27 @@ Bus Interface: AXI4, XLEN-bit data/addr containers, 4-bit ID; up to 8 burst-capa
                in flight (default 4). Write-through stores may complete at bus capture; buffered
                writebacks retain their data and complete only on the corresponding B response.
 Addresses: 32-bit physical by default in both modes; RV64 RAPT_PADDR_BITS=32..38.
-           RV64 stores PCs in 64 bits with H enabled (40 bits sign-extended when H is off).
+           RV64 stores PCs in 64 bits with H enabled (49 bits sign-extended when H is off).
 Default uarch: decode / rename / dispatch / commit = 2 (direct prefix dispatch);
                2 integer ALU ports, ROB=32, ALQ=8, BRQ=8, MDQ=4, FPQ=8, IOQ=8, SQ=8,
-               6 completion ports, 16 branch checkpoints, integer PRF=64, physical FPRF=64 x 64-bit.
-Prediction: TAGE + 512-entry 4-way BTB + 32-entry ITT + 32-entry loop predictor + 8-entry RAS.
+               32-entry Store-Set Lite MDP, 6 completion ports, 12 branch checkpoints,
+               integer PRF=64, physical FPRF=64 x 64-bit.
+Prediction: TAGE (5/18/64 hist) + 512-entry 4-way BTB + 32-entry ITT + 32-entry loop + 8-entry RAS.
 Caches: L1I/L1D = 16 KiB each, 4-way, 64 B lines; L1I hit-under-prefetch + 8-entry FDIP;
-        L1D write-back, 4 MSHRs (8 in default-w4), 2 writeback buffers, 16-entry best-offset load prefetcher.
+        L1D write-back, 4 MSHRs (6 in default-w4 / default-w4-l2), 2 writeback buffers,
+        16-entry best-offset load prefetcher.
         ITLB=16; DTLB=64 (2-way, load/store replicas); shared L2 TLB=512 (4-way).
-        No L2 cache in default; default-l2 / chip64-rva23 enable 512 KiB (default-w4-l2: 256 KiB), 8 ways.
+        No L2 cache in default; default-l2 / default-w4-l2 / chip64-rva23 enable 512 KiB
+        (default-w4-l2-smp2: 256 KiB), 8 ways.
 
 Verification: RISCOF / ACT4, scalar, vector and guest-mode difftest, RVFI and SVA.
 ```
 
-Scalar F/D/Zfhmin operations use an out-of-order FPQ and 64 physical 64-bit
+Scalar F/D/Zfhmin operations use an out-of-order FPQ (4-stage FMA) and 64 physical 64-bit
 registers. Retirement updates the committed FP map. A branch checkpoint restores
 the speculative FP map and reclaims younger destinations on fast rewind. Vector instructions
-issue through the integer system path and execute under ROB-head ownership.
+issue through the integer system path into a 1R1W banked VRF with ROB-head authorization
+(`default-w4*`, `large`, and `chip64-rva23` enable a 4-entry decoupled VIQ and VLSU/VALU chaining).
 The VPU shares translation, protection and L1D with the scalar pipeline and
 reports precise traps with `vstart` for restart. See the [VPU manual](./docs/vpu.md).
 
@@ -128,9 +132,9 @@ flowchart TB
         direction LR
         subgraph BPU["BPU"]
           direction TB
-          TAGE["TAGE DIRP<br/>1024 bimodal + 3 x 1024 tagged<br/>history 8 / 16 / 64<br/>2nd branch side query"]
+          TAGE["TAGE DIRP<br/>1024 bimodal + 3 x 1024 tagged<br/>history 5 / 18 / 64<br/>2nd branch side query"]
           BTB["BTB 512 | 4-way<br/>ITT 32 | Loop 32"]
-          RAS["RAS 16"]
+          RAS["RAS 8"]
           HIST["GHR / PHR"]
           TAGE ~~~ BTB & RAS & HIST
         end
@@ -145,7 +149,7 @@ flowchart TB
         direction TB
         subgraph ORD["Rename and dispatch"]
           direction LR
-          RNU["RNU | RNQ 8 | rename_pipe 4<br/>MAP / RAT / free bitmap<br/>16 branch checkpoints"]
+          RNU["RNU | RNQ 8 | rename_pipe 4<br/>MAP / RAT / free bitmap<br/>12 branch checkpoints"]
           OPS["Operand stage 2"]
           ROU["ROU | UOQ 8 | ROB 32<br/>direct prefix dispatch"]
           DPU{{"DPU 2<br/>capacity-aware router"}}
@@ -153,15 +157,15 @@ flowchart TB
         end
         ALQ["ALQ 8<br/>ALU0 + CSR / system<br/>ALU1"]
         BRQ["BRQ 8<br/>branch unit"]
-        MDQ["MDQ 4<br/>pipelined MUL<br/>iterative DIV"]
+        MDQ["MDQ 4<br/>pipelined MUL<br/>radix-8 DIV"]
         FPQ["FPQ 8 | FEU<br/>F / D / Zfhmin"]
-        VPU["VPU | V 1.0<br/>VLEN 128 | ELEN 64<br/>ROB-head authorization"]
-        LSU["LSU | IOQ 8 | dual-AGU<br/>unified SQ 8"]
+        VPU["VPU | V 1.0<br/>VLEN 128 | ELEN 64<br/>1R1W VRF | ROB-head auth"]
+        LSU["LSU | IOQ 8 | dual-AGU<br/>MDP 32 | unified SQ 8"]
         CPL["Completion x6 | N+4<br/>completion register"]
         PRF["Integer PRF 64<br/>4R / 6W"]
         FPR["Physical FPRF 64 x 64<br/>32 architectural FPRs"]
         CMU["CMU<br/>in-order commit 2"]
-        CSR["CSR | M / S / U<br/>traps | Sv32 / Sv39 | PMP"]
+        CSR["CSR | M / S / U<br/>traps | Sv32 / Sv39 / Sv48 | PMP"]
         ORD --> ALQ & BRQ & MDQ & FPQ & LSU
         ALQ -->|vector issue| VPU
         ALQ & BRQ & MDQ & FPQ & LSU --> CPL
@@ -187,14 +191,14 @@ flowchart TB
         direction TB
         ITLB["ITLB 16 | fully associative"]
         L1I["L1I 16 KiB | 4-way | 64 B<br/>hit-under-PF | 8-entry FDIP<br/>sequential pre-read"]
-        IPTW["IPTW | Sv32 / Sv39"]
+        IPTW["IPTW | Sv32 / Sv39 / Sv48"]
         ITLB --- L1I
       end
       subgraph DMEM["D-side"]
         direction TB
         DTLB["DTLB 64 | 2-way<br/>load / store replicas"]
         L1D["L1D 16 KiB | 4-way | 64 B<br/>VIPT | write-back | deg-2 PF<br/>4 MSHRs | 2 writeback buffers"]
-        DPTW["DPTW | Sv32 / Sv39 | Svade"]
+        DPTW["DPTW | Sv32 / Sv39 / Sv48 | Svade"]
         DTLB --- L1D
       end
       BUS["rapt_bus | request IDs | D / PTW > MSHR > L1I"]
@@ -212,7 +216,7 @@ flowchart TB
     subgraph L2S["rapt_l2_subsystem | always present"]
       direction LR
       AXIM["AXI4 master<br/>up to 8 reads"]
-      L2["L2 | default: management only<br/>default-l2: 512 KiB | default-w4-l2: 256 KiB"]
+      L2["L2 | default: management only<br/>default-l2 / default-w4-l2: 512 KiB"]
       RBUF["AXI R buffer<br/>with L2 enabled"]
       AXIM --> L2 --> RBUF
     end
@@ -388,7 +392,7 @@ targets use the same Ethernet/CPU settings and isolated output directories; see
 the linked guide for prerequisites, payload paths and TFTP setup.
 
 Boot an unmodified Ubuntu **26.10** or **26.04 LTS** cloud image with
-[mainline EBBR](./docs/ebbr.md) on QEMU or a configured single-hart KU15P.
+[mainline EBBR](./docs/ebbr.md) on QEMU or a configured single-hart KU15P / KU5P.
 Start with `make -C linux ubuntu-ebbr-fetch`. The KU5P and KU15P also support
 [board kernels with TFTP and NFS](./fpga/common/DISTRO.md).
 

@@ -655,6 +655,54 @@ class ImageBootTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             udp_bridge_command(*args, blk1=Path("data.raw"), cidata=seed)
 
+    def test_copy_local_dma_nodes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            board_dts = root / "board.dts"
+            board_dts.write_text(
+                '/dts-v1/;\n/ {\n'
+                '  #address-cells = <2>; #size-cells = <2>;\n'
+                '  reserved-memory {\n'
+                '    #address-cells = <2>; #size-cells = <2>; ranges;\n'
+                '    virtio_blk_backing@90000000 { reg = <0 0x90000000 0 0x1000000>; no-map; };\n'
+                '  };\n'
+                '  soc {\n'
+                '    #address-cells = <2>; #size-cells = <2>;\n'
+                '    plic: interrupt-controller@c000000 { #interrupt-cells = <1>; interrupt-controller; };\n'
+                '    blitter@1000b000 {\n'
+                '      compatible = "raptor,2d-blitter-v1"; reg = <0 0x1000b000 0 0x1000>;\n'
+                '      interrupt-parent = <&plic>; interrupts = <15>; dma-coherent;\n'
+                '    };\n'
+                '    virtio_blk@1000c000 {\n'
+                '      compatible = "virtio,mmio"; reg = <0 0x1000c000 0 0x1000>;\n'
+                '      interrupt-parent = <&plic>; interrupts = <16>; dma-coherent;\n'
+                '    };\n'
+                '  };\n'
+                '};\n'
+            )
+            board = root / "board.dtb"
+            runtime = root / "runtime.dtb"
+            subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", str(board), str(board_dts)],
+                           check=True)
+            subprocess.run(["dtc", "-I", "dts", "-O", "dtb", "-o", str(runtime), str(fw.KU15P_DTS)],
+                           check=True)
+            ubuntu.copy_local_dma_nodes(board, runtime)
+            self.assertEqual(ubuntu.prop(runtime, "/soc/blitter@1000b000", "compatible"),
+                             "raptor,2d-blitter-v1")
+            self.assertEqual(ubuntu.prop(runtime, "/soc/blitter@1000b000", "interrupts", "u"), "15")
+            self.assertTrue(ubuntu.has_prop(runtime, "/soc/blitter@1000b000", "dma-coherent"))
+            self.assertEqual(ubuntu.prop(runtime, "/soc/virtio_blk@1000c000", "compatible"),
+                             "virtio,mmio")
+            self.assertEqual(ubuntu.prop(runtime, "/soc/virtio_blk@1000c000", "interrupts", "u"),
+                             "16")
+            self.assertEqual(
+                ubuntu.prop(runtime, "/reserved-memory/virtio_blk_backing@90000000", "reg", "x"),
+                "0 90000000 0 1000000",
+            )
+            self.assertTrue(
+                ubuntu.has_prop(runtime, "/reserved-memory/virtio_blk_backing@90000000", "no-map")
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

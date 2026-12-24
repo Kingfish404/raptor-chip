@@ -2,7 +2,8 @@
 // Read and write channels arbitrate independently so TX/RX Virtqueue DMA and
 // remote QEMU bridge DMA never deadlock each other.
 module rapt_axi4_dma_arb #(
-    parameter int XLEN = `RAPT_XLEN
+    parameter int XLEN = `RAPT_XLEN,
+    parameter int IdBit = 3
 ) (
     input logic clk,
     input logic reset,
@@ -12,8 +13,18 @@ module rapt_axi4_dma_arb #(
 );
   // The mapping is a bijection for each master. Every burst of a given
   // upstream ID uses the same downstream ordering domain until retirement.
-  wire [3:0] rd1_id = m1.arid ^ 4'h8;
-  wire [3:0] wr1_id = m1.awid ^ 4'h8;
+  localparam logic [3:0] IdMask = 4'd1 << IdBit;
+  if (IdBit < 0 || IdBit > 3) begin : g_bad_id_bit
+    initial $error("IdBit must select one of the four AXI ID bits");
+  end
+`ifndef SYNTHESIS
+  initial begin
+    if ($bits(m0.wdata) != XLEN || $bits(m1.wdata) != XLEN || $bits(out.wdata) != XLEN)
+      $error("AXI DMA widths must match XLEN");
+  end
+`endif
+  wire [3:0] rd1_id = m1.arid ^ IdMask;
+  wire [3:0] wr1_id = m1.awid ^ IdMask;
   logic [3:0] rd_count[16], wr_count[16];
   logic [15:0] rd_owner_q, wr_owner_q;
   logic [4:0] rd_total_q, wr_total_q;
@@ -82,7 +93,7 @@ module rapt_axi4_dma_arb #(
   assign m1.rresp = out.rresp;
   assign m1.rdata = out.rdata;
   assign m1.rlast = out.rlast;
-  assign m1.rid = out.rid ^ 4'h8;
+  assign m1.rid = out.rid ^ IdMask;
   assign out.rready = r_live && (r_owner ? m1.rready : m0.rready);
 
   wire b_owner = wr_owner_q[out.bid];
@@ -92,7 +103,7 @@ module rapt_axi4_dma_arb #(
   assign m0.bid = out.bid;
   assign m1.bvalid = b_live && b_owner && out.bvalid;
   assign m1.bresp = out.bresp;
-  assign m1.bid = out.bid ^ 4'h8;
+  assign m1.bid = out.bid ^ IdMask;
   assign out.bready = b_live && (b_owner ? m1.bready : m0.bready);
 
   wire rd_pop = out.rvalid && out.rready && out.rlast;

@@ -7,6 +7,7 @@
 module rapt_axi_r_buffer #(
     parameter int XLEN = `RAPT_XLEN,
     parameter int ID_W = 4,
+    parameter int DataW = `RAPT_MEM_DATA_W,
     parameter bit Enable = 1'b1
 ) (
     input logic clock,
@@ -14,6 +15,9 @@ module rapt_axi_r_buffer #(
     axi4_if.slave upstream,
     axi4_if.master downstream
 );
+  if (DataW < XLEN || DataW % XLEN != 0) begin : g_invalid_width
+    $error("AXI data width must contain whole architectural words");
+  end
   assign downstream.araddr = upstream.araddr;
   assign downstream.arid = upstream.arid;
   assign downstream.arlen = upstream.arlen;
@@ -41,7 +45,7 @@ module rapt_axi_r_buffer #(
   if (Enable) begin : g_buffered
     typedef struct packed {
       logic [ID_W-1:0] rid;
-      logic [XLEN-1:0] data;
+      logic [DataW-1:0] data;
       logic [1:0] resp;
       logic last;
     } beat_t;

@@ -8,6 +8,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "sim/scripts"))
 from paddr_config import extend_isa, rva23_extensions  # noqa: E402
 
 STORAGE_BUSES = ("sdhci@42000000", "pci@41000000", "pcie@41000000")
+INITRD_ADDRESS = 0x90000000
+VBLK_BACKING_BASE = 0x90000000
+VBLK_BACKING_SIZE = 32768 * 512
+
+
+def initrd_address(configuration):
+    """Keep the boot image outside the optional disk's default DDR aperture."""
+    if configuration.get("virtio_blk"):
+        return VBLK_BACKING_BASE + VBLK_BACKING_SIZE
+    return INITRD_ADDRESS
 
 
 def upgrade_rqio_dts(dts, *, blk1):
@@ -130,10 +140,8 @@ def render_board_dts(args, ram_bytes, board, reg, dma_coherent):
             litex,slot-size = <{layout['slot_size']}>;
         }};
 '''
-    io_dma_prop = ""
-    if io_soc:
-        prop = "dma-coherent;" if dma_coherent else "dma-noncoherent;"
-        io_dma_prop = "\n            " + prop
+    prop = "dma-coherent;" if dma_coherent else "dma-noncoherent;"
+    io_dma_prop = "\n            " + prop
     clk_nodes = """        wdt_clk: wdt-clock {
             compatible = "fixed-clock";
             #clock-cells = <0>;
@@ -221,6 +229,26 @@ def render_board_dts(args, ram_bytes, board, reg, dma_coherent):
 """
     def cells(name):
         return f"0 0x{reg[name]['base']:x} 0 0x{reg[name]['size']:x}"
+
+    if getattr(args, "blitter", 0):
+        io_dts += f"""
+        blitter@{reg['blitter']['base']:x} {{
+            compatible = "raptor,2d-blitter-v1";
+            reg = <{cells('blitter')}>;
+            interrupt-parent = <&plic>;
+            interrupts = <15>;{io_dma_prop}
+        }};
+"""
+    if getattr(args, "virtio_blk", 0):
+        io_dts += f"""
+        virtio_blk@{reg['virtio_blk_local']['base']:x} {{
+            compatible = "virtio,mmio";
+            reg = <{cells('virtio_blk_local')}>;
+            interrupt-parent = <&plic>;
+            interrupts = <16>;{io_dma_prop}
+        }};
+"""
+
     vector = bool(getattr(args, "vector", 0))
     profile = getattr(args, "rva23u64", args.xlen == 64 and vector)
     extra_extensions = rva23_extensions() if profile else []
@@ -283,16 +311,28 @@ def render_board_dts(args, ram_bytes, board, reg, dma_coherent):
             <0x00001 0x00001 0x00000001>,
             <0x00002 0x00002 0x00000004>;{pmu_raw}
     }};"""
-    reserved_mem = """    reserved-memory {
-        #address-cells = <2>;
-        #size-cells = <2>;
-        ranges;
-        warm_reboot@bfc00000 {
+    reservations = ""
+    if ram_bytes >= 0x40000000:
+        reservations += """        warm_reboot@bfc00000 {
             reg = <0 0xbfc00000 0 0x400000>;
             no-map;
         };
-    };
-""" if ram_bytes >= 0x40000000 else ""
+"""
+    if getattr(args, "virtio_blk", 0):
+        # Keep the default 32768-sector AXI backing store out of the OS allocator.
+        if ram_base + ram_bytes < VBLK_BACKING_BASE + VBLK_BACKING_SIZE:
+            raise ValueError("the local VirtIO disk at 0x90000000 needs DDR (--memory ddr)")
+        reservations += f"""        virtio_blk_backing@{VBLK_BACKING_BASE:x} {{
+            reg = <0 0x{VBLK_BACKING_BASE:x} 0 0x{VBLK_BACKING_SIZE:x}>;
+            no-map;
+        }};
+"""
+    reserved_mem = f"""    reserved-memory {{
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+{reservations}    }};
+""" if reservations else ""
     return f"""/dts-v1/;
 / {{
     #address-cells = <2>;

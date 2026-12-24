@@ -100,8 +100,12 @@ bool cpu_read_axi_write_snapshot(bool skid, word_t *addr, word_t *data, uint8_t 
     return false;
   const auto &request = skid ? VERILOG_AXI_MASTER(write_skid) : VERILOG_AXI_MASTER(write_stage);
   // Verilator packs write_request_t from its LSB: strb, data, cache, size,
-  // addr, id (4 bits in l2_client_if), zero. Extract across 32-bit limbs.
-  constexpr unsigned lanes = sizeof(word_t), bits = lanes * 8;
+  // addr, id (4 bits in l2_client_if), zero, line. Extract across 32-bit limbs.
+  constexpr unsigned bits = sizeof(word_t) * 8;
+  constexpr unsigned lanes = sizeof(VERILOG_CLUSTER(io_master_wdata));
+  constexpr unsigned data_bits = lanes * 8;
+  static_assert(lanes == sizeof(word_t) || lanes == 16);
+  constexpr unsigned addr_lsb = lanes + data_bits + 7;
   auto field = [&](unsigned low, unsigned width) {
     word_t value = 0;
     for (unsigned bit = 0; bit < width; ++bit)
@@ -110,11 +114,13 @@ bool cpu_read_axi_write_snapshot(bool skid, word_t *addr, word_t *data, uint8_t 
   };
   // Zero bursts cannot be posted (rapt_bus.posted_eligible excludes wzero).
   // They must drain through the existing SQ quiesce path; never overlay MMIO.
-  if (field(lanes + 2 * bits + 7 + 4, 1) || !(field(lanes + bits, 4) & 4))
+  // Buffered line writebacks also drain before the cache snapshot.
+  if (field(addr_lsb + bits + 4, 2) || !(field(lanes + data_bits, 4) & 4))
     return false;
-  *addr = field(lanes + bits + 7, bits);
-  *data = field(lanes, bits);
-  *strb = uint8_t(field(0, lanes));
+  *addr = field(addr_lsb, bits);
+  unsigned offset = *addr & (lanes - sizeof(word_t));
+  *data = field(lanes + offset * 8, bits);
+  *strb = uint8_t(field(offset, sizeof(word_t)));
   return true;
 }
 

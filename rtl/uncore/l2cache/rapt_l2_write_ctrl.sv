@@ -6,6 +6,7 @@
 /* verilator lint_off UNUSEDSIGNAL */
 module rapt_l2_write_ctrl #(
     parameter int XLEN = 64,
+    parameter int DataW = XLEN,
     parameter int ID_W = 4,
     parameter int L2_LEN = 10,
     parameter int L2_LINE_LEN = 3,
@@ -18,20 +19,20 @@ module rapt_l2_write_ctrl #(
     parameter int WayBits = (L2_N_WAYS <= 1) ? 1 : $clog2(L2_N_WAYS),
     parameter int WbufPtrW = $clog2(WbufDepth),
     parameter int WbufCntW = $clog2(WbufDepth + 1),
-    parameter int WordBytes = XLEN / 8,
+    parameter int WordBytes = DataW / 8,
     parameter int OffsetBits = L2_LINE_LEN + $clog2(WordBytes),
     parameter int ReadWrapBits = $clog2(16 * WordBytes),
     parameter int ForwardLogAddrBits = OffsetBits + L2_LEN + TagBits,
-    parameter int SAwwBusW = 2 * XLEN + WordBytes + ID_W + 20,
+    parameter int SAwwBusW = XLEN + DataW + WordBytes + ID_W + 20,
     parameter int DirResBusW = WayBits + TagBits + 6,
     parameter int RReqBusW = XLEN + ID_W + ReadWrapBits + 2 * L2_LINE_LEN + 24,
     parameter int InstallBusW = 2 * L2_LEN + TagBits + WayBits + 4,
-    parameter int MWrBusW = 2 * XLEN + WordBytes + ID_W + 20,
-    parameter int DrainBusW = 2 * XLEN + WordBytes + ID_W + WayBits + TagBits + 9,
+    parameter int MWrBusW = XLEN + DataW + WordBytes + ID_W + 20,
+    parameter int DrainBusW = XLEN + DataW + WordBytes + ID_W + WayBits + TagBits + 9,
     parameter int BurstBusW = 2 * XLEN + ID_W + WayBits + TagBits + L2_LINE_LEN + 20,
-    parameter int FwdBusW = ForwardLogAddrBits + 3 * WayBits + XLEN + WordBytes + 24,
+    parameter int FwdBusW = ForwardLogAddrBits + 3 * WayBits + DataW + WordBytes + 24,
     parameter int MsCtrlBusW = 44,
-    parameter int RelBusW = 2 * XLEN + L2_LINE_LEN + WayBits + 19,
+    parameter int RelBusW = XLEN + DataW + L2_LINE_LEN + WayBits + 19,
     parameter int WStatBusW = XLEN + WayBits + ID_W + 17
 ) (
     input rapt_pkg::sram_ctrl_t sram_ctrl_i,
@@ -41,6 +42,10 @@ module rapt_l2_write_ctrl #(
     input  logic [SAwwBusW-1:0]    s_aww_bus_i,
     input  logic                   s_bready_i,
     input  logic [XLEN-1:0]        s_araddr_i,
+    input  logic                   s_arvalid_i,
+    output logic                   replay_aw_o,
+    output logic                   drain_group_o,
+    output logic                   drain_owned_hit_o,
     // Downstream AXI AW/W/B handshakes & responses
     input  logic                   m_awvalid_i,
     input  logic                   m_awready_i,
@@ -94,11 +99,11 @@ module rapt_l2_write_ctrl #(
     output logic [WbufPtrW-1:0]    d_rptr_o,
     output logic [WbufCntW-1:0]    b_count_o,
     output logic [DrainBusW-1:0]   drain_bus_o,
-    output logic [XLEN-1:0]        put_pop_data_o,
+    output logic [DataW-1:0]        put_pop_data_o,
     output logic [WordBytes-1:0]   put_pop_mask_o,
     output logic [WStatBusW-1:0]   w_stat_bus_o,
     output logic [BurstBusW-1:0]   burst_bus_o,
-    output logic [XLEN-1:0]        burst_line_buf_o[LineSize],
+    output logic [DataW-1:0]        burst_line_buf_o[LineSize],
     output logic [WordBytes-1:0]   burst_mask_buf_o[LineSize],
     output logic [FwdBusW-1:0]     fwd_bus_o
 );
@@ -126,7 +131,8 @@ module rapt_l2_write_ctrl #(
 
   // Unpack input buses.
   logic s_awvalid_i, s_wvalid_i, s_wlast_i;
-  logic [XLEN-1:0] s_awaddr_i, s_wdata_i;
+  logic [XLEN-1:0] s_awaddr_i;
+  logic [DataW-1:0] s_wdata_i;
   logic [ID_W-1:0] s_awid_i;
   logic [7:0] s_awlen_i;
   logic [2:0] s_awsize_i;
@@ -178,7 +184,8 @@ module rapt_l2_write_ctrl #(
   logic [1:0] release_state_i, rel_dstate_u;
   logic release_pending_i, rel_hv_u, rel_hc_u, rel_hd_en_u, rel_dd_u, rel_nst_u, rel_nc_u;
   logic rel_nr_u, rel_lf_u, rel_wr_u, rel_wf_u, rel_dw_u;
-  logic [XLEN-1:0] rel_ha_u, rel_hd_u;
+  logic [XLEN-1:0] rel_ha_u;
+  logic [DataW-1:0] rel_hd_u;
   logic [L2_LINE_LEN-1:0] rel_w_u;
   logic [WayBits-1:0] rel_way_u;
   logic [2:0] rel_ns_u;
@@ -207,6 +214,10 @@ module rapt_l2_write_ctrl #(
     return cacheable(a) && cacheable(a | XLEN'((1 << OffsetBits) - 1));
   endfunction
 
+  function automatic logic d_client(input logic [ID_W-1:0] id);
+    return Inclusive && (id == ID_W'(2) || (ID_W >= 4 && (id & ID_W'('h8)) == ID_W'('h8)));
+  endfunction
+
   typedef struct packed {
     logic                busy;
     logic                has_w;
@@ -216,7 +227,7 @@ module rapt_l2_write_ctrl #(
     logic [7:0]          len;
     logic [1:0]          burst;
     logic [3:0]          cache;
-    logic [XLEN-1:0]     wdata;
+    logic [DataW-1:0]     wdata;
     logic [WordBytes-1:0] wstrb;
     logic                wlast;
     logic                posted;
@@ -244,7 +255,7 @@ module rapt_l2_write_ctrl #(
   state_w_t ws;
   logic [WbufPtrW-1:0] aw_wptr, w_wptr, d_rptr;
   logic put_push_ready, put_pop_valid, put_head_valid;
-  logic [XLEN-1:0] put_pop_data, drain_wdata;
+  logic [DataW-1:0] put_pop_data, drain_wdata;
   logic [WordBytes-1:0] put_pop_mask, drain_wstrb;
   logic put_pop_last, drain_wlast;
   logic w_lookup_now, w_lookup_ready, w_lookup_hit;
@@ -272,7 +283,7 @@ module rapt_l2_write_ctrl #(
   logic [8:0] forward_log_count;
   logic [ForwardLogAddrBits-1:0] forward_log_addr;
   logic [WayBits-1:0] forward_log_way, error_lookup_way, dir_error_way;
-  logic [XLEN-1:0] forward_log_data;
+  logic [DataW-1:0] forward_log_data;
   logic [WordBytes-1:0] forward_log_mask;
   logic [1:0] error_lookup_state;
   logic error_lookup_hit_q, write_response_error, dir_error_pending, dir_error_lookup_request;
@@ -292,8 +303,14 @@ module rapt_l2_write_ctrl #(
       && cbo_state_i == C_IDLE && !release_pending_i && release_state_i == REL_IDLE
       && !burst_active;
 
+  logic scalar_start, scalar_merge, follower_pending;
+  logic [WbufDepth-1:0] follower_slots;
+  logic [1:0] gather_timer;
+  wire gathering = |gather_timer;
+
   rapt_l2_burst_ctrl #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .ID_W(ID_W),
       .L2_LEN(L2_LEN),
       .L2_LINE_LEN(L2_LINE_LEN),
@@ -314,6 +331,11 @@ module rapt_l2_write_ctrl #(
       .s_wvalid_i,
       .s_wready_i(s_wready_o),
       .s_wlast_i,
+      .scalar_start_i(scalar_start),
+      .scalar_merge_i(scalar_merge),
+      .scalar_word_i(wbuf[w_wptr].addr[WordOffsetMsb:WordOffsetLsb]),
+      .scalar_data_i(s_wdata_i),
+      .scalar_mask_i(s_wstrb_i),
       .m_aw_fire_i(m_awvalid_i && m_awready_i),
       .m_w_fire_i(m_wvalid_i && m_wready_i),
       .m_b_fire_i(m_bvalid_i && m_bready_o),
@@ -391,6 +413,7 @@ module rapt_l2_write_ctrl #(
 
   rapt_l2_forward_journal #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .L2_LEN(L2_LEN),
       .L2_LINE_LEN(L2_LINE_LEN),
       .L2_N_WAYS(L2_N_WAYS),
@@ -472,9 +495,67 @@ module rapt_l2_write_ctrl #(
   assign w_lookup_hit = w_lookup_now ? dir_result_hit_i : wbuf[w_wptr].lookup_hit;
   assign w_lookup_way = w_lookup_now ? dir_result_way_i : wbuf[w_wptr].lookup_way;
 
-  if (BoomBankedStore) begin : g_put_buffer
+  if (BoomBankedStore && WbufDepth == 32 && DataW >= 64) begin : g_put_sram
+    // Stage the next FIFO head on a pop. A newly arriving head bypasses
+    // the RAM, including simultaneous replacement of the only queued beat.
+    // Occupancy alone controls WREADY, as in the generic Put queue.
+    logic [4:0] head_q, tail_q;
+    logic [5:0] count_q;
+    logic [WordBytes:0] sideband[32];
+    logic [WordBytes:0] head_sideband;
+    logic [DataW-1:0] bypass_data, ram_data;
+    logic bypass_q;
+    wire push = s_wvalid_i && s_wready_o && !follower_pending;
+    wire pop = put_head_valid && put_pop_valid;
+    wire fetch = pop && count_q > 1;
+    wire bypass = push && (count_q == 0 || (pop && count_q == 1));
+    wire [4:0] next_head = head_q + 1'b1;
+    assign put_push_ready = !reset && count_q < 32;
+    assign put_head_valid = !reset && count_q != 0;
+    assign put_pop_data = bypass_q ? bypass_data : ram_data;
+    assign {put_pop_mask, put_pop_last} = head_sideband;
+
+    always_ff @(posedge clock) begin
+      if (reset) begin
+        head_q <= '0;
+        tail_q <= '0;
+        count_q <= '0;
+        bypass_q <= 1'b0;
+      end else begin
+        if (push) tail_q <= tail_q + 1'b1;
+        if (pop) head_q <= next_head;
+        if (push != pop) count_q <= push ? count_q + 1'b1 : count_q - 1'b1;
+        if (fetch || bypass) bypass_q <= bypass;
+        if (push && !bypass) sideband[tail_q] <= {s_wstrb_i, s_wlast_i};
+        if (fetch) head_sideband <= sideband[next_head];
+        if (bypass) begin
+          head_sideband <= {s_wstrb_i, s_wlast_i};
+          bypass_data <= s_wdata_i;
+        end
+      end
+    end
+
+    for (genvar bank = 0; bank < DataW / 64; bank++) begin : g_bank
+      rapt_sram_1r1w #(
+          .ADDR_WIDTH(5),
+          .DATA_WIDTH(64)
+      ) u_payload (
+          .sram_ctrl_i,
+          .clock,
+          .ren(fetch),
+          .raddr(next_head),
+          .rdata(ram_data[bank*64+:64]),
+          .wen(push && !bypass),
+          .waddr(tail_q),
+          .wdata(s_wdata_i[bank*64+:64]),
+          .bwe('1)
+      );
+    end
+    `RAPT_SVA_IMPLY(clock, reset, L2_PUT_NO_COLLISION, fetch && push, next_head != tail_q)
+    `RAPT_SVA_IMPLY(clock, reset, L2_PUT_CAPACITY, push, count_q < 32)
+  end else if (BoomBankedStore) begin : g_put_buffer
     typedef struct packed {
-      logic [XLEN-1:0] data;
+      logic [DataW-1:0] data;
       logic [WordBytes-1:0] mask;
       logic last;
     } put_beat_t;
@@ -482,7 +563,8 @@ module rapt_l2_write_ctrl #(
     wire push_valid[1], pop_ready[1];
     wire push_ready[1], head_valid[1];
     assign incoming[0] = {s_wdata_i, s_wstrb_i, s_wlast_i};
-    assign push_valid[0] = s_wvalid_i && s_wready_o;
+    // Only the head consumes a Put FIFO slot. Followers merge at W acceptance.
+    assign push_valid[0] = s_wvalid_i && s_wready_o && !follower_pending;
     assign pop_ready[0] = put_pop_valid;
     rapt_stream_queue #(
         .ItemT(put_beat_t),
@@ -592,7 +674,8 @@ module rapt_l2_write_ctrl #(
                     wbuf[slot].addr[IndexMsb:IndexLsb] != ms_complete_set_i)
     assign wbuf_busy[slot] = wbuf[slot].busy;
     assign wbuf_miss_or_unknown[slot] = wbuf[slot].busy
-        && (!wbuf[slot].lookup_ready || !wbuf[slot].lookup_hit);
+        && (!wbuf[slot].lookup_ready || !wbuf[slot].lookup_hit
+            || (wbuf[slot].lookup_clients && !d_client(wbuf[slot].id)));
     assign wbuf_forward_scalar[slot] = wbuf[slot].busy && wbuf[slot].forward_scalar;
   end
 
@@ -608,11 +691,13 @@ module rapt_l2_write_ctrl #(
   logic w_hit_q, w_hit_update;
   logic [WayBits-1:0] w_hit_way;
 
+  wire w_clients = w_lookup_now ? dir_result_clients_i : wbuf[w_wptr].lookup_clients;
+  wire w_needs_probe = Inclusive && w_clients && !d_client(wbuf[w_wptr].id);
   assign w_snoop_addr = wbuf[w_wptr].addr;
   always_comb begin
     if (BoomBankedStore) begin
       w_hit_way = w_lookup_way;
-      w_hit_q   = w_lookup_ready && w_lookup_hit;
+      w_hit_q   = w_lookup_ready && w_lookup_hit && !w_needs_probe;
     end else begin
       w_hit_way = legacy_w_hit_way_i;
       w_hit_q   = legacy_w_hit_i;
@@ -627,7 +712,9 @@ module rapt_l2_write_ctrl #(
 
   always_comb begin
     w_hit_update = 1'b0;
-    if (!burst_active && s_wvalid_i && s_wready_o
+    // A follower only updates the gather buffer. It cannot also consume
+    // the cache write port, even if stale metadata still indicates a hit.
+    if (!burst_active && !follower_pending && s_wvalid_i && s_wready_o
         && (!BoomBankedStore || wbuf[w_wptr].posted) && cacheable(
             w_snoop_addr
         ) && |wbuf[w_wptr].cache[3:2] && w_hit_q) begin
@@ -648,7 +735,28 @@ module rapt_l2_write_ctrl #(
   `RAPT_SVA_IMPLY(clock, reset, L2_AW_DIRECTORY_CONTENDERS, aw_lookup && s_awready_o,
                   !dir_demand_read_valid_i)
 
-  assign s_awready_o = wipe_done_i && dir_ready_i && !ms_busy_i && !release_pending_i
+  // A banked miss already excludes readers, other misses, the CBO scanner
+  // and unrelated directory writes. Keep the head and its victim reservation
+  // live while gathering consecutive bufferable writes of the same class.
+  // A following AW borrows the free tail slot until its W arrives. A delayed
+  // W must never hold an older B hostage: after timeout look the saved AW up
+  // afresh, even if the previous eviction or refill failed.
+  wire same_target = s_awaddr_i[XLEN-1:OffsetBits] == wbuf[d_rptr].addr[XLEN-1:OffsetBits]
+      && s_awcache_i == wbuf[d_rptr].cache && s_awlen_i == 0
+      && d_client(s_awid_i) == d_client(wbuf[d_rptr].id);
+  wire read_hazard = s_arvalid_i
+      && s_araddr_i[XLEN-1:OffsetBits] == wbuf[d_rptr].addr[XLEN-1:OffsetBits];
+  wire stop_gather = burst_all_full || bq_full || read_hazard || cbo_busy_i || release_pending_i
+      || (!follower_pending && s_awvalid_i && !same_target);
+  wire follower_ready = gathering && !stop_gather && !follower_pending && same_target
+      && !wbuf[aw_wptr].busy && rs_parent_is_idle && !rs_rvalid_i && !ms_busy_i;
+  wire follower_aw = s_awvalid_i && follower_ready;
+  assign replay_aw_o = follower_pending && !gathering && d_rptr == aw_wptr
+      && rs_parent_is_idle && !rs_rvalid_i && !cache_install_i && dir_read_ready_i;
+  assign drain_group_o = |follower_slots;
+  assign drain_owned_hit_o = wbuf[d_rptr].lookup_hit;
+
+  wire normal_awready = wipe_done_i && dir_ready_i && !ms_busy_i && !release_pending_i
       && !boom_bank_line_busy_i
       && !forward_cache_pending
       && !forward_scalar_pending_o
@@ -666,7 +774,8 @@ module rapt_l2_write_ctrl #(
               && !bq_full && !read_bypass_in_progress
               && !(l2_fill_in_progress && l2_aw_same_line)));
 
-  assign dir_aw_read_fire_o = dir_aw_needs_read && s_awready_o;
+  assign s_awready_o = follower_ready || normal_awready;
+  assign dir_aw_read_fire_o = (dir_aw_needs_read && normal_awready) || replay_aw_o;
   assign dir_burst_alloc_read_fire_o = burst_alloc_needs_read_o && s_awready_o;
 
   wire wbuf_w_pending = wbuf[w_wptr].busy && !wbuf[w_wptr].has_w;
@@ -679,6 +788,7 @@ module rapt_l2_write_ctrl #(
                          && (!burst_lookup_required || !burst_lookup_hit
                              || bank_write_word_ready_i))
              : !burst_aw_pending && !burst_w_done && m_wready_i && burst_forward_ready))
+      : follower_pending ? gathering && !bq_full
       : wbuf_w_pending && !bq_full && put_push_ready
           && !forward_scalar_head
           && !cache_install_i && !boom_bank_line_busy_i
@@ -726,6 +836,38 @@ module rapt_l2_write_ctrl #(
   wire aw_is_cacheable = cacheable(s_awaddr_i);
   wire aw_is_cacheable_line = cacheable_line(s_awaddr_i);
   wire w_snoop_is_cacheable_line = cacheable_line(w_snoop_addr);
+  wire scalar_fire = !burst_active && s_wvalid_i && s_wready_o && s_wlast_i;
+  assign scalar_merge = scalar_fire && follower_pending;
+  assign scalar_start = BoomBankedStore && scalar_fire && !follower_pending
+      && wbuf[w_wptr].posted && w_snoop_is_cacheable_line && !w_hit_update;
+  wire store_retire = rs_i == R_STORE_DONE || rs_i == R_STORE_ERROR;
+
+  // B slots remain individually ordered, including different IDs and wrap.
+  // Neither head nor followers can be acknowledged before the shared result.
+  always_ff @(posedge clock) begin
+    if (reset) begin
+      gather_timer <= '0;
+      follower_pending <= 1'b0;
+      follower_slots <= '0;
+    end else begin
+      if (scalar_start) gather_timer <= '1;
+      else if (gathering) begin
+        if (stop_gather) gather_timer <= '0;
+        else if (follower_aw || scalar_merge) gather_timer <= '1;
+        else gather_timer <= gather_timer - 1'b1;
+      end
+      if (follower_aw) follower_pending <= 1'b1;
+      else if (scalar_merge || replay_aw_o) follower_pending <= 1'b0;
+      if (store_retire) follower_slots <= '0;
+      else if (scalar_merge) follower_slots[b_wptr] <= 1'b1;
+    end
+  end
+
+  `RAPT_SVA_IMPLY(clock, reset, L2_GATHER_OWNER, gathering,
+                  !burst_active && wbuf[d_rptr].busy && wbuf[d_rptr].local_miss)
+  `RAPT_SVA_IMPLY(clock, reset, L2_GATHER_TAIL, follower_pending,
+                  w_wptr == aw_wptr && wbuf[w_wptr].busy && !wbuf[w_wptr].has_w)
+  `RAPT_SVA_IMPLY(clock, reset, L2_GATHER_RESPONSE, scalar_merge, !bq_full && !w_hit_update)
 
   always_ff @(posedge clock) begin
     if (reset) begin
@@ -789,7 +931,13 @@ module rapt_l2_write_ctrl #(
       end
       unique case (ws)
         W_IDLE: begin
-          if (rs_i == R_STORE_DONE || rs_i == R_STORE_ERROR) begin
+          if (store_retire) begin
+            for (int i = 0; i < WbufDepth; i++) begin
+              if (follower_slots[i]) begin
+                b_ready_q[i] <= 1'b1;
+                b_resp_q[i] <= rs_i == R_STORE_DONE ? 2'b00 : r_resp_i;
+              end
+            end
             b_ready_q[wbuf[d_rptr].rsp_slot] <= 1'b1;
             b_resp_q[wbuf[d_rptr].rsp_slot] <= rs_i == R_STORE_DONE ? 2'b00 : r_resp_i;
             wbuf[d_rptr].busy <= 1'b0;
@@ -839,11 +987,18 @@ module rapt_l2_write_ctrl #(
             && |s_awcache_i[3:2] && aw_is_cacheable_line;
         wbuf[aw_wptr].local_hit <= 1'b0;
         wbuf[aw_wptr].local_miss <= 1'b0;
-        wbuf[aw_wptr].lookup_ready <= !dir_aw_read_fire_o;
+        wbuf[aw_wptr].lookup_ready <= !dir_aw_read_fire_o && !follower_aw;
         wbuf[aw_wptr].lookup_hit <= 1'b0;
-        aw_wptr <= (aw_wptr == WbufPtrW'(WbufDepth - 1)) ? '0 : (aw_wptr + 1'b1);
       end
-      if (!burst_active && s_wvalid_i && s_wready_o) begin
+      if ((s_awvalid_i && normal_awready && s_awlen_i == 0) || replay_aw_o)
+        aw_wptr <= (aw_wptr == WbufPtrW'(WbufDepth - 1)) ? '0 : (aw_wptr + 1'b1);
+      if (scalar_merge) begin
+        wbuf[w_wptr].busy <= 1'b0;
+        b_id_q[b_wptr] <= wbuf[w_wptr].id;
+        b_resp_q[b_wptr] <= 2'b00;
+        b_ready_q[b_wptr] <= 1'b0;
+        b_wptr <= (b_wptr == WbufPtrW'(WbufDepth - 1)) ? '0 : (b_wptr + 1'b1);
+      end else if (!burst_active && s_wvalid_i && s_wready_o) begin
         wbuf[w_wptr].wdata <= s_wdata_i;
         wbuf[w_wptr].wstrb <= s_wstrb_i;
         wbuf[w_wptr].wlast <= s_wlast_i;
@@ -884,7 +1039,8 @@ module rapt_l2_write_ctrl #(
   assign d_rptr_o = d_rptr;
   assign b_count_o = b_count;
   assign drain_bus_o = {
-    wbuf[d_rptr].busy && wbuf[d_rptr].has_w && wbuf[d_rptr].local_miss && wbuf[d_rptr].lookup_ready,
+    !gathering && wbuf[d_rptr].busy && wbuf[d_rptr].has_w && wbuf[d_rptr].local_miss
+        && wbuf[d_rptr].lookup_ready,
     wbuf[d_rptr].addr, wbuf[d_rptr].id, wbuf[d_rptr].cache, wbuf[d_rptr].lookup_way,
     wbuf[d_rptr].lookup_tag, wbuf[d_rptr].lookup_state, wbuf[d_rptr].lookup_dirty,
     wbuf[d_rptr].lookup_clients, drain_wdata, drain_wstrb

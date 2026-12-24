@@ -77,6 +77,12 @@ static void sync_hypervisor_reference()
 }
 
 static uint32_t pending_vreg_check_mask = 0;
+static bool pending_vxsat_check = false;
+
+static bool fixed_pending()
+{
+  return npc.vector_fixed_pending && *npc.vector_fixed_pending;
+}
 
 static void sync_vector_reference()
 {
@@ -101,6 +107,17 @@ static void sync_vector_reference()
   }
   for (unsigned index = 0; index < NEMU_DIFF_VECTOR_CSR_COUNT; index++)
     csrs.value[index] = npc.vector_csrs[index];
+  // A skipped scalar instruction must not overwrite a retired saturation
+  // before it is checked, including a skip on the final writeback edge.
+  if (pending_vxsat_check || fixed_pending())
+  {
+    NemuDiffVectorCSRs retired;
+    Assert(vector_csr_reference->get_state(0, &retired) == 0,
+           "Cannot read reference vector CSRs");
+    csrs.value[1] = retired.value[1];
+    csrs.value[3] = (csrs.value[3] & ~UINT64_C(1)) | retired.value[1];
+    pending_vxsat_check = true;
+  }
   Assert(vector_reference->set_state(0, &registers) == 0,
          "Vector reference rejected the register state");
   Assert(vector_csr_reference->set_state(0, &csrs) == 0,
@@ -469,7 +486,7 @@ static void checkregs(NPCState *ref, vaddr_t pc)
     is_same = false;
   }
   // NEMU forces `inst = 0x00000013` (canonical NOP) for any instruction that
-  // traps (load/store page fault, access fault, etc.) — see the nemu_longjmp
+  // traps (load/store page fault, access fault, etc.). See the nemu_longjmp
   // handlers in isa_exec_once() at nemu/src/isa/riscv/inst.c. The DUT instead
   // reports the actual faulting instruction word. On a correctly-handled trap
   // every architectural field (pc, priv, GPRs, scause/sepc/stval/satp, ...)
@@ -565,13 +582,22 @@ static void checkregs(NPCState *ref, vaddr_t pc)
       }
     }
     static const char *names[] = {"vstart", "vxsat", "vxrm", "vcsr", "vl", "vtype", "vlenb"};
+    pending_vxsat_check = fixed_pending();
     for (unsigned index = 0; index < NEMU_DIFF_VECTOR_CSR_COUNT; index++)
+    {
+      // Only a 0 -> 1 transition can lag retirement. Check vxrm, both
+      // aliases and every other CSR on every comparison.
+      if (pending_vxsat_check && (index == 1 || index == 3) &&
+          csrs.value[1] == 1 && npc.vector_csrs[1] == 0 &&
+          csrs.value[index] == (npc.vector_csrs[index] | 1u))
+        continue;
       if (csrs.value[index] != npc.vector_csrs[index])
       {
         printf(FMT_RED("[ERROR] %s differs: ref=%016" PRIx64 " dut=" FMT_WORD_NO_PREFIX "\n"),
                names[index], csrs.value[index], npc.vector_csrs[index]);
         is_same = false;
       }
+    }
   }
 
   if (npc.hypervisor_csrs != nullptr && hypervisor_reference != nullptr)
@@ -827,8 +853,23 @@ static void check_store(const StoreObservation &store, const NPCState &ref, vadd
 
 void difftest_check_pending_vregs(vaddr_t pc)
 {
-  if (!difftest_enabled || npc.vreg == nullptr || npc.vector_wr_busy == nullptr
-      || pending_vreg_check_mask == 0u || difftest_batch_pending > 0)
+  if (!difftest_enabled || npc.vreg == nullptr || difftest_batch_pending > 0)
+    return;
+  if (pending_vxsat_check && !fixed_pending())
+  {
+    NemuDiffVectorCSRs csrs;
+    Assert(vector_csr_reference->get_state(0, &csrs) == 0,
+           "Cannot read reference vector CSRs");
+    if (csrs.value[1] != npc.vector_csrs[1] || csrs.value[3] != npc.vector_csrs[3])
+    {
+      printf(FMT_RED("[ERROR] post-commit vcsr differs at pc=" FMT_WORD_NO_PREFIX
+                     ": ref=%016" PRIx64 " dut=" FMT_WORD_NO_PREFIX "\n"),
+             pc, csrs.value[3], npc.vector_csrs[3]);
+      npc.state = NPC_ABORT;
+    }
+    pending_vxsat_check = false;
+  }
+  if (npc.vector_wr_busy == nullptr || pending_vreg_check_mask == 0u)
     return;
   const uint32_t wr_busy = *npc.vector_wr_busy;
   const uint32_t ready_mask = pending_vreg_check_mask & ~wr_busy;

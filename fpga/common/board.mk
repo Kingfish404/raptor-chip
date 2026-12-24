@@ -29,17 +29,20 @@ HW_TARGET ?= ## JTAG target for load or EBBR UART matching (*/<adapter-id>A)
 TRACE ?= 0 ## Set to 1 to dump the focused boot AXI waveform in sim
 VECTOR ?= auto ## V extension (auto follows the preset; 0 disables; 1 enables)
 VIRTIO_NET ?= ## Local RTL virtio-mmio NIC (default for enabled Ethernet, 0 for legacy)
+WITH_2D_BLITTER ?= 0 ## Enable the 2D blitter (0|1)
+WITH_LOCAL_VBLK ?= 0 ## Enable the local RAM-backed VirtIO disk (0|1)
 QEMU_BRIDGE ?= 0 ## Enable RQIO storage slots (0|1)
 COHERENT_DMA ?= ## DMA coherency advertised for VirtIO and RQIO (0|1, default 1)
 VECTOR_DEVICE_TEST ?= 0 ## Include the MMIO fault-test peripheral (requires V)
 # A trailing `## doc` leaves a space in the value; strip it before quoting.
 $(foreach v,PYTHON XLEN NHARTS RAPT_CONFIG MEMORY CLOCK_MHZ RAM_BYTES USE_RESET_BUTTON \
 	WITH_JTAG_DEBUG WITH_JTAG_PINS DDR_PART CROSS VIVADO JOBS BUILD_ROOT HW_TARGET TRACE \
-	VECTOR VIRTIO_NET QEMU_BRIDGE COHERENT_DMA VECTOR_DEVICE_TEST \
+	VECTOR VIRTIO_NET WITH_2D_BLITTER WITH_LOCAL_VBLK QEMU_BRIDGE COHERENT_DMA VECTOR_DEVICE_TEST \
 	$(BOARD_VARIABLES),\
 	$(eval $(v) := $(strip ${$(v)})))
 
 IO_OPTIONS = $(if $(VIRTIO_NET),--virtio-net $(VIRTIO_NET)) \
+    --blitter $(WITH_2D_BLITTER) --virtio-blk $(WITH_LOCAL_VBLK) \
     $(if $(filter 1,$(QEMU_BRIDGE)),--qemu-bridge 1) \
     $(if $(COHERENT_DMA),--coherent-dma $(COHERENT_DMA))
 

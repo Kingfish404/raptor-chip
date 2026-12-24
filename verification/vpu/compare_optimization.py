@@ -56,7 +56,8 @@ def compare_leaf(baseline, optimized, kind):
         scope = 'Whole leaf simulation cycles with reset and response stalls'
     else:
         require_equal(before, after, ('fingerprint', 'seed', 'cases', 'reset_boundaries'))
-        if int(before['cases']) != 4450 or int(before['reset_boundaries']) != 64:
+        # Include both mask settings for each widening reduction with vs1 == vs2.
+        if int(before['cases']) != 4454 or int(before['reset_boundaries']) != 64:
             raise ValueError('Incomplete reduction workload')
         for key, value in old_params.items():
             if int(before[key]) != value or int(after[key]) != value:

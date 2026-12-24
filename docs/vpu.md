@@ -10,9 +10,10 @@ permutation, vector memory and FP32/FP64 instruction families.
 The VPU executes under ROB-head ownership and uses the core's existing data
 MMU, PMP/PMA, L1D and cluster memory path.
 
-The default full-V geometry is VLEN=128, ELEN=64 and two 64-bit VRF banks
-in either XLEN mode. RV32 supports 64-bit vector data but limits indexed memory
-index EEW to 32 bits. Full V requires scalar F/D and precise traps.
+The default full-V geometry is VLEN=128, ELEN=64 and two 64-bit 1R1W VRF banks
+in either XLEN (`default-w4*`/`large`/`chip64-rva23` enable a 4-entry VIQ and
+VLSU/VALU chaining). RV32 limits indexed memory EEW to 32 bits; full V requires
+scalar F/D and precise traps.
 [Ratified V 1.0 specification](https://docs.riscv.org/reference/isa/v20260120/unpriv/v-st-ext.html)
 
 ## Core configuration and architectural state
@@ -81,35 +82,19 @@ is `rapt_pkg::sram_ctrl_t`.
 
 | Module | Contract |
 | --- | --- |
-| `rapt_vpu_vtype` | Calculate type legality, VLMAX and `min(AVL, VLMAX)` or keep-VL. |
-| `rapt_vpu_vrf` | Store 32 architectural registers in banked 1RW SRAM with byte writes and held reads. |
-| `rapt_vpu_csr` | Own seven vector CSRs, VS checks, restart, FOF and saturation updates. |
-| `rapt_vpu_owner` | Capture, authorize, cancel, complete and drain operations by owner tag. |
-| `rapt_vpu_element` | Route naturally aligned 8/16/32/64-bit accesses across VRF banks. |
-| `rapt_vpu_predicate_cache` | Cache the predicate byte for an element index. |
-| `rapt_vpu_decode` | Admit raw encodings and classify the supported operations. |
-| `rapt_vpu_memory` | Sequence unit/strided/indexed/segment/whole/mask/FOF memory with restart. |
-| `rapt_vpu_muldiv` | Iteratively multiply/divide 8–64-bit elements, with optional early completion. |
-| `rapt_vpu_mask_write` | Update one mask bit with an exclusive byte read-modify-write. |
-| `rapt_vpu_geometry` | Check EEW, EMUL, group extents, alignment and overlap for each operand. |
-| `rapt_vpu_fixed` | Round and saturate fixed-point arithmetic, including the full product for `vsmul`. |
-| `rapt_vpu_mask_scan` | Find the first set bit or count bits with predicate reuse. |
-| `rapt_vpu_move` | Sequence aligned whole-register moves with SEW-based restart. |
-| `rapt_vpu_reduce` | Reduce integer sums, min/max, logical results and widening sums. |
-| `rapt_vpu_alu` | Evaluate integer arithmetic, logic, shifts, compares and merge/carry/borrow. |
-| `rapt_vpu_slide` | Route slide and slide1 elements using full-XLEN offsets. |
-| `rapt_vpu_divsqrt` | Divide or take a square root with FP32/FP64 selection and held result/flags. |
-| `rapt_vpu_fp_decode` | Decode scalar sources, element widths and FP arithmetic/conversion. |
-| `rapt_vpu_fp_arith`, `rapt_vpu_fma` | Evaluate FP32/FP64 add, subtract, multiply and FMA. |
-| `rapt_vpu_int_fp_decode` | Decode eighteen integer/FP conversion selectors with EEW and rounding. |
-| `rapt_vpu_int_fp`, `rapt_vpu_int_fp_shared` | Convert integer16/32/64 and FP32/64 under legal width pairings. |
-| `rapt_vpu_fp_convert` | Convert FP widths, including the Zvfhmin half-precision paths. |
-| `rapt_vpu_fp_estimate` | Produce seven-bit FP32/FP64 reciprocal and reciprocal square-root estimates. |
-| `rapt_vpu_fp_transfer` | Route merge, broadcast, scalar transfer and slide1 for vector FP. |
-| `rapt_vpu_fp_reduce` | Reduce FP sums, min/max and FP32-to-FP64 widening sums. |
-| `rapt_vpu_core_adapter` | Match ROB-head authorization and preserve immutable retirement metadata. |
-| `rapt_vpu_core` | Connect the numerical VPU to its core-side adapter. |
-| `rapt_vpu` | Compose the VRF and execution engines, with serialized commands and an idle host port. |
+| `rapt_vpu_vtype`, `rapt_vpu_geometry` | Calculate type legality, VLMAX, EEW/EMUL group extents, alignment, and overlap. |
+| `rapt_vpu_vrf`, `rapt_vpu_vrf_arb` | Dual-bank 1R1W SRAM VRF (`rapt_sram_1r1w`) and VALU/VLSU bank arbiter. |
+| `rapt_vpu_viq`, `rapt_vpu_scoreboard` | 1-4-entry speculative VIQ with head authorization and 32-reg chaining scoreboard. |
+| `rapt_vpu_valu`, `rapt_vpu_vlsu`, `rapt_vpu_elem_subsys` | Decoupled VALU/VLSU pipes and elementwise fallback subsystem. |
+| `rapt_vpu_row_simd`, `rapt_vpu_packed_alu`, `rapt_vpu_slide_row`, `rapt_vpu_resize_row`, `rapt_vpu_gather_row`, `rapt_vpu_seg_transpose` | 128-bit row-SIMD integer/fixed/slide/resize/gather and `vlseg2-4`/`vsseg2-4` transpose. |
+| `rapt_vpu_fp_cluster`, `rapt_vpu_fp_stream`, `rapt_vpu_fp_decode`, `rapt_vpu_fp_arith`, `rapt_vpu_fma`, `rapt_vpu_divsqrt` | Pipelined FP cluster (4xFP32/2xFP64 simple ops, FMA, div/sqrt). |
+| `rapt_vpu_int_fp*`, `rapt_vpu_fp_convert`, `rapt_vpu_fp_estimate`, `rapt_vpu_fp_transfer`, `rapt_vpu_fp_reduce*` | Int/FP and Zvfhmin converts, 7-bit estimates, FP transfer/slide1, and FP reductions. |
+| `rapt_vpu_csr`, `rapt_vpu_owner` | Seven vector CSRs (VS/restart/FOF/vxsat) and owner-tag lifecycle/drain control. |
+| `rapt_vpu_element`, `rapt_vpu_predicate_cache`, `rapt_vpu_mask_write`, `rapt_vpu_mask_scan` | Banked element routing, predicate byte cache, mask bit RMW, and mask scan/popcount. |
+| `rapt_vpu_decode`, `rapt_vpu_memory`, `rapt_vpu_move` | Raw decode, unit/strided/indexed/segment/whole/mask/FOF memory, and whole-reg move. |
+| `rapt_vpu_alu`, `rapt_vpu_fixed`, `rapt_vpu_muldiv`, `rapt_vpu_reduce`, `rapt_vpu_slide` | Elementwise ALU, fixed-point, mul/div, integer reductions, and full-XLEN slides. |
+| `rapt_vpu_core_adapter`, `rapt_vpu_core` | ROB-head authorization adapter and core-integrated VPU top. |
+| `rapt_vpu` | Compose VIQ, scoreboard, 1R1W VRF, VLSU, and VALU (`ViqEntries=1..4`, optional `Chaining`). |
 
 ## Relocatable RTL source export
 
@@ -117,7 +102,7 @@ is `rapt_pkg::sram_ctrl_t`.
 containing the required source/license files, a relative-path `sources.f`, a short
 integration README and a SHA-256 manifest. Existing destinations are refused.
 The export includes both `rapt_vpu` and `rapt_vpu_core`, shared scalar numerical
-primitives, the behavioral `rapt_sram_1rw`, and required headers. It does not
+primitives, the behavioral `rapt_sram_1r1w`, and required headers. It does not
 depend on generated scalar decode or `sim/.config`. The bundle contains the
 minimal shared package and default preset. Technology-specific SRAM macro
 libraries are not included.

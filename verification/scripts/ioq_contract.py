@@ -630,8 +630,16 @@ def augment(model, expected_hash):
                   if cell['type'] == '$check' and cell['parameters']['FLAVOR'] == 'assert'}
     for name in sorted(assertions):
         original = cells[name]
-        if original['parameters']['TRG_ENABLE'] != format(1, '032b'):
-            raise ValueError('Expected original clocked assertion sampling')
+        # The speculative handoff assertions continuously check a poisoned
+        # request. Preserve their combinational sampling, including between
+        # edges. All other guards must keep their original clock trigger.
+        handoff = name in {prefix + 'g_spec_handoff.no_sq_intercept',
+                           prefix + 'g_spec_handoff.no_store_pop'}
+        width = 0 if handoff else 1
+        params = original['parameters']
+        if (int(params['TRG_ENABLE'], 2) != width or int(params['TRG_WIDTH'], 2) != width
+                or len(original['connections']['TRG']) != width):
+            raise ValueError('Unexpected IOQ assertion trigger: ' + name)
         observer = copy.deepcopy(prototype)
         observer['hide_name'] = 0
         observer['parameters']['PRIORITY'] = format(0, '032b')

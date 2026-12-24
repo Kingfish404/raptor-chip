@@ -1,9 +1,12 @@
 `include "rapt.svh"
 
-// Directed verification of W5-1 (4-entry VIQ + fast-commit + scoreboard) and
+// Directed verification of W5-1 (2/4-entry VIQ + fast-commit + scoreboard) and
 // W5-2 (dual-pipe VLSU<->VALU concurrency + row-level chaining) across RV32/RV64.
 module tb_vpu_viq_chaining;
   localparam int XLEN = `RAPT_XLEN;
+  localparam int Entries = rapt_pkg::VectorViqEntries;
+  localparam int MemBits = `RAPT_VLSU_MEM_BITS;
+  localparam int SizeBits = MemBits == 128 ? 3 : 2;
   localparam int VLEN = 128;
   localparam int ELEN = 64;
   localparam int RobBits = 6;
@@ -72,6 +75,7 @@ module tb_vpu_viq_chaining;
   logic [1:0][TagBits-1:0] dut_kill_tag;
   logic [1:0][RobBits-1:0] dut_rewind_owner, dut_rewind_head;
   logic [1:0] dut_cancelled, dut_kill_blocked, dut_busy, dut_post_commit_busy;
+  logic [1:0] dut_fixed_pending;
   logic [1:0][2:0] dut_viq_count;
   logic [1:0][31:0] dut_vreg_wr_busy;
   logic [1:0] dut_rsp_valid, dut_rsp_ready, dut_rsp_trap, dut_rsp_dirty;
@@ -89,15 +93,17 @@ module tb_vpu_viq_chaining;
   logic [1:0] dut_mem_valid, dut_mem_ready, dut_mem_write, dut_mem_probe;
   logic [1:0][TagBits-1:0] dut_mem_tag;
   logic [1:0][XLEN-1:0] dut_mem_addr;
-  logic [1:0][1:0] dut_mem_size;
-  logic [1:0][63:0] dut_mem_wdata;
+  logic [1:0][SizeBits-1:0] dut_mem_size;
+  logic [1:0][MemBits-1:0] dut_mem_wdata;
   logic [1:0][$clog2(VLEN):0] dut_mem_index, dut_mem_rsp_index;
   logic [1:0][2:0] dut_mem_field, dut_mem_rsp_field;
   logic [1:0] dut_mem_rsp_valid, dut_mem_rsp_ready, dut_mem_rsp_probe, dut_mem_rsp_fault;
   logic [1:0][TagBits-1:0] dut_mem_rsp_tag;
-  logic [1:0][63:0] dut_mem_rsp_rdata;
+  logic [1:0][MemBits-1:0] dut_mem_rsp_rdata;
   logic [1:0][XLEN-1:0] dut_mem_rsp_cause, dut_mem_rsp_tval;
-  logic [1:0] dut_mem_rsp_dropped;
+  logic [1:0] dut_mem_rsp_dropped, dut_mem_retry, dut_mem_more;
+  bit retry_pairs;
+  int pair_loads[2], pair_stores[2], pair_retries[2];
   logic [1:0][$clog2(VLEN)+9:0] dut_arch_cfg;
 
   // Dual-pipe concurrency & CSR telemetry
@@ -116,6 +122,7 @@ module tb_vpu_viq_chaining;
 
   for (genvar d = 0; d < 2; d++) begin : g_dut
     rapt_vpu_core #(
+        .MemBits(MemBits),
         .XLEN(XLEN),
         .VLEN(VLEN),
         .ELEN(ELEN),
@@ -124,7 +131,7 @@ module tb_vpu_viq_chaining;
         .MetadataBits(MetaBits),
         .FastHandshake(1'b1),
         .FastResponse(1'b1),
-        .ViqEntries(4),
+        .ViqEntries(Entries),
         .Chaining(d == 0 ? 1'b1 : 1'b0)
     ) u_dut (
         .sram_ctrl_i('0),
@@ -164,6 +171,7 @@ module tb_vpu_viq_chaining;
         .kill_blocked(dut_kill_blocked[d]),
         .busy(dut_busy[d]),
         .post_commit_busy(dut_post_commit_busy[d]),
+        .fixed_pending(dut_fixed_pending[d]),
         .viq_count(dut_viq_count[d]),
         .vreg_wr_busy(dut_vreg_wr_busy[d]),
         .rsp_valid(dut_rsp_valid[d]),
@@ -197,6 +205,7 @@ module tb_vpu_viq_chaining;
         .mem_field(dut_mem_field[d]),
         .mem_write(dut_mem_write[d]),
         .mem_probe(dut_mem_probe[d]),
+        .mem_pair_more(dut_mem_more[d]),
         .mem_addr(dut_mem_addr[d]),
         .mem_size(dut_mem_size[d]),
         .mem_wdata(dut_mem_wdata[d]),
@@ -207,6 +216,7 @@ module tb_vpu_viq_chaining;
         .mem_rsp_field(dut_mem_rsp_field[d]),
         .mem_rsp_probe(dut_mem_rsp_probe[d]),
         .mem_rdata(dut_mem_rsp_rdata[d]),
+        .mem_retry(dut_mem_retry[d]),
         .mem_fault(dut_mem_rsp_fault[d]),
         .mem_non_idempotent(1'b0),
         .mem_cause(dut_mem_rsp_cause[d]),
@@ -227,7 +237,8 @@ module tb_vpu_viq_chaining;
     logic [$clog2(VLEN):0]  index;
     logic [2:0]             field;
     logic                   probe;
-    logic [63:0]            rdata;
+    logic [MemBits-1:0]     rdata;
+    logic                   retry;
     logic                   fault;
     logic [XLEN-1:0]        cause;
     logic [XLEN-1:0]        tval;
@@ -236,7 +247,15 @@ module tb_vpu_viq_chaining;
   mem_pipe_t mem_pipe[2][MemLatency];
 
   for (genvar d = 0; d < 2; d++) begin : g_mem_wire
-    assign dut_mem_ready[d] = 1'b1;
+    assign dut_mem_retry[d] = mem_pipe[d][MemLatency-1].retry;
+    // In T5b alternate immediate acceptance and three-cycle request stalls.
+    // A prefetched operand may return before the current pair is accepted.
+    logic [1:0] retry_wait;
+    assign dut_mem_ready[d] = !retry_pairs || pair_retries[d][0] || (&retry_wait);
+    always_ff @(posedge clock) begin
+      if (reset || dut_mem_ready[d]) retry_wait <= '0;
+      else if (dut_mem_valid[d]) retry_wait <= retry_wait + 1'b1;
+    end
     assign dut_mem_rsp_valid[d] = mem_pipe[d][MemLatency-1].valid;
     assign dut_mem_rsp_tag[d] = mem_pipe[d][MemLatency-1].tag;
     assign dut_mem_rsp_index[d] = mem_pipe[d][MemLatency-1].index;
@@ -252,6 +271,9 @@ module tb_vpu_viq_chaining;
     if (reset) begin
       for (int d = 0; d < 2; d++) begin
         mem_req_cnt[d] <= 0;
+        pair_loads[d] <= 0;
+        pair_stores[d] <= 0;
+        pair_retries[d] <= 0;
         for (int s = 0; s < MemLatency; s++) mem_pipe[d][s] <= '0;
       end
     end else begin
@@ -264,21 +286,28 @@ module tb_vpu_viq_chaining;
           automatic logic hit_fault = fault_inject_en[d]
               && (fault_inject_addr[d] >= dut_mem_addr[d])
               && (fault_inject_addr[d] < (dut_mem_addr[d] + XLEN'(nbytes)));
-          automatic logic [63:0] rval = 64'd0;
+          automatic logic [MemBits-1:0] rval = '0;
+          automatic bit pair = !dut_mem_probe[d] && nbytes == 16;
+          automatic bit retry = pair && retry_pairs && !hit_fault;
           mem_req_cnt[d] <= mem_req_cnt[d] + 1;
-          if (!hit_fault) begin
+          if (dut_mem_more[d] && (!pair || dut_mem_write[d])) $fatal(1, "Invalid continuation");
+          if (retry) pair_retries[d] <= pair_retries[d] + 1;
+          if (!hit_fault && !retry) begin
+            if (pair && dut_mem_write[d]) pair_stores[d] <= pair_stores[d] + 1;
+            if (pair && !dut_mem_write[d]) pair_loads[d] <= pair_loads[d] + 1;
             if (dut_mem_write[d] && !dut_mem_probe[d]) begin
-              for (int b = 0; b < 8; b++) begin
+              for (int b = 0; b < MemBits / 8; b++) begin
                 if (b < int'(nbytes) && (addr_i + b) < MemBytes)
                   mem_arr[d][addr_i+b] <= dut_mem_wdata[d][b*8+:8];
               end
             end else if (!dut_mem_write[d]) begin
-              for (int b = 0; b < 8; b++) begin
+              for (int b = 0; b < MemBits / 8; b++) begin
                 if (b < int'(nbytes) && (addr_i + b) < MemBytes)
                   rval[b*8+:8] = mem_arr[d][addr_i+b];
               end
             end
           end
+          mem_pipe[d][0].retry <= retry;
           mem_pipe[d][0].valid <= 1'b1;
           mem_pipe[d][0].tag   <= dut_mem_tag[d];
           mem_pipe[d][0].index <= dut_mem_index[d];
@@ -437,6 +466,11 @@ module tb_vpu_viq_chaining;
     wait_idle(d);
   endtask
 
+  // Keep the response for each tag since a CSR can complete later than a
+  // fast integer instruction. Check for duplicate or missing responses.
+  logic [XLEN-1:0] stream_result[16];
+  int fast_count, fixed_wait;
+
   // Stream a sequence of commands into VIQ with continuous ROB-head authorization.
   task automatic run_stream(input int d, input int count, input logic [31:0] insns[16],
                             input logic [XLEN-1:0] rs1s[16], input int base_tag,
@@ -445,7 +479,10 @@ module tb_vpu_viq_chaining;
     int rsp_i = 0;
     int t_start = cycle_cnt;
     int guard = 0;
+    logic [15:0] seen = '0;
     overlap_cycles = 0;
+    fast_count = 0;
+    fixed_wait = 0;
     dut_rsp_ready[d] = 1'b1;
     dut_head_safe[d] = 1'b1;
 
@@ -468,7 +505,20 @@ module tb_vpu_viq_chaining;
       dut_auth_tag[d] = dut_auth_head_tag[d];
       #1;
       if (dut_cmd_valid[d] && dut_cmd_ready[d]) enq_i++;
+      if (dut_fixed_pending[d] && dut_auth_valid[d]) begin
+        automatic int a = int'(dut_auth_tag[d]) - base_tag;
+        if (insns[a][6:0] == 7'h73) begin
+          if (dut_auth_ready[d]) $fatal(1, "CSR overtook fixed-point completion");
+          fixed_wait++;
+        end
+      end
       if (dut_rsp_valid[d] && dut_rsp_ready[d]) begin
+        automatic int slot = int'(dut_rsp_tag[d]) - base_tag;
+        if (slot < 0 || slot >= count || seen[slot]) $fatal(1, "Unexpected response %0d", slot);
+        seen[slot] = 1'b1;
+        stream_result[slot] = dut_rsp_result[d];
+        if (dut_auth_valid[d] && dut_auth_ready[d] && dut_rsp_tag[d] == dut_auth_tag[d])
+          fast_count++;
         if (dut_rsp_trap[d])
           $fatal(
               1,
@@ -486,6 +536,7 @@ module tb_vpu_viq_chaining;
     end
     dut_cmd_valid[d] = 1'b0;
     dut_auth_valid[d] = 1'b0;
+    if (dut_fixed_pending[d]) $fatal(1, "Leaked fixed-point fence after drain");
     elapsed_cycles = cycle_cnt - t_start;
   endtask
 
@@ -500,12 +551,12 @@ module tb_vpu_viq_chaining;
     logic [31:0] seq_insns[16];
     logic [XLEN-1:0] seq_rs1s[16];
     int cyc_m1, ov_m1, cyc_m4, ov_m4, cyc_c1, ov_c1, cyc_c0, ov_c0;
-    int t_seq = 1;
+    automatic int t_seq = 1;
 
     do_reset();
 
     // =========================================================================
-    // Test 1: Back-to-back vadd.vv e32/m1 throughput (8 ops via 4-entry VIQ)
+    // Test 1: Back-to-back vadd.vv e32/m1 throughput (8 ops via 2/4-entry VIQ)
     // =========================================================================
     exec_single(0, TagBits'(t_seq++), enc_vsetvli(5'd1, 5'd1, 11'h010), XLEN'(4), '0);
     host_write_vreg(0, 1, 128'h0000_0004_0000_0003_0000_0002_0000_0001);
@@ -589,20 +640,20 @@ module tb_vpu_viq_chaining;
     end
 
     // =========================================================================
-    // Test 4: Speculative 4-entry VIQ fill, rewind, kill, and flush cancellation
+    // Test 4: Speculative 2/4-entry VIQ fill, rewind, kill, and flush cancellation
     // =========================================================================
     host_write_vreg(0, 16, 128'h1111_1111_1111_1111_1111_1111_1111_1111);
     host_write_vreg(0, 17, 128'h2222_2222_2222_2222_2222_2222_2222_2222);
     host_write_vreg(0, 18, 128'h3333_3333_3333_3333_3333_3333_3333_3333);
     host_write_vreg(0, 19, 128'h4444_4444_4444_4444_4444_4444_4444_4444);
     begin
-      int reqs_before = mem_req_cnt[0];
-      // Enqueue 4 speculative ops: tags 40, 41, 42, 43 (ROB indices 40..43)
-      for (int i = 0; i < 4; i++) begin
+      automatic int reqs_before = mem_req_cnt[0];
+      // Fill the configured queue, including one speculative load.
+      for (int i = 0; i < Entries; i++) begin
         dut_cmd_valid[0] = 1'b1;
         dut_cmd_tag[0] = TagBits'(40 + i);
         dut_cmd_meta[0] = MetaBits'(40 + i);
-        dut_cmd_insn[0] = (i == 2) ? enc_vle(3'b110, 1'b1, 5'd1, 5'd18)
+        dut_cmd_insn[0] = (i == Entries - 1) ? enc_vle(3'b110, 1'b1, 5'd1, 5'd18)
             : enc_opivi(6'h00, 1'b1, 5'(16 + i), 5'd1, 5'(16 + i));
         dut_cmd_rs1[0] = XLEN'(64);
         #1;
@@ -611,17 +662,24 @@ module tb_vpu_viq_chaining;
       end
       dut_cmd_valid[0] = 1'b0;
       #1;
-      if (dut_viq_count[0] != 3'd4) $fatal(1, "T4 expected viq_count=4 got %0d", dut_viq_count[0]);
+      if (dut_viq_count[0] != 3'(Entries) || dut_cmd_ready[0]) $fatal(1, "T4 queue not full");
 
-      // Rewind cancels tags 42 and 43 (younger than owner=41, head=40)
+      // Cancel the younger half. Refill slot 41 for the two-entry queue.
       dut_rewind_valid[0] = 1'b1;
-      dut_rewind_owner[0] = RobBits'(41);
+      dut_rewind_owner[0] = RobBits'(Entries == 2 ? 40 : 41);
       dut_rewind_head[0] = RobBits'(40);
       step();
       dut_rewind_valid[0] = 1'b0;
       #1;
-      if (dut_viq_count[0] != 3'd2)
-        $fatal(1, "T4 after rewind expected 2 got %0d", dut_viq_count[0]);
+      if (dut_viq_count[0] != 3'(Entries / 2)) $fatal(1, "T4 bad rewind count");
+      if (Entries == 2) begin
+        dut_cmd_valid[0] = 1'b1;
+        dut_cmd_insn[0] = enc_opivi(6'h00, 1'b1, 5'd17, 5'd1, 5'd17);
+        #1;
+        if (!dut_cmd_ready[0]) $fatal(1, "T4 rewind did not release slot");
+        step();
+        dut_cmd_valid[0] = 1'b0;
+      end
 
       // Authorize tag 40 while killing speculative tag 41
       dut_auth_valid[0] = 1'b1;
@@ -639,11 +697,11 @@ module tb_vpu_viq_chaining;
       check_vreg(0, 17, 128'h2222_2222_2222_2222_2222_2222_2222_2222, "T4_killed_v17");
       check_vreg(0, 18, 128'h3333_3333_3333_3333_3333_3333_3333_3333, "T4_rewound_v18");
       check_vreg(0, 19, 128'h4444_4444_4444_4444_4444_4444_4444_4444, "T4_rewound_v19");
-      $display("PASS T4 4-entry VIQ speculative rewind/kill isolation");
+      $display("PASS T4 %0d-entry VIQ speculative rewind/kill isolation", Entries);
     end
 
     // =========================================================================
-    // Test 5: vle32.v -> vxor.vv -> vse32.v Row-Level Chaining (Chaining=1 vs 0)
+    // Test 5: vle8.v -> vxor.vv -> vse8.v Row-Level Chaining (Chaining=1 vs 0)
     // =========================================================================
     for (int d = 0; d < 2; d++) begin
       exec_single(d, TagBits'(50), enc_vsetvli(5'd1, 5'd1, 11'h002), XLEN'(64), '0);  // e8/m4
@@ -692,6 +750,27 @@ module tb_vpu_viq_chaining;
     $display(
         "PASS T5 vle->vxor->vse e8/m4 chaining: Chain1=%0d cyc (overlap=%0d) vs Chain0=%0d cyc",
         cyc_c1, ov_c1, cyc_c0);
+
+    // Every full row takes exactly one data request. Decline all four
+    // stores on a second pass, racing a younger write to the same registers.
+    if (XLEN == 64) begin
+      for (int d = 0; d < 2; d++) begin
+        if (pair_loads[d] != 4 || pair_stores[d] != 4) $fatal(1, "T5 wrong paired beat count");
+      end
+      retry_pairs = 1;
+      seq_insns[0] = enc_vse(3'b000, 1'b1, 5'd1, 5'd8);
+      seq_rs1s[0] = XLEN'(768);
+      seq_insns[1] = enc_opivv(6'h0b, 1'b1, 5'd4, 5'd4, 5'd8);
+      seq_rs1s[1] = '0;
+      run_stream(0, 2, seq_insns, seq_rs1s, 64, cyc_c1, ov_c1);
+      retry_pairs = 0;
+      if (pair_retries[0] != 4) $fatal(1, "T5 missing pair retries");
+      for (int i = 0; i < 64; i++) begin
+        if (mem_arr[0][768+i] !== mem_arr[0][256+i]) $fatal(1, "T5 replay WAR at %0d", i);
+      end
+      for (int r = 0; r < 4; r++) check_vreg(0, 8 + r, '0, "T5 younger write");
+      $display("PASS T5b paired store retries preserve WAR ordering");
+    end
 
     // =========================================================================
     // Test 6: Mid-stream load fault precision (vstart exact) + younger cancel
@@ -866,7 +945,7 @@ module tb_vpu_viq_chaining;
     //   2: vle8.v v8, (0), v0.t              (masked VLSU load reading v0!)
     //   3: vslidedown.vi v20, v4, 3          (ROW_SLIDE_NEXT chaining)
     //   4: vle8.v v12, (0)                   (VLSU load overlapped with serial ops)
-    //   5: vmul.vv v24, v4, v12              (a_serial_exec=1 ROW_MUL)
+    //   5: vmul.vv v24, v4, v12              (chainable ROW_MUL)
     //   6: vredsum.vs v28, v12, v4           (a_serial_exec=1 ROW_REDUCE)
     //   7: vmv4r.v v16, v12                  (a_serial_exec=1 MOVE_RUN)
     seq_insns[0] = enc_vle(3'b000, 1'b1, 5'd1, 5'd4);
@@ -909,7 +988,7 @@ module tb_vpu_viq_chaining;
     //   3: vnsrl.wi v16, v12, 1              (ROW_RESIZE narrowing -> v16..v17)
     //   4: vzext.vf2 v20, v8                 (ROW_RESIZE extend -> v20..v21)
     //   5: vle16.v v24, (0)                  (VLSU load e16/m2 -> v24..v25)
-    //   6: vfadd.vv v28, v24, v4             (a_serial_exec=1 FP_STREAM)
+    //   6: vfadd.vv v28, v24, v4             (chainable FP_STREAM)
     seq_insns[0] = enc_vle(3'b101, 1'b1, 5'd1, 5'd4);
     seq_rs1s[0]  = XLEN'(0);
     seq_insns[1] = enc_opmvv(6'h30, 1'b1, 5'd4, 5'd8, 5'd12);
@@ -966,6 +1045,192 @@ module tb_vpu_viq_chaining;
     check_vreg(0, 7, {4{32'h4040_0000}}, "T9c_vfadd_3f");
     $display(
         "PASS T9 extended chaining/serialization matrix (masked, resize, slide, gather, mul/red/mv/fp)");
+
+    // Four independent e8/m2 fields. The first row of v10 must never
+    // release the second row of v8. End in a partial, unaligned chunk.
+    for (int d = 0; d < 2; d++) begin
+      exec_single(d, 170, enc_vsetvli(1, 1, 11'h001), XLEN'(29), '0);
+      for (int r = 4; r < 18; r++) host_write_vreg(d, r, '0);
+      for (int r = 0; r < 2; r++) begin
+        host_write_vreg(d, 4 + r, {16{8'd3}});
+        host_write_vreg(d, 6 + r, {16{8'd2}});
+      end
+      for (int i = 0; i < 116; i++) mem_arr[d][1+i] = 8'(i + 1);
+      seq_insns[0] = enc_vle(0, 1, 1, 8) | (32'd3 << 29);
+      seq_rs1s[0] = 1;
+      seq_insns[1] = enc_opmvv(6'h25, 1, 8, 4, 16);  // vmul
+      seq_rs1s[1] = '0;
+      run_stream(d, 2, seq_insns, seq_rs1s, 171, cyc_c1, ov_c1);
+      if ((ov_c1 != 0) != (d == 0)) $fatal(1, "vlseg -> vmul overlap %0d", ov_c1);
+      for (int r = 0; r < 2; r++) begin
+        automatic logic [127:0] exp = '0;
+        for (int b = 0; b < 16; b++)
+        if (16 * r + b < 29) exp[8*b+:8] = 8'(3 * (4 * (16 * r + b) + 1));
+        check_vreg(d, 16 + r, exp, "T10 vlseg -> vmul");
+      end
+      $display("T10 vlseg -> vmul dut=%0d cycles=%0d overlap=%0d", d, cyc_c1, ov_c1);
+
+      // WAR on the accumulator. The store must preserve its original data
+      // while the first VMACC result stalls in the multiplier pipeline.
+      seq_insns[0] = enc_vse(0, 1, 1, 8) | (32'd3 << 29);
+      seq_rs1s[0] = 259;
+      seq_insns[1] = enc_opmvv(6'h2d, 1, 4, 6, 8);
+      run_stream(d, 2, seq_insns, seq_rs1s, 173, cyc_c1, ov_c1);
+      if ((ov_c1 != 0) != (d == 0)) $fatal(1, "vsseg -> vmacc overlap %0d", ov_c1);
+      for (int i = 0; i < 116; i++)
+      if (mem_arr[d][259+i] !== 8'(i + 1)) $fatal(1, "vsseg overwritten byte %0d", i);
+      for (int r = 0; r < 2; r++) begin
+        automatic logic [127:0] exp = '0;
+        for (int b = 0; b < 16; b++) if (16 * r + b < 29) exp[8*b+:8] = 8'(4 * (16 * r + b) + 7);
+        check_vreg(d, 8 + r, exp, "T10 vsseg -> vmacc");
+      end
+      $display("T10 vsseg -> vmacc dut=%0d cycles=%0d overlap=%0d", d, cyc_c1, ov_c1);
+
+      // Unaligned single-field load into the second multiplier operand.
+      // Check both halves of every widened product, including bank one.
+      exec_single(d, 175, enc_vsetvli(1, 1, 11'h001), XLEN'(32), '0);
+      seq_insns[0] = enc_vle(0, 1, 1, 8);
+      seq_rs1s[0] = 5;
+      seq_insns[1] = enc_opmvv(6'h38, 1, 4, 8, 20);  // vwmulu
+      run_stream(d, 2, seq_insns, seq_rs1s, 176, cyc_c1, ov_c1);
+      if ((ov_c1 != 0) != (d == 0)) $fatal(1, "vle -> vwmulu overlap %0d", ov_c1);
+      for (int r = 0; r < 4; r++) begin
+        logic [127:0] exp;
+        for (int b = 0; b < 8; b++) exp[16*b+:16] = 16'(3 * (8 * r + b + 5));
+        check_vreg(d, 20 + r, exp, "T10 unaligned vle -> vwmulu");
+      end
+      seq_insns[0] = enc_vse(0, 1, 1, 8);
+      seq_rs1s[0] = 517;
+      seq_insns[1] = enc_opmvv(6'h25, 1, 4, 6, 8);
+      run_stream(d, 2, seq_insns, seq_rs1s, 178, cyc_c1, ov_c1);
+      if ((ov_c1 != 0) != (d == 0)) $fatal(1, "vse -> vmul overlap %0d", ov_c1);
+      for (int i = 0; i < 32; i++)
+      if (mem_arr[d][517+i] !== 8'(i + 5)) $fatal(1, "vse overwritten byte %0d", i);
+      for (int r = 0; r < 2; r++) check_vreg(d, 8 + r, {16{8'd6}}, "T10 stalled vmul");
+
+      // WAW without a source dependency. The load must drain its write
+      // skid before either multiplier bank can replace the same row.
+      seq_insns[0] = enc_vle(0, 1, 1, 8);
+      seq_rs1s[0] = 5;
+      run_stream(d, 2, seq_insns, seq_rs1s, 193, cyc_c1, ov_c1);
+      if ((ov_c1 != 0) != (d == 0)) $fatal(1, "vle -> vmul overlap %0d", ov_c1);
+      for (int r = 0; r < 2; r++) check_vreg(d, 8 + r, {16{8'd6}}, "T10 WAW vmul");
+    end
+    $display("PASS T10 segmented and unaligned RAW/WAR/WAW with multiply backpressure");
+
+    // Fast retirement must preserve sticky saturation across a later
+    // non-saturating operation. CSRRW reads the old value before clearing it.
+    for (int r = 0; r < 2; r++) host_write_vreg(0, 8 + r, '1);
+    for (int r = 0; r < 4; r++) host_write_vreg(0, 20 + r, {8{16'd5}});
+    for (int i = 0; i < 10; i++) seq_rs1s[i] = '0;
+    seq_insns[0] = enc_opivv(6'h20, 1, 8, 4, 10);  // vsaddu
+    seq_insns[1] = enc_opivv(6'h20, 1, 4, 6, 12);
+    seq_insns[2] = {12'h00f, 5'd1, 3'd1, 5'd2, 7'h73};
+    seq_rs1s[2] = 4;  // RDN
+    seq_insns[3] = enc_opivi(6'h2e, 1, 20, 1, 14);  // vnclipu.wi
+    seq_insns[4] = {12'h00f, 5'd1, 3'd1, 5'd2, 7'h73};  // RNU
+    seq_insns[5] = enc_opivi(6'h2e, 1, 20, 1, 16);
+    seq_insns[6] = enc_opivv(6'h20, 1, 8, 4, 18);
+    seq_insns[7] = {12'h009, 5'd1, 3'd1, 5'd2, 7'h73};
+    seq_insns[8] = {12'h009, 5'd0, 3'd2, 5'd2, 7'h73};
+    run_stream(0, 9, seq_insns, seq_rs1s, 180, cyc_c1, ov_c1);
+    if (fast_count != 5 || fixed_wait == 0)
+      $fatal(1, "Fixed fast responses=%0d CSR wait=%0d", fast_count, fixed_wait);
+    if (stream_result[2] != 1 || stream_result[4] != 4
+        || stream_result[7] != 1 || stream_result[8] != 0)
+      $fatal(1, "vxsat/vcsr read-modify-write order");
+    for (int r = 0; r < 2; r++) begin
+      check_vreg(0, 10 + r, '1, "T11 saturation");
+      check_vreg(0, 12 + r, {16{8'd5}}, "T11 exact");
+      check_vreg(0, 14 + r, {16{8'd2}}, "T11 RDN");
+      check_vreg(0, 16 + r, {16{8'd3}}, "T11 RNU");
+    end
+    $display("PASS T11 fast fixed operations, sticky vxsat, vcsr and vxrm snapshots");
+
+    // The element divider also interlocks upper-bank reads with the VLSU.
+    exec_single(0, 190, enc_vsetvli(1, 1, 11'h011), XLEN'(8), '0);
+    for (int i = 0; i < 8; i++) begin
+      for (int b = 0; b < 4; b++) mem_arr[0][4*i+b] = b == 0 ? 8'(6 * i) : 0;
+    end
+    for (int r = 0; r < 2; r++) host_write_vreg(0, 6 + r, {4{32'd3}});
+    seq_insns[0] = enc_vle(3'b110, 1, 1, 8);
+    seq_insns[1] = enc_opmvv(6'h20, 1, 8, 6, 12);
+    run_stream(0, 2, seq_insns, seq_rs1s, 191, cyc_c1, ov_c1);
+    if (ov_c1 == 0) $fatal(1, "Serialized divide");
+    check_vreg(0, 12, {32'd6, 32'd4, 32'd2, 32'd0}, "T12 div low");
+    check_vreg(0, 13, {32'd14, 32'd12, 32'd10, 32'd8}, "T12 div high");
+    $display("PASS T12 divide behind load");
+
+    // Eight fields force the element path. The last field must be tracked
+    // even when the transpose hardware handles only two to four fields.
+    for (int d = 0; d < 2; d++) begin
+      exec_single(d, 200, enc_vsetvli(1, 1, 11'h000), XLEN'(5), '0);
+      host_write_vreg(d, 4, {16{8'd3}});
+      host_write_vreg(d, 16, '0);
+      for (int i = 0; i < 40; i++) mem_arr[d][3+i] = 8'(i + 1);
+      seq_insns[0] = enc_vle(0, 1, 1, 8) | (32'd7 << 29);
+      seq_rs1s[0] = 3;
+      seq_insns[1] = enc_opmvv(6'h25, 1, 15, 4, 16);
+      run_stream(d, 2, seq_insns, seq_rs1s, 201, cyc_c1, ov_c1);
+      if ((ov_c1 != 0) != (d == 0)) $fatal(1, "vlseg8 overlap %0d", ov_c1);
+      check_vreg(d, 16, {88'd0, 8'd120, 8'd96, 8'd72, 8'd48, 8'd24}, "T13 vlseg8");
+      seq_insns[0] = enc_vse(0, 1, 1, 8) | (32'd7 << 29);
+      seq_rs1s[0] = 261;
+      seq_insns[1] = enc_opmvv(6'h25, 1, 4, 4, 15);
+      run_stream(d, 2, seq_insns, seq_rs1s, 203, cyc_c1, ov_c1);
+      if ((ov_c1 != 0) != (d == 0)) $fatal(1, "vsseg8 overlap %0d", ov_c1);
+      for (int i = 0; i < 40; i++)
+      if (mem_arr[d][261+i] !== 8'(i + 1)) $fatal(1, "vsseg8 overwritten byte %0d", i);
+
+      // Reverse the producer and consumer. Read both widened register halves
+      // from the VLSU while the multiplier is still issuing later products.
+      exec_single(d, 205, enc_vsetvli(1, 1, 11'h001), XLEN'(32), '0);
+      for (int r = 0; r < 2; r++) begin
+        host_write_vreg(d, 4 + r, {16{8'hfd}});
+        host_write_vreg(d, 6 + r, {16{8'(r + 2)}});
+      end
+      seq_insns[0] = enc_opmvv(6'h3b, 1, 4, 6, 20);  // vwmul
+      seq_insns[1] = enc_vse(3'b101, 1, 1, 20);
+      seq_rs1s[1] = 514;
+      run_stream(d, 2, seq_insns, seq_rs1s, 206, cyc_c1, ov_c1);
+      if ((ov_c1 != 0) != (d == 0)) $fatal(1, "vwmul -> vse overlap %0d", ov_c1);
+      for (int i = 0; i < 32; i++) begin
+        if ({mem_arr[d][515+2*i], mem_arr[d][514+2*i]} !== 16'(-3 * (2 + i / 16)))
+          $fatal(1, "vwmul -> vse mismatch at element %0d", i);
+      end
+    end
+    $display("PASS T13 eight-field load/store and signed widening producer");
+
+    // At e32,m4, ei16 reads only v24..v25. Wait for those indices, then
+    // allow a disjoint load to v28..v31 to overlap the source row sweep.
+    seq_insns[0] = enc_vle(3'b101, 1'b1, 5'd1, 5'd24);
+    seq_rs1s[0]  = XLEN'(0);
+    seq_insns[1] = enc_opivv(6'h0e, 1'b1, 5'd16, 5'd24, 5'd8);
+    seq_rs1s[1]  = '0;
+    seq_insns[2] = enc_vle(3'b110, 1'b1, 5'd1, 5'd28);
+    seq_rs1s[2]  = XLEN'(128);
+    for (int d = 0; d < 2; d++) begin
+      exec_single(d, TagBits'(170), enc_vsetvli(5'd1, 5'd1, 11'h012), XLEN'(16), '0);
+      for (int i = 0; i < 16; i++) begin
+        mem_arr[d][2*i] = byte'(15 - i);
+        mem_arr[d][2*i+1] = 0;
+      end
+      for (int r = 0; r < 4; r++) begin
+        logic [127:0] source;
+        for (int i = 0; i < 4; i++) source[i*32+:32] = 32'h1234_0000 + 4 * r + i;
+        host_write_vreg(d, 16 + r, source);
+        for (int i = 0; i < 16; i++) mem_arr[d][128+16*r+i] = byte'(r + 1);
+      end
+      run_stream(d, 3, seq_insns, seq_rs1s, 180, cyc_c1, ov_c1);
+      if (ov_c1 == 0) $fatal(1, "T14 independent load serialized behind ei16");
+      for (int r = 0; r < 4; r++) begin
+        logic [127:0] reversed;
+        for (int i = 0; i < 4; i++) reversed[i*32+:32] = 32'h1234_000f - 4 * r - i;
+        check_vreg(d, 8 + r, reversed, "T14_ei16");
+        check_vreg(d, 28 + r, {16{8'(r + 1)}}, "T14_load");
+      end
+      $display("PASS T14 ei16 e32/m4 DUT=%0d cycles=%0d overlap=%0d", d, cyc_c1, ov_c1);
+    end
 
     $display("PASS: tb_vpu_viq_chaining XLEN=%0d", XLEN);
     $finish;

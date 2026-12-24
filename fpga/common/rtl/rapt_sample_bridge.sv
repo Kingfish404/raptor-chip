@@ -18,7 +18,7 @@ module rapt_sample_bridge #(
 );
   localparam logic [63:0] ControlBase = 64'h1f00_0000;
   localparam int DirtyWords = int'(RamBytes >> 18);
-  localparam int DirtyBits = $clog2(DirtyWords);
+  localparam int DirtyBits = DirtyWords > 1 ? $clog2(DirtyWords) : 1;
   typedef enum logic [1:0] {
     Memory,
     Control,
@@ -37,8 +37,14 @@ module rapt_sample_bridge #(
   logic cfg_wr;
   logic [63:0] cfg_rdata, local_rdata;
   logic [15:0] cfg_raddr;
-  axi4_if #(.XLEN(XLEN)) debug_mem ();
-  axi4_if #(.XLEN(XLEN)) zero_mem ();
+  axi4_if #(
+      .XLEN(XLEN),
+      .DataW(XLEN)
+  ) debug_mem ();
+  axi4_if #(
+      .XLEN(XLEN),
+      .DataW(XLEN)
+  ) zero_mem ();
   logic zero_busy, zero_done, zero_error;
   logic [1:0] zero_state;
   logic [63:0] zero_address;
@@ -260,7 +266,7 @@ module rapt_sample_bridge #(
   assign dirty_waddr = clear_busy ? clear_index : dirty_last_index;
   assign dirty_wdata = clear_busy ? 64'b0 : dirty_read | (64'b1 << dirty_bit);
   always_ff @(posedge clk) begin
-    dirty_read <= dirty[dirty_write?dirty_index : ra[DirtyBits+2:3]];
+    dirty_read <= dirty[DirtyWords==1?'0 : dirty_write?dirty_index : ra[DirtyBits+2:3]];
     if (clear_busy || dirty_pending) dirty[dirty_waddr] <= dirty_wdata;
     if (dirty_write) begin
       dirty_last_index <= dirty_index;

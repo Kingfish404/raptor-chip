@@ -1,8 +1,8 @@
 `include "rapt_sva.svh"
 
 // Independent 128-bit VRF read and write ports feed both the pipelined element
-// units (FMA, format/int-fp converts, estimates) and the 128-bit row-parallel
-// simple FP unit (min/max, sgnj, class, compares). Prefetch, issue/execute and
+// units (converts, estimates, compact FMA) and the 128-bit row-parallel
+// FP units (FMA, min/max, sgnj, class, compares). Prefetch, issue/execute and
 // writeback overlap on the 1R1W VRF.
 module rapt_vpu_fp_stream #(
     parameter int VLEN = 128,
@@ -16,6 +16,10 @@ module rapt_vpu_fp_stream #(
     input logic [1:0] src_size,
     input logic [1:0] dst_size,
     input logic row_mode,
+    input logic piped_row,
+    input logic commit_enable,
+    input logic [3:0] rsp_lanes,
+    input logic [127:0] rsp_row,
     input logic mask_result,
     input logic masked,
     input logic vector_vs1,
@@ -120,11 +124,11 @@ module rapt_vpu_fp_stream #(
   wire issue_step = active && !row_mode && issuing_q && (!issue_enabled || req_ready);
   wire issue_end = issue_q == last || is_row_end(issue_q[2:0], src_size);
   assign issue_half = active && !row_mode ? half_offset(issue_q[2:0], src_size) : 3'd0;
-  assign req_valid = active && !row_mode && issuing_q && issue_enabled;
+  assign req_valid = active && issuing_q && (piped_row || (!row_mode && issue_enabled));
 
-  wire write_done = active && write_pending_q && (!wr_valid || wr_ready);
+  wire write_done = active && commit_enable && write_pending_q && (!wr_valid || wr_ready);
   wire row_can_exec = active && row_mode && issuing_q
-      && (mask_result || !write_pending_q || write_done);
+      && (piped_row ? req_ready : (mask_result || !write_pending_q || write_done));
   assign row_exec_valid = row_can_exec;
 
   assign last_source = uses_vd ? VD : vector_vs1 ? VS1 : VS2;
@@ -136,8 +140,12 @@ module rapt_vpu_fp_stream #(
   assign vs1_data = returning_last && returned_q == VS1 ? rd_rdata : prefetch_vs1_q;
   assign vd_data = returning_last && returned_q == VD ? rd_rdata : prefetch_vd_q;
   wire next_row = load_operands && fetch_offset_q != elem_row_offset(last, src_size);
-  wire [OffsetBits-1:0] read_offset = fetch_offset_q + OffsetBits'(next_row);
-  assign read_source = next_row ? VS2 : fetch_q;
+  // Once the last operand is in flight, the next possible read is VS2 of
+  // the following row. Prepare its address before arithmetic credits arrive.
+  wire preview_vs2 = fetch_q == NONE;
+  wire [OffsetBits-1:0] read_offset = fetch_offset_q + OffsetBits'(preview_vs2);
+  assign read_source = preview_vs2 ? VS2 : fetch_q;
+  `RAPT_SVA_IMPLY(clock, reset, VPU_FP_NEXT_ROW, next_row, preview_vs2)
   logic [4:0] regno;
   always_comb begin
     case (read_source)
@@ -147,10 +155,10 @@ module rapt_vpu_fp_stream #(
     endcase
   end
   wire [RowBits-1:0] read_base = RowBits'(regno) * RowBits'(VLEN / 128);
-  assign wr_valid = active && write_pending_q && (|written_q);
+  assign wr_valid = active && commit_enable && write_pending_q && (|written_q);
   assign wr_addr = RowBits'(vd) * RowBits'(VLEN / 128)
       + (row_mode && mask_result ? mask_addr : RowBits'(wb_offset_q));
-  assign rd_valid = active && read_source != NONE;
+  assign rd_valid = active && (!preview_vs2 || next_row);
   assign rd_addr = read_source == MASK ? mask_addr
       : read_source == OLD_MASK ? read_base + mask_addr
       : read_base + RowBits'(read_offset);
@@ -181,16 +189,25 @@ module rapt_vpu_fp_stream #(
         : row_double ? (IndexBits'({fetch_offset_q, 1'b0}) + IndexBits'(2))
         : (IndexBits'({fetch_offset_q, 2'b00}) + IndexBits'(4));
   end
+  wire [3:0] write_lanes = piped_row ? rsp_lanes : row_lane_active;
   wire [7:0] row_vec_we = row_double
-      ? {{4{row_lane_active[1]}}, {4{row_lane_active[0]}}}
-      : {{2{row_lane_active[3]}}, {2{row_lane_active[2]}},
-         {2{row_lane_active[1]}}, {2{row_lane_active[0]}}};
+      ? {{4{write_lanes[1]}}, {4{write_lanes[0]}}}
+      : {{2{write_lanes[3]}}, {2{write_lanes[2]}},
+         {2{write_lanes[1]}}, {2{write_lanes[0]}}};
   wire row_mask_any = mask_dirty_q || (|row_lane_active);
 
   // Element-streamed retirement (FMA, converts, estimates). Disabled lanes need
   // neither a request nor a tag. Byte enables preserve undisturbed destination lanes.
   wire can_retire = active && !row_mode && retire_q != issue_q && (!write_pending_q || write_done);
-  assign rsp_ready = can_retire && retire_enabled;
+  // A row carries its own original lane enables through the arithmetic FIFO.
+  // The current issue mask can already refer to a completely different row.
+  wire can_take_row = active && piped_row && (!write_pending_q || write_done);
+  wire take_row = can_take_row && rsp_valid;
+  wire [OffsetBits-1:0] retire_row = elem_row_offset(retire_q, dst_size);
+  wire [IndexBits-1:0] next_retire = retire_row == elem_row_offset(last, dst_size)
+      ? last + 1'b1 : row_double ? IndexBits'({retire_row, 1'b0}) + IndexBits'(2)
+          : IndexBits'({retire_row, 2'b00}) + IndexBits'(4);
+  assign rsp_ready = can_take_row || (can_retire && retire_enabled);
   wire retire_step = can_retire && (!retire_enabled || rsp_valid);
   wire retire_end = retire_q == last || is_row_end(retire_q[2:0], dst_size);
   wire [2:0] retire_half = half_offset(retire_q[2:0], dst_size);
@@ -211,7 +228,9 @@ module rapt_vpu_fp_stream #(
   always_ff @(posedge clock) begin
     if (load_old_mask) begin
       wr_wdata <= rd_rdata;
-    end else if (row_can_exec) begin
+    end else if (take_row) begin
+      wr_wdata <= rsp_row;
+    end else if (row_can_exec && !piped_row) begin
       if (!mask_result) begin
         wr_wdata <= row_result;
       end else begin
@@ -290,7 +309,12 @@ module rapt_vpu_fp_stream #(
         written_q <= '0;
         write_pending_q <= 1'b0;
       end
-      if (row_can_exec) begin
+      if (take_row) begin
+        retire_q <= next_retire;
+        written_q <= row_vec_we;
+        wb_offset_q <= retire_row;
+        write_pending_q <= 1'b1;
+      end else if (row_can_exec && !piped_row) begin
         retire_q <= row_next_idx;
         if (!mask_result) begin
           written_q <= row_vec_we;

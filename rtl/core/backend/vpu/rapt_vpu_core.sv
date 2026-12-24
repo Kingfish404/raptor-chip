@@ -1,4 +1,4 @@
-`include "rapt_sva.svh"
+`include "rapt.svh"
 // Core-facing VPU composition with immutable retirement metadata,
 // parameterized 1..4-entry VIQ, and optional row-level VLSU <-> VALU chaining.
 // authorize_tag names the current ROB head; head_safe supplies its
@@ -17,6 +17,8 @@ module rapt_vpu_core #(
     parameter int XLEN = 64,
     parameter int VLEN = 128,
     parameter int ELEN = 64,
+    parameter int MemBits = `RAPT_VLSU_MEM_BITS,
+    parameter int SizeBits = MemBits == 128 ? 3 : 2,
     parameter int TagBits = RobBits + GenerationBits,
     parameter int BankBits = 64,
     parameter int Banks = 2,
@@ -68,6 +70,7 @@ module rapt_vpu_core #(
     output logic                    kill_blocked,
     output logic                    busy,
     output logic                    post_commit_busy,
+    output logic                    fixed_pending,
     output logic [31:0]             vreg_wr_busy,
     output logic [2:0]              viq_count,
     output logic                    rsp_valid,
@@ -87,9 +90,10 @@ module rapt_vpu_core #(
     input  logic                    mem_ready,
     output logic                    mem_write,
     output logic                    mem_probe,
+    output logic                    mem_pair_more,
     output logic [XLEN-1:0]         mem_addr,
-    output logic [1:0]              mem_size,
-    output logic [63:0]             mem_wdata,
+    output logic [SizeBits-1:0]              mem_size,
+    output logic [MemBits-1:0]             mem_wdata,
     output logic [TagBits-1:0]      mem_tag,
     output logic [$clog2(VLEN):0]   mem_index,
     output logic [2:0]              mem_field,
@@ -99,7 +103,8 @@ module rapt_vpu_core #(
     input  logic [$clog2(VLEN):0]   mem_rsp_index,
     input  logic [2:0]              mem_rsp_field,
     input  logic                    mem_rsp_probe,
-    input  logic [63:0]             mem_rdata,
+    input  logic [MemBits-1:0]             mem_rdata,
+    input  logic                    mem_retry,
     input  logic                    mem_fault,
     input  logic                    mem_non_idempotent,
     input  logic [XLEN-1:0]         mem_cause,
@@ -120,6 +125,7 @@ module rapt_vpu_core #(
   assign authorize_ready = vpu_authorize_valid && vpu_authorize_ready;
 
   rapt_vpu #(
+      .MemBits(MemBits),
       .XLEN(XLEN),
       .VLEN(VLEN),
       .ELEN(ELEN),
@@ -181,6 +187,7 @@ module rapt_vpu_core #(
       .kill_blocked(kill_blocked),
       .busy(busy),
       .post_commit_busy(post_commit_busy),
+      .fixed_pending(fixed_pending),
       .vreg_wr_busy(vreg_wr_busy),
       .viq_count(viq_count),
       .rsp_valid(rsp_valid),
@@ -202,6 +209,7 @@ module rapt_vpu_core #(
       .mem_ready(mem_ready),
       .mem_write(mem_write),
       .mem_probe(mem_probe),
+      .mem_pair_more(mem_pair_more),
       .mem_addr(mem_addr),
       .mem_size(mem_size),
       .mem_wdata(mem_wdata),
@@ -215,6 +223,7 @@ module rapt_vpu_core #(
       .mem_rsp_field(mem_rsp_field),
       .mem_rsp_probe(mem_rsp_probe),
       .mem_rdata(mem_rdata),
+      .mem_retry(mem_retry),
       .mem_fault(mem_fault),
       .mem_non_idempotent(mem_non_idempotent),
       .mem_cause(mem_cause),

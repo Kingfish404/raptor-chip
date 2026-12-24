@@ -2,6 +2,12 @@
 bmc_chain1 bmc chain1
 bmc_chain0 bmc chain0
 cover_chain1 cover chain1
+bmc_chain1_rv64_2 bmc chain1_rv64_2
+bmc_chain0_rv64_2 bmc chain0_rv64_2
+cover_chain1_rv64_2 cover chain1_rv64_2
+bmc_chain1_rv32_2 bmc chain1_rv32_2
+bmc_chain0_rv32_2 bmc chain0_rv32_2
+cover_chain1_rv32_2 cover chain1_rv32_2
 
 [options]
 bmc: mode bmc
@@ -15,8 +21,12 @@ cover: smtbmc bitwuzla
 
 [script]
 plugin -i slang
-chain1: read_slang --single-unit -DSYNTHESIS -DRAPT_RV64 -I. rapt_vpu_decode.sv rapt_vpu_geometry.sv rapt_vpu_viq.sv rapt_vpu_scoreboard.sv rapt_vpu_vrf_arb.sv formal_vpu_viq_chaining.sv
-chain0: read_slang --single-unit -DSYNTHESIS -DRAPT_RV64 -I. -G Chaining=0 rapt_vpu_decode.sv rapt_vpu_geometry.sv rapt_vpu_viq.sv rapt_vpu_scoreboard.sv rapt_vpu_vrf_arb.sv formal_vpu_viq_chaining.sv
+chain1: read_slang --single-unit -DSYNTHESIS -I. -DRAPT_RV64 -GChaining=1 *.sv
+chain0: read_slang --single-unit -DSYNTHESIS -I. -DRAPT_RV64 -GChaining=0 *.sv
+chain1_rv64_2: read_slang --single-unit -DSYNTHESIS -I. -DRAPT_RV64 -GEntries=2 -GChaining=1 *.sv
+chain0_rv64_2: read_slang --single-unit -DSYNTHESIS -I. -DRAPT_RV64 -GEntries=2 -GChaining=0 *.sv
+chain1_rv32_2: read_slang --single-unit -DSYNTHESIS -I. -GXLEN=32 -GEntries=2 -GChaining=1 *.sv
+chain0_rv32_2: read_slang --single-unit -DSYNTHESIS -I. -GXLEN=32 -GEntries=2 -GChaining=0 *.sv
 prep -top formal_vpu_viq_chaining
 memory_map
 

@@ -318,17 +318,17 @@ export function buildArchitecture(data) {
         'A hit refills the requesting L1 TLB, and a miss proceeds to its walker. ' +
         'The L2 TLB is independent of the L2 cache.'),
       block(
-        'iptw', 'Instruction walker', 'Sv32 / Sv39', 328, 436, 220, 70, 'memory',
+        'iptw', 'Instruction walker', 'Sv32 / Sv39 / Sv48', 328, 436, 220, 70, 'memory',
         ['rapt_cached_ptw', 'rapt_ptw', 'rapt_l1i'],
         'The instruction-side walker obtains PTEs through the memory bus. A ' +
         'cancelled accepted read is drained without refilling translation caches.',
-        [['RV64 guest', 'VS-stage Sv39 → G-stage Sv39x4']]),
+        [['RV64 guest', 'VS-stage Sv39/Sv48 \u2192 G-stage Sv39x4/Sv48x4']]),
       block(
         'dptw', 'Data walker', 'Shared by load & store', 596, 436, 220, 70, 'memory',
         ['rapt_cached_ptw', 'rapt_ptw', 'rapt_l1d'],
         'Load/store translation shares a data walker. A/D bits use software ' +
         'management (Svade); PTE access can require publication of dirty cache data.',
-        [['RV64 guest', 'VS-stage Sv39 → G-stage Sv39x4']]),
+        [['RV64 guest', 'VS-stage Sv39/Sv48 \u2192 G-stage Sv39x4/Sv48x4']]),
       block(
         'mshr', 'Miss tracking', `${value('l1d_mshrs')} MSHRs · IOQ replay`, 908, 328, 192, 70,
         'memory', ['rapt_l1d_mshr'],

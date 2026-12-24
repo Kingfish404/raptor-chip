@@ -39,6 +39,7 @@ module rapt_rou_commit_window #(
     input logic serialize_in_flight,
     input logic serial_restart,
     input logic recieved_trap,
+    input logic hold_retirement,
     input logic sq_ready,
     input logic sq_empty,
     input logic writeback_done,
@@ -340,7 +341,7 @@ module rapt_rou_commit_window #(
     // Resolve external grants for the complete prefix in parallel.
     wire store_ready = !prefix_store_q[c] || sq_ready;
     wire ordered_ready = !prefix_drain_q[c] || drain_ready;
-    assign commit_fire[c] = !reset && !recieved_trap && prefix_ready_q[c]
+    assign commit_fire[c] = !reset && !recieved_trap && !hold_retirement && prefix_ready_q[c]
         && (c == 0 || !serialize_in_flight) && store_ready && ordered_ready;
 `ifdef RAPT_SVA_ACTIVE
     // Compare the grant-independent decision with a scan of the registered owners.
@@ -350,7 +351,7 @@ module rapt_rou_commit_window #(
       automatic int branches = 0;
       automatic logic bpu_mispred_seen = 0;
       automatic logic ras_seen = 0;
-      expected_fire = !reset && !recieved_trap;
+      expected_fire = !reset && !recieved_trap && !hold_retirement;
       for (int i = 0; i <= c; i++) begin
         automatic logic special = head_trap_q[i] || head_special_non_trap_q[i]
             || (i == 0 && serialize_in_flight);
@@ -418,7 +419,7 @@ module rapt_rou_commit_window #(
   assign commit_branch_mispredict = |retiring_mispredict;
   assign head0_valid = recieved_trap || commit_fire[0];
   wire grant_redirect = flush_on_grant_q[{drain_ready, sq_ready}];
-  assign head0_flush = recieved_trap || (!reset && grant_redirect);
+  assign head0_flush = recieved_trap || (!reset && !hold_retirement && grant_redirect);
 `ifdef RAPT_SVA_ACTIVE
   wire commit_redirect = commit_branch_mispredict || (commit_fire[0]
       && ((serialize_in_flight && serial_restart) || head_trap_q[0] || head_atomic_q));

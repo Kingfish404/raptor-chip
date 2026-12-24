@@ -571,3 +571,84 @@ does not establish whole-suite Geekbench score accuracy.
 Observe the environment's board locks before any programming or CPU reset.
 Boards may share forwarding or storage infrastructure. A different JTAG cable
 does not by itself establish that reprogramming is independent of a busy board.
+
+## RVV Pixman RGBA32 SRC_OVER (P0-2B)
+
+Run from the repository root with matching vector-capable NEMU reference libraries.
+Chaining is enabled with four entries on `default-w4-l2` and two on `default`.
+The tables below isolate the historical VIQ change at `a19d5cdb`. See
+[Pass 1B](../../docs/rvv_pass1b.md) for the combined results.
+
+```sh
+source env.sh
+for x in 64 32; do
+  make build-rv"$x" RAPT_CONFIG=default-w4-l2 DIFFTEST=1 BUILD_PROFILE=viq \
+    SIM_TRACE=0 SIM_OPT=-O1 VERILATOR_JOBS=4 NPROC=4
+  make -C verification/subsystem vector-pixman-bench XLEN="$x" \
+    VECTOR_NPC="$RAPTOR_HOME/sim/build/viq/riscv${x}-npc-sim" \
+    BUILD_DIR="$RAPTOR_HOME/verification/build/pixman-rv$x" \
+    RISCV_CC=riscv64-elf-gcc RISCV_OBJCOPY=riscv64-elf-objcopy
+done
+```
+
+Each iteration blends the same 16 pixels in 38 instructions with VLEN 128.
+The first run checks 64 output bytes and sticky saturation. The second records
+cycles for the 608 retirements from `pixman_begin` through the final branch.
+The warm interval spans retirements 39 to 571 at the same `vsetivli` PC.
+The first and last iterations are excluded from that interval.
+
+| XLEN | 16 iterations, base -> unlocked | Mean cycles/iteration | Warm cycles/iteration | Reduction in mean | Retirement signature |
+| --- | ---: | ---: | ---: | ---: | --- |
+| RV64 | 3897 -> 3545 | 243.5625 -> 221.5625 | 237 -> 215 | 9.03% | `55d6bdf1fe21dda5` |
+| RV32 | 7642 -> 7290 | 477.6250 -> 455.6250 | 466 -> 444 | 4.61% | `d5cea111fe21dda5` |
+
+The baseline is `d489d3b4`. Both models ran byte-identical images per XLEN
+with Verilator 5.055 and NEMU Difftest. The narrowing temporary uses `v28`
+to avoid a baseline monitor ambiguity on consecutive writes to the same
+destination. The signatures match at both warm boundaries and iteration 16.
+The monitor checks the sticky bit when pending fixed operations drain and
+continues checking rounding mode and the other vector CSRs on each comparison.
+
+Restoring only the fixed-point lock in an experimental build restored the
+baseline counts on both widths. Restoring only multiply serialization or
+only the memory alignment and field restrictions left the unlocked counts
+unchanged. Restoring all three matched the baseline. These are measurements
+of this instruction order and memory layout.
+
+With four fields, an odd byte address and VL 29, the VIQ test measured the
+following cycles with chaining disabled and enabled. It also checks eight
+fields, multiply write stalls, division, widening, and CSR ordering.
+
+| Directed pair | RV64 off -> on | RV32 off -> on |
+| --- | ---: | ---: |
+| `vlseg4e8` then `vmul` | 139 -> 132 | 229 -> 222 |
+| `vsseg4e8` then `vmacc` | 178 -> 166 | 238 -> 226 |
+
+### VPU timing and verification
+
+The RV64 `rapt_vpu_core` runs used Yosys 0.72+113 with slang and OpenSTA
+3.0.1. Run `make -C synth/yosys sta MODULE=vpu RAPT_CONFIG=default-w4-l2 EXTRA_DEFINES=-DRAPT_RV64 PDK=nangate45`
+and repeat with `PDK=asap7`. Both use a 10 ns clock, 2 ns I/O delay, 5 fF
+output load and the same abstract Sky130 SRAM model. Compare within each PDK.
+The Fmax estimate uses `1000 / (10 - WNS)` with delays fixed. The register
+column uses `1000 / reg_setup_budget_ns`. These are pre-layout block estimates.
+The worst paths start at synchronous reset and end in the VRF SRAM.
+Both ASAP7 runs emitted the same ten Liberty timing-group warnings.
+
+| Library | Area (um^2) | WNS (ns) | Fmax estimate (MHz) | Register paths (MHz) |
+| --- | ---: | ---: | ---: | ---: |
+| Nangate45 | 273115.95 -> 273439.14 (+0.118%) | +2.6420 -> +2.0609 (-0.5810) | 135.91 -> 125.96 (-9.95) | 155.12 -> 145.07 (-10.05) |
+| ASAP7 | 31227.34 -> 31340.35 (+0.362%) | +4.4617 -> +4.1004 (-0.3613) | 180.56 -> 169.50 (-11.06) | 236.67 -> 227.45 (-9.22) |
+
+Both widths passed the 13 VIQ cases, segment/gather tests, ROB commit tests,
+fixed and multiply/divide checks, first-use and interrupt tests, 9512 RVV
+catalog cases, and streaming benchmarks. All nine short loops per XLEN matched
+baseline cycle counts. Vector memory passed 760 RV64 and 759 RV32 cases.
+The VIQ bounded checks passed at depth 16 with chaining on and off. The memory
+response proofs covered all three configurations and detected five mutations.
+
+Native SV, RTL structure, config macros, repository formatting and the RV64
+`default` STA frontend check passed. Strict `make lint` and `make lint-rv64`
+failed on the same 234 and 239 warnings as the baseline. Warning comparisons
+ignore line and column movement. Nonfatal lint also matched the baseline on
+`default-w4-l2` (374 and 379 warnings).

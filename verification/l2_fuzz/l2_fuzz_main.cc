@@ -27,14 +27,52 @@
 #define L2_FUZZ_PADDR_BITS 34
 #endif
 
+#ifndef L2_FUZZ_DATA_W
+#define L2_FUZZ_DATA_W L2_FUZZ_XLEN
+#endif
+
+// Verilator exposes wide payloads as arrays of little-endian 32-bit lanes.
+#if L2_FUZZ_DATA_W == 128
+using Beat = unsigned __int128;
+static Beat get_beat(const VlWide<4>& port) {
+  Beat value = 0;
+  for (int i = 0; i < 4; ++i) value |= Beat(port[i]) << (32 * i);
+  return value;
+}
+static void set_beat(VlWide<4>& port, Beat value) {
+  for (int i = 0; i < 4; ++i) port[i] = uint32_t(value >> (32 * i));
+}
+static Beat random_beat(std::mt19937_64& rng) {
+  Beat high = rng();
+  return (high << 64) | rng();
+}
+#else
+using Beat = uint64_t;
+static Beat get_beat(Beat value) { return value; }
+template <class T>
+static void set_beat(T& port, Beat value) { port = T(value); }
+static Beat random_beat(std::mt19937_64& rng) { return rng(); }
+#endif
+
+static std::string beat_hex(Beat value) {
+  std::string digits(L2_FUZZ_DATA_W / 4, '0');
+  for (auto it = digits.rbegin(); it != digits.rend(); ++it) {
+    *it = "0123456789abcdef"[value & 15];
+    value >>= 4;
+  }
+  return digits;
+}
+
 static constexpr int kXlen = L2_FUZZ_XLEN;
-static constexpr int kWordBytes = kXlen / 8;
+static constexpr int kWordBytes = L2_FUZZ_DATA_W / 8;
+static constexpr int kLanes = L2_FUZZ_DATA_W / kXlen;
+static constexpr int kSize = kWordBytes == 16 ? 4 : kWordBytes == 8 ? 3 : 2;
 static constexpr int kLineWords = 1 << L2_FUZZ_LINE_LEN;
 static constexpr int kLineBytes = kLineWords * kWordBytes;
 static constexpr int kSetBits = L2_FUZZ_LEN;
 static constexpr uint64_t kLineMask = ~uint64_t(kLineBytes - 1);
 static constexpr uint64_t kWordMask = ~uint64_t(kWordBytes - 1);
-static constexpr uint64_t kWordFullMask = (kXlen == 64) ? ~uint64_t(0) : 0xffffffffULL;
+static constexpr Beat kWordFullMask = kXlen == 32 ? 0xffffffffU : ~Beat(0);
 static constexpr uint64_t kStrbFullMask = (1ULL << kWordBytes) - 1;
 static constexpr uint64_t kPmemBase = 0x80000000ULL;
 static constexpr uint64_t kMmioBase = 0x10000000ULL;
@@ -51,7 +89,7 @@ struct InnerReadReq {
   bool cacheable;
   bool d_client;
   bool had_err;
-  uint64_t words[16];
+  Beat words[16];
 };
 
 struct InnerWriteReq {
@@ -63,8 +101,8 @@ struct InnerWriteReq {
   uint8_t cache;
   bool cacheable;
   bool bufferable;
-  std::vector<uint64_t> wdata;
-  std::vector<uint8_t> wstrb;
+  std::vector<Beat> wdata;
+  std::vector<uint16_t> wstrb;
   std::vector<uint64_t> beat_addrs;
   size_t w_sent;
   bool aw_sent;
@@ -98,20 +136,20 @@ struct OuterWriteTx {
 struct L1DLine {
   bool present = false;
   bool dirty = false;
-  uint64_t words[kLineWords] = {};
+  Beat words[kLineWords] = {};
   uint32_t dirty_mask = 0;
 };
 
 struct AxiStallShadow {
   bool valid = false;
   uint64_t addr = 0;
-  uint64_t data = 0;
+  Beat data = 0;
   uint8_t id = 0;
   uint8_t len = 0;
   uint8_t size = 0;
   uint8_t burst = 0;
   uint8_t cache = 0;
-  uint8_t strb = 0;
+  uint16_t strb = 0;
   uint8_t resp = 0;
   bool last = false;
 };
@@ -131,23 +169,27 @@ static bool is_d_client(uint8_t id) {
   return id == 2 || (id >= 8 && id <= 15);
 }
 
-static uint64_t read_word(const std::map<uint64_t, uint64_t>& mem, uint64_t addr) {
+static Beat read_word(const std::map<uint64_t, Beat>& mem, uint64_t addr) {
   uint64_t waddr = addr & kWordMask;
   auto it = mem.find(waddr);
   if (it != mem.end()) return it->second & kWordFullMask;
   // Deterministic non-zero backing pattern per address.
   uint64_t v = (waddr * 0x9e3779b97f4a7c15ULL) ^ 0x5a5a5a5a12345678ULL;
+#if L2_FUZZ_DATA_W == 128
+  return (Beat(~v) << 64) | v;
+#else
   return v & kWordFullMask;
+#endif
 }
 
-static void write_word(std::map<uint64_t, uint64_t>& mem, uint64_t addr,
-                       uint64_t data, uint8_t strb) {
+static void write_word(std::map<uint64_t, Beat>& mem, uint64_t addr,
+                       Beat data, uint16_t strb) {
   uint64_t waddr = addr & kWordMask;
-  uint64_t oldv = read_word(mem, waddr);
-  uint64_t newv = oldv;
+  Beat oldv = read_word(mem, waddr);
+  Beat newv = oldv;
   for (int b = 0; b < kWordBytes; b++) {
     if (strb & (1U << b)) {
-      uint64_t mask = 0xffULL << (b * 8);
+      Beat mask = Beat(0xff) << (b * 8);
       newv = (newv & ~mask) | (data & mask);
     }
   }
@@ -225,6 +267,8 @@ int main(int argc, char** argv) {
       err_pct = 8; m_wready_pct = 45; break;
     case 6: // Extreme 2-set thrashing + CBO + dirty L1D probes + burst writes
       num_sets_hot = 2; num_tags_hot = 14; m_wready_pct = 50; break;
+    case 7: // Interleave four physical streams with windows of conflicting writes.
+      ooo_r_pct = 90; r_min_lat = 28; r_max_lat = 80; break;
     default: break;
   }
 
@@ -234,15 +278,15 @@ int main(int argc, char** argv) {
     dut->s_arsize = 0; dut->s_arburst = 1; dut->s_arcache = 0xf; dut->s_rready = 1;
     dut->s_awvalid = 0; dut->s_awaddr = 0; dut->s_awid = 0; dut->s_awlen = 0;
     dut->s_awsize = 0; dut->s_awburst = 1; dut->s_awcache = 0xf;
-    dut->s_wvalid = 0; dut->s_wdata = 0; dut->s_wstrb = 0; dut->s_wlast = 0;
+    dut->s_wvalid = 0; set_beat(dut->s_wdata, 0); dut->s_wstrb = 0; dut->s_wlast = 0;
     dut->s_bready = 1;
-    dut->m_arready = 1; dut->m_rvalid = 0; dut->m_rdata = 0; dut->m_rid = 0;
+    dut->m_arready = 1; dut->m_rvalid = 0; set_beat(dut->m_rdata, 0); dut->m_rid = 0;
     dut->m_rresp = 0; dut->m_rlast = 0;
     dut->m_awready = 1; dut->m_wready = 1; dut->m_bvalid = 0; dut->m_bid = 0; dut->m_bresp = 0;
     dut->cbo_inval_i = 0; dut->cbo_block_i = 0;
     dut->probe_ready_i = 0; dut->probe_release_valid_i = 0;
     dut->probe_release_addr_i = 0; dut->probe_release_data_i = 0;
-    dut->release_valid_i = 0; dut->release_addr_i = 0; dut->release_data_i = 0;
+    dut->release_valid_i = 0; dut->release_addr_i = 0; set_beat(dut->release_data_i, 0);
     dut->release_has_data_i = 0; dut->release_mask_i = 0; dut->release_last_i = 0;
     dut->l1d_writeback_pending_i = 0;
   };
@@ -258,8 +302,8 @@ int main(int argc, char** argv) {
 
   const bool boom_mode = dut->dbg_boom != 0;
 
-  std::map<uint64_t, uint64_t> golden_mem;
-  std::map<uint64_t, uint64_t> backing_mem;
+  std::map<uint64_t, Beat> golden_mem;
+  std::map<uint64_t, Beat> backing_mem;
   std::map<uint64_t, L1DLine> l1d_lines;
 
   // In-flight inner state.
@@ -280,7 +324,7 @@ int main(int argc, char** argv) {
   std::deque<OuterWriteTx> m_aw_q;
   bool m_r_holding = false;
   size_t m_r_hold_idx = 0;
-  uint64_t m_r_hold_data = 0;
+  Beat m_r_hold_data = 0;
   uint8_t m_r_hold_id = 0, m_r_hold_resp = 0;
   bool m_r_hold_last = false;
   bool m_b_holding = false;
@@ -305,6 +349,7 @@ int main(int argc, char** argv) {
   // Protocol stability shadows.
   AxiStallShadow sh_m_ar, sh_m_aw, sh_m_w, sh_s_r, sh_s_b;
 
+  unsigned pf_allocs = 0, merges = 0, full_puts = 0, peak_slots = 0;
   uint64_t total_reads = 0, total_writes = 0, total_probes = 0;
   uint64_t total_releases = 0, total_cbos = 0, total_errs = 0;
   uint64_t last_progress_cyc = 0;
@@ -314,7 +359,7 @@ int main(int argc, char** argv) {
   for (int s = 0; s < num_sets_hot; s++) {
     for (int t = 0; t < num_tags_hot; t++) {
       uint64_t set_off = uint64_t(s) * kLineBytes;
-      uint64_t tag_stride = uint64_t(1ULL << (kSetBits + L2_FUZZ_LINE_LEN + (kXlen == 64 ? 3 : 2)));
+      uint64_t tag_stride = uint64_t(1ULL << (kSetBits + L2_FUZZ_LINE_LEN + kSize));
       uint64_t base = kPmemBase;
       if (L2_FUZZ_PADDR_BITS >= 34 && (t % 3 == 2)) base = 0x100000000ULL;
       hot_lines.push_back(base + uint64_t(t) * tag_stride + set_off);
@@ -326,7 +371,9 @@ int main(int argc, char** argv) {
     return has_cur_ar || has_cur_wr || !b_wait_q.empty() || rel_active || rel_wait_ack;
   };
 
+  unsigned stream_pos[4] = {};
   for (uint64_t cyc = 0; cyc < max_cycles; cyc++) {
+    const bool streaming = profile == 7 && cyc % 2048 < 1280;
     // 1. Wait for directory reset wipe to finish before injecting traffic.
     bool ready_for_traffic = (dut->dbg_dir_ready != 0) || !boom_mode;
     if (cyc < 600 && !ready_for_traffic) last_progress_cyc = cyc;
@@ -354,7 +401,7 @@ int main(int argc, char** argv) {
     }
     dut->m_rvalid = m_r_holding ? 1 : 0;
     dut->m_rid = m_r_hold_id;
-    dut->m_rdata = m_r_hold_data;
+    set_beat(dut->m_rdata, m_r_hold_data);
     dut->m_rresp = m_r_hold_resp;
     dut->m_rlast = m_r_hold_last ? 1 : 0;
 
@@ -393,12 +440,13 @@ int main(int argc, char** argv) {
       } else {
         auto it = l1d_lines.find(probe_line);
         if (it != l1d_lines.end() && it->second.present && it->second.dirty && !probe_rel_done) {
-          while (probe_rel_word < kLineWords && !(it->second.dirty_mask & (1U << probe_rel_word)))
+          while (probe_rel_word < kLineWords * kLanes && !(it->second.dirty_mask & (1U << probe_rel_word)))
             probe_rel_word++;
-          if (probe_rel_word < kLineWords) {
+          if (probe_rel_word < kLineWords * kLanes) {
             dut->probe_release_valid_i = 1;
-            dut->probe_release_addr_i = probe_line + uint64_t(probe_rel_word) * kWordBytes;
-            dut->probe_release_data_i = it->second.words[probe_rel_word];
+            dut->probe_release_addr_i = probe_line + uint64_t(probe_rel_word) * (kXlen / 8);
+            dut->probe_release_data_i = it->second.words[probe_rel_word / kLanes]
+                >> ((probe_rel_word % kLanes) * kXlen);
           } else {
             probe_rel_done = true;
           }
@@ -417,7 +465,7 @@ int main(int argc, char** argv) {
     // 5. Voluntary L1D Release generation (BOOM mode only).
     dut->release_valid_i = 0;
     dut->release_addr_i = 0;
-    dut->release_data_i = 0;
+    set_beat(dut->release_data_i, 0);
     dut->release_has_data_i = 0;
     dut->release_mask_i = 0;
     dut->release_last_i = 0;
@@ -443,8 +491,9 @@ int main(int argc, char** argv) {
       dut->release_valid_i = 1;
       dut->release_addr_i = rel_line + uint64_t(rel_word) * kWordBytes;
       dut->release_has_data_i = rel_has_data ? 1 : 0;
-      dut->release_data_i = rel_has_data ? rel_snap.words[rel_word] : 0;
-      dut->release_mask_i = (rel_has_data && (rel_snap.dirty_mask & (1U << rel_word))) ? 1 : 0;
+      set_beat(dut->release_data_i, rel_has_data ? rel_snap.words[rel_word] : 0);
+      dut->release_mask_i = rel_has_data
+          ? (rel_snap.dirty_mask >> (rel_word * kLanes)) & ((1U << kLanes) - 1) : 0;
       dut->release_last_i = (!rel_has_data || rel_word == kLineWords - 1) ? 1 : 0;
     }
 
@@ -455,12 +504,15 @@ int main(int argc, char** argv) {
         if (kv.second.present && line_rd_cnt[kv.first] == 0 && line_wr_cnt[kv.first] == 0
             && rand_pct(25)) {
           int w = int(rng() % kLineWords);
-          uint64_t val = rng() & kWordFullMask;
-          kv.second.words[w] = val;
+          int lane = kLanes == 1 ? 0 : int(rng() % kLanes);
+          int shift = lane * kXlen;
+          Beat mask = Beat(kXlen == 64 ? ~uint64_t(0) : 0xffffffffU) << shift;
+          Beat val = (Beat(rng()) << shift) & mask;
+          kv.second.words[w] = (kv.second.words[w] & ~mask) | val;
           kv.second.dirty = true;
-          kv.second.dirty_mask |= (1U << w);
+          kv.second.dirty_mask |= (1U << (w * kLanes + lane));
           write_word(golden_mem, kv.first + uint64_t(w) * kWordBytes, val,
-                     uint8_t(kStrbFullMask));
+                     uint16_t(((1U << (kXlen / 8)) - 1) << (shift / 8)));
           break;
         }
       }
@@ -471,9 +523,15 @@ int main(int argc, char** argv) {
       static const uint8_t kClientIds[] = {1, 2, 3, 4, 8, 9, 10, 11, 12, 13, 14, 15};
       uint8_t id = kClientIds[rng() % (sizeof(kClientIds) / sizeof(kClientIds[0]))];
       if (!s_rd_active[id]) {
-        bool mmio = rand_pct(profile == 2 ? 20 : 8);
+        bool mmio = !streaming && rand_pct(profile == 2 ? 20 : 8);
         uint64_t line = mmio ? (kMmioBase + (rng() % 4) * kLineBytes)
                              : hot_lines[rng() % hot_lines.size()];
+        unsigned stream = streaming ? rng() % 4 : 0;
+        if (streaming) {
+          // One set of skew per stream, independent of the dirty hot sets.
+          line = kPmemBase + 0x1000000 + stream * (0x80000 + kLineBytes)
+                 + (stream_pos[stream] % 4096) * kLineBytes;
+        }
         if (line_wr_cnt[line] == 0) {
           InnerReadReq req = {};
           req.id = id;
@@ -482,11 +540,11 @@ int main(int argc, char** argv) {
           int woff = int(rng() % kLineWords);
           req.addr = line + uint64_t(woff) * kWordBytes;
           req.cur_addr = req.addr;
-          req.size = (kXlen == 64) ? 3 : 2;
+          req.size = kSize;
           if (mmio) {
             req.len = 0; req.burst = 1; req.cache = 0x0;
           } else {
-            int kind = int(rng() % 10);
+            int kind = streaming ? 4 : int(rng() % 10);
             if (kind < 3) {
               // No-allocate cacheable read (DPTW style: arcache = 4'b0011 -> Bug #3 stress!)
               req.len = 0; req.burst = 1; req.cache = 0x3;
@@ -513,6 +571,7 @@ int main(int argc, char** argv) {
           bool skip = req.d_client && it != l1d_lines.end() && it->second.present
                       && it->second.dirty;
           if (!skip) {
+            if (streaming) ++stream_pos[stream];
             cur_ar = req;
             has_cur_ar = true;
             line_rd_cnt[line]++;
@@ -529,7 +588,7 @@ int main(int argc, char** argv) {
     dut->s_arcache = cur_ar.cache;
 
     // 8. Inner AW/W request generation (one write burst serialized at a time).
-    if (ready_for_traffic && !has_cur_wr && b_wait_q.size() < 8 && rand_pct(40)) {
+    if (!streaming && ready_for_traffic && !has_cur_wr && b_wait_q.size() < 8 && rand_pct(40)) {
       bool mmio = rand_pct(8);
       uint64_t line = mmio ? (kMmioBase + (rng() % 4) * kLineBytes)
                            : hot_lines[rng() % hot_lines.size()];
@@ -538,9 +597,12 @@ int main(int argc, char** argv) {
       bool l1d_dirty = (it != l1d_lines.end() && it->second.present && it->second.dirty);
       if (line_rd_cnt[line] == 0 && line_wr_cnt[line] == 0 && !l1d_dirty) {
         InnerWriteReq wreq = {};
-        wreq.id = uint8_t(rng() % 16);
+        // Store fills can inherit AWID. Keep the core off the reserved
+        // SBA ID on both channels, including configurations with <8 slots.
+        wreq.id = uint8_t(rng() % 15);
+        if (wreq.id >= 7) ++wreq.id;
         wreq.cacheable = !mmio;
-        wreq.size = (kXlen == 64) ? 3 : 2;
+        wreq.size = kSize;
         wreq.burst = 1;
         int woff = int(rng() % kLineWords);
         if (mmio) {
@@ -572,9 +634,9 @@ int main(int argc, char** argv) {
         uint64_t ba = wreq.addr;
         for (int b = 0; b <= int(wreq.len); b++) {
           wreq.beat_addrs.push_back(ba);
-          wreq.wdata.push_back(rng() & kWordFullMask);
-          uint8_t strb = rand_pct(65) ? uint8_t(kStrbFullMask)
-                                      : uint8_t((rng() & kStrbFullMask) | 1U);
+          wreq.wdata.push_back(random_beat(rng) & kWordFullMask);
+          uint16_t strb = rand_pct(65) ? uint16_t(kStrbFullMask)
+                                      : uint16_t((rng() & kStrbFullMask) | 1U);
           wreq.wstrb.push_back(strb);
           ba = next_axi_addr(ba, wreq.size, wreq.burst, wreq.len);
         }
@@ -596,14 +658,14 @@ int main(int argc, char** argv) {
                        && cur_wr.w_sent < cur_wr.wdata.size();
     dut->s_wvalid = can_drive_w ? 1 : 0;
     if (can_drive_w) {
-      dut->s_wdata = cur_wr.wdata[cur_wr.w_sent];
+      set_beat(dut->s_wdata, cur_wr.wdata[cur_wr.w_sent]);
       dut->s_wstrb = cur_wr.wstrb[cur_wr.w_sent];
       dut->s_wlast = (cur_wr.w_sent + 1 == cur_wr.wdata.size()) ? 1 : 0;
     }
 
     // 9. Occasional CBO invalidate (when no writes in flight on target line).
     dut->cbo_inval_i = 0;
-    if (boom_mode && ready_for_traffic && !has_cur_wr && b_wait_q.empty() && !rel_active
+    if (!streaming && boom_mode && ready_for_traffic && !has_cur_wr && b_wait_q.empty() && !rel_active
         && !rel_wait_ack && rand_pct(profile == 6 ? 3 : 1)) {
       uint64_t cline = hot_lines[rng() % hot_lines.size()];
       if (line_rd_cnt[cline] == 0 && line_wr_cnt[cline] == 0) {
@@ -631,12 +693,12 @@ int main(int argc, char** argv) {
         fail_abort(dut, cyc, seed, profile, "AXI_M AW violated valid/payload stability under stall");
     }
     if (sh_m_w.valid) {
-      if (!dut->m_wvalid || dut->m_wdata != sh_m_w.data || dut->m_wstrb != sh_m_w.strb
+      if (!dut->m_wvalid || get_beat(dut->m_wdata) != sh_m_w.data || dut->m_wstrb != sh_m_w.strb
           || dut->m_wlast != sh_m_w.last)
         fail_abort(dut, cyc, seed, profile, "AXI_M W violated valid/payload stability under stall");
     }
     if (sh_s_r.valid) {
-      if (!dut->s_rvalid || dut->s_rdata != sh_s_r.data || dut->s_rid != sh_s_r.id
+      if (!dut->s_rvalid || get_beat(dut->s_rdata) != sh_s_r.data || dut->s_rid != sh_s_r.id
           || dut->s_rresp != sh_s_r.resp || dut->s_rlast != sh_s_r.last)
         fail_abort(dut, cyc, seed, profile, "AXI_S R violated valid/payload stability under stall");
     }
@@ -649,6 +711,17 @@ int main(int argc, char** argv) {
       fail_abort(dut, cyc, seed, profile, "DEADLOCK INVARIANT: rs == R_BYPASS_WAIT && ms_busy");
     if (dut->dbg_rs == 3 && is_d_client(dut->dbg_r_id))
       fail_abort(dut, cyc, seed, profile, "INCLUSIVITY BUG: R_HIT_PROBE for L1D client ID");
+
+    pf_allocs += dut->dbg_pf_alloc;
+    merges += dut->dbg_merge;
+    full_puts += dut->dbg_full_put;
+    unsigned slots = __builtin_popcount(dut->dbg_ms_valid);
+    if (slots > peak_slots) peak_slots = slots;
+    if (dut->m_arvalid && dut->m_arid == 7)
+      fail_abort(dut, cyc, seed, profile, "outer read used the debug SBA ID");
+
+    if (dut->m_awvalid && dut->m_awid == 7)
+      fail_abort(dut, cyc, seed, profile, "outer write used the debug SBA ID");
 
     // Capture handshakes before rising edge.
     bool s_ar_fire = dut->s_arvalid && dut->s_arready;
@@ -666,7 +739,7 @@ int main(int argc, char** argv) {
     bool rel_ack_fire = dut->release_ack_o != 0;
     bool probe_done = dut->probe_valid_o && dut->probe_ready_i;
 
-    uint64_t s_rdata_cap = dut->s_rdata;
+    Beat s_rdata_cap = get_beat(dut->s_rdata);
     uint8_t s_rid_cap = dut->s_rid, s_rresp_cap = dut->s_rresp;
     bool s_rlast_cap = dut->s_rlast != 0;
     uint8_t s_bid_cap = dut->s_bid, s_bresp_cap = dut->s_bresp;
@@ -676,8 +749,8 @@ int main(int argc, char** argv) {
     uint8_t m_arburst_cap = dut->m_arburst;
     uint8_t m_awid_cap = dut->m_awid, m_awlen_cap = dut->m_awlen, m_awsize_cap = dut->m_awsize;
     uint8_t m_awburst_cap = dut->m_awburst;
-    uint64_t m_wdata_cap = dut->m_wdata;
-    uint8_t m_wstrb_cap = dut->m_wstrb;
+    Beat m_wdata_cap = get_beat(dut->m_wdata);
+    uint16_t m_wstrb_cap = dut->m_wstrb;
     bool m_wlast_cap = dut->m_wlast != 0;
 
     // Update stall shadows for next cycle check.
@@ -693,11 +766,11 @@ int main(int argc, char** argv) {
     }
     sh_m_w.valid = dut->m_wvalid && !dut->m_wready;
     if (sh_m_w.valid) {
-      sh_m_w.data = dut->m_wdata; sh_m_w.strb = dut->m_wstrb; sh_m_w.last = dut->m_wlast != 0;
+      sh_m_w.data = get_beat(dut->m_wdata); sh_m_w.strb = dut->m_wstrb; sh_m_w.last = dut->m_wlast != 0;
     }
     sh_s_r.valid = dut->s_rvalid && !dut->s_rready;
     if (sh_s_r.valid) {
-      sh_s_r.data = dut->s_rdata; sh_s_r.id = dut->s_rid;
+      sh_s_r.data = get_beat(dut->s_rdata); sh_s_r.id = dut->s_rid;
       sh_s_r.resp = dut->s_rresp; sh_s_r.last = dut->s_rlast != 0;
     }
     sh_s_b.valid = dut->s_bvalid && !dut->s_bready;
@@ -717,20 +790,20 @@ int main(int argc, char** argv) {
                     (unsigned long long)cyc, cur_ar.id, (unsigned long long)cur_ar.addr,
                     cur_ar.len, cur_ar.burst, cur_ar.cache);
       if (s_r_fire && (s_rd_req[s_rid_cap].cur_addr & kLineMask) == trace_line)
-        std::printf("[T %llu] S_R  id=%u addr=0x%llx data=0x%016llx exp=0x%016llx last=%u resp=%u\n",
+        std::printf("[T %llu] S_R  id=%u addr=0x%llx data=0x%s exp=0x%s last=%u resp=%u\n",
                     (unsigned long long)cyc, s_rid_cap,
                     (unsigned long long)s_rd_req[s_rid_cap].cur_addr,
-                    (unsigned long long)(s_rdata_cap & kWordFullMask),
-                    (unsigned long long)read_word(golden_mem, s_rd_req[s_rid_cap].cur_addr),
+                    beat_hex(s_rdata_cap).c_str(),
+                    beat_hex(read_word(golden_mem, s_rd_req[s_rid_cap].cur_addr)).c_str(),
                     s_rlast_cap, s_rresp_cap);
       if (s_aw_fire && (cur_wr.addr & kLineMask) == trace_line)
         std::printf("[T %llu] S_AW id=%u addr=0x%llx len=%u cache=0x%x\n",
                     (unsigned long long)cyc, cur_wr.id, (unsigned long long)cur_wr.addr,
                     cur_wr.len, cur_wr.cache);
       if (s_w_fire && (cur_wr.beat_addrs[cur_wr.w_sent] & kLineMask) == trace_line)
-        std::printf("[T %llu] S_W  addr=0x%llx data=0x%016llx strb=0x%02x last=%u\n",
+        std::printf("[T %llu] S_W  addr=0x%llx data=0x%s strb=0x%02x last=%u\n",
                     (unsigned long long)cyc, (unsigned long long)cur_wr.beat_addrs[cur_wr.w_sent],
-                    (unsigned long long)cur_wr.wdata[cur_wr.w_sent], cur_wr.wstrb[cur_wr.w_sent],
+                    beat_hex(cur_wr.wdata[cur_wr.w_sent]).c_str(), cur_wr.wstrb[cur_wr.w_sent],
                     cur_wr.w_sent + 1 == cur_wr.wdata.size());
       if (m_ar_fire && (m_araddr_cap & kLineMask) == trace_line)
         std::printf("[T %llu] M_AR id=%u addr=0x%llx len=%u\n",
@@ -739,8 +812,8 @@ int main(int argc, char** argv) {
         std::printf("[T %llu] M_AW id=%u addr=0x%llx len=%u\n",
                     (unsigned long long)cyc, m_awid_cap, (unsigned long long)m_awaddr_cap, m_awlen_cap);
       if (m_w_fire && !m_aw_q.empty() && (m_aw_q.front().addr & kLineMask) == trace_line)
-        std::printf("[T %llu] M_W  data=0x%016llx strb=0x%02x last=%u\n",
-                    (unsigned long long)cyc, (unsigned long long)m_wdata_cap, m_wstrb_cap, m_wlast_cap);
+        std::printf("[T %llu] M_W  data=0x%s strb=0x%02x last=%u\n",
+                    (unsigned long long)cyc, beat_hex(m_wdata_cap).c_str(), m_wstrb_cap, m_wlast_cap);
       if (pr_rel_fire && (probe_line == trace_line))
         std::printf("[T %llu] PR_REL addr=0x%llx data=0x%016llx\n",
                     (unsigned long long)cyc, (unsigned long long)dut->probe_release_addr_i,
@@ -750,7 +823,7 @@ int main(int argc, char** argv) {
       if (rel_fire && rel_line == trace_line)
         std::printf("[T %llu] VOL_REL word=%d has_data=%u mask=%u data=0x%016llx\n",
                     (unsigned long long)cyc, rel_word, rel_has_data,
-                    (unsigned)dut->release_mask_i, (unsigned long long)dut->release_data_i);
+                    (unsigned)dut->release_mask_i, (unsigned long long)get_beat(dut->release_data_i));
     }
     if (pr_rel_fire) {
       probe_rel_word++;
@@ -793,14 +866,14 @@ int main(int argc, char** argv) {
         rq.had_err = true;
         total_errs++;
       } else if (err_pct == 0) {
-        uint64_t expected = read_word(golden_mem, rq.cur_addr);
+        Beat expected = read_word(golden_mem, rq.cur_addr);
         if ((s_rdata_cap & kWordFullMask) != expected) {
           char buf[256];
           std::snprintf(buf, sizeof(buf),
-                        "DATA MISMATCH on read id=%u addr=0x%016llx got=0x%016llx exp=0x%016llx",
+                        "DATA MISMATCH on read id=%u addr=0x%016llx got=0x%s exp=0x%s",
                         (unsigned)s_rid_cap, (unsigned long long)rq.cur_addr,
-                        (unsigned long long)(s_rdata_cap & kWordFullMask),
-                        (unsigned long long)expected);
+                        beat_hex(s_rdata_cap).c_str(),
+                        beat_hex(expected).c_str());
           fail_abort(dut, cyc, seed, profile, buf);
         }
       }
@@ -844,6 +917,21 @@ int main(int argc, char** argv) {
     if (has_cur_wr && cur_wr.aw_sent && cur_wr.w_sent == cur_wr.wdata.size()) {
       b_wait_q.push_back(std::move(cur_wr));
       has_cur_wr = false;
+      // Send independent consecutive scalars without waiting for the first B.
+      // Keep the line reserved in the scoreboard through the last response.
+      const auto& prev = b_wait_q.back();
+      if (boom_mode && prev.bufferable && prev.len == 0 && b_wait_q.size() < 8
+          && rand_pct(60)) {
+        cur_wr = prev;
+        cur_wr.addr = (prev.addr & kLineMask) | ((prev.addr + kWordBytes) & ~kLineMask);
+        cur_wr.beat_addrs[0] = cur_wr.addr;
+        cur_wr.wdata[0] = random_beat(rng) & kWordFullMask;
+        cur_wr.wstrb[0] = rand_pct(80) ? kStrbFullMask : rng() & kStrbFullMask;
+        cur_wr.aw_sent = false;
+        cur_wr.w_sent = 0;
+        line_wr_cnt[cur_wr.addr & kLineMask]++;
+        has_cur_wr = true;
+      }
     }
     if (s_b_fire) {
       if (b_wait_q.empty())
@@ -932,6 +1020,11 @@ int main(int argc, char** argv) {
     }
   }
 
+  std::printf("bus=%d peak_slots=%u prefetch_allocs=%u scalar_merges=%u full_puts=%u\n",
+              L2_FUZZ_DATA_W, peak_slots, pf_allocs, merges, full_puts);
+  if (profile == 7 && max_cycles >= 1000000 && L2_FUZZ_DATA_W == 128
+      && (peak_slots != 8 || !pf_allocs || !merges || !full_puts))
+    fail_abort(dut, max_cycles, seed, profile, "insufficient combined L2 coverage");
   std::printf("L2_FUZZ PASS [seed=%llu profile=%d cycles=%llu]: "
               "reads=%llu writes=%llu probes=%llu releases=%llu cbos=%llu errs=%llu\n",
               (unsigned long long)seed, profile, (unsigned long long)max_cycles,

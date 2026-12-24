@@ -17,7 +17,8 @@ static void run(unsigned op,unsigned sew,uint64_t a,uint64_t b) {
     const auto expected=muldiv_reference(op,bits,a,b);
     require(dut.req_ready && !dut.rsp_valid,"not idle");
     dut.req_valid=1;dut.op=op;dut.sew=sew;dut.a=a;dut.b=b;dut.rsp_ready=0;tick();
-    dut.req_valid=0;dut.op=~op;dut.a=~a;dut.b=~b;dut.sew=~sew;
+    // Poison inactive inputs within their declared Verilator port widths.
+    dut.req_valid=0;dut.op=(~op)&7;dut.a=~a;dut.b=~b;dut.sew=(~sew)&3;
     const auto begin=cycles;
     while (!dut.rsp_valid) { require(!dut.req_ready,"accepted during execution");tick();require(cycles-begin<=65,"execution timeout"); }
     if (uint64_t(dut.result)!=expected) {

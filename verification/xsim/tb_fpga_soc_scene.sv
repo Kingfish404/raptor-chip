@@ -18,7 +18,10 @@ module tb_fpga_soc_scene;
   always #10 clk = ~clk;
 
   wire uart_tx, writeback_error;
-  axi4_if #(.XLEN(64)) ddr ();
+  axi4_if #(
+      .XLEN(64),
+      .DataW(64)
+  ) ddr ();
 
   rapt_fpga_soc #(
       .XLEN(64),

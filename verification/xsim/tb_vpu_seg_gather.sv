@@ -1,11 +1,13 @@
 `include "rapt.svh"
 
 // Directed functional and cycle-count regression for VPU segment load/store
-// transpose (W5-5), integer extension row-SIMD (W4-7a-1), and in-row
+// transpose (W5-5), integer extension row-SIMD (W4-7a-1), and row-SIMD
 // vrgather.vv / vrgatherei16.vv (W4-7a-2).
 module tb_vpu_seg_gather;
   import rapt_pkg::*;
   localparam int XLEN = `RAPT_XLEN;
+  localparam int MemBits = XLEN == 64 ? 128 : 64;
+  localparam int SizeBits = MemBits == 128 ? 3 : 2;
   localparam int VLEN = 128;
   localparam int ELEN = 64;
   localparam int VlenBytes = VLEN / 8;
@@ -40,8 +42,8 @@ module tb_vpu_seg_gather;
 
   logic mem_valid, mem_ready, mem_write, mem_probe;
   logic [XLEN-1:0] mem_addr;
-  logic [1:0] mem_size;
-  logic [63:0] mem_wdata;
+  logic [SizeBits-1:0] mem_size;
+  logic [MemBits-1:0] mem_wdata;
   logic [TagBits-1:0] mem_tag;
   logic [IndexBits-1:0] mem_index;
   logic [2:0] mem_field;
@@ -50,10 +52,11 @@ module tb_vpu_seg_gather;
   logic [IndexBits-1:0] mem_rsp_index;
   logic [2:0] mem_rsp_field;
   logic mem_rsp_probe;
-  logic [63:0] mem_rdata;
+  logic [MemBits-1:0] mem_rdata;
   logic mem_fault, mem_non_idempotent;
   logic [XLEN-1:0] mem_cause, mem_tval;
   logic mem_response_dropped;
+  logic mem_pend_q, pend_retry_q;
 
   logic host_valid, host_ready, host_write;
   logic [AddrBits-1:0] host_addr;
@@ -66,6 +69,7 @@ module tb_vpu_seg_gather;
       .FastHandshake(1'b1),
       .FastResponse(1'b1),
       .XLEN(XLEN),
+      .MemBits(MemBits),
       .VLEN(VLEN),
       .ELEN(ELEN),
       .TagBits(TagBits),
@@ -109,6 +113,7 @@ module tb_vpu_seg_gather;
       .kill_blocked(kill_blocked),
       .busy(busy),
       .post_commit_busy(post_commit_busy),
+      .fixed_pending(),
       .vreg_wr_busy(vreg_wr_busy),
       .viq_count(viq_count),
       .rsp_valid(rsp_valid),
@@ -130,6 +135,7 @@ module tb_vpu_seg_gather;
       .mem_ready(mem_ready),
       .mem_write(mem_write),
       .mem_probe(mem_probe),
+      .mem_pair_more(),
       .mem_addr(mem_addr),
       .mem_size(mem_size),
       .mem_wdata(mem_wdata),
@@ -143,6 +149,7 @@ module tb_vpu_seg_gather;
       .mem_rsp_field(mem_rsp_field),
       .mem_rsp_probe(mem_rsp_probe),
       .mem_rdata(mem_rdata),
+      .mem_retry(mem_pend_q && pend_retry_q),
       .mem_fault(mem_fault),
       .mem_non_idempotent(mem_non_idempotent),
       .mem_cause(mem_cause),
@@ -170,9 +177,12 @@ module tb_vpu_seg_gather;
   int unsigned nonidem_addr;
   int unsigned mem_write_effects;
   int unsigned mem_req_count;
+  int unsigned pair_count, data_count;
+  bit retry_pairs;
+  wire retry_req = retry_pairs && 3'(mem_size) == 4 && !mem_probe;
   int unsigned tag_counter;
 
-  function automatic bit addr_faults(input logic [XLEN-1:0] addr, input logic [1:0] sz);
+  function automatic bit addr_faults(input logic [XLEN-1:0] addr, input logic [SizeBits-1:0] sz);
     int unsigned nbytes;
     int unsigned a;
     nbytes = 1 << sz;
@@ -184,7 +194,7 @@ module tb_vpu_seg_gather;
     return 1'b0;
   endfunction
 
-  function automatic bit addr_nonidem(input logic [XLEN-1:0] addr, input logic [1:0] sz);
+  function automatic bit addr_nonidem(input logic [XLEN-1:0] addr, input logic [SizeBits-1:0] sz);
     int unsigned nbytes;
     int unsigned a;
     nbytes = 1 << sz;
@@ -197,12 +207,11 @@ module tb_vpu_seg_gather;
 
   // 1-cycle memory response; probes respond in 0 cycles (like vm_cached_probe)
   // when non-faulting and idempotent, or 1 cycle otherwise.
-  logic mem_pend_q;
   logic [TagBits-1:0] pend_tag_q;
   logic [IndexBits-1:0] pend_index_q;
   logic [2:0] pend_field_q;
   logic pend_probe_q, pend_fault_q, pend_nonidem_q;
-  logic [63:0] pend_rdata_q;
+  logic [MemBits-1:0] pend_rdata_q;
   logic [XLEN-1:0] pend_cause_q, pend_tval_q;
 
   wire zero_cyc_resp = !reset && !mem_pend_q && mem_valid && mem_probe;
@@ -226,7 +235,7 @@ module tb_vpu_seg_gather;
       mem_rsp_index = mem_index;
       mem_rsp_field = mem_field;
       mem_rsp_probe = mem_probe;
-      mem_rdata = 64'd0;
+      mem_rdata = '0;
       mem_fault = addr_faults(mem_addr, mem_size);
       mem_non_idempotent = addr_nonidem(mem_addr, mem_size);
       mem_cause = fault_is_page ? (mem_write ? XLEN'(15) : XLEN'(13))
@@ -238,7 +247,7 @@ module tb_vpu_seg_gather;
       mem_rsp_index = '0;
       mem_rsp_field = '0;
       mem_rsp_probe = 1'b0;
-      mem_rdata = 64'd0;
+      mem_rdata = '0;
       mem_fault = 1'b0;
       mem_non_idempotent = 1'b0;
       mem_cause = '0;
@@ -255,26 +264,35 @@ module tb_vpu_seg_gather;
       pend_probe_q <= 1'b0;
       pend_fault_q <= 1'b0;
       pend_nonidem_q <= 1'b0;
-      pend_rdata_q <= 64'd0;
+      pend_rdata_q <= '0;
       pend_cause_q <= '0;
       pend_tval_q <= '0;
       mem_write_effects <= 0;
       mem_req_count <= 0;
+      pair_count <= 0;
+      data_count <= 0;
+      pend_retry_q <= 0;
     end else begin
       if (mem_pend_q && mem_rsp_ready) mem_pend_q <= 1'b0;
       if (mem_valid && mem_ready) begin
         mem_req_count <= mem_req_count + 1;
         if (!zero_cyc_resp) begin
           logic flt, nid;
-          logic [63:0] rval;
+          logic [MemBits-1:0] rval;
           int unsigned nbytes;
           int unsigned a;
           flt = addr_faults(mem_addr, mem_size);
           nid = addr_nonidem(mem_addr, mem_size);
           nbytes = 1 << mem_size;
           a = int'(mem_addr);
-          rval = 64'd0;
-          if (!flt && !mem_probe) begin
+          rval = '0;
+          pend_retry_q <= retry_req;
+          if (!flt && !mem_probe && !retry_req) begin
+            data_count <= data_count + 1;
+            if (nbytes == 16) begin
+              if (XLEN != 64 || a % 16 != 0) $fatal(1, "Invalid pair at %h", a);
+              pair_count <= pair_count + 1;
+            end
             if (mem_write) begin
               mem_write_effects <= mem_write_effects + 1;
               for (int b = 0; b < nbytes; b++) begin
@@ -426,9 +444,10 @@ module tb_vpu_seg_gather;
   endtask
 
   // Instruction encoders
-  function automatic logic [31:0] enc_vsetvli(input logic [2:0] sew, input logic [2:0] lmul);
+  function automatic logic [31:0] enc_vsetvli(input logic [2:0] sew, input logic [2:0] lmul,
+                                              input logic [1:0] policy = 2'b00);
     logic [10:0] vtypei;
-    vtypei = {3'b000, 2'b00, sew, lmul};  // vta=0 (undisturbed), vma=0 (undisturbed)
+    vtypei = {3'b000, policy, sew, lmul};
     return {1'b0, vtypei, 5'd1, 3'b111, 5'd1, 7'h57};
   endfunction
 
@@ -490,11 +509,13 @@ module tb_vpu_seg_gather;
     return {funct6, vm, 5'(vs2), 5'(vs1), 3'b010, 5'(vd), 7'h57};
   endfunction
 
-  task automatic set_cfg(input int sew, input int lmul_enc, input int avl);
+  task automatic set_cfg(input int sew, input int lmul_enc, input int avl,
+                         input logic [1:0] policy = 2'b00);
     logic trap;
     logic [XLEN-1:0] cause, tval, res;
     int cyc;
-    exec_insn(enc_vsetvli(3'(sew), 3'(lmul_enc)), XLEN'(avl), '0, trap, cause, tval, res, cyc);
+    exec_insn(enc_vsetvli(3'(sew), 3'(lmul_enc), policy), XLEN'(avl), '0, trap, cause, tval, res,
+              cyc);
     check_cond(!trap, $sformatf("vsetvli failed sew=%0d lmul=%0d avl=%0d", sew, lmul_enc, avl));
   endtask
 
@@ -526,6 +547,7 @@ module tb_vpu_seg_gather;
                                    input int lmul_enc, input int vl, input int base_addr,
                                    input bit vm, input int vstart_val,
                                    input logic [127:0] mask_bits, output int cyc_o);
+    int unsigned pair_start, data_start;
     int emul_regs;
     int elem_bytes;
     int vd_base;
@@ -585,6 +607,8 @@ module tb_vpu_seg_gather;
 
     set_cfg(eew, lmul_enc, vl);
     if (vstart_val != 0) set_vstart(vstart_val);
+    pair_start = pair_count;
+    data_start = data_count;
     exec_insn(enc_vseg_unit(is_store, nf, eew, vm, vd_base), XLEN'(base_addr), '0, trap, cause,
               tval, res, cyc_o);
     check_cond(!trap, $sformatf(
@@ -596,6 +620,11 @@ module tb_vpu_seg_gather;
                base_addr,
                cause
                ));
+    if (XLEN == 64 && (nf == 2 || nf == 4) && vm && vstart_val == 0 &&
+        base_addr == 256 && vl * elem_bytes == 16) begin
+      check_cond(pair_count - pair_start == (retry_pairs ? 0 : nf), "wrong number of pairs");
+      check_cond(data_count - data_start == (retry_pairs ? 2 * nf : nf), "wrong beat count");
+    end
     get_vstart(vstart_after);
     check_cond(vstart_after == 0, "vstart not cleared after seg op");
 
@@ -762,7 +791,7 @@ module tb_vpu_seg_gather;
       logic [127:0] spat;
       for (int b = 0; b < 16; b++) begin
         // Mix positive and negative (MSB=1) source values
-        spat[b*8+:8] = 8'(((b & 1) ? 8'h80 : 8'h00) | ((r * 23 + b * 5 + factor) & 8'h7f));
+        spat[b*8+:8] = 8'((b[0] ? 8'h80 : 8'h00) | ((r * 23 + b * 5 + factor) & 8'h7f));
       end
       src_vrf[r] = spat;
       vrf_write_reg(vs2_base + r, spat);
@@ -823,31 +852,28 @@ module tb_vpu_seg_gather;
   // ---- Test Group 3: vrgather.vv & vrgatherei16.vv ----
   task automatic test_gather_case(
       input bit is_ei16, input int sew, input int lmul_enc, input int vl, input bit vm,
-      input int vstart_val, input bit self_idx, input logic [127:0] mask_bits, output int cyc_o);
+      input int vstart_val, input bit self_idx, input logic [127:0] mask_bits, output int cyc_o,
+      input bit measure = 1'b0, input logic [1:0] policy = 2'b00);
     int regs, idx_regs, ebits, ibits, vlmax;
     int vd_base, vs2_base, vs1_base;
-    logic [127:0] src_vrf[0:3];
-    logic [127:0] idx_vrf[0:3];
-    logic [127:0] exp_vrf[0:3];
+    logic [127:0] src_vrf[0:7];
+    logic [127:0] idx_vrf[0:7];
+    logic [127:0] exp_vrf[0:7];
     logic trap;
     logic [XLEN-1:0] cause, tval, res;
     int vstart_after;
 
     ebits = 8 << sew;
     ibits = is_ei16 ? 16 : ebits;
-    if (lmul_enc == 7) begin  // mf2
-      regs = 1;
-      vlmax = (128 / ebits) / 2;
-      idx_regs = 1;
-    end else begin
-      regs = 1 << lmul_enc;
-      vlmax = (128 / ebits) * regs;
-      idx_regs = is_ei16 ? ((vlmax * 16 + 127) / 128) : regs;
-    end
+    regs = lmul_enc < 4 ? 1 << lmul_enc : 1;
+    vlmax = (128 / ebits) * regs;
+    if (lmul_enc > 4) vlmax >>= 8 - lmul_enc;
+    idx_regs = (vlmax * ibits + 127) / 128;
+    check_cond(idx_regs <= 8, "illegal gather EMUL in positive test");
 
     vd_base = 8;
     vs2_base = 16;
-    vs1_base = self_idx ? 16 : 20;
+    vs1_base = self_idx ? 16 : 24;
 
     vrf_write_reg(0, mask_bits);
     for (int r = 0; r < regs; r++) begin
@@ -883,8 +909,11 @@ module tb_vpu_seg_gather;
         logic [63:0] iv;
         r = (e * ibits) / 128;
         bo = (e * ibits) % 128;
-        if (e == 3) iv = 64'(vlmax);  // exact boundary out-of-range -> 0
-        else if (e == vlmax - 1) iv = 64'h0000_0000_0000_00ff;  // far out-of-range -> 0
+        // Avoid data-dependent zero shortcuts in the element baseline.
+        if (measure) iv = 64'((e * 5 + 1) % vlmax);
+        else if (e == 0 && vl < vlmax) iv = 64'(vlmax - 1);  // vl is not the source bound
+        else if (e == 0 || e == 3) iv = 64'(vlmax);
+        else if (e == vlmax - 1) iv = (64'd1 << (ibits - 1)) | 64'd1;
         else if (sew == 0 && regs == 1) begin
           // RGBA <-> BGRA channel swap within each 4-byte pixel
           case (e & 3)
@@ -922,7 +951,8 @@ module tb_vpu_seg_gather;
       end
     end
 
-    set_cfg(sew, lmul_enc, vl);
+    set_cfg(sew, lmul_enc, vl, policy);
+    check_cond(arch_cfg == {1'b0, policy, 3'(sew), 3'(lmul_enc), 8'(vl)}, "gather vtype/vl");
     if (vstart_val != 0) set_vstart(vstart_val);
     exec_insn(enc_vrgather_vv(is_ei16, vm, vd_base, vs2_base, vs1_base), '0, '0, trap, cause, tval,
               res, cyc_o);
@@ -936,16 +966,84 @@ module tb_vpu_seg_gather;
       logic [127:0] got;
       vrf_read_reg(vd_base + r, got);
       check_cond(got == exp_vrf[r], $sformatf(
-                 "vrgather ei16=%0d sew=%0d lmul=%0d self=%0d r=%0d got=%032h exp=%032h",
+                 "ei16=%0d e%0d m%0d vm=%b p=%b vl=%0d start=%0d r=%0d got=%032h exp=%032h",
                  is_ei16,
                  sew,
                  lmul_enc,
-                 self_idx,
+                 vm,
+                 policy,
+                 vl,
+                 vstart_val,
                  r,
                  got,
                  exp_vrf[r]
                  ));
     end
+  endtask
+
+  task automatic test_illegal_gather(input logic [31:0] insn);
+    logic trap;
+    logic [XLEN-1:0] cause, tval, res;
+    int cycles;
+    exec_insn(insn, '0, '0, trap, cause, tval, res, cycles);
+    check_cond(trap && cause == XLEN'(2) && tval == XLEN'(insn), $sformatf(
+               "expected illegal gather %08h, cfg=%h", insn, arch_cfg));
+  endtask
+
+  task automatic test_gather_matrix(input logic [127:0] mask);
+    int cycles, vlmax, cases, traps;
+    cases = 0;
+    traps = 0;
+    for (int sew = 0; sew < 4; sew++) begin
+      for (int lm = -3; lm <= 3; lm++) begin
+        vlmax = (16 << (lm + 3)) >> (sew + 3);
+        for (int ei = 0; ei < 2; ei++) begin
+          // ELEN=64 requires SEW <= LMUL*64. At e8,m8 only the ei16
+          // instruction is illegal (16 index registers), not vsetvli.
+          for (int p = 0; p < 4; p++) begin
+            for (int vm = 0; vm < 2; vm++) begin
+              if (lm < sew - 3 || (ei == 1 && vlmax > 64)) begin
+                set_cfg(sew, lm & 7, vlmax, p[1:0]);
+                check_cond(arch_cfg[16] == (lm < sew - 3), "incorrect gather vill");
+                test_illegal_gather(enc_vrgather_vv(ei[0], vm[0], 8, 16, 24));
+                traps++;
+                continue;
+              end
+              for (int scenario = 0; scenario < 6; scenario++) begin
+                int vl, start;
+                vl = vlmax;
+                start = 0;
+                case (scenario)
+                  2: vl = vlmax - 1;
+                  3: vl = 0;
+                  4: start = 1;
+                  5: begin
+                    vl = vlmax - 1;
+                    start = vlmax / 2;
+                  end
+                  default: ;
+                endcase
+                test_gather_case(ei[0], sew, lm & 7, vl, vm[0], start, 0, mask, cycles,
+                                 scenario == 0, p[1:0]);
+                cases++;
+                if (scenario == 0 && p == 0 && vm == 1)
+                  $display(
+                      "GATHER XLEN=%0d ei16=%0d sew=%0d log2_lmul=%0d vl=%0d cycles=%0d",
+                      XLEN,
+                      ei,
+                      8 << sew,
+                      lm,
+                      vlmax,
+                      cycles
+                  );
+              end
+            end
+          end
+        end
+      end
+    end
+    check_cond(cases == 2064 && traps == 104, "incomplete gather matrix");
+    $display("GATHER_MATRIX XLEN=%0d legal=%0d illegal=%0d", XLEN, cases, traps);
   endtask
 
   // ---- Test Group 4: Pixman/Cairo RGBA32 SRC_OVER 16-pixel loop ----
@@ -1122,6 +1220,16 @@ module tb_vpu_seg_gather;
     test_segment_case(1'b1, 2, 2, 0, 4, 32'h0100, 1'b1, 1, mask_pat, tmp_cyc);
     test_segment_case(1'b0, 4, 0, 0, 16, 32'h0ff0, 1'b1, 0, mask_pat, tmp_cyc);
     test_segment_case(1'b1, 4, 0, 0, 16, 32'h0ff0, 1'b1, 0, mask_pat, tmp_cyc);
+    if (XLEN == 64) begin
+      test_segment_case(1'b0, 2, 3, 0, 2, 256, 1'b1, 0, mask_pat, tmp_cyc);
+      test_segment_case(1'b1, 2, 3, 0, 2, 256, 1'b1, 0, mask_pat, tmp_cyc);
+      test_segment_case(1'b0, 4, 3, 0, 2, 256, 1'b1, 0, mask_pat, tmp_cyc);
+      test_segment_case(1'b1, 4, 3, 0, 2, 256, 1'b1, 0, mask_pat, tmp_cyc);
+    end
+    retry_pairs = 1;
+    test_segment_case(1'b0, 4, 0, 0, 16, 256, 1'b1, 0, mask_pat, tmp_cyc);
+    test_segment_case(1'b1, 4, 0, 0, 16, 256, 1'b1, 0, mask_pat, tmp_cyc);
+    retry_pairs = 0;
     test_segment_faults();
 
     // 2. vzext.vf{2,4,8} & vsext.vf{2,4,8}
@@ -1143,6 +1251,7 @@ module tb_vpu_seg_gather;
                      tmp_cyc);  // overlap vd=v8..15, vs2=v15
 
     // 3. vrgather.vv & vrgatherei16.vv
+    test_gather_matrix(mask_pat);
     test_gather_case(1'b0, 0, 0, 16, 1'b1, 0, 1'b0, mask_pat, c_gather_vv);
     test_gather_case(1'b0, 0, 0, 11, 1'b0, 0, 1'b0, mask_pat, tmp_cyc);
     test_gather_case(1'b0, 0, 0, 16, 1'b1, 3, 1'b0, mask_pat, tmp_cyc);
@@ -1152,14 +1261,24 @@ module tb_vpu_seg_gather;
     test_gather_case(1'b0, 1, 0, 6, 1'b0, 0, 1'b0, mask_pat, tmp_cyc);
     test_gather_case(1'b0, 2, 0, 4, 1'b1, 0, 1'b0, mask_pat, tmp_cyc);
     test_gather_case(1'b0, 3, 0, 2, 1'b1, 0, 1'b0, mask_pat, tmp_cyc);
-    test_gather_case(1'b0, 0, 1, 29, 1'b1, 0, 1'b0, mask_pat, tmp_cyc);  // m2 fallback
-    test_gather_case(1'b0, 2, 1, 7, 1'b0, 0, 1'b0, mask_pat, tmp_cyc);  // m2 masked fallback
+    test_gather_case(1'b0, 0, 1, 29, 1'b1, 0, 1'b0, mask_pat, tmp_cyc);
+    test_gather_case(1'b0, 2, 1, 7, 1'b0, 0, 1'b0, mask_pat, tmp_cyc);
     test_gather_case(1'b1, 0, 0, 16, 1'b1, 0, 1'b0, mask_pat, c_gather_ei16);
     test_gather_case(1'b1, 0, 0, 7, 1'b0, 0, 1'b0, mask_pat, tmp_cyc);  // e8 m1 vl<=8
     test_gather_case(1'b1, 0, 0, 13, 1'b0, 2, 1'b0, mask_pat, tmp_cyc);  // e8 m1 masked vstart
     test_gather_case(1'b1, 1, 0, 8, 1'b1, 0, 1'b0, mask_pat, tmp_cyc);
     test_gather_case(1'b1, 2, 0, 4, 1'b1, 0, 1'b0, mask_pat, tmp_cyc);
-    test_gather_case(1'b1, 0, 1, 25, 1'b1, 0, 1'b0, mask_pat, tmp_cyc);  // m2 fallback
+    test_gather_case(1'b1, 0, 1, 25, 1'b1, 0, 1'b0, mask_pat, tmp_cyc);
+    // Only the low half of the final index pair is live after prefetch.
+    test_gather_case(1'b1, 0, 2, 17, 1'b1, 0, 1'b0, mask_pat, tmp_cyc);
+    test_gather_case(1'b1, 0, 2, 40, 1'b0, 19, 1'b0, mask_pat, tmp_cyc);
+    // vs1 and vs2 may share a group at equal EEW. With a different EEW,
+    // even partial overlap is reserved. The predicate has EEW=1.
+    test_gather_case(1'b1, 1, 2, 32, 1'b1, 0, 1'b1, mask_pat, tmp_cyc);
+    set_cfg(0, 2, 64);
+    test_illegal_gather(enc_vrgather_vv(1'b1, 1'b1, 8, 20, 16));
+    test_illegal_gather(enc_vrgather_vv(1'b1, 1'b0, 8, 16, 0));
+    test_illegal_gather(enc_vrgather_vv(1'b0, 1'b0, 8, 0, 24));
 
     // 4. Pixman/Cairo RGBA32 SRC_OVER kernel
     test_pixman_rgba32_over(c_pixman);

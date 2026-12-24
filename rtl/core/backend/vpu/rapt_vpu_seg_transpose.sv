@@ -5,6 +5,7 @@
 // synthesis builds a single indexed mux per output/buffer byte instead of nine
 // replicated per-mode byte mux trees.
 module rapt_vpu_seg_transpose #(
+    parameter int MemBits = 64,
     parameter int BeatBytes = 8
 ) (
     input logic clock,
@@ -12,19 +13,20 @@ module rapt_vpu_seg_transpose #(
     input logic [1:0] nf_m2,
     input logic [1:0] eew,
     input logic mem_load_en,
+    mem_pair,
     input logic mem_prime_only,
     input logic mem_write_tail,
     input logic [$clog2(32/BeatBytes)-1:0] mem_wr_word,
     input logic [$clog2(BeatBytes)-1:0] mem_phase,
     /* verilator lint_off UNUSEDSIGNAL */
-    input logic [63:0] mem_rdata,
+    input logic [MemBits-1:0] mem_rdata,
     /* verilator lint_on UNUSEDSIGNAL */
     input logic vrf_load_en,
     input logic [1:0] vrf_field,
     input logic [63:0] vrf_rdata,
     output logic [63:0] vrf_wdata,
     input logic [4:0] store_byte_off,
-    output logic [63:0] mem_wdata
+    output logic [MemBits-1:0] mem_wdata
 );
   localparam int BeatWidth = BeatBytes * 8;
   localparam int NumWords = 32 / BeatBytes;
@@ -116,7 +118,8 @@ module rapt_vpu_seg_transpose #(
         end
       endcase
     end
-    assign vrf_wdata[k*8+:8] = rd_vld ? buf_q[rd_idx] : 8'd0;
+    assign vrf_wdata[k*8+:8] = eew == 2'd3 ? buf_q[{vrf_field, 3'(k)}]
+        : rd_vld ? buf_q[rd_idx] : 8'd0;
   end
 
   // Write side (vsseg): 4-input source-lane lookup ({nf_m2, eew} -> 3b lane)
@@ -186,12 +189,13 @@ module rapt_vpu_seg_transpose #(
         end
       endcase
     end
-    assign vrf_byte_we[m] = m_we;
-    assign vrf_byte_data[m] = vrf_in_bytes[m_lane];
+    assign vrf_byte_we[m] = eew == 2'd3 ? vrf_field == 2'(m / 8) : m_we;
+    assign vrf_byte_data[m] = eew == 2'd3 ? vrf_in_bytes[m%8] : vrf_in_bytes[m_lane];
   end
 
   // Unaligned load splice and aligned load ingest. Compute one shared 64-bit
   // primary word and per-word select so each buf_q word uses a 2:1 mux.
+  wire [BeatWidth-1:0] upper_word = BeatWidth'(128'(mem_rdata) >> 64);
   wire [BeatWidth-1:0] in_word = mem_rdata[BeatWidth-1:0];
   wire [2*BeatWidth-1:0] splice_cat = {in_word, splice_q};
   wire [BeatWidth-1:0] spliced_word = BeatWidth'(splice_cat >> {mem_phase, 3'b000});
@@ -223,6 +227,9 @@ module rapt_vpu_seg_transpose #(
           for (int b = 0; b < BeatBytes; b++) begin
             buf_q[w*BeatBytes+b] <= mem_word_use_tail[w] ? tail_word[b*8+:8] : primary_word[b*8+:8];
           end
+        end else if (MemBits == 128 && mem_load_en && mem_pair
+            && wr_word_next == WordIdxBits'(w)) begin
+          for (int b = 0; b < BeatBytes; b++) buf_q[w*BeatBytes+b] <= upper_word[b*8+:8];
         end else if (!mem_load_en && vrf_load_en) begin
           for (int b = 0; b < BeatBytes; b++) begin
             if (vrf_byte_we[w*BeatBytes+b]) begin
@@ -250,5 +257,8 @@ module rapt_vpu_seg_transpose #(
   wire [119:0] st_cat = {st_word_hi, st_word_lo};
   wire [111:0] st_sh1 = st_sub_off[0] ? st_cat[119:8] : st_cat[111:0];
   wire [95:0] st_sh2 = st_sub_off[1] ? st_sh1[111:16] : st_sh1[95:0];
-  assign mem_wdata = st_sub_off[2] ? st_sh2[95:32] : st_sh2[63:0];
+  wire [63:0] store_lo = st_sub_off[2] ? st_sh2[95:32] : st_sh2[63:0];
+  // Only aligned pairs consume the high word. No second barrel shifter.
+  wire [63:0] store_hi = store_byte_off[4] ? buf_q[31:24] : buf_q[15:8];
+  assign mem_wdata = MemBits'({store_hi, store_lo});
 endmodule

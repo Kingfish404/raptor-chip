@@ -20,6 +20,8 @@ module rapt_vpu #(
     parameter int XLEN = 64,
     parameter int VLEN = 128,
     parameter int ELEN = 64,
+    parameter int MemBits = 64,
+    parameter int SizeBits = MemBits == 128 ? 3 : 2,
     parameter int TagBits = RobBits + GenerationBits,
     parameter int BankBits = 64,
     parameter int Banks = 2,
@@ -71,6 +73,7 @@ module rapt_vpu #(
     output logic                       kill_blocked,
     output logic                       busy,
     output logic                       post_commit_busy,
+    output logic                       fixed_pending,
     output logic [31:0]                vreg_wr_busy,
     output logic [2:0]                 viq_count,
     output logic                       rsp_valid,
@@ -92,9 +95,10 @@ module rapt_vpu #(
     input  logic                       mem_ready,
     output logic                       mem_write,
     output logic                       mem_probe,
+    output logic                       mem_pair_more,
     output logic [XLEN-1:0]            mem_addr,
-    output logic [1:0]                 mem_size,
-    output logic [63:0]                mem_wdata,
+    output logic [SizeBits-1:0]                 mem_size,
+    output logic [MemBits-1:0]                mem_wdata,
     output logic [TagBits-1:0]         mem_tag,
     output logic [$clog2(VLEN):0]      mem_index,
     output logic [2:0]                 mem_field,
@@ -104,7 +108,8 @@ module rapt_vpu #(
     input  logic [$clog2(VLEN):0]      mem_rsp_index,
     input  logic [2:0]                 mem_rsp_field,
     input  logic                       mem_rsp_probe,
-    input  logic [63:0]                mem_rdata,
+    input  logic [MemBits-1:0]                mem_rdata,
+    input  logic                       mem_retry,
     input  logic                       mem_fault,
     input  logic                       mem_non_idempotent,
     input  logic [XLEN-1:0]            mem_cause,
@@ -169,6 +174,7 @@ module rapt_vpu #(
   logic [31:0] cand_wr_mask, cand_rd_mask;
 
   logic valu_active, valu_changes_csr, valu_done_now;
+  logic fast_fixed_active, fast_fixed_done;
   logic valu_rsp_valid, valu_rsp_ready;
   logic [TagBits-1:0] valu_active_tag, valu_rsp_tag;
   logic [MetadataBits-1:0] valu_rsp_meta;
@@ -215,10 +221,11 @@ module rapt_vpu #(
   logic [Banks-1:0][BankBits-1:0] vrf_rsp_rdata, vrf_wr_wdata;
   logic [Banks-1:0][BankBits/8-1:0] vrf_wr_be;
 
+  logic fp_pending, fp_cancel;
   wire valu_launch_fire = valu_issue_valid && valu_issue_ready;
   wire vlsu_launch_fire = vlsu_issue_valid && vlsu_issue_ready;
 
-  assign busy = viq_busy || host_pending;
+  assign busy = !reset && (viq_busy || host_pending);
   assign {rsp_trap, rsp_cause, rsp_tval, rsp_rd, rsp_result, rsp_dirty, rsp_fflags, rsp_fp_dirty,
           rsp_fp_write, rsp_fp_result} = response;
 
@@ -229,7 +236,10 @@ module rapt_vpu #(
   // A single-entry VIQ cannot have a VALU operation alongside a VLSU
   // response. Configuration retirement still has priority on the CSR port.
   wire csr_reserved = DualPipe ? valu_csr_busy : retire_cfg_valid;
-  wire vlsu_csr_take = vlsu_done_valid && !vlsu_rsp_hold_q && !csr_reserved;
+  // A younger fault must not publish vstart or return its trap until all
+  // older sticky updates are visible. Never interlock the older memory pipe.
+  wire wait_fixed_trap = vlsu_done_trap && fast_fixed_active && !sb_vlsu_older;
+  wire vlsu_csr_take = vlsu_done_valid && !vlsu_rsp_hold_q && !csr_reserved && !wait_fixed_trap;
   wire vlsu_exec_csr = vlsu_csr_take && vlsu_done_update;
   wire result_t vlsu_result_live = '{
       trap: vlsu_done_trap,
@@ -284,6 +294,8 @@ module rapt_vpu #(
       .FastResponse(FastResponse),
       .Zvbb(Zvbb),
       .AllowFastCommit(DualPipe),
+      .PreviewFp(DualPipe && ScalarFpAtHead && Chaining && VLEN == 128
+          && BankBits == 64 && Banks == 2),
       .IndexBits(IndexBits),
       .StartBits(StartBits),
       .ResultBits($bits(result_t))
@@ -332,6 +344,8 @@ module rapt_vpu #(
       .valu_active(valu_active),
       .vlsu_active(vlsu_busy),
       .valu_changes_csr(valu_changes_csr),
+      .fast_fixed_done(fast_fixed_done),
+      .fixed_pending(fixed_pending),
       .vlsu_changes_csr(vlsu_busy && vlsu_changes_csr_q),
       .valu_active_tag(valu_active_tag),
       .vlsu_active_tag(vlsu_meta_tag_q),
@@ -344,6 +358,8 @@ module rapt_vpu #(
       .cand_uses_v0(cand_uses_v0),
       .cand_wr_mask(cand_wr_mask),
       .cand_rd_mask(cand_rd_mask),
+      .fp_pending(fp_pending),
+      .fp_cancel(fp_cancel),
       .valu_issue_valid(valu_issue_valid),
       .valu_issue_ready(valu_issue_ready),
       .vlsu_issue_valid(vlsu_issue_valid),
@@ -405,6 +421,7 @@ module rapt_vpu #(
       .cand_wr_mask(cand_wr_mask),
       .cand_rd_mask(cand_rd_mask),
       .cand_can_launch(sb_can_launch),
+      .valu_speculative(fp_pending),
       .valu_launch(valu_launch_fire),
       .valu_launch_chain_wr(issue_chain_wr),
       .valu_launch_vd(issue_insn[11:7]),
@@ -466,6 +483,8 @@ module rapt_vpu #(
       .clock(clock),
       .reset(reset),
       .kill_valid(kill_valid),
+      .fp_pending(fp_pending),
+      .fp_cancel(fp_cancel),
       .viq_busy(viq_busy),
       .vlsu_busy(vlsu_busy),
       .retire_cfg_valid(retire_cfg_valid),
@@ -492,6 +511,8 @@ module rapt_vpu #(
       .issue_changes_csr(issue_changes_csr),
       .active(valu_active),
       .changes_csr(valu_changes_csr),
+      .fast_fixed_active(fast_fixed_active),
+      .fast_fixed_done(fast_fixed_done),
       .active_tag(valu_active_tag),
       .done_now(valu_done_now),
       .rsp_valid(valu_rsp_valid),
@@ -556,6 +577,7 @@ module rapt_vpu #(
   // ---- Independent VLSU Pipeline ----
   wire [XLEN-1:0] vlsu_cmd_vtype = {issue_snap_vill, {(XLEN - 9) {1'b0}}, issue_snap_vtype_low};
   rapt_vpu_vlsu #(
+      .MemBits(MemBits),
       .XLEN(XLEN),
       .VLEN(VLEN),
       .ELEN(ELEN),
@@ -563,7 +585,7 @@ module rapt_vpu #(
       .BankBits(BankBits),
       .Banks(Banks),
       .MisalignedMemory(MisalignedMemory),
-      .EnableChaining(DualPipe),
+      .EnableChaining(DualPipe && Chaining),
       .SegTranspose(SegTranspose),
       .AddrBits(AddrBits),
       .IndexBits(IndexBits),
@@ -608,11 +630,14 @@ module rapt_vpu #(
       .vrf_wr_row(vlsu_vrf_wr_row),
       .vrf_wr_wdata(vlsu_vrf_wr_wdata),
       .vrf_wr_be(vlsu_vrf_wr_be),
-      .vrf_wr_skid_busy(vlsu_wr_skid_busy),
+      // A narrow load uses one bank. With the VALU idle the final beat
+      // drains unconditionally on this edge. Keep the paired path registered.
+      .vrf_wr_skid_busy(vlsu_wr_skid_busy && (MemBits == 128 || valu_active)),
       .mem_valid(mem_valid),
       .mem_ready(mem_ready),
       .mem_write(mem_write),
       .mem_probe(mem_probe),
+      .mem_pair_more(mem_pair_more),
       .mem_addr(mem_addr),
       .mem_size(mem_size),
       .mem_wdata(mem_wdata),
@@ -626,6 +651,7 @@ module rapt_vpu #(
       .mem_rsp_field(mem_rsp_field),
       .mem_rsp_probe(mem_rsp_probe),
       .mem_rdata(mem_rdata),
+      .mem_retry(mem_retry),
       .mem_fault(mem_fault),
       .mem_non_idempotent(mem_non_idempotent),
       .mem_cause(mem_cause),
@@ -685,7 +711,8 @@ module rapt_vpu #(
   rapt_vpu_vrf #(
       .VLEN(VLEN),
       .BankBits(BankBits),
-      .Banks(Banks)
+      .Banks(Banks),
+      .PreArbitrated(DualPipe)
   ) u_vrf (
       .sram_ctrl_i(sram_ctrl_i),
       .clock(clock),
@@ -732,7 +759,7 @@ module rapt_vpu #(
       .exec_fof(vlsu_exec_csr && vlsu_done_fof),
       .exec_vstart(vlsu_done_vstart),
       .exec_vl(vlsu_done_vl),
-      .exec_saturated(!vlsu_exec_csr && valu_exec_saturated),
+      .exec_saturated(valu_exec_saturated),
       .vtype(vtype),
       .vl(vl),
       .vstart(vstart),
@@ -745,6 +772,9 @@ module rapt_vpu #(
   // ---- Top-Level SVAs ----
   `RAPT_SVA_IMPLY(clock, reset, VPU_EXCLUDES_HOST, viq_busy, !host_ready && !host_rsp_valid)
   `RAPT_SVA_IMPLY(clock, reset, VPU_MEMORY_AUTHORIZED, mem_valid, vlsu_busy)
+  `RAPT_SVA_IMPLY(clock, reset, VPU_NARROW_LOAD_DRAIN,
+                  MemBits == 64 && vlsu_done_valid && vlsu_wr_skid_busy,
+                  (&vlsu_vrf_wr_ready) && !(|vlsu_vrf_wr_valid))
   `RAPT_SVA_IMPLY(clock, reset, VPU_VALU_RESPONSE_OWNED, valu_rsp_valid, valu_active)
   `RAPT_SVA_IMPLY(clock, reset, VPU_VLSU_RESPONSE_OWNED, vlsu_rsp_valid, vlsu_busy)
   `RAPT_SVA_IMPLY(clock, reset, VPU_CSR_RESERVATION, vlsu_done_valid, csr_reserved == valu_csr_busy)

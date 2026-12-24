@@ -48,7 +48,14 @@ module rapt_l1d_access #(
   // The controller supplies the active request's transfer size, not the
   // next LSU request. Addresses here are physical; this block has no state.
   // Treat loads from unmapped physical addresses as access faults (bus error).
-  assign load_unmapped_fault = !rapt_pkg::addr_data_span_capable(load_addr, load_size_m1, 1'b0);
+  // The scalar helper uses offset eight as its no-fault sentinel. A paired
+  // physical read is legal only inside ordinary RAM. PMP below still checks
+  // the entire 16-byte span, including the final byte.
+  wire pair_ram = `RAPT_VLSU_MEM_BITS == 128 && load_size_m1 == 4'd15 && load_addr[3:0] == 0
+      && rapt_pkg::addr_in_pmem(load_addr) && rapt_pkg::addr_in_pmem(load_addr | XLEN'(15));
+  assign load_unmapped_fault = !pair_ram && !rapt_pkg::addr_data_span_capable(
+      load_addr, load_size_m1, 1'b0
+  );
 
   // Store PMP (MMU path): store_addr is the translated physical address
   // (meaningful once stlb_hit or immediately after ptw_done).

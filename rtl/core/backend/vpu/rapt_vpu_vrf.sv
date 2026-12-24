@@ -12,6 +12,8 @@ module rapt_vpu_vrf #(
     parameter int VLEN = 128,
     parameter int BankBits = 64,
     parameter int Banks = 2,
+    // The dual-pipe arbiter reserves response slots and excludes collisions.
+    parameter bit PreArbitrated = 0,
     parameter int RowBits = $clog2(32 * VLEN / BankBits / Banks)
 ) (
     input  rapt_pkg::sram_ctrl_t                 sram_ctrl_i,
@@ -40,11 +42,15 @@ module rapt_vpu_vrf #(
 
   for (genvar b = 0; b < Banks; b++) begin : g_bank
     logic wr_fire, raw_hazard, rd_fire;
-    assign wr_ready[b] = !reset;
-    assign wr_fire = wr_valid[b] && wr_ready[b];
-    assign raw_hazard = wr_fire && (rd_row[b] == wr_row[b]);
-    assign rd_ready[b] = !reset && (!rsp_valid[b] || rsp_ready[b]) && !raw_hazard;
-    assign rd_fire = rd_valid[b] && rd_ready[b];
+    // In the dual-pipe connection, keep synchronous reset local to the two
+    // SRAM enables. Feeding it back through ready would re-run arbitration,
+    // the scoreboard lookup and the full-row address mux on the same edge.
+    assign wr_ready[b] = PreArbitrated || !reset;
+    assign wr_fire = wr_valid[b] && !reset;
+    assign raw_hazard = wr_valid[b] && (rd_row[b] == wr_row[b]);
+    assign rd_ready[b] = PreArbitrated
+        || (!reset && (!rsp_valid[b] || rsp_ready[b]) && !raw_hazard);
+    assign rd_fire = rd_valid[b] && rd_ready[b] && !reset;
     rapt_sram_1r1w #(
         .ADDR_WIDTH(RowBits),
         .DATA_WIDTH(BankBits),

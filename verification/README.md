@@ -81,6 +81,66 @@ legacy SQ seed unless `VERILATOR_DIRECTED_SEED` is explicitly set.
 XSim/UVM runners require their completion marker and reject tool/UVM errors even
 when the simulator process returns zero.
 
+### L2 prefetch and refill capacity
+
+```sh
+make -C verification verilator-l2-prefetcher-rv32 verilator-l2-prefetcher-rv64 \
+  verilator-l2-prefetcher-wide-rv64 verilator-l2-mshr-ids-rv32 \
+  verilator-l2-mshr-ids-five-rv64 verilator-l2-mshr-ids-rv64
+```
+
+The stream tests cover physical page crossings, degree changes, allocation
+credit and stalls. The ID tests fill the normal MSHRs, queue a secondary on
+the last slot, return lines in reverse order and check a direct read on ID 8.
+
+The following checks cover all three memory widths and both inclusion policies.
+Run them in Bash from the repository root after `source env.sh`.
+
+```bash
+make -j4 -C verification verilator-l2-{mem-width,mshr-ids}-{rv32,rv64,bus64} \
+  verilator-l2-write-coalesce{,-inclusive}-{rv32,rv64,bus64} \
+  verilator-l2-prefetcher-bus64
+make -C verification/l2_fuzz combined JOBS=4
+```
+
+The combined fuzz target alternates four read streams and conflicting writes
+for one million cycles. It requires eight occupied MSHRs at peak, prefetch
+allocation, merged scalar writes and full-line Puts. The coalescing test also
+drives a 128-beat INCR burst through FIFO wraparound and backpressure.
+
+For the [write-stream workloads](../docs/perf-iterations.md#l2-full-line-write-coalescing)
+build with `-DRAPT_AXI_OBSERVE`. Capture stdout and stderr in each log. Run
+`python3 verification/performance/l2_write_stream.py --width 128 SET.log COPY.log ZERO.log`
+on the three timed images. Use width 64 for the RV64 override or 32 for RV32.
+The checker pairs accepted AW and W transfers in order, checks every destination
+byte and counts outer AR and R traffic separately. With L2 enabled it uses
+`L2_OBS` for the inner writes. To reproduce the baseline L2 comparison, apply
+the same observation block to the baseline simulator and pass `--width 64 --expect-rfo`.
+The separate `-DVERIFY` images deliberately read the destination after cache maintenance.
+
+Build the two RV64 framebuffer images from the repository root.
+
+```sh
+mkdir -p verification/build
+for mode in linear four; do
+  out=verification/build/l2_framebuffer_$mode
+  flags=
+  if [ "$mode" = four ]; then flags=-DFOUR_STREAMS; fi
+  riscv64-elf-gcc -march=rv64im_zicsr -mabi=lp64 -nostdlib -nostartfiles \
+    -static -Wl,-Ttext=0x80000000 -Wl,--no-relax -Wl,-e,_start $flags \
+    verification/xsim/l2_framebuffer.S -o "$out.elf"
+  riscv64-elf-objcopy -O binary "$out.elf" "$out.bin"
+done
+```
+
+Run each image from reset with the RV64 `default-w4-l2` simulator. Use a
+separate build profile with `VFLAGS=-DRAPT_L2_NORMAL_MSHRS=5` to compare
+five normal slots against the preset's eight. Keep `--mem-read-latency`
+the same between builds. Both images checksum 65,536 bytes. The four-stream
+image interleaves four 16 KiB spans with a 64-byte gap between spans.
+The first two hexadecimal lines give loop cycles and retired instructions.
+Divide instructions and bytes by the first count to get IPC and bytes/cycle.
+
 ### Netboot DMA and cache maintenance
 
 ```sh

@@ -6,9 +6,10 @@
 // golden-memory equivalence fuzzing in Verilator.
 module tb_l2_fuzz_top #(
     parameter int XLEN = `RAPT_XLEN,
+    parameter int DataW = `RAPT_MEM_DATA_W,
     parameter int ID_W = 4,
     parameter int L2_LEN = `RAPT_L2_LEN,
-    parameter int L2_LINE_LEN = `RAPT_L2_LINE_LEN,
+    parameter int L2_LINE_LEN = `RAPT_L2_LINE_LEN - $clog2(DataW / XLEN),
     parameter int L2_N_WAYS = `RAPT_L2_N_WAYS,
     parameter int PADDR_BITS = `RAPT_PADDR_BITS
 ) (
@@ -25,7 +26,7 @@ module tb_l2_fuzz_top #(
     input  logic [3:0] s_arcache,
     output logic s_rvalid,
     input  logic s_rready,
-    output logic [XLEN-1:0] s_rdata,
+    output logic [DataW-1:0] s_rdata,
     output logic [ID_W-1:0] s_rid,
     output logic [1:0] s_rresp,
     output logic s_rlast,
@@ -39,8 +40,8 @@ module tb_l2_fuzz_top #(
     input  logic [3:0] s_awcache,
     input  logic s_wvalid,
     output logic s_wready,
-    input  logic [XLEN-1:0] s_wdata,
-    input  logic [XLEN/8-1:0] s_wstrb,
+    input  logic [DataW-1:0] s_wdata,
+    input  logic [DataW/8-1:0] s_wstrb,
     input  logic s_wlast,
     output logic s_bvalid,
     input  logic s_bready,
@@ -57,7 +58,7 @@ module tb_l2_fuzz_top #(
     output logic [3:0] m_arcache,
     input  logic m_rvalid,
     output logic m_rready,
-    input  logic [XLEN-1:0] m_rdata,
+    input  logic [DataW-1:0] m_rdata,
     input  logic [ID_W-1:0] m_rid,
     input  logic [1:0] m_rresp,
     input  logic m_rlast,
@@ -71,8 +72,8 @@ module tb_l2_fuzz_top #(
     output logic [3:0] m_awcache,
     output logic m_wvalid,
     input  logic m_wready,
-    output logic [XLEN-1:0] m_wdata,
-    output logic [XLEN/8-1:0] m_wstrb,
+    output logic [DataW-1:0] m_wdata,
+    output logic [DataW/8-1:0] m_wstrb,
     output logic m_wlast,
     input  logic m_bvalid,
     output logic m_bready,
@@ -90,9 +91,9 @@ module tb_l2_fuzz_top #(
     output logic probe_release_ready_o,
     input  logic release_valid_i,
     input  logic [XLEN-1:0] release_addr_i,
-    input  logic [XLEN-1:0] release_data_i,
+    input  logic [DataW-1:0] release_data_i,
     input  logic release_has_data_i,
-    input  logic release_mask_i,
+    input  logic [DataW/XLEN-1:0] release_mask_i,
     input  logic release_last_i,
     output logic release_ready_o,
     output logic release_ack_o,
@@ -108,14 +109,19 @@ module tb_l2_fuzz_top #(
     output logic [ID_W-1:0] dbg_r_id,
     output logic [XLEN-1:0] dbg_r_addr,
     output logic dbg_boom,
+    output logic dbg_pf_alloc,
+    output logic dbg_merge,
+    output logic dbg_full_put,
     output logic dbg_dir_ready
 );
   axi4_if #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .ID_W(ID_W)
   ) axi_s ();
   axi4_if #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .ID_W(ID_W)
   ) axi_m ();
 
@@ -185,6 +191,7 @@ module tb_l2_fuzz_top #(
 
   rapt_l2 #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .ID_W(ID_W),
       .L2_LEN(L2_LEN),
       .L2_LINE_LEN(L2_LINE_LEN),
@@ -226,5 +233,9 @@ module tb_l2_fuzz_top #(
   assign dbg_r_id = dut.r_id;
   assign dbg_r_addr = dut.r_addr;
   assign dbg_boom = dut.BoomBankedStore;
+  assign dbg_pf_alloc = dut.r_prefetch_q && dut.ms_alloc_invalidate;
+  assign dbg_merge = dut.u_write_ctrl.scalar_merge;
+  assign dbg_full_put = dut.burst_all_full && (dut.r_store_fill || dut.r_burst_fill)
+      && dut.cache_install;
   assign dbg_dir_ready = dut.dir_ready;
 endmodule

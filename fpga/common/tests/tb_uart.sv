@@ -32,7 +32,7 @@ module tb_uart #(
     @(negedge clk);
     rd = 0;
   endtask
-  task automatic send_byte(input logic [7:0] data, input bit stop = 1);
+  task automatic send_byte(input logic [7:0] data, input bit stop);
     @(negedge clk);
     rx = 0;
     repeat (16) @(negedge clk);
@@ -82,28 +82,28 @@ module tb_uart #(
     read_reg(5, value);
     if (value != 'h60) $fatal(1, "TX completion LSR");
     write_reg(1, 5);
-    send_byte('h5a);
+    send_byte('h5a, 1);
     if (!irq) $fatal(1, "RX interrupt missing");
     read_reg(2, value);
     if (value != iir_code(4)) $fatal(1, "RX IIR");
     read_reg(0, value);
     if (value != 'h5a || irq) $fatal(1, "RX data/interrupt clear");
-    for (int i = 0; i < 17; i++) send_byte(8'(i));
+    for (int i = 0; i < 17; i++) send_byte(8'(i), 1);
     read_reg(2, value);
     if (value != iir_code(6)) $fatal(1, "overrun priority");
     read_reg(5, value);
-    if (!(value & 2)) $fatal(1, "overrun LSR");
+    if (!value[1]) $fatal(1, "overrun LSR");
     for (int i = 0; i < 16; i++) begin
       read_reg(0, value);
       if (value != 8'(i)) $fatal(1, "RX FIFO order");
     end
     send_byte('hff, 0);
     read_reg(5, value);
-    if (!(value & 8)) $fatal(1, "framing error");
-    send_byte('h42);
+    if (!value[3]) $fatal(1, "framing error");
+    send_byte('h42, 1);
     write_reg(2, 2);
     read_reg(5, value);
-    if (value & 1) $fatal(1, "FIFO reset");
+    if (value[0]) $fatal(1, "FIFO reset");
     read_reg(2, value);
     if (value != 1) $fatal(1, "FIFO identification disable");
     $display("PASS native UART: serial data, divisor, IRQs, FIFO, overrun, framing");

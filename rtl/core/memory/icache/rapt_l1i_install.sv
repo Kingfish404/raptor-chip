@@ -11,7 +11,8 @@ module rapt_l1i_install #(
     parameter unsigned L1iWayW = 1,
     parameter int unsigned RefillIdxW = 1,
     parameter int PendingBits = 4,
-    parameter int PcW = `RAPT_PC_BITS_OF(XLEN)
+    parameter int PcW = `RAPT_PC_BITS_OF(XLEN),
+    parameter int InstallW = 64
 ) (
     input logic clock,
     input logic reset,
@@ -23,7 +24,7 @@ module rapt_l1i_install #(
     input logic bus_arburst,
     input logic bus_rvalid,
     input logic bus_rerr,
-    input logic [XLEN-1:0] bus_rdata,
+    input logic [`RAPT_MEM_DATA_W-1:0] bus_rdata,
 
     input logic in_idle,
     input logic l1i_prefetch_active,
@@ -65,12 +66,12 @@ module rapt_l1i_install #(
     output logic [L1I_LEN-1:0] install_valid_idx_q,
     output logic [L1I_LINE_LEN-1:0] install_valid_off_q,
     output logic [L1iWayW-1:0] install_way_q,
-    output logic [63:0] install_data_q,
+    output logic [InstallW-1:0] install_data_q,
     output logic install_pair_q,
     output logic prev_install_valid_q,
     output logic prev_install_pair_q,
     output logic [PADDR_BITS-1:2] prev_install_addr_q,
-    output logic [63:0] prev_install_data_q,
+    output logic [InstallW-1:0] prev_install_data_q,
     output logic cache_detached_q,
     output logic install_stale_q,
     output logic l1i_fill_en,
@@ -93,7 +94,7 @@ module rapt_l1i_install #(
   assign cache_orphan = (cache_detached_q && (cache_pending != 0)) || (in_idle && burst_inflight_q);
 
   wire [PendingBits-1:0] issue_beats =
-      bus_arburst ? PendingBits'((XLEN == 64) ? 8 : 2) : PendingBits'(1);
+      bus_arburst ? PendingBits'((XLEN == 64) ? 512 / InstallW : 2) : PendingBits'(1);
 
   always_ff @(posedge clock) begin
     if (reset) cache_pending <= 0;
@@ -182,7 +183,7 @@ module rapt_l1i_install #(
 
 `ifdef RAPT_RV64
   logic [31:0] l1i_fill_data;
-  assign l1i_fill_data = fetch_addr[2] ? bus_rdata[63:32] : bus_rdata[31:0];
+  assign l1i_fill_data = bus_rdata[fetch_addr[$clog2(InstallW/8)-1:2]*32+:32];
 `else
   logic [31:0] l1i_fill_data;
   assign l1i_fill_data = bus_rdata[31:0];
@@ -202,7 +203,7 @@ module rapt_l1i_install #(
     install_valid_off_q <= next_install_addr[L1I_LINE_LEN+2-1:2];
     install_way_q <= burst_inflight_q ? burst_way_q : fill_way_r;
     install_pair_q <= burst_install_en;
-    install_data_q <= burst_install_en ? 64'(bus_rdata) : {2{l1i_fill_data}};
+    install_data_q <= burst_install_en ? InstallW'(bus_rdata) : {(InstallW/32){l1i_fill_data}};
     install_replace_q <= burst_install_en ? burst_first_q : (ifq_valid[0] == 0);
     install_valid_q <= (burst_install_en || scalar_install_en)
         && !install_stale_q && !invalid_l1i && !reset;

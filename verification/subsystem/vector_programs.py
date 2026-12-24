@@ -39,16 +39,18 @@ def smoke(directory, xlen):
     lines = [f"{0x80000000 + 4*i:08x} {word:08x} {0x80000004 + 4*i:08x}"
              for i, word in enumerate(trace)]
     (directory / "trace.inst").write_text("\n".join(lines) + "\n")
-    fault = enable_vs + [
-        0x800010b7,  # lui x1, 0x80001
-        0xc10272d7,  # vsetivli x5, 4, e32, m1, tu, mu
-        0x5e02b457,  # vmv.v.i v8, 5
-        0x0200e427,  # vse32.v v8, (x1)
-    ] + [0x00000013] * 120
-    (directory / "fault.bin").write_bytes(binary(fault))
-    lines = [f"{0x80000000 + 4*i:08x} {word:08x} {0x80000004 + 4*i:08x}"
-             for i, word in enumerate(fault)]
-    (directory / "fault.inst").write_text("\n".join(lines) + "\n")
+    # Use SRAM when an L2 write-back hit can hide an injected PMEM fault.
+    for name, base in (("fault", 0x80001000), ("fault-sram", 0x0f001000)):
+        fault = enable_vs + [
+            base | 0xb7,  # lui x1, base >> 12
+            0xc10272d7,  # vsetivli x5, 4, e32, m1, tu, mu
+            0x5e02b457,  # vmv.v.i v8, 5
+            0x0200e427,  # vse32.v v8, (x1)
+        ] + [0x00000013] * 120
+        (directory / f"{name}.bin").write_bytes(binary(fault))
+        lines = [f"{0x80000000 + 4*i:08x} {word:08x} {0x80000004 + 4*i:08x}"
+                 for i, word in enumerate(fault)]
+        (directory / f"{name}.inst").write_text("\n".join(lines) + "\n")
     if xlen == 64:
         memory = enable_vs + [
             0x800013b7, 0x00a00313, 0x0063b023, 0x00b00313, 0x0063b423,
@@ -189,8 +191,10 @@ def vector_profile(output, xlen):
         (0x3c01, 0xbc00, 1, 1, 0x7c00, 0xfbff, 0x7e00, 0x7e00),  # RUP
         (0x3c01, 0xbc01, 1, 1, 0x7c00, 0xfc00, 0x7e00, 0x7e00),  # RMM
     )
+    # Raptor ignores frm on exact widening. Include the three reserved
+    # encodings in the result, restart, masking and exception-flag checks.
     paths = [(wide, "half_source", 4, rm, widened, (0, 0, 0, 0, 0, 0, 0, 16))
-             for rm in range(5)]
+             for rm in range(8)]
     paths += [(narrow, "single_source", 2, rm, result, (1, 1, 3, 0, 5, 5, 0, 16))
               for rm, result in enumerate(narrow_results)]
     for encoded, source, width, rm, values, flags in paths:
@@ -237,14 +241,16 @@ def vector_profile(output, xlen):
         lines += [f"    li s2, {len(cases) + index + 1}", "    li t0, 2",
                   f"    li t1, {vtype}", "    vsetvl zero, t0, t1", f"    la s3, {label}",
                   label + ":", f"    .word {encoded:#010x}", "    bnez s3, fail"]
-    disabled = (("li t0, 0x6000", "csrc mstatus, t0", "csrs mstatus, t0"),
-                ("li t0, 0x0600", "csrc mstatus, t0", "csrs mstatus, t0"),
-                ("csrwi frm, 5", "nop", "csrwi frm, 0"))
-    for index, (prepare, before, restore) in enumerate(disabled, len(illegal)):
+    # The trap handler clobbers t0. Keep the FS/VS restore mask in s4.
+    # Narrowing uses dynamic rounding and must reject a reserved frm.
+    disabled = ((wide, "li s4, 0x6000", "csrc mstatus, s4", "csrs mstatus, s4"),
+                (wide, "li s4, 0x0600", "csrc mstatus, s4", "csrs mstatus, s4"),
+                (narrow, "csrwi frm, 5", "nop", "csrwi frm, 0"))
+    for index, (encoded, prepare, before, restore) in enumerate(disabled, len(illegal)):
         label = f"illegal_{index}"
         lines += [f"    li s2, {len(cases) + index + 1}", "    vsetivli zero, 8, e16, m1, tu, mu",
                   "    csrwi frm, 0", "    " + prepare, "    " + before, f"    la s3, {label}",
-                  label + ":", f"    .word {wide:#010x}", "    bnez s3, fail", "    " + restore]
+                  label + ":", f"    .word {encoded:#010x}", "    bnez s3, fail", "    " + restore]
     lines += ["    li a0, VECTOR_SUCCESS_CODE", "    ebreak", "1: j 1b",
               "check_bytes:", "    mv a3, s1", "2: lbu t0, (a3)", "    lbu t1, (a1)",
               "    bne t0, t1, fail", "    addi a3, a3, 1", "    addi a1, a1, 1",

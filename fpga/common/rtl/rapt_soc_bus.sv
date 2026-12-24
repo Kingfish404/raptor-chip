@@ -6,7 +6,7 @@
 //   - Synchronous BRAM boot ROM, scratch SRAM, and optional BRAM main RAM.
 //   - Built-in NS16550 console UART (rapt_uart) and optional Goldfish RTC.
 //   - Optional board peripheral aperture (0x1800_0000).
-//   - Optional local virtio-mmio NIC (0x1000_2000) and FPGA-to-QEMU RQIO
+//   - Optional local virtio-mmio NIC, 2D blitter, VirtIO block and FPGA-to-QEMU RQIO
 //     I/O + DMA bridge (0x1000_1000..0x1000_8fff, 0x4100_0000..0x5fff_ffff)
 //     with coherent-DMA sideband MMIO parking (`io_mmio`) to prevent DMA-on-MMIO
 //     deadlocks while preserving Debug Module SBA access.
@@ -23,7 +23,14 @@ module rapt_soc_bus #(
     parameter bit WithRtc = 1,
     parameter bit WithLocalVirtioNet = 0,
     parameter bit WithQemuBridge = 0,
-    parameter bit CoherentDma = 1,
+    parameter bit With2dBlitter = 0,
+    parameter bit WithLocalVirtioBlk = 0,
+    parameter logic [63:0] VblkBackingBase = 64'h9000_0000,
+    parameter logic [63:0] VblkCapacitySectors = 64'd32768,
+    parameter bit VblkReadOnly = 1'b0,
+    localparam bit WithIo = WithLocalVirtioNet || WithQemuBridge || With2dBlitter
+        || WithLocalVirtioBlk,
+    parameter bit CoherentDma = WithIo,
     parameter logic [31:0] PeripheralBase = 32'h1800_0000,
     parameter int RamBytes = 131072,
     parameter int ClockHz = 50_000_000,
@@ -48,6 +55,11 @@ module rapt_soc_bus #(
     output logic [31:0] peripheral_wdata,
     output logic [3:0] peripheral_wstrb,
     input logic [31:0] peripheral_rdata,
+    // Integrated DMA devices share the local MMIO request sequencer with the NIC.
+    output logic blitter_irq_o,
+    output logic vblk_irq_o,
+    axi4_if.master dma_blitter,
+    axi4_if.master dma_vblk,
     // Local pure-RTL virtio-mmio NIC window (0x1000_2000..0x1000_2fff)
     output logic vnet_req_valid_o,
     output logic vnet_req_write_o,
@@ -102,7 +114,9 @@ module rapt_soc_bus #(
     Peripheral,
     VirtioNet,
     IoBridge,
-    VectorDevice
+    VectorDevice,
+    Blitter,
+    VirtioBlk
   } target_t;
 
   typedef enum logic [2:0] {
@@ -230,6 +244,11 @@ module rapt_soc_bus #(
     return first_a <= last_b && first_b <= last_a;
   endfunction
 
+  function automatic logic is_local(input target_t dest);
+    return dest == VirtioNet || (With2dBlitter && dest == Blitter)
+        || (WithLocalVirtioBlk && dest == VirtioBlk);
+  endfunction
+
   function automatic target_t decode(input logic [XLEN-1:0] addr);
     logic [63:0] a;
     a = 64'(addr);
@@ -244,6 +263,8 @@ module rapt_soc_bus #(
                  || (a >= 64'h1000_9000 && a < 64'h1000_a000)))
       return Rtc;
     if (WithLocalVirtioNet && a >= 64'h1000_2000 && a < 64'h1000_3000) return VirtioNet;
+    if (With2dBlitter && a >= BlitterBase && a < BlitterBase + BlitterBytes) return Blitter;
+    if (WithLocalVirtioBlk && a >= VblkBase && a < VblkBase + VblkBytes) return VirtioBlk;
     if (WithQemuBridge && ((a >= 64'h1000_1000 && a < 64'h1000_9000)
                         || (a >= 64'h4100_0000 && a < 64'h6000_0000)))
       return IoBridge;
@@ -273,8 +294,8 @@ module rapt_soc_bus #(
 `ifdef FPGA_VECTOR_DEVICE_TEST
     if (dest == VectorDevice && (len != 8'd0 || size != 3'd2 || addr[1:0] != 2'd0)) return Bad;
 `endif
-    if ((dest == VirtioNet || dest == IoBridge) && len != 8'd0) return Bad;
-    if ((dest == VirtioNet || dest == IoBridge) && ((addr & ((XLEN'(1) << size) - 1'b1)) != '0))
+    if ((is_local(dest) || dest == IoBridge) && len != 8'd0) return Bad;
+    if ((is_local(dest) || dest == IoBridge) && ((addr & ((XLEN'(1) << size) - 1'b1)) != '0))
       return Bad;
     return dest;
   endfunction
@@ -351,7 +372,8 @@ module rapt_soc_bus #(
   assign cpu.awready = !reset && !bus_quiesce && (ws_q == WIdle) && !write_blocked &&
       (aw_target == Ddr ? write_count < WriteCountBits'(WriteOutstanding) : write_count == 0);
   assign enqueue_write = cpu.awvalid && cpu.awready && (aw_target == Ddr);
-  assign retire_write  = (write_count != 0) && !dma_owns_ddr_b && ddr.bvalid && cpu.bready;
+  wire dma_owns_ddr_b = (dma_ws_q == DmaWDdrB);
+  assign retire_write = (write_count != 0) && !dma_owns_ddr_b && ddr.bvalid && cpu.bready;
 
   wire uart_rd = (rs_q == RIssue) && (rt_q == Uart);
   wire rtc_rd  = WithRtc && (rs_q == RIssue) && (rt_q == Rtc);
@@ -386,7 +408,6 @@ module rapt_soc_bus #(
 
   wire dma_owns_ddr_aw = (dma_ws_q == DmaWDdrAw);
   wire dma_owns_ddr_w  = (dma_ws_q == DmaWDdrW);
-  wire dma_owns_ddr_b  = (dma_ws_q == DmaWDdrB);
   wire cpu_wants_ddr_aw = (ws_q == WAddr) && (wt_q == Ddr) && (dma_ws_q == DmaWIdle);
 
   assign ddr.awvalid = dma_owns_ddr_aw || cpu_wants_ddr_aw;
@@ -514,7 +535,7 @@ module rapt_soc_bus #(
     assign rtc_irq   = 1'b0;
   end
 
-  // Variable-latency VirtioNet & IoBridge MMIO signals.
+  // Variable-latency local DMA devices and IoBridge share the same byte lane convention.
   wire [63:0] wdata64_aligned = (XLEN == 64)
       ? 64'(wdata_hold_q)
       : (wa_q[2] ? {32'(wdata_hold_q), 32'd0} : {32'd0, 32'(wdata_hold_q)});
@@ -522,52 +543,137 @@ module rapt_soc_bus #(
       ? 8'(wstrb_hold_q)
       : (wa_q[2] ? {4'(wstrb_hold_q), 4'b0000} : {4'b0000, 4'(wstrb_hold_q)});
 
-  wire rd_vnet_pulse   = (rs_q == RIssue) && (rt_q == VirtioNet);
-  wire wr_vnet_pulse   = (ws_q == WIoIssue) && (wt_q == VirtioNet);
+  wire rd_local_pulse = rs_q == RIssue && is_local(rt_q);
+  wire wr_local_pulse = ws_q == WIoIssue && is_local(wt_q);
   wire bridge_rd_active = ((rs_q == RIssue) || (rs_q == RIoWait && !io_req_pulsed_q))
                        && (rt_q == IoBridge);
   wire bridge_wr_active = ((ws_q == WIoIssue) || (ws_q == WIoWait && !io_req_pulsed_q))
                        && (wt_q == IoBridge);
 
-  // Both IoBridge and VirtioNet can synchronously wait on DMA (host requests,
-  // or VirtioNet reset/queue-stop draining an active AXI beat). Park their CPU
-  // MMIO outside the cache/memory path while keeping SBA access on the bus.
-  wire io_addr_is_vnet   = WithLocalVirtioNet && (decode(io_mmio_i.addr) == VirtioNet);
-  wire io_addr_is_bridge = WithQemuBridge && (decode(io_mmio_i.addr) == IoBridge);
+  // Local resets and queue stops may wait for DMA. Park CPU MMIO outside
+  // the cache/memory path while allowing debug SBA access through AXI.
+  wire target_t io_target = decode(io_mmio_i.addr);
+  wire io_addr_is_bridge = WithQemuBridge && (io_target == IoBridge);
   wire bus_bridge_req = bridge_rd_active || bridge_wr_active;
   logic bridge_busy_q, bridge_parked_q;
   wire parked_bridge = CoherentDma && WithQemuBridge
       && (bridge_busy_q ? bridge_parked_q : (io_mmio_i.valid && io_addr_is_bridge));
   wire bus_bridge_done = bridge_resp_valid_i && !parked_bridge;
 
-  wire bus_vnet_req = rd_vnet_pulse || wr_vnet_pulse;
-  logic vnet_busy_q, vnet_parked_q;
-  wire parked_vnet_start = CoherentDma && WithLocalVirtioNet && !vnet_busy_q && !bus_vnet_req
-      && io_mmio_i.valid && io_addr_is_vnet;
-  wire parked_vnet_active = CoherentDma && WithLocalVirtioNet && vnet_busy_q && vnet_parked_q;
-  wire bus_vnet_done = vnet_resp_valid_i && !parked_vnet_active;
-
-  assign vnet_req_valid_o = !reset && (parked_vnet_start || (!vnet_busy_q && bus_vnet_req));
-  assign vnet_req_write_o = parked_vnet_start ? io_mmio_i.write : wr_vnet_pulse;
-  assign vnet_req_addr_o  = parked_vnet_start ? io_mmio_i.addr[11:0]
-      : (wr_vnet_pulse ? wa_q[11:0] : ra_q[11:0]);
-  assign vnet_req_size_o  = parked_vnet_start ? io_mmio_i.size[1:0]
-      : (wr_vnet_pulse ? wsize_q[1:0] : rsize_q[1:0]);
-  assign vnet_req_wdata_o = parked_vnet_start
+  // The local devices accept a single pulse and may delay their response.
+  // Hold the owner until completion so an SBA access cannot consume a parked reply.
+  wire bus_local_req = rd_local_pulse || wr_local_pulse;
+  logic local_busy_q, local_parked_q;
+  wire parked_local_start = CoherentDma && !local_busy_q && !bus_local_req
+      && io_mmio_i.valid && is_local(io_target);
+  wire parked_local_active = CoherentDma && local_busy_q && local_parked_q;
+  wire local_valid = !reset && (parked_local_start || (!local_busy_q && bus_local_req));
+  wire target_t local_target = parked_local_start ? io_target : wr_local_pulse ? wt_q : rt_q;
+  wire local_write = parked_local_start ? io_mmio_i.write : wr_local_pulse;
+  wire [11:0] local_addr = parked_local_start ? io_mmio_i.addr[11:0]
+      : (wr_local_pulse ? wa_q[11:0] : ra_q[11:0]);
+  wire [1:0] local_size = parked_local_start ? io_mmio_i.size[1:0]
+      : (wr_local_pulse ? wsize_q[1:0] : rsize_q[1:0]);
+  wire [63:0] local_wdata = parked_local_start
       ? (64'(io_mmio_i.data) << (8 * io_mmio_i.addr[2:0])) : wdata64_aligned;
-  assign vnet_req_wstrb_o = parked_vnet_start
+  wire [7:0] local_wstrb = parked_local_start
       ? (8'(io_mmio_i.strb) << io_mmio_i.addr[2:0]) : wstrb8_aligned;
 
-  wire [63:0] io_mmio_rdata64 = parked_vnet_active ? vnet_resp_rdata_i : bridge_resp_rdata_i;
-  assign io_mmio_o.select_read = CoherentDma
-      && ((WithQemuBridge && decode(io_mmio_i.read_addr) == IoBridge)
-          || (WithLocalVirtioNet && decode(io_mmio_i.read_addr) == VirtioNet));
-  assign io_mmio_o.select_write = CoherentDma
-      && ((WithQemuBridge && decode(io_mmio_i.write_addr) == IoBridge)
-          || (WithLocalVirtioNet && decode(io_mmio_i.write_addr) == VirtioNet));
+  assign vnet_req_valid_o = local_valid && local_target == VirtioNet;
+  assign vnet_req_write_o = local_write;
+  assign vnet_req_addr_o  = local_addr;
+  assign vnet_req_size_o  = local_size;
+  assign vnet_req_wdata_o = local_wdata;
+  assign vnet_req_wstrb_o = local_wstrb;
+
+  logic blitter_valid, blitter_err, vblk_valid, vblk_err;
+  logic [63:0] blitter_rdata, vblk_rdata;
+  if (With2dBlitter) begin : g_blitter
+    rapt_2d_blitter #(
+        .XLEN(XLEN)
+    ) u_blitter (
+        .clk,
+        .reset,
+        .req_valid_i(local_valid && local_target == Blitter),
+        .req_write_i(local_write),
+        .req_addr_i(local_addr),
+        .req_size_i(local_size),
+        .req_wdata_i(local_wdata),
+        .req_wstrb_i(local_wstrb),
+        .resp_valid_o(blitter_valid),
+        .resp_rdata_o(blitter_rdata),
+        .resp_err_o(blitter_err),
+        .irq_o(blitter_irq_o),
+        .dma(dma_blitter)
+    );
+  end else begin : g_no_blitter
+    assign blitter_valid = 1'b0;
+    assign blitter_rdata = '0;
+    assign blitter_err = 1'b0;
+    assign blitter_irq_o = 1'b0;
+    rapt_axi4_dma_idle idle (.dma(dma_blitter));
+  end
+
+  if (WithLocalVirtioBlk) begin : g_vblk
+    logic unused_cmd_valid, unused_wdata_valid, unused_rdata_ready;
+    logic [1:0] unused_op;
+    logic [63:0] unused_sector, unused_wdata;
+    logic [15:0] unused_count;
+    rapt_virtio_mmio_blk #(
+        .XLEN(XLEN),
+        .BackingAxiMode(1'b1),
+        .BackingBase(VblkBackingBase),
+        .CapacitySectors(VblkCapacitySectors),
+        .ReadOnly(VblkReadOnly)
+    ) u_vblk (
+        .clk,
+        .reset,
+        .req_valid_i(local_valid && local_target == VirtioBlk),
+        .req_write_i(local_write),
+        .req_addr_i(local_addr),
+        .req_size_i(local_size),
+        .req_wdata_i(local_wdata),
+        .req_wstrb_i(local_wstrb),
+        .resp_valid_o(vblk_valid),
+        .resp_rdata_o(vblk_rdata),
+        .resp_err_o(vblk_err),
+        .irq_o(vblk_irq_o),
+        .dma(dma_vblk),
+        .blk_cmd_valid_o(unused_cmd_valid),
+        .blk_cmd_ready_i(1'b0),
+        .blk_cmd_op_o(unused_op),
+        .blk_cmd_sector_o(unused_sector),
+        .blk_cmd_count_o(unused_count),
+        .blk_wdata_valid_o(unused_wdata_valid),
+        .blk_wdata_ready_i(1'b0),
+        .blk_wdata_o(unused_wdata),
+        .blk_rdata_valid_i(1'b0),
+        .blk_rdata_ready_o(unused_rdata_ready),
+        .blk_rdata_i('0),
+        .blk_resp_valid_i(1'b0),
+        .blk_resp_err_i(1'b0)
+    );
+  end else begin : g_no_vblk
+    assign vblk_valid = 1'b0;
+    assign vblk_rdata = '0;
+    assign vblk_err = 1'b0;
+    assign vblk_irq_o = 1'b0;
+    rapt_axi4_dma_idle idle (.dma(dma_vblk));
+  end
+
+  wire local_done = (WithLocalVirtioNet && vnet_resp_valid_i) || blitter_valid || vblk_valid;
+  wire bus_local_done = local_done && !parked_local_active;
+  wire [63:0] local_rdata = blitter_valid ? blitter_rdata : vblk_valid ? vblk_rdata
+      : vnet_resp_rdata_i;
+  wire local_err = blitter_valid ? blitter_err : vblk_valid ? vblk_err : vnet_resp_err_i;
+  wire [63:0] io_mmio_rdata64 = parked_local_active ? local_rdata : bridge_resp_rdata_i;
+  wire target_t io_read = decode(io_mmio_i.read_addr);
+  wire target_t io_write = decode(io_mmio_i.write_addr);
+  assign io_mmio_o.select_read = CoherentDma && (io_read == IoBridge || is_local(io_read));
+  assign io_mmio_o.select_write = CoherentDma && (io_write == IoBridge || is_local(io_write));
   assign io_mmio_o.done = (parked_bridge && bridge_resp_valid_i)
-      || (parked_vnet_active && vnet_resp_valid_i);
-  assign io_mmio_o.error = parked_vnet_active ? vnet_resp_err_i : bridge_resp_err_i;
+      || (parked_local_active && local_done);
+  assign io_mmio_o.error = parked_local_active ? local_err : bridge_resp_err_i;
   assign io_mmio_o.data = (XLEN == 32 && io_mmio_i.addr[2])
       ? XLEN'(io_mmio_rdata64[63:32]) : XLEN'(io_mmio_rdata64);
 
@@ -593,12 +699,12 @@ module rapt_soc_bus #(
   end
 
   always_ff @(posedge clk) begin
-    if (reset || vnet_resp_valid_i) begin
-      vnet_busy_q <= 1'b0;
-      vnet_parked_q <= 1'b0;
-    end else if (vnet_req_valid_o && !vnet_busy_q) begin
-      vnet_busy_q <= 1'b1;
-      vnet_parked_q <= parked_vnet_start;
+    if (reset || local_done) begin
+      local_busy_q <= 1'b0;
+      local_parked_q <= 1'b0;
+    end else if (local_valid) begin
+      local_busy_q <= 1'b1;
+      local_parked_q <= parked_local_start;
     end
   end
 
@@ -642,7 +748,7 @@ module rapt_soc_bus #(
       Rtc:        rdata_mux = rtc_q;
       Finisher:   rdata_mux = XLEN'(finisher_rdata) << (8 * ra_q[ByteBits-1:0]);
       Peripheral: rdata_mux = XLEN'(peripheral_rdata) << (8 * ra_q[ByteBits-1:0]);
-      VirtioNet,
+      VirtioNet, Blitter, VirtioBlk,
       IoBridge:   rdata_mux = io_rdata_q;
 `ifdef FPGA_VECTOR_DEVICE_TEST
       VectorDevice: rdata_mux = vector_q;
@@ -903,9 +1009,9 @@ module rapt_soc_bus #(
             if (ddr_ar_fire) rs_q <= RIdle;
           end else if (rt_q == Ram && (dma_rs_q == DmaRRam || dma_ws_q == DmaWRamW)) begin
             rs_q <= RIssue;
-          end else if (rt_q == VirtioNet && vnet_busy_q) begin
+          end else if (is_local(rt_q) && local_busy_q) begin
             rs_q <= RIssue;
-          end else if (rt_q == VirtioNet || rt_q == IoBridge) begin
+          end else if (is_local(rt_q) || rt_q == IoBridge) begin
             io_req_pulsed_q <= 1'b0;
             rs_q <= RIoWait;
           end else begin
@@ -917,11 +1023,11 @@ module rapt_soc_bus #(
           end
         end
         RIoWait: begin
-          if (rt_q == VirtioNet && bus_vnet_done) begin
-            io_rdata_q <= (XLEN == 64) ? XLEN'(vnet_resp_rdata_i)
-                        : (ra_q[2] ? XLEN'(vnet_resp_rdata_i[63:32])
-                                   : XLEN'(vnet_resp_rdata_i[31:0]));
-            rresp_q <= vnet_resp_err_i ? 2'b10 : 2'b00;
+          if (is_local(rt_q) && bus_local_done) begin
+            io_rdata_q <= (XLEN == 64) ? XLEN'(local_rdata)
+                        : (ra_q[2] ? XLEN'(local_rdata[63:32])
+                                   : XLEN'(local_rdata[31:0]));
+            rresp_q <= local_err ? 2'b10 : 2'b00;
             rs_q <= RReply;
           end else if (rt_q == IoBridge && bus_bridge_done) begin
             io_rdata_q <= (XLEN == 64) ? XLEN'(bridge_resp_rdata_i)
@@ -979,7 +1085,7 @@ module rapt_soc_bus #(
             if (wt_q == VectorDevice && vector_write_fault) bresp_q <= 2'b10;
 `endif
             if (wleft_q == 8'd0) begin
-              if (wt_q == VirtioNet || wt_q == IoBridge) ws_q <= WIoIssue;
+              if (is_local(wt_q) || wt_q == IoBridge) ws_q <= WIoIssue;
               else if (wt_q == Ddr) ws_q <= WIdle;
               else ws_q <= WReply;
             end else begin
@@ -990,15 +1096,15 @@ module rapt_soc_bus #(
           end
         end
         WIoIssue: begin
-          if (wt_q == VirtioNet && vnet_busy_q) ws_q <= WIoIssue;
+          if (is_local(wt_q) && local_busy_q) ws_q <= WIoIssue;
           else begin
             io_req_pulsed_q <= 1'b0;
             ws_q <= WIoWait;
           end
         end
         WIoWait: begin
-          if (wt_q == VirtioNet && bus_vnet_done) begin
-            bresp_q <= vnet_resp_err_i ? 2'b10 : 2'b00;
+          if (is_local(wt_q) && bus_local_done) begin
+            bresp_q <= local_err ? 2'b10 : 2'b00;
             ws_q <= WReply;
           end else if (wt_q == IoBridge && bus_bridge_done) begin
             bresp_q <= bridge_resp_err_i ? 2'b10 : 2'b00;

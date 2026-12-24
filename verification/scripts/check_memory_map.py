@@ -58,6 +58,11 @@ def check():
          number(regions["sram"]["base"]), "SRAM base")
     same("rtl/rapt_pkg.sv", r"SramBytes\s*=\s*32'h([0-9a-fA-F_]+)",
          number(regions["sram"]["size"]), "SRAM size")
+    for region, prefix in (("blitter", "Blitter"), ("virtio_blk_local", "Vblk")):
+        for field, suffix in (("base", "Base"), ("size", "Bytes")):
+            same("verification/xsim/rapt_fpga_map_pkg.sv",
+                 rf"{prefix}{suffix}\s*=\s*64'h([0-9a-fA-F_]+)",
+                 number(regions[region][field]), f"{region} {field}")
     contains("rtl/rapt_pkg.sv", r"PmemEnd\s*=\s*64'h80000000\s*\+\s*64'\(PmemBytes\)",
              "PMEM end must be widened before addition")
     contains("rtl/rapt_pkg.sv", r"pma_has_attr\(addr\[(?:31|PmaAddrW-1):0\], PmaPmem, 1'b1\)",

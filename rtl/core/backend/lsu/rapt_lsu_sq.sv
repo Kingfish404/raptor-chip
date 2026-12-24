@@ -962,6 +962,9 @@ module rapt_lsu_sq #(
   end
 
   assign lsu_l1d.rprobe = 1'b0;
+  assign lsu_l1d.rpair = 1'b0;
+  assign lsu_l1d.wpair = 1'b0;
+  assign lsu_l1d.wdata_hi = '0;
   assign lsu_l1d.wprecise = 1'b0;
   assign lsu_l1d.raddr = ma_req_addr;
 `ifdef RAPT_H_EXTENSION

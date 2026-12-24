@@ -50,7 +50,15 @@ module rapt_debug_arbiter #(
   assign core_axi.rvalid = merged_axi.rvalid && !response_to_sb;
   assign sb_axi.rid = merged_axi.rid;
   assign core_axi.rid = merged_axi.rid;
-  assign sb_axi.rdata = merged_axi.rdata;
+  localparam int DataW = `RAPT_MEM_DATA_W;
+  localparam int WordsPerBeat = DataW / XLEN;
+  logic sb_read_upper, sb_write_upper;
+  always_ff @(posedge clock) begin
+    if (sb_axi.arvalid && sb_axi.arready) sb_read_upper <= sb_axi.araddr[$clog2(XLEN/8)];
+    if (sb_axi.awvalid && sb_axi.awready) sb_write_upper <= sb_axi.awaddr[$clog2(XLEN/8)];
+  end
+  wire sb_upper = sb_axi.awvalid ? sb_axi.awaddr[$clog2(XLEN/8)] : sb_write_upper;
+  assign sb_axi.rdata = merged_axi.rdata[(int'(sb_read_upper) % WordsPerBeat)*XLEN+:XLEN];
   assign core_axi.rdata = merged_axi.rdata;
   assign sb_axi.rresp = merged_axi.rresp;
   assign core_axi.rresp = merged_axi.rresp;
@@ -78,8 +86,9 @@ module rapt_debug_arbiter #(
   assign write_offer = write_lock_q || merged_axi.awvalid;
   assign merged_axi.wvalid = write_offer && !w_done_q
       && (write_owner ? sb_axi.wvalid : core_axi.wvalid);
-  assign merged_axi.wdata = write_owner ? sb_axi.wdata : core_axi.wdata;
-  assign merged_axi.wstrb = write_owner ? sb_axi.wstrb : core_axi.wstrb;
+  assign merged_axi.wdata = write_owner ? {WordsPerBeat{sb_axi.wdata}} : core_axi.wdata;
+  assign merged_axi.wstrb = write_owner
+      ? (DataW/8)'(sb_axi.wstrb) << ((int'(sb_upper) % WordsPerBeat) * (XLEN/8)) : core_axi.wstrb;
   assign merged_axi.wlast = write_owner ? sb_axi.wlast : core_axi.wlast;
   assign sb_axi.wready = write_owner && write_offer && !w_done_q && merged_axi.wready;
   assign core_axi.wready = !write_owner && write_offer && !w_done_q && merged_axi.wready;
@@ -150,7 +159,7 @@ module rapt_debug_arbiter #(
   `RAPT_SVA_IMPLY(clock, reset, DEBUG_WRITE_COUNT, core_b_fire, core_writes_q != 0)
 `ifdef RAPT_SVA_ACTIVE
   logic [XLEN+20:0] ar_payload, aw_payload;
-  logic [XLEN+XLEN/8:0] w_payload;
+  logic [DataW+DataW/8:0] w_payload;
   assign ar_payload = {
     merged_axi.araddr,
     merged_axi.arid,

@@ -1,4 +1,4 @@
-`include "rapt_sva.svh"
+`include "rapt.svh"
 
 // Floating-point vector execution cluster: FP decode, FMA/arith, div/sqrt,
 // misc/estimate, format conversion, int<->fp converters, FP transfer,
@@ -9,6 +9,7 @@ module rapt_vpu_fp_cluster #(
     parameter int ELEN = 64,
     parameter int BankBits = 64,
     parameter int Banks = 2,
+    parameter bit Wide = (`RAPT_VPU_FP_WIDE != 0),
     parameter bit ShareIntFpConverters = 1,
     parameter bit Zvfhmin = 0,
     parameter int AddrBits = $clog2(32 * VLEN / 8),
@@ -17,6 +18,7 @@ module rapt_vpu_fp_cluster #(
 ) (
     input logic clock,
     input logic reset,
+    input logic commit_enable,
     input logic [99:0] fp_cmd_in,
     input logic [2*XLEN+$clog2(VLEN)+IndexBits+4:0] fp_csr_in,
     input logic [IndexBits+5:0] fp_meta_in,
@@ -40,6 +42,8 @@ module rapt_vpu_fp_cluster #(
 );
   localparam bit RowPort128 = Banks == 2 && BankBits == 64 && VLEN >= 128;
 
+  localparam bit WideRows = RowPort128 && Wide && ELEN >= 64;
+  localparam bit RowTree = WideRows && VLEN == 128;
   logic [31:0] insn;
   logic [63:0] frs1;
   logic [2:0] frm;
@@ -107,9 +111,18 @@ module rapt_vpu_fp_cluster #(
   logic fr_req_valid, fr_req_ready, fr_rsp_valid, fr_rsp_ready, fr_double, fr_illegal;
   logic [2:0] fr_rm;
   /* verilator lint_off UNUSEDSIGNAL */
-  logic [1:0] unused_fr_op;
-  logic unused_fr_double, unused_fr_widen, unused_fr_ordered;
+  logic [1:0] tree_op;
+  logic tree_double, unused_fr_widen, unused_fr_ordered;
   /* verilator lint_on UNUSEDSIGNAL */
+  logic tree_start, tree_active, tree_done, tree_req;
+  logic [4:0] tree_flags;
+  logic [127:0] tree_a, tree_b, tree_wdata;
+  logic [3:0] tree_lanes;
+  logic tree_rd, tree_wr;
+  logic [4:0] tree_rd_addr, tree_wr_addr;
+  logic [15:0] tree_be;
+  logic [127:0] row_arith_result;
+  logic [3:0] row_arith_lanes;
   logic fp_convert, fp_narrow;
   // Only the ELEN64 conversion instance consumes this decoder control.
   /* verilator lint_off UNUSEDSIGNAL */
@@ -185,15 +198,16 @@ module rapt_vpu_fp_cluster #(
       .vill(vtype_vill),
       .recognized(fr_recognized),
       .legal(fr_legal),
-      .operation(unused_fr_op),
-      .source_double(unused_fr_double),
+      .operation(tree_op),
+      .source_double(tree_double),
       .widen(unused_fr_widen),
       .ordered_sum(unused_fr_ordered)
   );
   rapt_vpu_fp_reduce_engine #(
       .XLEN(XLEN),
       .VLEN(VLEN),
-      .ELEN(ELEN)
+      .ELEN(ELEN),
+      .RowTree(RowTree)
   ) u_fr_engine (
       .clock(clock),
       .reset(reset),
@@ -209,6 +223,10 @@ module rapt_vpu_fp_cluster #(
       .done_ready(in_fr_run),
       .done_trap(fr_trap),
       .done_flags(fr_flags),
+      .tree_start(tree_start),
+      .tree_active(tree_active),
+      .tree_done(tree_done),
+      .tree_flags(tree_flags),
       .vr_valid(fr_vr_valid),
       .vr_ready(elem_ready && fr_active),
       .vr_write(fr_vr_write),
@@ -231,10 +249,73 @@ module rapt_vpu_fp_cluster #(
       .service_flags(fr_service_flags),
       .service_illegal(fr_illegal)
   );
-  // A sum reduction has one outstanding request and is in RUN by the time the FMA
+  wire tree_sum = tree_active && tree_op == 0;
+  wire tree_misc = tree_active && tree_op != 0;
+  if (RowTree) begin : g_tree
+    logic tree_valid;
+    logic [4:0] tree_exceptions;
+    logic [127:0] tree_result;
+    logic misc_valid_q;
+    logic [127:0] misc_result_q;
+    logic [4:0] misc_flags_q;
+    always_ff @(posedge clock) begin
+      if (reset) misc_valid_q <= 1'b0;
+      else misc_valid_q <= tree_misc && tree_req;
+      if (tree_misc && tree_req) begin
+        misc_result_q <= fp_misc_row_result;
+        misc_flags_q <= fp_misc_row_flags;
+      end
+    end
+    assign tree_valid = tree_sum ? fp_valid[tree_double] : misc_valid_q;
+    assign tree_result = tree_sum ? row_arith_result : misc_result_q;
+    assign tree_exceptions = tree_sum ? fp_flags[tree_double] : misc_flags_q;
+    rapt_vpu_fp_tree u_tree (
+        .clock(clock),
+        .reset(reset),
+        .start(tree_start),
+        .vs2(insn[24:20]),
+        .vs1(insn[19:15]),
+        .vd(insn[11:7]),
+        .masked(!insn[25]),
+        .dbl(tree_double),
+        .operation(tree_op),
+        .rm(frm),
+        .vl(vl[5:0]),
+        .done(tree_done),
+        .flags(tree_flags),
+        .rd_valid(tree_rd),
+        .rd_ready(&bank_rd_ready),
+        .rd_addr(tree_rd_addr),
+        .rd_rsp_valid(&bank_rsp_valid),
+        .rdata({bank_hi64, bank_lo64}),
+        .wr_valid(tree_wr),
+        .wr_ready(&bank_wr_ready),
+        .wr_addr(tree_wr_addr),
+        .wdata(tree_wdata),
+        .be(tree_be),
+        .req_valid(tree_req),
+        .a(tree_a),
+        .b(tree_b),
+        .lanes(tree_lanes),
+        .rsp_valid(tree_valid),
+        .result(tree_result),
+        .exceptions(tree_exceptions)
+    );
+    `RAPT_SVA_IMPLY(clock, reset, VPU_TREE_CREDIT, tree_sum && tree_req, fp_ready[tree_double])
+  end else begin : g_no_tree
+    /* verilator lint_off UNUSEDSIGNAL */
+    wire unused_tree = tree_start || tree_req || tree_sum;
+    /* verilator lint_on UNUSEDSIGNAL */
+    assign {tree_done, tree_flags, tree_req, tree_rd, tree_wr} = '0;
+    assign {tree_rd_addr, tree_wr_addr, tree_wdata, tree_be} = '0;
+    assign {tree_a, tree_b, tree_lanes} = '0;
+  end
+
+  // An element sum reduction has one outstanding request and is in RUN by the time the FMA
   // responds. Its same-cycle request/response handshake is needed only for min/max.
   assign fr_req_ready = fr_op == 0 ? fp_ready[fr_double] : 1'b1;
-  assign fr_rsp_valid = fr_active && (fr_op == 0 ? fp_valid[fr_double] : fr_req_valid);
+  assign fr_rsp_valid = fr_active && !tree_active && (fr_op == 0 ? fp_valid[fr_double]
+      : fr_req_valid);
   assign fr_result = fr_op == 0 ? fp_result[fr_double] : fp_misc_result[fr_double];
   assign fr_service_flags = fr_op == 0 ? fp_flags[fr_double] : fp_misc_flags[fr_double];
   assign fr_illegal = fr_op == 0 ? fp_illegal[fr_double] : fp_misc_illegal[fr_double];
@@ -432,6 +513,7 @@ module rapt_vpu_fp_cluster #(
   wire [127:0] fp_row_b_mux = fp_scalar
       ? (sew_q[0] ? {fp_scalar_boxed, fp_scalar_boxed} : {4{fp_scalar_boxed[31:0]}})
       : op_b;
+  wire piped_row = WideRows && fp_stream_fma_op;
   wire misc_row_mode = fp_stream_active && fp_stream_row_op;
   logic [63:0] misc_lane0_result;
   logic [4:0] misc_lane0_flags;
@@ -439,12 +521,13 @@ module rapt_vpu_fp_cluster #(
   rapt_vpu_fp_misc_row #(
       .SupportDouble(ELEN >= 64)
   ) u_misc_row (
-      .double_precision(misc_row_mode ? sew_q[0] : (fr_active ? fr_double : sew_q[0])),
-      .a(misc_row_mode ? op_a : {64'd0, fr_active ? fr_a : fp_a}),
-      .b(misc_row_mode ? fp_row_b_mux : {64'd0, fr_active ? fr_b : fp_b}),
-      .operation(misc_row_mode ? fp_misc_operation
+      .double_precision(tree_misc ? tree_double : misc_row_mode ? sew_q[0] : (fr_active
+          ? fr_double : sew_q[0])),
+      .a(tree_misc ? tree_a : misc_row_mode ? op_a : {64'd0, fr_active ? fr_a : fp_a}),
+      .b(tree_misc ? tree_b : misc_row_mode ? fp_row_b_mux : {64'd0, fr_active ? fr_b : fp_b}),
+      .operation(tree_misc ? (tree_op == 2'd2 ? 4'd1 : 4'd0) : misc_row_mode ? fp_misc_operation
           : fr_active ? (fr_op == 2'd2 ? 4'd1 : 4'd0) : fp_misc_operation),
-      .lane_active(misc_row_mode ? fp_row_lane_active : 4'b0001),
+      .lane_active(tree_misc ? tree_lanes : misc_row_mode ? fp_row_lane_active : 4'b0001),
       .result(fp_misc_row_result),
       .cmp_bits(fp_misc_row_cmp),
       .flags(fp_misc_row_flags),
@@ -473,39 +556,83 @@ module rapt_vpu_fp_cluster #(
     assign fp_misc_result = {2{estimate_selected ? est_comb_result : misc_lane0_result}};
     assign fp_misc_flags = {2{estimate_selected ? est_comb_flags : misc_lane0_flags}};
     assign fp_misc_illegal = {2{estimate_selected ? est_comb_illegal : misc_lane0_illegal}};
-    assign arith_double = fr_active ? fr_double : d_size_q[0];
+    assign arith_double = tree_sum ? tree_double : fr_active ? fr_double : d_size_q[0];
     assign arith_elem = !if_recognized && !fp_divsqrt && !fp_misc && !fp_convert && d_size_q[1];
-    rapt_vpu_fp_arith_multi #(
-        .Pipelined(1'b1)
-    ) u_arith (
-        .clock(clock),
-        .reset(reset),
-        .req_valid((fr_active && fr_req_valid && fr_op == 2'd0)
-            || (in_fp_start && arith_elem) || (fp_stream_valid && fp_stream_fma_op)),
-        .req_ready(arith_ready),
-        .req_double(arith_double),
-        .operation(fr_active ? 2'd1 : fp_operation),
-        .a(fr_active ? fr_a : fp_exec_a),
-        .b(fr_active ? fr_b : fp_exec_b),
-        .c(fr_active ? 64'd0 : fp_c),
-        .negate_product(!fr_active && fp_neg_product),
-        .negate_addend(!fr_active && fp_neg_addend),
-        .rm(fr_active ? fr_rm : frm),
-        .rsp_valid(arith_valid),
-        .rsp_ready((fr_active && fr_op == 2'd0)
-            || (in_fp_run && arith_elem)
-            || (in_next_elem && fp_pipe_op && selected_fp_valid)
-            || (fp_stream_ready && fp_stream_fma_op)),
-        .result(arith_result),
-        .flags(arith_flags),
-        .illegal(arith_illegal)
-    );
+    wire request = (fr_active && fr_req_valid && fr_op == 2'd0)
+        || (in_fp_start && arith_elem) || (fp_stream_valid && fp_stream_fma_op);
+    wire consume = (fr_active && fr_op == 2'd0) || (in_fp_run && arith_elem)
+        || (in_next_elem && fp_pipe_op && selected_fp_valid)
+        || (fp_stream_ready && fp_stream_fma_op);
+    if (WideRows) begin : g_wide
+      wire use_row = fp_stream_active && fp_stream_fma_op;
+      // The same operand permutation as the element decoder. In vfmadd
+      // the old destination is a factor, in vfmacc it is the addend.
+      wire swap_ab = fp_old || insn[31:26] == 6'h27;
+      wire [127:0] row_a = swap_ab ? fp_row_b_mux : op_a;
+      wire [127:0] row_b = fp_old && !insn[28] ? op_old : swap_ab ? op_a : fp_row_b_mux;
+      wire [127:0] row_c = insn[28] ? op_old : op_a;
+      wire [63:0] elem_a = fr_active ? fr_a : fp_exec_a;
+      wire [63:0] elem_b = fr_active ? fr_b : fp_exec_b;
+      // Scalar requests enable lane zero only. Keep the upper half on the
+      // row datapath to avoid a second 64-bit mux per operand.
+      wire [127:0] arith_a = {row_a[127:64], use_row ? row_a[63:0] : elem_a};
+      wire [127:0] arith_b = {row_b[127:64], use_row ? row_b[63:0] : elem_b};
+      wire [127:0] arith_c = {row_c[127:64], use_row ? row_c[63:0] : fp_c};
+      rapt_vpu_fp_row_arith u_arith (
+          .clock(clock),
+          .reset(reset),
+          .req_valid(tree_sum ? tree_req : request),
+          .req_ready(arith_ready),
+          .req_double(arith_double),
+          .lanes(tree_sum ? tree_lanes : use_row ? fp_row_lane_active : 4'b0001),
+          .operation(fr_active ? 2'd1 : fp_operation),
+          .a(tree_sum ? tree_a : arith_a),
+          .b(tree_sum ? tree_b : arith_b),
+          .c(arith_c),
+          .negate_product(!fr_active && fp_neg_product),
+          .negate_addend(!fr_active && fp_neg_addend),
+          .rm(fr_active && !tree_sum ? fr_rm : frm),
+          .rsp_valid(arith_valid),
+          .rsp_ready(tree_sum || consume),
+          .result(row_arith_result),
+          .rsp_lanes(row_arith_lanes),
+          .flags(arith_flags),
+          .illegal(arith_illegal)
+      );
+      assign arith_result = arith_double ? row_arith_result[63:0] : {32'd0, row_arith_result[31:0]};
+    end else begin : g_compact
+      assign row_arith_result = '0;
+      assign row_arith_lanes = '0;
+      rapt_vpu_fp_arith_multi #(
+          .Pipelined(1'b1)
+      ) u_arith (
+          .clock(clock),
+          .reset(reset),
+          .req_valid(request),
+          .req_ready(arith_ready),
+          .req_double(arith_double),
+          .operation(fr_active ? 2'd1 : fp_operation),
+          .a(fr_active ? fr_a : fp_exec_a),
+          .b(fr_active ? fr_b : fp_exec_b),
+          .c(fr_active ? 64'd0 : fp_c),
+          .negate_product(!fr_active && fp_neg_product),
+          .negate_addend(!fr_active && fp_neg_addend),
+          .rm(fr_active ? fr_rm : frm),
+          .rsp_valid(arith_valid),
+          .rsp_ready(consume),
+          .result(arith_result),
+          .flags(arith_flags),
+          .illegal(arith_illegal)
+      );
+    end
     assign fp_ready = {2{arith_ready}};
     assign fp_valid = {arith_valid && arith_double, arith_valid && !arith_double};
     assign fp_result = {2{arith_result}};
     assign fp_flags = {2{arith_flags}};
     assign fp_illegal = {2{arith_illegal}};
   end else begin : gen_fp_single
+    assign row_arith_result = '0;
+    assign row_arith_lanes = '0;
     logic estimate_selected;
     assign estimate_selected = !fr_active
         && (fp_misc_operation == 4'd12 || fp_misc_operation == 4'd13);
@@ -662,7 +789,11 @@ module rapt_vpu_fp_cluster #(
         .active(fp_stream_active),
         .src_size(stream_src_size),
         .dst_size(stream_dst_size),
-        .row_mode(fp_stream_row_op),
+        .row_mode(fp_stream_row_op || piped_row),
+        .piped_row(piped_row),
+        .commit_enable(commit_enable),
+        .rsp_lanes(row_arith_lanes),
+        .rsp_row(row_arith_result),
         .mask_result(!if_recognized && fp_mask_result),
         .masked(!insn[25]),
         .vector_vs1(!if_recognized && fp_uses_vs1 && !fp_scalar),
@@ -753,10 +884,13 @@ module rapt_vpu_fp_cluster #(
   assign fr_status = {fr_active, fr_ready, fr_done, fr_trap, fr_flags};
   assign fp_elem_links = {fr_vr_valid, fr_vr_write, fr_vr_rsp_ready, fr_vr_addr, fr_vr_size,
       fr_vr_wdata, fp_wb_addr_idx_q, ft_source_index, ft_destination_index};
-  assign fp_stream_out = {fp_stream_active, fp_stream_start, fp_stream_done, fp_stream_load,
+  assign fp_stream_out = {fp_stream_active || tree_active, fp_stream_start,
+      fp_stream_done, fp_stream_load,
       stream_flag_ready, stream_flag_valid, stream_flag_bits};
   assign fp_row_ops = {fp_row_vs2, fp_row_vs1, fp_row_vd};
-  assign fp_row_vrf = {fp_row_rd_valid, fp_row_wr_valid, fp_row_rd_addr, fp_row_wr_addr,
+  assign fp_row_vrf = tree_active ? {tree_rd, tree_wr, RowBits'(tree_rd_addr),
+      RowBits'(tree_wr_addr), (Banks*BankBits)'(tree_wdata), (Banks*BankBits/8)'(tree_be)}
+      : {fp_row_rd_valid, fp_row_wr_valid, fp_row_rd_addr, fp_row_wr_addr,
       fp_row_wdata, fp_row_be};
 
   logic vpu_fp_result_check, vpu_fp_result_illegal;

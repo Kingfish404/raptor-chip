@@ -31,6 +31,8 @@ module rapt_vpu_valu #(
     input  logic                              clock,
     input  logic                              reset,
     input  logic                              kill_valid,
+    input  logic                              fp_pending,
+    input  logic                              fp_cancel,
     input  logic                              viq_busy,
     input  logic                              vlsu_busy,
     input  logic                              retire_cfg_valid,
@@ -60,6 +62,8 @@ module rapt_vpu_valu #(
     // Status & response to VIQ
     output logic                              active,
     output logic                              changes_csr,
+    output logic                              fast_fixed_active,
+    output logic                              fast_fixed_done,
     output logic [TagBits-1:0]                active_tag,
     output logic                              done_now,
     output logic                              rsp_valid,
@@ -211,6 +215,7 @@ module rapt_vpu_valu #(
     ROW_REDUCE,
     ROW_FOLD,
     ROW_SLIDE_NEXT,
+    ROW_GATHER_HI,
     ROW_GATHER_EXEC,
     ROW_GATHER_WB
   } state_t;
@@ -267,11 +272,11 @@ module rapt_vpu_valu #(
   logic [Banks-1:0][BankBits/8-1:0] fp_row_be;
   logic word_simd_op, row_simd_op, row_mul_op, row_resize_op, row_reduce_op, row_gather_op;
   logic slide_pair, read_b_first, row_b_ready, cmp_read_old, gather_in_range, row_single_source;
-  logic three_reads, row_more, need_high, resize_b_hi_sel, mul_low_issue, row_scan_decode;
+  logic three_reads, row_more, need_high, resize_b_hi_sel, mul_step, row_scan_decode;
   logic scan_illegal, scan_read_v0, row_first_read, row_decode_zero, row_fill_done, row_write_done;
   logic row_mul_write_done, resize_fire, resize_done, fold_done, seed_once, row_sat;
   logic v0_cache_valid_q, packed_old, row_scan_missing, row_vrf_access;
-  logic row_gather_vv_op, gather_need_hi, row_gather_wb_done;
+  logic row_gather_vv_op, gather_need_hi, gather_more_src, row_gather_wb_done;
   logic [7:0] seed_be, packed_mask_data, packed_byte_enable, packed_byte_enable_hi, row_scan_value;
   logic [63:0] seed_word, packed_result, packed_result_hi, mul_src_lo, mul_src_hi;
   logic [IndexBits-1:0] next_word, next_row_index;
@@ -297,6 +302,7 @@ module rapt_vpu_valu #(
 
   logic [AddrBits+3*IndexBits+68:0] fp_elem_links;
   logic [192:0] md_simd_req;
+  logic mul_stall;
   logic [136:0] elem_row_links;
   int signed element_lm;
   int unsigned element_capacity;
@@ -305,7 +311,7 @@ module rapt_vpu_valu #(
   assign active = state != IDLE;
   assign changes_csr = (state != IDLE) && valu_changes_csr_q;
   assign active_tag = valu_tag_q;
-  assign rsp_valid = (state == COMPLETE) && !valu_fast_committed_q;
+  assign rsp_valid = (state == COMPLETE) && !valu_fast_committed_q && !fp_pending;
   assign rsp_tag = valu_tag_q;
   assign rsp_metadata = valu_meta_q;
   assign rsp_payload = result_q;
@@ -330,9 +336,11 @@ module rapt_vpu_valu #(
       || (state == MOVE_RUN && c_done && !c_trap)
       || (state == REDUCE_RUN && r_done && !r_trap));
   wire valu_b2b_ready = DualPipe && valu_fast_committed_q && (row_write_done || row_fill_done);
+  assign fast_fixed_active = active && valu_fast_committed_q && d_fixed;
+  assign fast_fixed_done = fast_fixed_active && valu_fast_finish;
   assign issue_ready = (state == IDLE) || valu_b2b_ready;
   wire launch_fire = issue_valid && issue_ready;
-  assign done_now = (state == COMPLETE && rsp_ready) || valu_fast_finish;
+  assign done_now = (state == COMPLETE && rsp_ready) || valu_fast_finish || fp_cancel;
 
   // Fast Row-SIMD launch directly from VIQ head (skips IDLE -> DECODE -> ROW_A_REQ).
   logic fl_alu_op_ok;
@@ -354,8 +362,11 @@ module rapt_vpu_valu #(
       || (OptimizeOperandReads && issue_insn[24:20] == issue_insn[19:15]);
   wire [4:0] fl_rd_reg = fl_uses_vs2 ? issue_insn[24:20] : issue_insn[19:15];
   wire fl_rd_intent = launch_fire && fl_ok && !fl_is_fill;
-  wire fl_rd_safe = !vlsu_busy || (sb_vlsu_older && !sb_rd_blocked);
-  wire fl_rd_req = fl_rd_intent && fl_rd_safe;
+  // Only the host can read while the VIQ is empty. A final row has no
+  // prefetch, so the next source can reach the scoreboard before launch.
+  wire fl_addr_select = (state == IDLE && viq_busy) || state == ROW_FILL
+      || (state == ROW_WRITE && !row_more);
+  wire fl_rd_req = fl_rd_intent && (!vlsu_busy || sb_vlsu_older);
 
   logic [63:0] fl_b_init;
   always_comb begin
@@ -383,7 +394,8 @@ module rapt_vpu_valu #(
       || (state == FR_RUN && fr_done && !fr_trap)
       || (state == MOVE_RUN && c_done && !c_trap)
       || (state == SCAN_RUN && s_done && !s_trap));
-  assign exec_saturated = (state == FINISH || resize_done || row_write_done || row_mul_write_done)
+  assign exec_saturated = d_fixed && (state == FINISH || resize_done || row_write_done
+      || row_mul_write_done)
       && (saturated_q || row_sat);
   assign csr_enabled = idle_cfg_fast ? issue_snap_enabled : enabled_q;
   assign cfg_valid = idle_cfg_fast || (state == DECODE && d_config);
@@ -401,7 +413,7 @@ module rapt_vpu_valu #(
       : fp_stream_active ? {Banks{fp_row_rd_valid}}
       : c_row_access ? {Banks{c_row_rd_valid}}
       : row_vrf_access ? row_vrf_rd_valid : elem_rd_valid;
-  wire [Banks-1:0][RowBits-1:0] valu_raw_rd_row = fl_rd_intent ? {Banks{RowBits'(fl_rd_reg)}}
+  wire [Banks-1:0][RowBits-1:0] valu_raw_rd_row = fl_addr_select ? {Banks{RowBits'(fl_rd_reg)}}
       : fp_stream_active ? {Banks{fp_row_rd_addr}}
       : c_row_access ? {Banks{c_copy_rd_row}}
       : row_vrf_access ? row_vrf_rd_row : bank_row;
@@ -424,23 +436,28 @@ module rapt_vpu_valu #(
   // Hold pending VRF read responses whenever the scoreboard blocks the read or
   // write that gates this state's transition; otherwise vrf_arb would consume
   // and drop the response while VALU waits forever for &vrf_rsp_valid.
-  wire sb_blocks_wr_state = sb_wr_blocked
+  // FP_STREAM captures each accepted synchronous response independently
+  // of its next read and write. Holding it on a younger blocked request
+  // would deliver a stale row again on the next cycle.
+  wire sb_blocks_wr_state = !fp_stream_active && sb_wr_blocked
       && ((|valu_raw_wr_valid) || state == ROW_WRITE || state == ROW_RESIZE);
-  wire sb_blocks_rd_state = sb_rd_blocked && (|valu_raw_rd_valid)
+  wire sb_blocks_rd_state = !fp_stream_active && sb_rd_blocked && (|valu_raw_rd_valid)
       && !(state == ROW_WRITE || state == ROW_RESIZE);
   wire sb_rsp_hold = sb_blocks_wr_state || sb_blocks_rd_state;
   assign vrf_rsp_ready = sb_rsp_hold ? '0 : valu_raw_rsp_ready;
   assign vrf_rsp_needs_wr = (state == ROW_WRITE) || (state == ROW_RESIZE);
   assign vrf_rsp_needs_rd = (state == ROW_B_REQ) || (state == ROW_A_REQ)
       || (state == ROW_OLD_REQ) || (state == ROW_SLIDE_NEXT)
-      || (state == ROW_GATHER_EXEC && gather_need_hi)
+      || (state == ROW_MUL_LO) || (state == ROW_MUL_HI) || (state == ROW_MUL_OLD)
+      || (state == ROW_GATHER_HI) || (state == ROW_GATHER_EXEC && (gather_more_src || row_more))
+      || (state == ROW_GATHER_WB && row_more)
       || (state == ROW_MASK_RSP && d_mask_scan);
 
   assign sb_rd_reg = valu_raw_rd_row[0][RowBits-1:RowBits-5];
   assign sb_wr_reg = valu_raw_wr_row[0][RowBits-1:RowBits-5];
   assign vrf_rd_row = valu_raw_rd_row;
   assign vrf_wr_row = valu_raw_wr_row;
-  assign vrf_rd_valid = sb_rd_blocked ? '0 : valu_raw_rd_valid;
+  assign vrf_rd_valid = (sb_rd_blocked || fp_cancel) ? '0 : valu_raw_rd_valid;
   assign vrf_wr_valid = sb_wr_blocked ? '0 : valu_raw_wr_valid;
   assign bank_rd_ready = sb_rd_blocked ? '0 : vrf_rd_ready;
   assign bank_wr_ready = sb_wr_blocked ? '0 : vrf_wr_ready;
@@ -448,16 +465,22 @@ module rapt_vpu_valu #(
     assign bank_ready[b] = bank_write[b] ? bank_wr_ready[b] : bank_rd_ready[b];
   end
 
-  assign vrf_urgent = (state == ROW_MUL_LO || state == ROW_MUL_HI || state == ROW_MUL_OLD
-      || state == ROW_MUL_DRAIN || state == ROW_REDUCE || state == ROW_FOLD || c_row_access);
-  assign row_wr_done = (state == ROW_WRITE && (&vrf_rsp_valid) && (&bank_wr_ready)
+  assign vrf_urgent = state == ROW_REDUCE || state == ROW_FOLD || c_row_access;
+  // Element divide/remainder writes are monotonic. A masked final element
+  // leaves the row busy until completion, which is conservative.
+  wire [IndexBits-1:0] row_last = IndexBits'(VLEN / 8 - 1) >> d_size_q;
+  wire element_row_done = d_muldiv && state == WRITE_REQ && elem_valid && elem_ready
+      && (index_q & row_last) == row_last;
+  assign row_wr_done = (fp_stream_active && fp_row_wr_valid && (&bank_wr_ready) && VLEN == 128)
+      || (state == ROW_WRITE && (&vrf_rsp_valid) && (&bank_wr_ready)
           && !d_mask_result)
       || (state == ROW_FILL && (&bank_wr_ready))
       || (state == ROW_RESIZE && resize_fire && !need_high)
       || (row_vrf_access && (|row_vrf_wr_valid) && (&bank_wr_ready)
           && !d_mask_result && !row_reduce_op)
-      || (c_row_access && c_row_write && (&bank_wr_ready));
-  assign row_wr_reg = valu_raw_wr_row[0][RowBits-1:RowBits-5];
+      || element_row_done || (c_row_access && c_row_write && (&bank_wr_ready));
+  assign row_wr_reg = sb_wr_reg;
+  `RAPT_SVA_IMPLY(clock, reset, VPU_LAUNCH_READ_ADDRESS, fl_rd_req, fl_addr_select)
 
   // ---- Decode, Geometry, FP Cluster, Row-SIMD, Element Subsys ----
   rapt_vpu_decode #(
@@ -532,6 +555,12 @@ module rapt_vpu_valu #(
   assign {fp_row_rd_valid, fp_row_wr_valid, fp_row_rd_addr, fp_row_wr_addr, fp_row_wdata,
           fp_row_be} = fp_row_vrf;
 
+  // Cancel ownership and suppress VRF reads on the kill edge. The private
+  // FP pipeline can clear in IDLE, before the next command reaches DECODE.
+  // Keep VIQ cancellation off the arithmetic credit and read address paths.
+  logic fp_clear_q;
+  always_ff @(posedge clock) fp_clear_q <= !reset && fp_cancel;
+  `RAPT_SVA_IMPLY(clock, reset, VPU_FP_CLEAR_IDLE, fp_clear_q, state == IDLE)
   rapt_vpu_fp_cluster #(
       .XLEN(XLEN),
       .VLEN(VLEN),
@@ -543,7 +572,8 @@ module rapt_vpu_valu #(
       .AddrBits(AddrBits)
   ) u_fp_cluster (
       .clock(clock),
-      .reset(reset),
+      .reset(reset || fp_clear_q),
+      .commit_enable(!fp_pending && !fp_clear_q),
       .fp_cmd_in({command_q.insn, command_q.frs1, command_q.frm, command_q.fp_enabled}),
       .fp_csr_in({enabled_q, exec_vtype[5:3], exec_vtype[XLEN-1], sub_vtype, exec_vl,
                   exec_vstart, element_vlmax}),
@@ -607,22 +637,22 @@ module rapt_vpu_valu #(
       d_muldiv, d_mac, d_merge, d_vs2, d_src_vector, d_mask_result, d_reduce, d_gather, d_slide,
       d_mask_scan, d_a_signed, d_b_signed, d_illegal, fp_recognized, d_mask_logic, d_mask_prefix,
       fp_slide1, fp_legal, d_extend, d_gather16};
-  wire [19:0] row_state_oh = {state == DECODE, state == ROW_MASK_REQ,
+  wire [20:0] row_state_oh = {state == DECODE, state == ROW_MASK_REQ,
       state == ROW_MASK_RSP, state == ROW_FILL, state == ROW_A_REQ, state == ROW_B_REQ,
       state == ROW_OLD_REQ, state == ROW_WRITE, state == ROW_MUL_LO, state == ROW_MUL_HI,
       state == ROW_MUL_OLD, state == ROW_MUL_DRAIN, state == ROW_RESIZE, state == ROW_REDUCE,
       state == ROW_FOLD, state == ROW_SLIDE_NEXT, state == ROW_CMP_OLD_REQ, state == ROW_SCAN_RSP,
-      state == ROW_GATHER_EXEC, state == ROW_GATHER_WB};
-  logic [35:0] row_ctrl_flags;
+      state == ROW_GATHER_HI, state == ROW_GATHER_EXEC, state == ROW_GATHER_WB};
+  logic [36:0] row_ctrl_flags;
   logic [2*IndexBits+363:0] row_data_out;
   logic [3*Banks+2*Banks*RowBits+Banks*BankBits+Banks*(BankBits/8):0] row_vrf_out;
   assign {word_simd_op, row_simd_op, row_mul_op, row_resize_op, row_reduce_op, row_gather_op,
           slide_pair, read_b_first, row_b_ready, cmp_read_old, gather_in_range, row_single_source,
-          three_reads, row_more, need_high, resize_b_hi_sel, mul_low_issue, row_scan_decode,
+          three_reads, row_more, need_high, resize_b_hi_sel, mul_step, row_scan_decode,
           scan_illegal, scan_read_v0, row_first_read, row_decode_zero, row_fill_done,
           row_write_done, row_mul_write_done, resize_fire, resize_done, fold_done, seed_once,
           row_sat, v0_cache_valid_q, packed_old, row_scan_missing, row_gather_vv_op,
-          gather_need_hi, row_gather_wb_done} = row_ctrl_flags;
+          gather_need_hi, gather_more_src, row_gather_wb_done} = row_ctrl_flags;
   assign {packed_count, packed_mask_data, packed_result, packed_result_hi, packed_byte_enable,
           packed_byte_enable_hi, seed_be, seed_word, next_word, next_row_index, mul_src_lo,
           mul_src_hi, row_scan_value} = row_data_out;
@@ -662,6 +692,7 @@ module rapt_vpu_valu #(
       .row_ctrl_flags(row_ctrl_flags),
       .row_data_out(row_data_out),
       .md_simd_req(md_simd_req),
+      .mul_stall(mul_stall),
       .row_vrf_out(row_vrf_out)
   );
 
@@ -751,6 +782,7 @@ module rapt_vpu_valu #(
       .elem_fp_in({fp_wb_count_q, fp_pipe_op, selected_fp_valid, ft_recognized, fr_active}),
       .fp_elem_links(fp_elem_links),
       .md_simd_req(md_simd_req),
+      .mul_stall(mul_stall),
       .elem_state_oh(elem_state_oh),
       .host_req({host_valid, host_write, host_addr, host_size, host_wdata, host_rsp_ready}),
       .host_rsp(host_rsp),
@@ -764,7 +796,7 @@ module rapt_vpu_valu #(
 
   // ---- VALU Execution FSM ----
   always_ff @(posedge clock) begin
-    if (reset) begin
+    if (reset || fp_cancel) begin
       state <= IDLE;
       valu_cmd_q <= '0;
       valu_tag_q <= '0;
@@ -856,7 +888,6 @@ module rapt_vpu_valu #(
               if (!command_q.insn[25] && !v0_cache_valid_q) state <= ROW_MASK_REQ;
               else if (row_first_read && (&bank_rd_ready)) begin
                 if (read_b_first) state <= ROW_A_REQ;
-                else if (row_gather_vv_op) state <= ROW_B_REQ;
                 else if (row_resize_op) state <= ROW_RESIZE;
                 else if (row_mul_op)
                   state <= row_single_source ? (d_mac ? ROW_OLD_REQ : ROW_MUL_LO) : ROW_B_REQ;
@@ -1154,9 +1185,10 @@ module rapt_vpu_valu #(
           end
         end
         ROW_A_REQ:
-        if (&bank_rd_ready) begin
+        if ((&bank_rd_ready) && (!row_gather_vv_op || (&vrf_rsp_valid))) begin
           if (cmp_read_old) old_q[15:0] <= bank_pairs[index_q[6:4]];
-          if (slide_pair) state <= ROW_SLIDE_NEXT;
+          if (row_gather_vv_op) state <= gather_need_hi ? ROW_GATHER_HI : ROW_GATHER_EXEC;
+          else if (slide_pair) state <= ROW_SLIDE_NEXT;
           else if (row_reduce_op) begin
             for (int i = 0; i < 8; i++) begin
               a_q[i*8+:8] <= !seed_once || seed_be[i] ? seed_word[i*8+:8] : '0;
@@ -1179,7 +1211,6 @@ module rapt_vpu_valu #(
             row_a_hi_q <= bank_hi64;
           end
           if (read_b_first) state <= ROW_A_REQ;
-          else if (row_gather_vv_op) state <= ROW_GATHER_EXEC;
           else if (row_mul_op) state <= d_mac ? ROW_OLD_REQ : ROW_MUL_LO;
           else state <= ROW_WRITE;
         end
@@ -1203,8 +1234,9 @@ module rapt_vpu_valu #(
             else state <= row_begin;
           end
         end
-        ROW_MUL_LO: if (&vrf_rsp_valid) state <= ROW_MUL_HI;
-        ROW_MUL_HI: begin
+        ROW_MUL_LO: if (mul_step) state <= ROW_MUL_HI;
+        ROW_MUL_HI:
+        if (mul_step) begin
           if (!row_more) state <= ROW_MUL_DRAIN;
           else if (three_reads) state <= ROW_MUL_OLD;
           else begin
@@ -1213,7 +1245,7 @@ module rapt_vpu_valu #(
           end
         end
         ROW_MUL_OLD:
-        if (&vrf_rsp_valid) begin
+        if (mul_step) begin
           index_q <= next_row_index;
           state <= ROW_MUL_LO;
         end
@@ -1246,30 +1278,45 @@ module rapt_vpu_valu #(
             state <= valu_fast_committed_q ? IDLE : COMPLETE;
           end
         end
-        ROW_GATHER_EXEC:
-        if (&vrf_rsp_valid) begin
-          if (gather_need_hi) begin
-            if (&bank_rd_ready) state <= ROW_GATHER_EXEC;
-          end else begin
-            state <= ROW_GATHER_WB;
-          end
+        ROW_GATHER_HI:
+        if ((&vrf_rsp_valid) && (&bank_rd_ready)) begin
+          {row_b_hi_q, b_q} <= {bank_hi64, bank_lo64};
+          state <= ROW_GATHER_EXEC;
         end
+        ROW_GATHER_EXEC:
+        if ((&vrf_rsp_valid) && !gather_more_src && (!row_more || (&bank_rd_ready)))
+          state <= ROW_GATHER_WB;
         ROW_GATHER_WB:
-        if (&bank_wr_ready) begin
-          result_q.dirty <= csr_dirty;
-          state <= valu_fast_committed_q ? IDLE : COMPLETE;
+        if ((&bank_wr_ready) && (!row_more || (&vrf_rsp_valid))) begin
+          if (row_more) begin
+            // On a read stall the arbiter retains vs1 for ROW_A_REQ.
+            // The accepted write must not be repeated.
+            index_q <= next_row_index;
+            if (&bank_rd_ready) state <= gather_need_hi ? ROW_GATHER_HI : ROW_GATHER_EXEC;
+            else state <= ROW_A_REQ;
+          end else begin
+            result_q.dirty <= csr_dirty;
+            state <= valu_fast_committed_q ? IDLE : COMPLETE;
+          end
         end
         COMPLETE: if (rsp_ready) state <= IDLE;
         default: state <= IDLE;
       endcase
 
+      // Reuse both operand registers for indices while vs2 streams from the
+      // VRF. Only e8/ei16 needs the extra register loaded in ROW_GATHER_HI.
+      if (row_gather_vv_op && (&vrf_rsp_valid) && (&bank_rd_ready)
+          && (state == ROW_A_REQ || (state == ROW_GATHER_WB && row_more && (&bank_wr_ready))))
+        {row_a_hi_q, a_q} <= {bank_hi64, bank_lo64};
       if (row_sat) saturated_q <= 1'b1;
       if (row_mul_write_done) begin
         result_q.dirty <= csr_dirty;
         state <= valu_fast_committed_q ? IDLE : COMPLETE;
       end
 
-      if ((&vrf_rsp_valid) && row_mul_op) begin
+      // Capture each operand only when the corresponding request advances.
+      if ((&vrf_rsp_valid) && row_mul_op
+          && ((state == ROW_B_REQ || state == ROW_OLD_REQ) ? (&bank_rd_ready) : mul_step)) begin
         if (state == ROW_B_REQ || (state == ROW_OLD_REQ && row_single_source)
             || state == ROW_MUL_HI) begin
           a_q <= mul_src_lo;
@@ -1280,7 +1327,7 @@ module rapt_vpu_valu #(
           b_q <= mul_src_lo;
           row_b_hi_q <= mul_src_hi;
         end
-        if (mul_low_issue) begin
+        if (state == ROW_MUL_LO) begin
           if (d_mac) row_old_hi_q <= bank_hi64;
           else begin
             if (row_single_source) row_a_hi_q <= mul_src_hi;
@@ -1356,6 +1403,8 @@ module rapt_vpu_valu #(
     end
   end
 
+  `RAPT_SVA_IMPLY(clock, reset, VPU_FP_SPECULATIVE, fp_pending,
+                  !(|vrf_wr_valid) && !exec_csr && !rsp_valid && !csr_valid && !cfg_valid)
   `RAPT_SVA_IMPLY(clock, reset, VPU_MOVE_ROW_OWNED, c_row_access,
                   state == MOVE_RUN && viq_busy && (&bank_rd_ready) && (&bank_wr_ready))
   `RAPT_SVA_IMPLY(clock, reset, VPU_MOVE_ROW_DATA, c_row_access && c_row_write, &vrf_rsp_valid)

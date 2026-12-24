@@ -42,6 +42,7 @@ module rapt_vpu_csr #(
     /* verilator lint_off UNUSEDSIGNAL */
     input logic [XLEN-1:0] exec_vl,
     /* verilator lint_on UNUSEDSIGNAL */
+    // Authorized VALU completion pulse, independent of the vstart/vl port.
     input logic exec_saturated,
 
     output logic [XLEN-1:0] vtype,
@@ -139,11 +140,14 @@ module rapt_vpu_csr #(
       if (exec_fire) begin
         vstart <= exec_fault ? exec_vstart : '0;
         if (exec_fof && !exec_fault) vl_q <= exec_vl[VlBits-1:0];
-        vxsat <= vxsat || exec_saturated;
       end
+      // Fast retirement already reported VS dirty. This update can coincide
+      // with a retiring vset or VLSU completion without changing vl/vstart.
+      if (exec_saturated) vxsat <= 1'b1;
     end
   end
 
+  `RAPT_SVA_IMPLY(clock, reset, VPU_CSR_SAT_ORDER, exec_saturated, !csr_valid)
   `RAPT_SVA(clock, reset, VPU_CSR_SINGLE_OWNER, $onehot0({retire_cfg_valid, cfg_valid, csr_valid,
                                                           exec_valid}))
   `RAPT_SVA_IMPLY(clock, reset, VPU_CSR_EXEC_ENABLED, exec_valid, vector_enabled)

@@ -47,6 +47,13 @@ module rapt_bus #(
     input reset
 );
   import rapt_axi_ids_pkg::*;
+  localparam int DataW = `RAPT_MEM_DATA_W;
+  localparam logic [2:0] BeatSize = 3'($clog2(DataW / 8));
+  localparam logic [7:0] FetchLen = 8'(512 / DataW - 1);
+  if (!(DataW == XLEN
+        || (XLEN == 64 && DataW == 128 && `RAPT_CACHE_LINE_BYTES >= 32))) begin : g_invalid_width
+    $error("Unsupported cache bus geometry");
+  end
 
   // =========================================================================
   // Multi-outstanding read AR pipeline.
@@ -276,7 +283,7 @@ module rapt_bus #(
   assign l1i_q_head_burst = l1i_q_burst[l1i_q_rdptr];
 
   // ifu read demux
-  assign l1i_bus.rdata = iptw_return ? iptw_word : mem.rd_rsp_data;
+  assign l1i_bus.rdata = iptw_return ? {(DataW/XLEN){iptw_word}} : mem.rd_rsp_data;
   assign l1i_bus.rvalid = (mem.rd_rsp_id == L1I) && mem.rd_rsp_valid;
   assign l1i_bus.ptw_rvalid = iptw_return || ((mem.rd_rsp_id == TLBI) && mem.rd_rsp_valid);
   assign l1i_bus.ptw_rerr = (mem.rd_rsp_id == TLBI) && mem.rd_rsp_valid && mem.rd_rsp_error;
@@ -287,7 +294,13 @@ module rapt_bus #(
   // our AR has been handed to the slave. This prevents accepting stale
   // responses that arrive
   // before our request has been issued.
-  assign l1d_bus.rdata = mem.rd_rsp_data;
+  // Scalar accesses consume one native word. Select its AXI lane using
+  // the accepted address, even if the requester has moved on or cancelled.
+  wire [XLEN-1:0] scalar_word = mem.rd_rsp_data[(int'(l1d_slot_addr[$clog2(
+      XLEN/8
+  )])%(DataW/XLEN))*XLEN+:XLEN];
+  assign l1d_bus.rdata = miss_response || l1d_slot_len != 0
+      ? mem.rd_rsp_data : {(DataW/XLEN){scalar_word}};
   assign l1d_bus.rvalid = miss_response || (l1d_slot_issued && !l1d_slot_ptw
                        && (mem.rd_rsp_id == L1D) && mem.rd_rsp_valid);
   assign l1d_bus.ptw_rvalid = l1d_slot_issued && l1d_slot_ptw
@@ -318,12 +331,12 @@ module rapt_bus #(
   wire l1i_wide_burst = (XLEN == 64) && l1i_head_burst && l1i_q_burst64[l1i_q_rdptr];
   assign source_size = source_l1d ? l1d_slot_size
       : source_miss ? miss_size[miss_select]
-      : (l1i_q_ptw[l1i_q_rdptr] || l1i_wide_burst) ? PtwReadSize : 3'b010;
+      : l1i_wide_burst ? BeatSize : l1i_q_ptw[l1i_q_rdptr] ? PtwReadSize : 3'b010;
   assign source_burst = (source_miss || (source_l1d && l1d_slot_len != 0)
       || (source_l1i && l1i_head_burst)) ? 2'b01 : 2'b00;
   assign source_len = source_l1d ? l1d_slot_len
       : source_miss ? miss_len[miss_select]
-      : (source_l1i && l1i_head_burst) ? (l1i_wide_burst ? 8'h07 : 8'h01) : 8'h00;
+      : (source_l1i && l1i_head_burst) ? (l1i_wide_burst ? FetchLen : 8'h01) : 8'h00;
 
   assign source_noallocate = source_l1d ? l1d_slot_noallocate
       : source_miss ? miss_noallocate[miss_select] : l1i_q_noallocate[l1i_q_rdptr];
@@ -351,8 +364,8 @@ module rapt_bus #(
     always_comb begin
       direct_request.id = direct_miss ? MshrBase | {1'b0, l1d_bus.ar_mshr_id} : L1I;
       direct_request.addr = direct_miss ? l1d_bus.araddr : l1i_bus.araddr;
-      direct_request.size = direct_miss ? l1d_arsize_enc : fetch_wide ? PtwReadSize : 3'b010;
-      direct_request.len = direct_miss ? l1d_bus.arlen : fetch_wide ? 8'd7 : 8'(fetch_burst);
+      direct_request.size = direct_miss ? l1d_arsize_enc : fetch_wide ? BeatSize : 3'b010;
+      direct_request.len = direct_miss ? l1d_bus.arlen : fetch_wide ? FetchLen : 8'(fetch_burst);
       direct_request.burst = 2'(direct_miss || fetch_burst);
       direct_request.pbmt = direct_miss ? 2'b00 : l1i_bus.rpbmt;
       direct_request.noallocate = direct_miss ? l1d_bus.noallocate : l1i_bus.noallocate;
@@ -400,7 +413,7 @@ module rapt_bus #(
           || posted_line_hit(source_addr[XLEN-1:LineLsb]));
 
   // L1D arsize from rstrb (matches original encoding).
-  assign l1d_arsize_enc =
+  assign l1d_arsize_enc = !l1d_bus.ar_ptw && l1d_bus.arlen != 0 ? BeatSize :
       ({3{l1d_bus.rstrb == 8'h01}} & 3'b000) |
       ({3{l1d_bus.rstrb == 8'h03}} & 3'b001) |
       ({3{l1d_bus.rstrb == 8'h0f}} & 3'b010) |
@@ -523,14 +536,19 @@ module rapt_bus #(
           == l1d_bus.awaddr[XLEN-1:LineLsb])
       || (RegisterReads && source_valid && rd_skid_available
           && source_addr[XLEN-1:LineLsb] == l1d_bus.awaddr[XLEN-1:LineLsb]);
+  // Reserve exactly one response slot on the first beat. Younger same-line
+  // reads are blocked by that slot. They must never block the remaining W
+  // beats, even when all posted credits have been consumed.
+  wire line_cont = l1d_bus.wline && (|l1d_bus.awaddr[5:$clog2(DataW/8)]);
+  wire line_more = l1d_bus.wline && !(&l1d_bus.awaddr[5:$clog2(DataW/8)]);
   assign posted_eligible = PostedWrites > 0
       && !l1d_bus.wzero && l1d_bus.wpost && l1d_bus.wpbmt == 2'b00
       && rapt_pkg::addr_cacheable(l1d_bus.awaddr)
       && !presented_read_conflict;
   assign mem.wr_req_valid = (write_state == WR_IDLE) && l1d_bus.awvalid && l1d_bus.wvalid
-      && (PostedWrites == 0 || !l1d_bus.wbuffered || !presented_read_conflict)
-      && (posted_eligible ? posted_count < PostedCountW'(PostedWrites) : posted_idle);
-  assign posted_fire = mem.wr_req_valid && mem.wr_req_ready && posted_eligible;
+      && (line_cont || ((PostedWrites == 0 || !l1d_bus.wbuffered || !presented_read_conflict)
+          && (posted_eligible ? posted_count < PostedCountW'(PostedWrites) : posted_idle)));
+  assign posted_fire = mem.wr_req_valid && mem.wr_req_ready && posted_eligible && !line_cont;
   assign posted_ack_now = posted_fire && !l1d_bus.wbuffered
       && (PostedAckDelay == 0 || l1d_bus.wmore);
   // The L1D still presents the same store while WR_POSTED; acknowledge it
@@ -542,6 +560,7 @@ module rapt_bus #(
   assign l1d_bus.posted_error = posted_response && !posted_buffered[posted_head]
       && mem.wr_rsp_error;
   assign l1d_bus.posted_error_addr = {posted_line[posted_head], LineLsb'(0)};
+  assign mem.wr_req_line = l1d_bus.wline;
   assign mem.wr_req_zero = l1d_bus.wzero;
   assign mem.wr_req_id = 4'(L1D);
   assign mem.wr_req_addr = l1d_bus.awaddr;
@@ -551,12 +570,12 @@ module rapt_bus #(
   // beats; cover the highest asserted lane with a 4- or 8-byte transfer and
   // let WSTRB select the architectural bytes. The AXI master also accounts
   // for AWADDR's byte offset when sizing the final bus-lane transfer span.
-  assign mem.wr_req_size = (l1d_bus.wstrb == 8'h01) ? 3'b000
+  assign mem.wr_req_size = l1d_bus.wline ? BeatSize : (l1d_bus.wstrb == 8'h01) ? 3'b000
                          : (l1d_bus.wstrb == 8'h03) ? 3'b001
                          : (l1d_bus.wstrb[7:4] == 4'h0) ? 3'b010
                          : 3'b011;
   assign mem.wr_req_data = l1d_bus.wdata;
-  assign mem.wr_req_strb = l1d_bus.wstrb[XLEN/8-1:0];
+  assign mem.wr_req_strb = l1d_bus.wline ? '1 : (DataW/8)'(l1d_bus.wstrb[XLEN/8-1:0]);
   assign mem.wr_rsp_ready = write_state == WR_WAIT || !posted_idle;
 
   logic sync_response;
@@ -577,7 +596,8 @@ module rapt_bus #(
     end else begin
       unique case (write_state)
         WR_IDLE: begin
-          if (mem.wr_req_valid && mem.wr_req_ready && !posted_eligible) begin
+          if (mem.wr_req_valid && mem.wr_req_ready && !line_more
+              && (line_cont ? posted_idle : !posted_eligible)) begin
             write_state <= WR_WAIT;
           end else if (posted_fire && !l1d_bus.wbuffered && !posted_ack_now) begin
             write_state <= WR_POSTED;
@@ -631,7 +651,7 @@ module rapt_bus #(
   `RAPT_SVA_IMPLY(clock, reset, BUS_STORE_RESPONSE_OWNED, mem.wr_rsp_valid,
                   (write_state == WR_WAIT || !posted_idle) && mem.wr_rsp_id == 4'(L1D))
   `RAPT_SVA_IMPLY(clock, reset, BUS_BUFFERED_NO_AR_OVERTAKE,
-                  PostedWrites > 0 && l1d_bus.waccept && l1d_bus.wbuffered,
+                  PostedWrites > 0 && l1d_bus.waccept && l1d_bus.wbuffered && !line_cont,
                   !presented_read_conflict)
   `RAPT_SVA_IMPLY(clock, reset, BUS_POSTED_SYNC_EXCLUSIVE, write_state == WR_WAIT, posted_idle)
   `RAPT_SVA_IMPLY(clock, reset, BUS_POSTED_STORE_HELD, write_state == WR_POSTED,

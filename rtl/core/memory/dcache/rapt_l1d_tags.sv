@@ -44,7 +44,9 @@ module rapt_l1d_tags #(
     output logic [L1D_N_WAYS-1:0] load_way_hit,
     output logic [L1D_N_WAYS-1:0] probe_way_hit,
     output logic [L1D_N_WAYS-1:0] probe_line_hit,
+    output logic [L1D_N_WAYS-1:0] load_pair_hit,
     output logic hit_w,
+    store_pair_hit,
     output logic [L1dWayW-1:0] store_hit_way,
     output logic [L1dWayW-1:0] store_fill_way,
     output logic [L1dWayW-1:0] ld_fill_way,
@@ -54,6 +56,7 @@ module rapt_l1d_tags #(
     input logic l1d_update,
     input logic l1d_valid_u,
     input logic line_update,
+    input logic beat_update,
     input logic [L1D_LINE_SIZE-1:0] line_mask,
     input logic [L1D_LINE_SIZE-1:0] line_dirty_mask,
     input logic l1d_inv_all_ways,
@@ -235,6 +238,7 @@ module rapt_l1d_tags #(
   generate
     for (genvar w = 0; w < L1D_N_WAYS; w++) begin : gen_line_tag_cmp
       assign way_tag_match[w] = (tag_addr_data[w] == addr_tag);
+      assign load_pair_hit[w] = load_way_hit[w] && valid_addr[w][addr_offset | L1D_LINE_LEN'(1)];
       assign load_way_hit[w] = valid_addr[w][addr_offset] & way_tag_match[w];
     end
   endgenerate
@@ -334,14 +338,16 @@ module rapt_l1d_tags #(
   end
 
   // Parallel write-side tag comparison (per-line tag)
-  logic [L1D_N_WAYS-1:0] way_whit;
+  logic [L1D_N_WAYS-1:0] way_whit, pair_whit;
   generate
     for (genvar w = 0; w < L1D_N_WAYS; w++) begin : gen_line_wtag_cmp
       assign way_wtag_match[w] = (tag_waddr_data[w] == waddr_tag);
+      assign pair_whit[w] = way_whit[w] && valid_waddr[w][waddr_offset | L1D_LINE_LEN'(1)];
       assign way_whit[w] = valid_waddr[w][waddr_offset] & way_wtag_match[w];
     end
   endgenerate
   assign hit_w = |way_whit;
+  assign store_pair_hit = |pair_whit;
   always_comb begin
     store_hit_way = '0;
     for (int w = int'(L1D_N_WAYS) - 1; w >= 0; w--) if (way_whit[w]) store_hit_way = L1dWayW'(w);
@@ -377,7 +383,7 @@ module rapt_l1d_tags #(
   for (genvar way = 0; way < L1D_N_WAYS; way++) begin : g_word_update
     logic [L1D_LINE_SIZE-1:0] word_bit, dirty_base;
     logic clean_hit;
-    assign word_bit = L1D_LINE_SIZE'(1) << l1d_off;
+    assign word_bit = beat_update ? line_mask : L1D_LINE_SIZE'(1) << l1d_off;
     assign clean_hit = clean_valid && inspect_set == l1d_idx && inspect_way == L1dWayW'(way);
     assign dirty_base = clean_hit ? '0 : dirty_update[way];
     assign word_write[way] = update_enable && (l1d_valid_u ? l1d_way == L1dWayW'(way)

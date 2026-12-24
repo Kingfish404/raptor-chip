@@ -27,6 +27,7 @@ module rapt_vpu_scoreboard #(
     output logic        cand_can_launch,
     // VALU lifecycle & row progress
     input  logic        valu_launch,
+    input  logic        valu_speculative,
     input  logic        valu_launch_chain_wr,
     input  logic [4:0]  valu_launch_vd,
     input  logic [31:0] valu_launch_wr_mask,
@@ -68,7 +69,8 @@ module rapt_vpu_scoreboard #(
 
   if (!Enable) begin : g_bypass
     /* verilator lint_off UNUSEDSIGNAL */
-    wire unused_sb = (|viq_auth_wr_mask) || cand_is_mem || cand_serial || cand_chain_ok
+    wire unused_sb = valu_speculative || (|viq_auth_wr_mask) || cand_is_mem
+        || cand_serial || cand_chain_ok
         || cand_uses_v0 || (|cand_wr_mask) || (|cand_rd_mask) || valu_launch_chain_wr
         || (|valu_launch_vd) || (|valu_launch_wr_mask) || (|valu_launch_rd_mask)
         || valu_row_wr_done || (|valu_row_wr_reg) || vlsu_launch_chain_wr
@@ -116,7 +118,10 @@ module rapt_vpu_scoreboard #(
     assign vlsu_older_o    = vlsu_older_q;
     assign valu_done_row_o = valu_done_row_q;
     assign vlsu_done_row_o = vlsu_done_row_q;
-    assign vreg_wr_busy    = valu_wr_rem_q | vlsu_wr_rem_q | viq_auth_wr_mask;
+    // The external busy view describes authorized writes only. An FP
+    // preview still participates in all internal hazard checks below.
+    assign vreg_wr_busy = (valu_speculative ? 32'd0 : valu_wr_rem_q)
+        | vlsu_wr_rem_q | viq_auth_wr_mask;
 
     // Next-cycle remaining masks of active pipes (used for back-to-back launch checks
     // when the target pipe is completing on this edge while the other pipe stays active).

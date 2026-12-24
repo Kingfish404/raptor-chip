@@ -1,7 +1,12 @@
 `timescale 1ns / 1ps
 `include "ddr_model.svh"
 
-module tb_fpga_boot;
+module tb_fpga_boot #(
+    parameter bit WithPeripheral = 0,
+    parameter bit WithLocalVirtioNet = 0,
+    parameter bit WithQemuBridge = 0,
+    parameter bit WithJtagDebug = 0
+);
   localparam int BitClocks = ((`FPGA_CLOCK_HZ + 115200 * 8) / (115200 * 16)) * 16;
   logic clk = 0, reset = 1, rx = 1, tx, writeback_error;
   logic wdt_reset_req, warm_reset_req, sw_poweroff;
@@ -13,9 +18,15 @@ module tb_fpga_boot;
     soc_reset_q <= soc_reset_s1_q;
   end
   always #5 clk = ~clk;
-  axi4_if ddr ();
+  axi4_if #(.DataW(`RAPT_XLEN)) ddr ();
   rapt_fpga_soc #(
       .WithDdr(`FPGA_DDR),
+      .WithPeripheral(WithPeripheral),
+      .WithLocalVirtioNet(WithLocalVirtioNet),
+      .WithQemuBridge(WithQemuBridge),
+      .WithJtagDebug(WithJtagDebug),
+      .With2dBlitter(`FPGA_2D_BLITTER),
+      .WithLocalVirtioBlk(`FPGA_LOCAL_VIRTIO_BLK),
       .RamBytes(`FPGA_RAM_BYTES),
       .ClockHz(`FPGA_CLOCK_HZ),
       .RomFile(`FPGA_ROM_FILE)
@@ -53,6 +64,12 @@ module tb_fpga_boot;
       .wdt_reset_req_o(wdt_reset_req),
       .warm_reset_req_o(warm_reset_req),
       .sw_poweroff_o(sw_poweroff),
+`ifdef FPGA_WITH_JTAG_PINS
+      .jtag_tck(1'b0),
+      .jtag_tms(1'b1),
+      .jtag_tdi(1'b0),
+      .jtag_tdo(),
+`endif
       .ddr
   );
   ddr_model memory (
@@ -95,7 +112,7 @@ module tb_fpga_boot;
     for (int i = 0; i < 4; i++) send_byte(value[i*8+:8]);
   endtask
   task automatic header(input byte unsigned op, input logic [31:0] address,
-                        input logic [31:0] count, input logic [31:0] checksum = 0);
+                        input logic [31:0] count, input logic [31:0] checksum);
     send_byte("R");
     send_byte("A");
     send_byte("P");
@@ -156,14 +173,14 @@ module tb_fpga_boot;
     reset = 0;
     expect_string($sformatf("Raptor %s RV%0d\r\nRAPT ready\r\n", `FPGA_BOARD_STRING, `RAPT_XLEN));
     // Invalid destination and corrupted transport checksum must be rejected.
-    header(1, 'h20000000, 1);
+    header(1, 'h20000000, 1, 0);
     expect_byte("E");
     expect_byte(2);
     header(1, 'h80000000, 1, 0);
     send_byte('h55);
     expect_byte("E");
     expect_byte(3);
-    header(3, 'h80000000, 4096);
+    header(3, 'h80000000, 4096, 0);
     expect_byte("K");
     crc = '1;
     for (int i = 0; i < payload_size; i++) begin
@@ -173,7 +190,7 @@ module tb_fpga_boot;
     header(1, 'h80000000, 32'(payload_size), ~crc);
     for (int i = 0; i < payload_size; i++) send_byte(payload[i]);
     expect_byte("K");
-    header(2, 'h80000000, 0);
+    header(2, 'h80000000, 0, 0);
     expect_byte("K");
     expect_string("FPGA PAYLOAD PASS\r\n");
     $display("PASS CPU boot RV%0d DDR=%0d: ROM, upload, CRC, RAM test, fence.i, payload",

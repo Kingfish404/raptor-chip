@@ -16,6 +16,91 @@ with any new result; compare equivalent scopes.
 
 ## Benchmark Results
 
+See [Pass 1A](./p0-mem-combined.md) for the combined bus, prefetch and write
+measurements against `d489d3b4`.
+
+### L2 full-line write coalescing
+
+The RV64 `default-w4-l2` comparison uses `d489d3b4448a` as the baseline and
+`5cc96e1739bb` for coalescing. Each mode of `verification/performance/l2_write_stream.S`
+writes a cold 4 KiB destination. Both revisions run identical binaries under
+Verilator 5.055 with NEMU Difftest. Each run includes boot and the final `fence.i` drain.
+The three workloads save 1,977 cycles each.
+
+| Mode | Instructions | Base cycles | Coalesced cycles | Speedup | All AXI AR (base / coalesced) | AR reduction | RFO (base / coalesced) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SET | 729 | 6,404 | 4,427 | 1.4466x | 82 / 18 | 78.05% | 64 / 0 |
+| COPY | 1,241 | 8,712 | 6,735 | 1.2935x | 151 / 87 | 42.38% | 64 / 0 |
+| ZERO | 281 | 5,552 | 3,575 | 1.5530x | 82 / 18 | 78.05% | 64 / 0 |
+
+Build the images once with GCC 14.2.0 and reuse the binaries on both revisions.
+Run these commands from the repository root at the coalescing revision.
+
+```sh
+source env.sh
+out="$PWD/verification/build/l2_write_stream"
+mkdir -p "$out"
+for mode in SET COPY ZERO
+do
+  riscv64-elf-gcc -march=rv64im_zicsr_zifencei_zicbom_zicboz -mabi=lp64 \
+    -nostdlib -nostartfiles -static -Wl,-Ttext=0x80000000,-e,_start "-D$mode" \
+    verification/performance/l2_write_stream.S -o "$out/$mode.elf"
+  riscv64-elf-objcopy -O binary "$out/$mode.elf" "$out/$mode.bin"
+done
+```
+
+Use the same MROM and NEMU reference for both revisions. This example runs SET.
+
+```sh
+make -j4 run-rv64 RAPT_CONFIG=default-w4-l2 VFLAGS=-DRAPT_AXI_OBSERVE \
+  DIFFTEST=1 SIM_TRACE=0 SIM_OPT=-O0 SIM_DEBUG_FLAGS= NPROC=4 VERILATOR_JOBS=4 \
+  CXX=g++ VERILATOR_OUTPUT_GROUPS=64 IMG="$out/SET.bin" \
+  ARGS="-b -n --no-lightsss --mem-read-latency=12"
+```
+
+Write latency is zero. Count each `AXI_OBS` row with `AR` in field 3 once.
+The destination has no loads during measurement, so reads in
+`[0x80040000, 0x80041000)` (field 5) are RFOs. The baseline reads every
+64-byte destination line exactly once. Coalescing removes 100% of these reads.
+All other read addresses and burst shapes match. Separate `-DVERIFY` runs
+execute `cbo.clean`, `cbo.flush` and `cbo.inval` and check every word.
+The ZERO readback test starts with each destination byte set to `0xa5`.
+
+#### L2 module timing and area
+
+Yosys 0.72+113 and OpenSTA 3.0.1 mapped and timed `rapt_l2` for both PDKs.
+The standalone module uses `Inclusive=0` to match the preset. The Yosys
+build used here includes Slang, so a local wrapper omitted the Makefile's
+`-m slang` plugin load.
+
+```sh
+for pdk in nangate45 asap7
+do
+  make -j1 -C synth/yosys sta MODULE=l2 RAPT_CONFIG=default-w4-l2 \
+    PDK="$pdk" SRAM_PLATFORM="$pdk" EXTRA_DEFINES='-DRAPT_RV64 -GInclusive=0 -j 1' \
+    NPROC=1 PARALLEL_JOBS=1
+done
+```
+
+The target period was 10 ns with 20% input and output delays and 5 fF loads.
+Each total includes the same 9,736,601.6 um^2 of abstract SRAM area. The
+standard-cell column isolates the logic cost. These are pre-layout estimates.
+
+| PDK | Revision | Total (um^2) | Standard cells (um^2) | WNS (ns) | Min period (ns) | L2 Fmax (MHz) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Nangate45 | Base | 10,072,293.866000 | 335,692.266000 | +4.141685 | 3.863765 | 258.815 |
+| Nangate45 | Coalesced | 10,072,429.526000 | 335,827.926000 | +4.406253 | 3.743220 | 267.150 |
+| ASAP7 | Base | 9,763,503.041360 | 26,901.441360 | +4.857721 | 2.660799 | 375.827 |
+| ASAP7 | Coalesced | 9,763,701.897980 | 27,100.297980 | +4.826919 | 2.682130 | 372.838 |
+
+Group the setup paths by startpoint and endpoint type (port or register).
+For each group with `n` ports, the minimum period in ns is
+`10 - slack / (1 - 0.2 * n)` using that group's worst slack. The largest
+candidate sets the limit. Rechecking the same mapped netlists in OpenSTA with
+proportional delays gave zero slack within 0.00001 ns at each listed period,
+positive slack 1 ps above and negative slack 1 ps below. Input-to-register
+paths limit Nangate45 and register-to-register paths limit ASAP7.
+
 ### CoreMark
 
 | Commit  | Change                  | #Cycle   | #Inst    | IPC   | IFU, % | EX\|RS, % | EX\|IoQ, % | L1D, % | SQ, %  | Bubble, % |

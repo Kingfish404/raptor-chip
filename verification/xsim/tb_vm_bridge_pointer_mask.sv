@@ -13,10 +13,15 @@ module tb_vm_bridge_pointer_mask;
   pmp_update_if pmp_update ();
   lsu_l1d_if lsu_l1d (), scalar_l1d ();
   lsu_l1d_mmu_if exu_l1d (), scalar_mmu ();
-  logic valid, store, ready, rsp_valid, fault;
+  logic valid, store, ready, rsp_valid, fault, vec_resp;
+  logic pair, more, rsp_ready, retry;
+  logic [rapt_pkg::ROBIndexBits+rapt_pkg::CoreConfig.rob_generation_bits-1:0] tag;
+  logic [127:0] rdata;
   logic [XLEN-1:0] base, cause, tval;
 
-  rapt_backend_vm_bridge dut (
+  rapt_backend_vm_bridge #(
+      .MemBits(128)
+  ) dut (
       .clock,
       .reset,
       .cmu_bcast,
@@ -29,14 +34,15 @@ module tb_vm_bridge_pointer_mask;
       .vector_mem_valid(valid),
       .vector_mem_write(store),
       .vector_mem_probe(1'b0),
+      .vector_mem_pair_more(more),
       .vector_mem_addr(base),
-      .vector_mem_size(2'd3),
+      .vector_mem_size(pair ? 3'd4 : 3'd3),
       .vector_mem_wdata('1),
-      .vector_mem_tag('0),
+      .vector_mem_tag(tag),
       .vector_mem_index('0),
       .vector_mem_field('0),
-      .vector_mem_rsp_ready(1'b1),
-      .vector_response_valid(1'b0),
+      .vector_mem_rsp_ready(rsp_ready),
+      .vector_response_valid(vec_resp),
       .hmem_issue('0),
       .bridge_head_valid(1'b0),
       .head_tag('0),
@@ -58,7 +64,8 @@ module tb_vm_bridge_pointer_mask;
       .vector_mem_rsp_index(),
       .vector_mem_rsp_field(),
       .vector_mem_rsp_probe(),
-      .vector_mem_rdata(),
+      .vector_mem_rdata(rdata),
+      .vector_mem_retry(retry),
       .vector_mem_fault(fault),
       .vector_mem_nonidempotent(),
       .vector_mem_cause(cause),
@@ -115,6 +122,180 @@ module tb_vm_bridge_pointer_mask;
     tick(1);
   endtask
 
+  // Prime the page entry with an ordinary load. Hold the first pair at
+  // writeback, then change PMP on the exact edge that would issue the next.
+  task automatic pair_lookahead(input bit invalidate);
+    init_csr_bcast_defaults(`RAPT_PRIV_M, '0, 1'b0);
+    csr_bcast.dmmu_en = 0;
+    store = 0;
+    base = 64'h8000_1000;
+    pair = 0;
+    valid = 1;
+    tick(1);
+    valid = 0;
+    check(lsu_l1d.rvalid && !lsu_l1d.rpair, "missing page fill");
+    lsu_l1d.rready = 1;
+    tick(1);
+    lsu_l1d.rready = 0;
+    pair = 1;
+    more = 1;
+    valid = 1;
+    tick(1);
+    valid = 0;
+    check(lsu_l1d.rvalid && lsu_l1d.rpair && lsu_l1d.raddr == base, "pair lookup failed");
+    lsu_l1d.rdata = 64'h1234;
+    lsu_l1d.rdata_hi = 64'h5678;
+    lsu_l1d.rpair_hit = 1;
+    lsu_l1d.rready = 1;
+    rsp_ready = 0;
+    tick(1);
+    lsu_l1d.rready = 0;
+    lsu_l1d.rdata = '0;
+    repeat (2) begin
+      check(rsp_valid && !fault && !retry && rdata == {64'h5678, 64'h1234}, "lost held row");
+      check(!lsu_l1d.rvalid && !lsu_l1d.rpair, "issued while stalled");
+      tick(1);
+    end
+    rsp_ready = 1;
+    pmp_update.cfg_we[0] = invalidate;
+    #1;
+    check(lsu_l1d.rvalid == !invalidate && lsu_l1d.rpair == !invalidate, "PMP issue gate");
+    if (!invalidate) check(lsu_l1d.raddr == base + 16, "wrong lookahead address");
+    tick(1);
+    pmp_update.cfg_we = '0;
+    more = 0;
+    base += 16;
+    if (!invalidate) begin
+      lsu_l1d.rready = 1;
+      tick(1);
+      lsu_l1d.rready = 0;
+      check(!rsp_valid, "lookahead escaped before the promised descriptor");
+    end
+    valid = 1;
+    #1;
+    check(ready, "missing next descriptor credit");
+    tick(1);
+    valid = 0;
+    check(rsp_valid && !fault && retry == invalidate, "stale permission or lost pair");
+    tick(1);
+  endtask
+
+
+  // Populate vm_pf_buf_valid_q via Port-B prefetch on addr + 8, then verify
+  // stale data is never returned after vector completion, scalar store, or a
+  // different ROB tag, while same-instruction hits remain fast.
+  task automatic pf_prime_word(
+      input logic [XLEN-1:0] addr, input logic [63:0] cur_val, input logic [63:0] stale_next,
+      input logic [rapt_pkg::ROBIndexBits+rapt_pkg::CoreConfig.rob_generation_bits-1:0] t);
+    store = 0;
+    pair = 0;
+    more = 0;
+    tag = t;
+    base = addr;
+    valid = 1;
+    #1;
+    check(ready, "pf_prime: bridge not ready");
+    tick(1);
+    valid = 0;
+    check(lsu_l1d.rvalid && lsu_l1d.raddr == addr, "pf_prime: missing load req");
+    lsu_l1d.rdata = cur_val;
+    lsu_l1d.rready = 1;
+    #1;
+    check(rsp_valid && rdata[63:0] == cur_val, "pf_prime: missing direct return");
+    tick(1);
+    lsu_l1d.rready = 0;
+    // Port-B prefetch now runs for addr + 8; return stale_next into vm_pf_buf.
+    check(lsu_l1d.rvalid_b && lsu_l1d.raddr_b == addr + 8, "pf_prime: missing port-B prefetch");
+    lsu_l1d.rdata_b = stale_next;
+    lsu_l1d.rready_b = 1;
+    tick(1);
+    lsu_l1d.rready_b = 0;
+  endtask
+
+  task automatic pf_expect_fresh(
+      input logic [XLEN-1:0] addr, input logic [63:0] fresh_val,
+      input logic [rapt_pkg::ROBIndexBits+rapt_pkg::CoreConfig.rob_generation_bits-1:0] t);
+    store = 0;
+    pair = 0;
+    more = 0;
+    tag = t;
+    base = addr;
+    valid = 1;
+    #1;
+    check(ready, "pf_expect_fresh: bridge not ready");
+    check(!rsp_valid, "pf_expect_fresh: hit stale vm_pf_buf instead of L1D");
+    tick(1);
+    valid = 0;
+    check(lsu_l1d.rvalid && lsu_l1d.raddr == addr, "pf_expect_fresh: missing L1D refetch");
+    lsu_l1d.rdata = fresh_val;
+    lsu_l1d.rready = 1;
+    #1;
+    check(rsp_valid && rdata[63:0] == fresh_val, "pf_expect_fresh: wrong fresh data");
+    tick(1);
+    lsu_l1d.rready = 0;
+    // Drain any armed port-B prefetch with vector_response_valid asserted.
+    vec_resp = 1;
+    lsu_l1d.rready_b = 1;
+    tick(1);
+    lsu_l1d.rready_b = 0;
+    vec_resp = 0;
+  endtask
+
+  task automatic pf_buf_coherence();
+    init_csr_bcast_defaults(`RAPT_PRIV_M, '0, 1'b0);
+    csr_bcast.dmmu_en = 0;
+    // Warm page cache for 0x8000_1000.
+    store = 0;
+    pair = 0;
+    more = 0;
+    tag = 1;
+    base = 64'h8000_1000;
+    valid = 1;
+    tick(1);
+    valid = 0;
+    lsu_l1d.rdata = 64'haaaa_bbbb_cccc_dddd;
+    lsu_l1d.rready = 1;
+    tick(1);
+    lsu_l1d.rready = 0;
+    vec_resp = 1;
+    tick(1);
+    vec_resp = 0;
+
+    // 1. Masked trailing-element completion: vm_pf_buf filled, then vector_response_valid clears it.
+    pf_prime_word(64'h8000_1010, 64'h1111_1111_1111_1111, 64'h0, 2);
+    vec_resp = 1;
+    tick(1);
+    vec_resp = 0;
+    pf_expect_fresh(64'h8000_1018, 64'h1122_3344_5566_7788, 3);
+
+    // 2. Scalar store while bridge is idle must clear vm_pf_buf even without vector_response_valid.
+    pf_prime_word(64'h8000_1020, 64'h2222_2222_2222_2222, 64'hdead_beef_0000_0000, 4);
+    scalar_l1d.wvalid = 1;
+    tick(1);
+    scalar_l1d.wvalid = 0;
+    pf_expect_fresh(64'h8000_1028, 64'hcafe_babe_1234_5678, 4);
+
+    // 3. Cross-tag vector load must not hit another instruction's vm_pf_buf entry.
+    pf_prime_word(64'h8000_1030, 64'h3333_3333_3333_3333, 64'hbad0_bad0_bad0_bad0, 5);
+    pf_expect_fresh(64'h8000_1038, 64'h9988_7766_5544_3322, 6);
+
+    // 4. Same-instruction beat still hits vm_pf_buf in zero cycles.
+    pf_prime_word(64'h8000_1000, 64'h4444_4444_4444_4444, 64'h5566_7788_99aa_bbcc, 7);
+    store = 0;
+    pair = 0;
+    more = 0;
+    tag = 7;
+    base = 64'h8000_1008;
+    valid = 1;
+    #1;
+    check(ready && rsp_valid && rdata[63:0] == 64'h5566_7788_99aa_bbcc,
+          "same-instruction vm_pf_buf hit regressed");
+    vec_resp = 1;
+    tick(1);
+    valid = 0;
+    vec_resp = 0;
+  endtask
+
   initial begin
     init_cmu_bcast_defaults();
     init_csr_bcast_defaults(`RAPT_PRIV_S, '0, 1'b1);
@@ -132,12 +313,24 @@ module tb_vm_bridge_pointer_mask;
     exu_l1d.trap = 0;
     exu_l1d.pbmt = 0;
     valid = 0;
+    vec_resp = 0;
+    tag = '0;
+    pair = 0;
+    more = 0;
+    rsp_ready = 1;
+    lsu_l1d.rready_b = 0;
+    lsu_l1d.rdata_b = '0;
     tick(3);
     reset = 0;
     split_fault(0, 0);
     split_fault(1, 0);
     split_fault(0, 1);
     split_fault(1, 1);
+    pair_lookahead(1);
+    pair_lookahead(0);
+    pf_buf_coherence();
+    $display("PASS: vm_pf_buf coherence across completion, scalar store, and ROB tags");
+    $display("PASS: pair lookahead under backpressure and PMP invalidation");
     $display("PASS: VM bridge retains PMM through stalled Sv48 and G-only Sv48x4 splits");
     $finish;
   end

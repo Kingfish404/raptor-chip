@@ -118,11 +118,11 @@ def configuration(args):
         result["cm005_ethernet"] = args.cm005_ethernet
     if getattr(args, "sampling", False):
         result["sampling"] = True
-    if getattr(args, "virtio_net", 0):
-        result["virtio_net"] = 1
-    if getattr(args, "qemu_bridge", 0):
-        result["qemu_bridge"] = 1
-    if result.get("virtio_net") or result.get("qemu_bridge"):
+    devices = ("virtio_net", "qemu_bridge", "blitter", "virtio_blk")
+    for name in devices:
+        if getattr(args, name, 0):
+            result[name] = 1
+    if any(name in result for name in devices):
         result["coherent_dma"] = coherent_dma(args)
     return result
 
@@ -176,7 +176,9 @@ def region_map():
 def write_map(args, out):
     regions = region_map()
     values = {}
-    for source, name in (("mrom", "Rom"), ("sram", "Sram"), ("ns16550", "Uart"), ("main_ram", "Ram")):
+    for source, name in (("mrom", "Rom"), ("sram", "Sram"), ("ns16550", "Uart"),
+                         ("blitter", "Blitter"), ("virtio_blk_local", "Vblk"),
+                         ("main_ram", "Ram")):
         values[name + "Base"] = regions[source]["base"]
         if "size" in regions[source]:
             values[name + "Bytes"] = regions[source]["size"]
@@ -284,22 +286,26 @@ def peripheral_wrapper(args, out):
                 lhs, rhs = rhs, lhs
             assignments.append(f"assign {lhs} = {rhs};")
     text = "module rapt_soc_bus_syn_top (\n" + ",\n".join(ports) + ");\n"
-    text += f"axi4_if #(.XLEN({args.xlen})) cpu(), ddr(), dma();\n" + "\n".join(assignments)
+    text += (f"axi4_if #(.XLEN({args.xlen}), .DataW({args.xlen})) "
+             "cpu(), ddr(), dma(), dma_blitter(), dma_vblk();\n")
+    text += "\n".join(assignments) + "\n"
+    # The standalone bus has no cluster coherence hub. Exercise its legacy DMA port.
+    if args.blitter or args.virtio_blk:
+        text += f"""rapt_axi4_dma_arb #(.XLEN({args.xlen})) dma_arb (
+    .clk, .reset, .m0(dma_vblk), .m1(dma_blitter), .out(dma));
+"""
+    else:
+        text += "rapt_axi4_dma_idle idle (.dma);\n"
     text += f"""
-assign dma.arvalid = 1'b0; assign dma.araddr = '0; assign dma.arid = '0;
-assign dma.arlen = '0; assign dma.arsize = '0; assign dma.arburst = '0;
-assign dma.arcache = '0; assign dma.rready = 1'b0;
-assign dma.awvalid = 1'b0; assign dma.awaddr = '0; assign dma.awid = '0;
-assign dma.awlen = '0; assign dma.awsize = '0; assign dma.awburst = '0;
-assign dma.awcache = '0; assign dma.wvalid = 1'b0; assign dma.wdata = '0;
-assign dma.wstrb = '0; assign dma.wlast = 1'b0; assign dma.bready = 1'b0;
 rapt_soc_bus #(.XLEN({args.xlen}), .WithDdr({int(args.memory == 'ddr')}),
+    .With2dBlitter({args.blitter}), .WithLocalVirtioBlk({args.virtio_blk}), .CoherentDma(1'b0),
     .WithPeripheral({int(bool(args.ethernet or args.cm005_bridge))}),
     .RamBytes({args.ram_bytes}), .ClockHz({args.clock_mhz * 1_000_000}),
     .RomFile({json.dumps(str(out / 'boot.hex'))})) bus (
     .clk, .reset, .cold_reset_i(reset), .quiesce_req_i(1'b0), .reset_cause_i(32'd0),
     .uart_rx, .uart_tx, .uart_irq, .rtc_irq,
     .sw_reset_req_o(), .sw_poweroff_o(), .cpu, .dma, .ddr,
+    .blitter_irq_o(), .vblk_irq_o(), .dma_blitter, .dma_vblk,
     .peripheral_rd, .peripheral_wr, .peripheral_raddr, .peripheral_waddr,
     .peripheral_wdata, .peripheral_wstrb, .peripheral_rdata,
     .vnet_req_valid_o(), .vnet_req_write_o(), .vnet_req_addr_o(), .vnet_req_size_o(),
@@ -314,6 +320,15 @@ rapt_soc_bus #(.XLEN({args.xlen}), .WithDdr({int(args.memory == 'ddr')}),
 endmodule
 """
     (out / "sources/peripheral_top.sv").write_text(text)
+
+
+def high_density(xlen, preset, part):
+    """Select area-oriented synthesis and placement effort for dense RV64 designs."""
+    return xlen == 64 and (
+        preset in ("default-w4", "default-w4-l2", "default-w8", "large", "middle-smp4",
+                   "default-smp2", "default-smp4", "default-l2-smp2")
+        or (part.startswith("xcku5p-") and preset.startswith("default"))
+    )
 
 
 def prepare(args, out):
@@ -393,6 +408,8 @@ def prepare(args, out):
 `define FPGA_SOURCE_ID 128'h{implemented['sha256'][:32]}
 `define FPGA_LOCAL_VIRTIO_NET {int(getattr(args, 'virtio_net', 0))}
 `define FPGA_QEMU_BRIDGE {int(getattr(args, 'qemu_bridge', 0))}
+`define FPGA_2D_BLITTER {int(getattr(args, 'blitter', 0))}
+`define FPGA_LOCAL_VIRTIO_BLK {int(getattr(args, 'virtio_blk', 0))}
 """
     if getattr(args, "with_jtag_debug", 0):
         config += "`define FPGA_WITH_JTAG_DEBUG\n"
@@ -419,7 +436,9 @@ def prepare(args, out):
         config += f"`define RAPT_NHARTS {args.nharts}\n"
     (sources / "fpga_config.svh").write_text(config)
     names = ["fpga_config.svh", "rapt_pack.sv", "fpga_map.sv",
-             "rapt_uart.sv", "rapt_goldfish_rtc.sv", "rapt_axi4_dma_arb.sv",
+             "rapt_uart.sv", "rapt_goldfish_rtc.sv", "rapt_axi4_dma_idle.sv", "rapt_axi4_dma_arb.sv",
+             "rapt_2d_blitter_crc.sv", "rapt_2d_blitter_pixel.sv", "rapt_2d_blitter.sv",
+             "rapt_virtio_mmio_blk.sv",
              "rapt_eth_rqio_mux.sv", "rapt_virtio_mmio_net.sv",
              "rapt_qemu_io_bridge.sv", "rapt_soc_bus.sv"]
     if getattr(args, "with_jtag_debug", 0):
@@ -451,16 +470,6 @@ def prepare(args, out):
         or args.preset in ("large", "middle-smp4")
     ))
     no_timing_driven = int(wide_rv64 and args.clock_mhz < 75)
-    high_density = int(args.xlen == 64 and (
-        args.preset in (
-            "default-smp2", "default-smp4", "default-l2-smp2",
-            "default-w8", "large", "middle-smp4",
-        )
-        or (
-            "xcku5p" in PROFILE["part"]
-            and args.preset.startswith("default")
-        )
-    ))
     if args.clock_mhz >= 75:
         sys_setup_margin = 0.25 if args.xlen == 64 else 0.0
     else:
@@ -468,7 +477,8 @@ def prepare(args, out):
     cfg = {"out": out, "xlen": args.xlen, "with_ddr": int(args.memory == "ddr"),
            "with_ethernet": args.ethernet, "with_cm005_bridge": args.cm005_bridge,
            "with_sampling": int(args.sampling),
-           "no_timing_driven": no_timing_driven, "high_density": high_density,
+           "no_timing_driven": no_timing_driven,
+           "high_density": int(high_density(args.xlen, args.preset, PROFILE["part"])),
            "sys_setup_margin_ns": sys_setup_margin,
            "ddr_part": args.ddr_part, "jobs": args.jobs, "clock_mhz": args.clock_mhz,
            **{key: PROFILE[key] for key in (
@@ -501,14 +511,12 @@ def prepare(args, out):
 
 
 def verilator(args, out, top, testbench=None, binary=False, extra_flags=()):
-    command = ["verilator", "--binary" if binary else "--lint-only", "--timing",
+    command = ["verilator", "--binary" if binary else "--lint-only", "--timing", "--timescale", "1ns/1ps",
                "-fno-dfg-break-cycles", "--output-split-cfuncs", "0", "--assert", "-Wno-fatal",
                "--top-module", top, "-I" + str(out / "sources"), "-I" + str(REPO / "rtl/include"),
                "-I" + str(REPO / "rtl/include/npc"), "-I" + str(COMMON / "tests"), out / "sources/soc_sources.sv"]
     if getattr(args, "with_jtag_debug", 0):
         command.append(COMMON / "tests/rapt_bscan_model.sv")
-        if top == "rapt_fpga_soc":
-            command.append("-GWithJtagDebug=1")
     command += list(extra_flags)
     if testbench:
         command += [testbench]
@@ -596,7 +604,7 @@ def main():
     parser.add_argument("--nharts", default="auto",
                         help="number of coherent harts in the cluster (auto follows preset, or 1-16)")
     parser.add_argument("--preset", default="small")
-    parser.add_argument("--memory", choices=("bram", "ddr"), default=PROFILE.get("default_memory", "bram"))
+    parser.add_argument("--memory", choices=("bram", "ddr"))
     clock_choices = [int(mhz) for mhz in PROFILE.get("mmcm_mult_div_out", (25, 50, 75, 100))]
     parser.add_argument("--clock-mhz", type=int, choices=clock_choices, default=50)
     parser.add_argument("--ram-bytes", type=int, default=131072)
@@ -608,6 +616,10 @@ def main():
                         help="enable gigabit Ethernet on supported boards")
     parser.add_argument("--virtio-net", type=int, choices=(0, 1),
                         help="use the RTL virtio-mmio NIC (default for an enabled CPU Ethernet port)")
+    parser.add_argument("--blitter", type=int, choices=(0, 1), default=0,
+                        help="enable the local 2D blitter")
+    parser.add_argument("--virtio-blk", type=int, choices=(0, 1), default=0,
+                        help="enable the local 16 MiB VirtIO disk in DDR")
     parser.add_argument("--coherent-dma", type=int, choices=(0, 1),
                         help="declare I/O DMA coherency in DT (auto for the selected cache topology)")
     parser.add_argument("--qemu-bridge", type=int, choices=(0, 1), default=0,
@@ -632,6 +644,10 @@ def main():
     parser.add_argument("--trace", action="store_true", help="capture the focused boot AXI waveform")
     parser.add_argument("--build-root", type=Path, default=BOARD / "build")
     args = parser.parse_args()
+    if args.memory is None:
+        args.memory = "ddr" if args.virtio_blk else PROFILE.get("default_memory", "bram")
+    if args.virtio_blk and args.memory == "bram":
+        parser.error("--virtio-blk 1 needs --memory ddr for the backing store at 0x90000000")
     try:
         resolve_vector(args)
     except (OSError, ValueError) as error:
@@ -706,14 +722,22 @@ def main():
         (out / "implemented_manifest.json").unlink(missing_ok=True)
         manifest = prepare(args, out)
         if args.action == "lint":
-            verilator(args, out, "rapt_fpga_soc")
-            if not args.sampling:
-                verilator(args, out, "rapt_fpga_soc",
-                          extra_flags=["-GWithLocalVirtioNet=1", "-GWithQemuBridge=1"])
+            # Bind the XLEN-wide board ports explicitly. A bare interface on
+            # the top module would default to the internal cluster data width.
+            if args.sampling:
+                verilator(args, out, "rapt_sample_sim_top", COMMON / "tests/rapt_sample_sim_top.sv")
+            else:
+                boot = COMMON / "tests/tb_fpga_boot.sv"
+                flags = [f"-GWithJtagDebug={args.with_jtag_debug}",
+                         f"-GWithPeripheral={int(bool(args.ethernet or args.cm005_bridge))}"]
+                verilator(args, out, "tb_fpga_boot", boot, extra_flags=flags)
+                verilator(args, out, "tb_fpga_boot", boot,
+                          extra_flags=[*flags, "-GWithLocalVirtioNet=1", "-GWithQemuBridge=1"])
         elif args.action == "test":
             run([sys.executable, "-m", "unittest", "discover", "-s", COMMON / "tests", "-p", "test_*.py", "-v"])
             tops = ["tb_soc_bus", "tb_uart", "tb_goldfish_rtc", "tb_dw_wdt",
-                    "tb_axi4_dma_arb", "tb_virtio_mmio_net", "tb_qemu_io_bridge"]
+                    "tb_axi4_dma_arb", "tb_virtio_mmio_net", "tb_qemu_io_bridge",
+                    "tb_2d_blitter", "tb_virtio_mmio_blk"]
             for top in tops:
                 verilator(args, out, top, COMMON / "tests" / (top + ".sv"), binary=True)
         elif args.action == "sim":

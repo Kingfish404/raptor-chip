@@ -7,6 +7,7 @@
 /* verilator lint_off UNUSEDSIGNAL */
 module rapt_l2_forward_journal #(
     parameter int XLEN = 64,
+    parameter int DataW = XLEN,
     parameter int L2_LEN = 10,
     parameter int L2_LINE_LEN = 3,
     parameter int L2_N_WAYS = 8,
@@ -15,7 +16,7 @@ module rapt_l2_forward_journal #(
     parameter int WbufDepth = 40,
     parameter int WayBits = (L2_N_WAYS <= 1) ? 1 : $clog2(L2_N_WAYS),
     parameter int WbufPtrW = $clog2(WbufDepth),
-    parameter int WordBytes = XLEN / 8,
+    parameter int WordBytes = DataW / 8,
     parameter int OffsetBits = L2_LINE_LEN + $clog2(WordBytes),
     parameter int ForwardLogAddrBits = OffsetBits + L2_LEN + TagBits
 ) (
@@ -41,7 +42,7 @@ module rapt_l2_forward_journal #(
     input  logic [XLEN-1:0]               burst_addr_i,
     input  logic [WayBits-1:0]            burst_lookup_way_i,
     input  logic                          burst_lookup_clients_i,
-    input  logic [XLEN-1:0]               s_wdata_i,
+    input  logic [DataW-1:0]               s_wdata_i,
     input  logic [WordBytes-1:0]          s_wstrb_i,
     input  logic                          dir_demand_read_valid_i,
     input  logic                          dir_read_ready_i,
@@ -63,7 +64,7 @@ module rapt_l2_forward_journal #(
     output logic [ForwardLogAddrBits-1:0] forward_log_addr_o,
     output logic [WayBits-1:0]            forward_log_way_o,
     output logic                          forward_log_clients_o,
-    output logic [XLEN-1:0]               forward_log_data_o,
+    output logic [DataW-1:0]               forward_log_data_o,
     output logic [WordBytes-1:0]          forward_log_mask_o,
     output logic                          forward_replay_b_match_o,
     output logic                          forward_replay_probe_request_o,
@@ -89,7 +90,7 @@ module rapt_l2_forward_journal #(
     logic [ForwardLogAddrBits-1:0] addr;
     logic [WayBits-1:0] way;
     logic clients;
-    logic [XLEN-1:0] data;
+    logic [DataW-1:0] data;
     logic [WordBytes-1:0] mask;
   } forward_log_entry_t;
 

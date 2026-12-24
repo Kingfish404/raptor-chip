@@ -83,7 +83,12 @@ module rapt_vpu_geometry #(
         && (!src_vector || (be >= -5'sd3 && be <= 5'sd3))
         && aligned(vd, dg) && (!uses_vs2 || aligned(vs2, ag)) && (!src_vector || aligned(vs1, bg))
         && (!masked || mask_result || vd != 5'd0);
-    if (gather) legal &= disjoint_vs2 && (!src_vector || disjoint_vs1);
+    if (gather) begin
+      legal &= disjoint_vs2 && (!src_vector || disjoint_vs1);
+      // A register cannot supply two different EEWs to one instruction.
+      if (gather16 && sew != 5'sd1) legal &= vs2_end <= {1'b0, vs1} || vs1_end <= {1'b0, vs2};
+      if (masked) legal &= vs2 != 0 && (!src_vector || vs1 != 0);
+    end
     if (slide_up) legal &= disjoint_vs2;
     if (compress) legal &= disjoint_vs2 && (vs1 < vd || {1'b0, vs1} >= vd_end);
     if (mask_source) legal &= vs2 < vd || {1'b0, vs2} >= vd_end;

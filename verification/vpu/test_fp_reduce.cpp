@@ -25,7 +25,7 @@ static uint64_t minmax(uint64_t a,uint64_t b,bool dbl,bool maximum){
  return maximum?(less?b:a):(less?a:b);
 }
 static void check(unsigned op,bool dbl,bool wide,unsigned rm,uint64_t seed,const std::vector<uint64_t>& values,unsigned mask){
- const bool bad=op==3||rm>4||(wide&&(dbl||op!=0))||(TEST_ELEN<64&&(dbl||wide));
+ const bool bad=op==3||(op==0&&rm>4)||(wide&&(dbl||op!=0))||(TEST_ELEN<64&&(dbl||wide));
  const bool dest_double=dbl||wide;uint64_t expected=bad?0:dest_double?seed:uint32_t(seed);unsigned flags=0;
  softfloat_roundingMode=rm;softfloat_exceptionFlags=0;softfloat_detectTininess=softfloat_tininess_afterRounding;
  if(!bad)for(unsigned i=0;i<values.size();++i)if((mask>>(i%32))&1){

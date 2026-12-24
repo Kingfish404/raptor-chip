@@ -6,6 +6,7 @@
 /* verilator lint_off UNUSEDSIGNAL */
 module rapt_l2_burst_ctrl #(
     parameter int XLEN = 64,
+    parameter int DataW = XLEN,
     parameter int ID_W = 4,
     parameter int L2_LEN = 10,
     parameter int L2_LINE_LEN = 3,
@@ -14,7 +15,7 @@ module rapt_l2_burst_ctrl #(
     parameter bit BoomBankedStore = 1'b1,
     parameter int WayBits = (L2_N_WAYS <= 1) ? 1 : $clog2(L2_N_WAYS),
     parameter int LineSize = 1 << L2_LINE_LEN,
-    parameter int WordBytes = XLEN / 8
+    parameter int WordBytes = DataW / 8
 ) (
     input  logic                       clock,
     input  logic                       reset,
@@ -29,11 +30,18 @@ module rapt_l2_burst_ctrl #(
     input  logic                       s_wvalid_i,
     input  logic                       s_wready_i,
     input  logic                       s_wlast_i,
+    // The scalar miss head and allocating bursts own the same line buffer
+    // exclusively. The first scalar beat replaces all preceding masks.
+    input  logic                       scalar_start_i,
+    input  logic                       scalar_merge_i,
+    input  logic [L2_LINE_LEN-1:0]     scalar_word_i,
+    input  logic [DataW-1:0]            scalar_data_i,
+    input  logic [WordBytes-1:0]       scalar_mask_i,
     input  logic                       m_aw_fire_i,
     input  logic                       m_w_fire_i,
     input  logic                       m_b_fire_i,
     input  logic                       put_head_valid_i,
-    input  logic [XLEN-1:0]            put_pop_data_i,
+    input  logic [DataW-1:0]            put_pop_data_i,
     input  logic [WordBytes-1:0]       put_pop_mask_i,
     input  logic                       put_pop_last_i,
     input  logic                       rs_is_idle_i,
@@ -90,7 +98,7 @@ module rapt_l2_burst_ctrl #(
     output logic [2:0]                 burst_size_o,
     output logic [1:0]                 burst_kind_o,
     output logic [3:0]                 burst_cache_o,
-    output logic [XLEN-1:0]            burst_line_buf_o[LineSize],
+    output logic [DataW-1:0]            burst_line_buf_o[LineSize],
     output logic [WordBytes-1:0]       burst_mask_buf_o[LineSize]
 );
   localparam int OffsetBits = L2_LINE_LEN + $clog2(WordBytes);
@@ -133,7 +141,7 @@ module rapt_l2_burst_ctrl #(
     logic [ReadWrapBits-1:0] wrap_next;
     wrap_next = addr[ReadWrapBits-1:0] + (ReadWrapBits'(1) << size);
     case (burst)
-      2'b01: return addr + (XLEN'(1) << size);
+      2'b01: return (addr & ~((XLEN'(1) << size) - 1)) + (XLEN'(1) << size);
       2'b10:
       return {
         addr[XLEN-1:ReadWrapBits], (addr[ReadWrapBits-1:0] & ~wrap_mask) | (wrap_next & wrap_mask)
@@ -155,10 +163,10 @@ module rapt_l2_burst_ctrl #(
          int'(addr[OffsetBits-1:0]) + (int'(len) << int'(size)) < (1 << OffsetBits));
   endfunction
 
-  function automatic logic [XLEN-1:0] merge_store_word(input logic [XLEN-1:0] old_data,
-                                                       input logic [XLEN-1:0] new_data,
-                                                       input logic [WordBytes-1:0] byte_enable);
-    logic [XLEN-1:0] merged;
+  function automatic logic [DataW-1:0] merge_store_word(input logic [DataW-1:0] old_data,
+                                                        input logic [DataW-1:0] new_data,
+                                                        input logic [WordBytes-1:0] byte_enable);
+    logic [DataW-1:0] merged;
     merged = old_data;
     for (int byte_idx = 0; byte_idx < WordBytes; byte_idx++) begin
       if (byte_enable[byte_idx]) merged[byte_idx*8+:8] = new_data[byte_idx*8+:8];
@@ -167,9 +175,9 @@ module rapt_l2_burst_ctrl #(
   endfunction
 
   logic burst_active, burst_aw_pending, burst_input_started, burst_input_done, burst_w_done;
-  logic burst_allocate, burst_all_full, burst_segment_ready;
+  logic burst_allocate, burst_segment_ready;
   logic [L2_LINE_LEN-1:0] burst_fill_count;
-  logic [XLEN-1:0] burst_line_buf[LineSize];
+  logic [DataW-1:0] burst_line_buf[LineSize];
   logic [WordBytes-1:0] burst_mask_buf[LineSize];
   logic [XLEN-1:0] burst_start, burst_addr, burst_pop_addr, burst_pop_next_addr;
   logic [ReadWrapBits-1:0] burst_wrap_mask;
@@ -252,7 +260,6 @@ module rapt_l2_burst_ctrl #(
       burst_input_done <= 1'b0;
       burst_w_done <= 1'b0;
       burst_allocate <= 1'b0;
-      burst_all_full <= 1'b0;
       burst_segment_ready <= 1'b0;
       burst_fill_count <= '0;
       burst_lookup_pending <= 1'b0;
@@ -271,11 +278,8 @@ module rapt_l2_burst_ctrl #(
         burst_input_done <= 1'b0;
         burst_w_done <= 1'b0;
         burst_allocate <= burst_alloc_needs_read;
-        burst_all_full <= burst_alloc_needs_read && s_awburst_i == 2'b01
-            && s_awsize_i == 3'($clog2(WordBytes)) && s_awaddr_i[OffsetBits-1:0] == '0;
         burst_segment_ready <= 1'b0;
         burst_fill_count <= burst_alloc_needs_read ? s_awaddr_i[WordOffsetMsb:WordOffsetLsb] : '0;
-        for (int word = 0; word < LineSize; word++) burst_mask_buf[word] <= '0;
         burst_start <= s_awaddr_i;
         burst_addr <= s_awaddr_i;
         burst_pop_addr <= s_awaddr_i;
@@ -313,18 +317,8 @@ module rapt_l2_burst_ctrl #(
           burst_addr <= advance_read_addr(burst_addr, burst_size, burst_kind, burst_wrap_mask);
       end
       if (burst_put_pop_valid) begin
-        if (!rs_is_burst_error_i && !burst_direct_hit) begin
-          burst_line_buf[burst_fill_count] <= merge_store_word(
-              burst_line_buf[burst_fill_count], put_pop_data_i, put_pop_mask_i
-          );
-          burst_mask_buf[burst_fill_count] <= burst_mask_buf[burst_fill_count] | put_pop_mask_i;
-        end
         burst_pop_addr <= burst_pop_next_addr;
         burst_fill_count <= burst_pop_next_addr[WordOffsetMsb:WordOffsetLsb];
-        if (!(&put_pop_mask_i) || (put_pop_last_i && same_line(
-                burst_pop_addr, burst_pop_next_addr
-            )))
-          burst_all_full <= 1'b0;
         if (!rs_is_burst_error_i && (put_pop_last_i || !same_line(
                 burst_pop_addr, burst_pop_next_addr
             )))
@@ -335,9 +329,6 @@ module rapt_l2_burst_ctrl #(
         burst_start <= burst_pop_addr;
         burst_lookup_ready <= 1'b0;
         burst_segment_ready <= 1'b0;
-        burst_all_full <= burst_kind == 2'b01 && burst_size == 3'($clog2(WordBytes))
-            && burst_pop_addr[OffsetBits-1:0] == '0;
-        for (int word = 0; word < LineSize; word++) burst_mask_buf[word] <= '0;
       end
       if (burst_forward_pop_valid && put_pop_last_i) burst_w_done <= 1'b1;
       if (burst_active && (burst_allocate
@@ -350,7 +341,27 @@ module rapt_l2_burst_ctrl #(
   assign burst_active_o = burst_active;
   assign burst_allocate_o = burst_allocate;
   assign burst_alloc_needs_read_o = burst_alloc_needs_read;
-  assign burst_all_full_o = burst_all_full;
+  // Test actual byte coverage after the final accepted beat. Length, size
+  // and WLAST alone cannot distinguish gaps, overlaps, narrow INCR or WRAP.
+  wire start_segment = (s_awvalid_i && s_awready_i && s_awlen_i != 0)
+      || (burst_active && burst_allocate && rs_is_burst_done_i && !burst_w_done);
+  wire burst_merge = burst_put_pop_valid && !rs_is_burst_error_i && !burst_direct_hit;
+  wire [L2_LINE_LEN-1:0] merge_word = burst_merge ? burst_fill_count : scalar_word_i;
+  wire [DataW-1:0] merge_data = burst_merge ? put_pop_data_i : scalar_data_i;
+  wire [WordBytes-1:0] merge_mask = burst_merge ? put_pop_mask_i : scalar_mask_i;
+  logic [LineSize-1:0] word_full;
+  for (genvar w = 0; w < LineSize; w++) begin : g_line_merge
+    wire update = (burst_merge || scalar_start_i || scalar_merge_i)
+        && merge_word == L2_LINE_LEN'(w);
+    always_ff @(posedge clock) begin
+      if (reset || start_segment) burst_mask_buf[w] <= '0;
+      else if (scalar_start_i) burst_mask_buf[w] <= update ? merge_mask : '0;
+      else if (update) burst_mask_buf[w] <= burst_mask_buf[w] | merge_mask;
+      if (update) burst_line_buf[w] <= merge_store_word(burst_line_buf[w], merge_data, merge_mask);
+    end
+    assign word_full[w] = &burst_mask_buf[w];
+  end
+  assign burst_all_full_o = &word_full;
   assign burst_segment_ready_o = burst_segment_ready;
   assign burst_aw_pending_o = burst_aw_pending;
   assign burst_input_started_o = burst_input_started;

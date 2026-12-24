@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import zlib
 
+from board_dtb import INITRD_ADDRESS, initrd_address
+
 from .templates import (
     ALPINE_BOOT_ENV_INITD,
     FAST_APT_CONF,
@@ -25,7 +27,6 @@ from .templates import (
     SWITCHROOT_INIT_C,
 )
 
-INITRD_ADDRESS = 0x90000000
 PHRAM_OFFSET = 0x200000
 
 
@@ -438,42 +439,32 @@ def inject_phram_dtb(dtb_path, sqsh_size, phram_addr=INITRD_ADDRESS + PHRAM_OFFS
     """Add cached DT phram (MEMREMAP_WB) + reserved-memory nodes for SquashFS."""
     import distro
 
-    dts_txt = subprocess.check_output(
-        ["dtc", "-I", "dtb", "-O", "dts", str(dtb_path)], text=True
-    )
+    # Add the region in place. Recompiling a decompiled DTS loses symbolic
+    # phandle references and can duplicate the disk and warm reboot reservations.
+    children = subprocess.check_output(["fdtget", "-l", dtb_path, "/"], text=True).split()
+    if "reserved-memory" not in children:
+        for prop in ("#address-cells", "#size-cells"):
+            distro.run(["fdtput", "-p", "-t", "x", dtb_path, "/reserved-memory", prop, "2"])
+        distro.run(["fdtput", dtb_path, "/reserved-memory", "ranges"])
     res_size = ((sqsh_size + 0x1000000 - 1) // 0x1000000) * 0x1000000
-    addr_hi = (phram_addr >> 32) & 0xffffffff
-    addr_lo = phram_addr & 0xffffffff
-    nodes = (
-        "\n\treserved-memory {\n"
-        "\t\t#address-cells = <0x02>;\n"
-        "\t\t#size-cells = <0x02>;\n"
-        "\t\tranges;\n\n"
-        f"\t\tphram_rootfs@{phram_addr:x} {{\n"
-        f"\t\t\treg = <0x{addr_hi:x} 0x{addr_lo:x} 0x0 0x{res_size:x}>;\n"
-        "\t\t};\n"
-        "\t};\n\n"
-        f"\tphram@{phram_addr:x} {{\n"
-        '\t\tcompatible = "phram";\n'
-        '\t\tlabel = "rootfs";\n'
-        f"\t\treg = <0x{addr_hi:x} 0x{addr_lo:x} 0x0 0x{sqsh_size:x}>;\n"
-        "\t};\n"
-    )
-    idx = dts_txt.rfind("};")
-    distro.require(idx != -1, "invalid DTB syntax when injecting phram node")
-    with tempfile.TemporaryDirectory(prefix=".phram-dts-", dir=dtb_path.parent) as temp:
-        dts_file = Path(temp) / "phram.dts"
-        dts_file.write_text(dts_txt[:idx] + nodes + dts_txt[idx:])
-        distro.run(["dtc", "-I", "dts", "-O", "dtb", "-o", str(dtb_path), str(dts_file)])
+    addr = [f"{phram_addr >> 32:x}", f"{phram_addr & 0xffffffff:x}"]
+    reserved = f"/reserved-memory/phram_rootfs@{phram_addr:x}"
+    node = f"/phram@{phram_addr:x}"
+    for path, size in ((reserved, res_size), (node, sqsh_size)):
+        distro.run(["fdtput", "-p", "-t", "x", dtb_path, path, "reg", *addr,
+                    f"{size >> 32:x}", f"{size & 0xffffffff:x}"])
+    distro.run(["fdtput", "-t", "s", dtb_path, node, "compatible", "phram"])
+    distro.run(["fdtput", "-t", "s", dtb_path, node, "label", "rootfs"])
 
 
-def _stamp_initrd_dtb(dtb_path, initrd_end):
+def _stamp_initrd_dtb(dtb_path, start, size):
     import distro
 
+    initrd_end = start + size
     distro.run([
         "fdtput", "-t", "x", dtb_path, "/chosen", "linux,initrd-start",
-        f"{(INITRD_ADDRESS >> 32) & 0xffffffff:x}",
-        f"{INITRD_ADDRESS & 0xffffffff:x}",
+        f"{(start >> 32) & 0xffffffff:x}",
+        f"{start & 0xffffffff:x}",
     ])
     distro.run([
         "fdtput", "-t", "x", dtb_path, "/chosen", "linux,initrd-end",
@@ -487,6 +478,7 @@ def bundle(args):
 
     built = distro.kernel(args)
     board_dir, manifest = distro.board_directory(args)
+    initrd_start = initrd_address(manifest["configuration"])
     output = args.output / "bundle"
     root_dev = getattr(args, "root_device", "nfs") or "nfs"
     with distro.locked(output):
@@ -540,15 +532,15 @@ def bundle(args):
                         cpio_gz, sqsh_img, initrd_out
                     )
             initrd_size = initrd_out.stat().st_size
-            phram_addr = INITRD_ADDRESS + PHRAM_OFFSET
+            phram_addr = initrd_start + PHRAM_OFFSET
             distro.inject_phram_dtb(output / "ubuntu.dtb", sqsh_size, phram_addr)
-            _stamp_initrd_dtb(output / "ubuntu.dtb", INITRD_ADDRESS + initramfs_size)
+            _stamp_initrd_dtb(output / "ubuntu.dtb", initrd_start, initramfs_size)
             distro.run([
                 "fdtput", "-t", "s", output / "ubuntu.dtb", "/chosen", "bootargs",
                 distro.bootargs(args),
             ])
             bundle_files.append("initrd.img")
-            extra["initrd_address"] = hex(INITRD_ADDRESS)
+            extra["initrd_address"] = hex(initrd_start)
             extra["initrd_size"] = initrd_size
             extra["phram_address"] = hex(phram_addr)
             extra["squashfs_size"] = sqsh_size
@@ -562,9 +554,9 @@ def bundle(args):
                     args.rootfs, initrd_out, args.server, host_export, use_sudo=True
                 )
             initrd_size = initrd_out.stat().st_size
-            _stamp_initrd_dtb(output / "ubuntu.dtb", INITRD_ADDRESS + initrd_size)
+            _stamp_initrd_dtb(output / "ubuntu.dtb", initrd_start, initrd_size)
             bundle_files.append("initrd.img")
-            extra["initrd_address"] = hex(INITRD_ADDRESS)
+            extra["initrd_address"] = hex(initrd_start)
             extra["initrd_size"] = initrd_size
         distro_name = getattr(args, "distro", "ubuntu") or "ubuntu"
         distro.save(output / "manifest.json", {

@@ -340,7 +340,12 @@ module rapt_rnu #(
       .occupancy(renamed_count)
   );
   for (genvar s = 0; s < RenameWidth; s++) begin : g_rnu_slot_out
-    assign rnu_rou.valid[s] = !recovery.pending && buffered_valid[s];
+    // Preservation only applies to an already pending recovery. Keep that
+    // commit-time decision on queue state, off the dispatch and PRF selects.
+    assign rnu_rou.valid[s] = !reset && !recovery.pending && !cmu_bcast.flush_pipe
+        && int'(renamed_count) > s;
+    `RAPT_SVA(clock, reset, RENAME_DISPATCH_VALID,
+              rnu_rou.valid[s] == (!recovery.pending && buffered_valid[s]))
     assign buffered_ready[s] = !recovery.pending && rnu_rou.ready[s];
     always_comb begin
       rnu_rou.slot[s] = '0;

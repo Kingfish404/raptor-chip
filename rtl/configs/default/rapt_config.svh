@@ -3,6 +3,25 @@
 
 // Application presets include V 1.0 (VLEN=128, ELEN=64).
 // Define RAPT_NO_VPU to build the scalar configuration explicitly.
+// Keep a single VIQ entry and native-width memory bus for KU5P.
+`ifndef RAPT_VLSU_128
+`define RAPT_VLSU_128 0
+`endif
+`ifndef RAPT_VPU_FP_WIDE
+`define RAPT_VPU_FP_WIDE 0
+`endif
+`ifndef RAPT_VPU_SEG_TRANSPOSE
+`define RAPT_VPU_SEG_TRANSPOSE 0
+`endif
+`ifndef RAPT_VPU_ROW_GATHER
+`define RAPT_VPU_ROW_GATHER 0
+`endif
+`ifndef RAPT_VPU_VIQ_ENTRIES
+`define RAPT_VPU_VIQ_ENTRIES 1
+`endif
+`ifndef RAPT_VPU_CHAINING
+`define RAPT_VPU_CHAINING 0
+`endif
 `ifndef RAPT_NO_VPU
 `ifndef RAPT_V_EXTENSION
 `define RAPT_V_EXTENSION
@@ -17,6 +36,9 @@
 // Default is RV32 when RAPT_RV64 is not defined
 `ifdef RAPT_RV64
 `define RAPT_XLEN 64
+`ifndef RAPT_MEM_DATA_W
+`define RAPT_MEM_DATA_W 64
+`endif
 `ifdef RAPT_V_EXTENSION
 `define RAPT_MISA 'h800000000034112f
 `else
@@ -70,10 +92,10 @@
 
 // Direction-predictor (DIRP). The default is TAGE for the best IPC;
 // alternatives are kept for ablation / low-area builds.
-//   RAPT_BPU_DIRP_TAGE     — bimodal base + 3 tagged tables, history 5/18/64
-//   RAPT_BPU_DIRP_GSHARE   — PC XOR GHR indexed 2-bit counters
-//   RAPT_BPU_DIRP_BIMODAL  — PC-only 2-bit counters
-//   RAPT_BPU_DIRP_STATIC   — always-not-taken (control reference)
+//   RAPT_BPU_DIRP_TAGE     - bimodal base + 3 tagged tables, history 5/18/64
+//   RAPT_BPU_DIRP_GSHARE   - PC XOR GHR indexed 2-bit counters
+//   RAPT_BPU_DIRP_BIMODAL  - PC-only 2-bit counters
+//   RAPT_BPU_DIRP_STATIC   - always-not-taken (control reference)
 `define RAPT_BPU_DIRP_TAGE
 // Larger TAGE tables; non-first conditional branches in a fetch packet query
 // the main TAGE instead of a separate weak predictor, and an ordinary

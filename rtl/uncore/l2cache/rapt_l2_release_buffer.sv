@@ -1,10 +1,11 @@
 // Two in-flight L1D release lists share a lowest-free beat pool.
-// RV64 has 16 shared beats and RV32 has 32. Keep beats until ReleaseAck so
+// Keep two lines of beats until ReleaseAck so
 // a failed nested refill can replay the same ReleaseData without a new C.
 module rapt_l2_release_buffer #(
     parameter int Xlen = 64,
+    parameter int DataW = Xlen,
     parameter int LineBytes = 64,
-    parameter int LineWords = LineBytes / (Xlen / 8),
+    parameter int LineWords = LineBytes / (DataW / 8),
     parameter int WordBits = $clog2(LineWords),
     parameter int PoolBeats = 2 * LineWords,
     parameter int EntryBits = $clog2(PoolBeats),
@@ -15,9 +16,9 @@ module rapt_l2_release_buffer #(
     input logic push_valid,
     output logic push_ready,
     input logic [Xlen-1:0] push_addr,
-    input logic [Xlen-1:0] push_data,
+    input logic [DataW-1:0] push_data,
     input logic push_has_data,
-    input logic push_mask,
+    input logic [DataW/Xlen-1:0] push_mask,
     input logic push_last,
     output logic busy_o,
     output logic head_valid,
@@ -27,8 +28,8 @@ module rapt_l2_release_buffer #(
     output logic head_has_data,
     input logic [WordBits-1:0] head_word,
     output logic head_word_valid,
-    output logic [Xlen-1:0] head_data,
-    output logic head_mask
+    output logic [DataW-1:0] head_data,
+    output logic [DataW/Xlen-1:0] head_mask
 );
   localparam int OffsetBits = $clog2(LineBytes);
   logic [1:0] occupied, complete;
@@ -37,8 +38,8 @@ module rapt_l2_release_buffer #(
   // Release requests identify whole cache lines; byte-offset bits are fixed.
   logic [Xlen-1:OffsetBits] addr[2];
   logic has_data[2];
-  logic [Xlen-1:0] data[PoolBeats];
-  logic mask[PoolBeats];
+  logic [DataW-1:0] data[PoolBeats];
+  logic [DataW/Xlen-1:0] mask[PoolBeats];
   logic [EntryBits-1:0] entry_index[2][LineWords];
   logic [PoolBeats-1:0] used, used_clear;
   logic [EntryBits-1:0] free_index;
@@ -47,7 +48,7 @@ module rapt_l2_release_buffer #(
   logic push_fire;
   logic first_beat_bypass;
 
-  if (!(Xlen inside {32, 64}) || LineBytes < Xlen / 8
+  if (!(Xlen inside {32, 64}) || LineBytes < DataW / 8
       || (LineBytes & (LineBytes - 1)) != 0 || LineWords < 2
       || (LineWords & (LineWords - 1)) != 0) begin : g_invalid_geometry
     $error("invalid L2 release buffer geometry");
@@ -148,7 +149,7 @@ module rapt_l2_release_buffer #(
         assert (!receiving || push_addr[Xlen-1:OffsetBits] == addr[write_list]);
         assert (!receiving || push_has_data == has_data[write_list]);
         assert (!push_has_data || push_last == (receiving && &write_word));
-        assert (push_has_data || (!receiving && push_last && !push_mask));
+        assert (push_has_data || (!receiving && push_last && !(|push_mask)));
       end
     end
   end

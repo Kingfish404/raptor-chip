@@ -7,13 +7,14 @@
 /* verilator lint_off UNUSEDSIGNAL */
 module rapt_l2_cbo_ctrl #(
     parameter int XLEN = 64,
+    parameter int DataW = XLEN,
     parameter int L2_LEN = 10,
     parameter int L2_LINE_LEN = 3,
     parameter int L2_N_WAYS = 8,
     parameter bit BoomBankedStore = 1'b1,
     parameter bit BulkSetClear = 1'b0,
     parameter int WayBits = (L2_N_WAYS <= 1) ? 1 : $clog2(L2_N_WAYS),
-    parameter int RelBusW = 2 * XLEN + L2_LINE_LEN + WayBits + 19,
+    parameter int RelBusW = XLEN + DataW + L2_LINE_LEN + WayBits + 19,
     parameter int CboBusW = 2 * L2_LEN + WayBits + L2_LINE_LEN + 50
 ) (
     input rapt_pkg::sram_ctrl_t sram_ctrl_i,
@@ -42,7 +43,7 @@ module rapt_l2_cbo_ctrl #(
 );
   localparam int LineSize = 1 << L2_LINE_LEN;
   localparam int NSets = 1 << L2_LEN;
-  localparam int WordBytes = XLEN / 8;
+  localparam int WordBytes = DataW / 8;
   localparam int OffsetBits = L2_LINE_LEN + $clog2(WordBytes);
   localparam int IndexBits = L2_LEN;
   localparam int IndexLsb = OffsetBits;
@@ -54,7 +55,8 @@ module rapt_l2_cbo_ctrl #(
   logic release_pending_i, rel_hvalid_u, rel_hcomp_u, release_head_has_data_i;
   logic release_dir_dirty_i, rel_nested_u, rel_ncand_u, rel_nretry_u;
   logic rel_lfire_u, rel_wreq_u, rel_wfire_u, release_dir_write_fire_i;
-  logic [XLEN-1:0] release_head_addr_i, rel_hdata_u;
+  logic [XLEN-1:0] release_head_addr_i;
+  logic [DataW-1:0] rel_hdata_u;
   logic [L2_LINE_LEN-1:0] rel_word_u;
   logic [WayBits-1:0] rel_way_u;
   logic [2:0] rel_nslot_u;
@@ -332,7 +334,7 @@ module rapt_l2_cbo_ctrl #(
         end
         C_PROBE:
         if (!release_pending_i && (!cbo_entry.client || probe_ready_i)) begin
-          if (cbo_entry.dirty || cbo_probe_dirty) begin
+          if (cbo_entry.dirty || cbo_probe_dirty || probe_release_fire_i) begin
             cbo_word  <= '0;
             cbo_state <= C_AW;
           end else if (!cbo_active_broad || cbo_way == WayBits'(L2_N_WAYS - 1))

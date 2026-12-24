@@ -14,9 +14,9 @@ import zlib
 
 COMMON = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(COMMON / "scripts"))
+from board_dtb import INITRD_ADDRESS
 from upload import STAGE_ADDRESS, Serial, build_stage, start_stage, stream_console, wait_for_rom
 
-INITRD_ADDRESS = 0x90000000
 MAX_INITRD_BYTES = 512 * 1024 * 1024
 
 
@@ -36,7 +36,7 @@ def menvcfg_cmo_bits(dtb, xlen=64):
 
 
 def build(directory, firmware, dtb, server, client, port, cross="riscv64-unknown-elf-", *,
-          network=None, xlen=64, initrd=None):
+          network=None, xlen=64, initrd=None, initrd_start=INITRD_ADDRESS):
     if xlen not in (32, 64):
         raise ValueError("the TFTP loader requires XLEN 32 or 64")
     server, client = ipaddress.IPv4Address(server), ipaddress.IPv4Address(client)
@@ -55,7 +55,7 @@ def build(directory, firmware, dtb, server, client, port, cross="riscv64-unknown
               f"#define DTB_CRC {zlib.crc32(dtb)}u\n"
               f"#define NETBOOT_MENVCFG_CMO {menvcfg_bits}{menvcfg_suffix}\n")
     if initrd is not None:
-        config += (f"#define INITRD_ADDRESS {INITRD_ADDRESS}u\n"
+        config += (f"#define INITRD_ADDRESS {initrd_start}u\n"
                    f"#define INITRD_SIZE {len(initrd)}u\n"
                    f"#define INITRD_CRC {zlib.crc32(initrd)}u\n")
     network = network or {"driver": "virtio_net", "mac": "02:52:41:50:05:01"}
@@ -171,7 +171,7 @@ class Server:
 
 
 def upload(port, firmware, dtb, directory, server, client, tftp_port=6969, *, console=False,
-           wait_ready=False, network=None, xlen=64, initrd=None):
+           wait_ready=False, network=None, xlen=64, initrd=None, initrd_start=INITRD_ADDRESS):
     files = {"fw_payload.bin": firmware.read_bytes(), "runtime.dtb": dtb.read_bytes()}
     initrd_bytes = None
     if initrd is not None:
@@ -179,7 +179,7 @@ def upload(port, firmware, dtb, directory, server, client, tftp_port=6969, *, co
         files["initrd.img"] = initrd_bytes
     # A runtime directory is used because the DTB contains fresh boot entropy.
     stage = build(directory, files["fw_payload.bin"], files["runtime.dtb"], server, client, tftp_port,
-                  network=network, xlen=xlen, initrd=initrd_bytes)
+                  network=network, xlen=xlen, initrd=initrd_bytes, initrd_start=initrd_start)
     with Server(server, tftp_port, client, files) as service:
         serial = Serial(port)
         try:

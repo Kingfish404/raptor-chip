@@ -3,13 +3,14 @@
 // for response routing. Different fills may return interleaved beats.
 module rapt_l2_refill_mshrs #(
     parameter int XLEN = 64,
+    parameter int DataW = XLEN,
     parameter int ID_W = 4,
     parameter int LineBytes = 64,
     parameter int NumMshrs = 7,
     parameter int MshrBits = (NumMshrs <= 1) ? 1 : $clog2(NumMshrs),
-    parameter int LineWords = LineBytes / (XLEN / 8),
+    parameter int LineWords = LineBytes / (DataW / 8),
     parameter int WordBits = (LineWords <= 1) ? 1 : $clog2(LineWords),
-    parameter int WrapBits = $clog2(16 * (XLEN / 8))
+    parameter int WrapBits = $clog2(16 * (DataW / 8))
 ) (
     input logic clock,
     input logic reset,
@@ -44,7 +45,7 @@ module rapt_l2_refill_mshrs #(
     input logic outer_store_ready,
     input logic [ID_W-1:0] outer_rid,
     output logic [WordBits-1:0] outer_rbeat,
-    input logic [XLEN-1:0] outer_rdata,
+    input logic [DataW-1:0] outer_rdata,
     input logic [1:0] outer_rresp,
     input logic outer_rlast,
     output logic [NumMshrs-1:0] slot_valid,
@@ -56,7 +57,7 @@ module rapt_l2_refill_mshrs #(
     input logic [MshrBits-1:0] retire_slot,
     output logic [LineWords-1:0] retire_beat_valid,
     input logic [WordBits-1:0] retire_word,
-    output logic [XLEN-1:0] retire_data,
+    output logic [DataW-1:0] retire_data,
     output logic [1:0] retire_resp,
     output logic [XLEN-1:0] retire_addr,
     output logic [ID_W-1:0] retire_inner_id,
@@ -66,8 +67,8 @@ module rapt_l2_refill_mshrs #(
     output logic [1:0] retire_inner_burst,
     output logic [3:0] retire_cache
 );
-  if ((XLEN != 32 && XLEN != 64) || LineBytes < XLEN / 8
-      || LineBytes % (XLEN / 8) != 0 || (LineWords & (LineWords - 1)) != 0
+  if ((XLEN != 32 && XLEN != 64) || LineBytes < DataW / 8
+      || LineBytes % (DataW / 8) != 0 || (LineWords & (LineWords - 1)) != 0
       || NumMshrs < 3 || NumMshrs > (1 << ID_W)) begin : g_invalid_geometry
     $error("invalid L2 refill MSHR geometry");
   end
@@ -76,7 +77,7 @@ module rapt_l2_refill_mshrs #(
   logic [WordBits-1:0] fill_word[NumMshrs];
   logic [WordBits-1:0] critical_word[NumMshrs];
   logic [LineWords-1:0] beat_valid[NumMshrs];
-  logic [XLEN-1:0] beat_mem[NumMshrs << WordBits];
+  logic [DataW-1:0] beat_mem[NumMshrs << WordBits];
   logic [1:0] fill_resp[NumMshrs];
   logic [XLEN-1:0] addr[NumMshrs];
   logic [ID_W-1:0] inner_id[NumMshrs];
@@ -97,7 +98,7 @@ module rapt_l2_refill_mshrs #(
   };
   assign outer_arid = ID_W'(issue_slot);
   assign outer_arlen = 8'(LineWords - 1);
-  assign outer_arsize = 3'($clog2(XLEN / 8));
+  assign outer_arsize = 3'($clog2(DataW / 8));
   assign outer_arburst = 2'b01;
   assign outer_arcache = cache[int'(issue_slot)];
   always_comb begin
@@ -179,7 +180,7 @@ module rapt_l2_refill_mshrs #(
         slot_done[int'(alloc_slot)] <= 1'b0;
         ar_sent[int'(alloc_slot)] <= 1'b0;
         fill_word[int'(alloc_slot)] <= '0;
-        critical_word[int'(alloc_slot)] <= WordBits'(alloc_addr >> $clog2(XLEN / 8));
+        critical_word[int'(alloc_slot)] <= WordBits'(alloc_addr >> $clog2(DataW / 8));
         beat_valid[int'(alloc_slot)] <= '0;
         fill_resp[int'(alloc_slot)] <= 2'b00;
         addr[int'(alloc_slot)] <= alloc_addr;

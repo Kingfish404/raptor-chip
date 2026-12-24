@@ -3,6 +3,9 @@
 
 // Application presets include V 1.0 (VLEN=128, ELEN=64).
 // Define RAPT_NO_VPU to build the scalar configuration explicitly.
+`ifndef RAPT_VPU_FP_WIDE
+`define RAPT_VPU_FP_WIDE 1
+`endif
 `ifndef RAPT_NO_VPU
 `ifndef RAPT_V_EXTENSION
 `define RAPT_V_EXTENSION
@@ -90,10 +93,10 @@
 
 // Direction-predictor (DIRP). The default is TAGE for the best IPC;
 // alternatives are kept for ablation / low-area builds.
-//   RAPT_BPU_DIRP_TAGE     — bimodal base + 3 tagged tables, history 8/16/64
-//   RAPT_BPU_DIRP_GSHARE   — PC XOR GHR indexed 2-bit counters
-//   RAPT_BPU_DIRP_BIMODAL  — PC-only 2-bit counters (default if none set)
-//   RAPT_BPU_DIRP_STATIC   — always-not-taken (control reference)
+//   RAPT_BPU_DIRP_TAGE     - bimodal base + 3 tagged tables, history 8/16/64
+//   RAPT_BPU_DIRP_GSHARE   - PC XOR GHR indexed 2-bit counters
+//   RAPT_BPU_DIRP_BIMODAL  - PC-only 2-bit counters (default if none set)
+//   RAPT_BPU_DIRP_STATIC   - always-not-taken (control reference)
 `define RAPT_BPU_DIRP_TAGE
 
 // Shared RV32/RV64 OoO window sizing for simulation and FPGA.

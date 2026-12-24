@@ -134,11 +134,14 @@ vector-backend-memory: vector-smoke-data
 	  BE_ARGS="+VECTOR_MEMORY_SMOKE"
 
 .PHONY: vector-store-fault
+# Fault on the third e32 store at the AXI boundary, bypassing the PMEM L2.
+VECTOR_FAULT_PROGRAM ?= $(if $(findstring -l2,$(CONFIG)),fault-sram,fault)
+VECTOR_FAULT_ADDR := $(if $(filter fault-sram,$(VECTOR_FAULT_PROGRAM)),0f001008,80001008)
 vector-store-fault: vector-smoke-data
 	$(MAKE) be BUILD_DIR="$(BUILD_DIR)" XLEN="$(XLEN)" \
 	  EXTRA_DEFINES="$(strip $(EXTRA_DEFINES) -DRAPT_V_EXTENSION -DRAPT_ASSERT_EN)" \
-	  IMG="$(BUILD_DIR)/vector-smoke/fault.bin" TRACE_PREFIX="$(BUILD_DIR)/vector-smoke/fault" \
-	  BE_ARGS="+VECTOR_STORE_FAULT +VECTOR_B_DELAY=12 +VECTOR_B_FAULT=80001008"
+	  IMG="$(BUILD_DIR)/vector-smoke/$(VECTOR_FAULT_PROGRAM).bin" TRACE_PREFIX="$(BUILD_DIR)/vector-smoke/$(VECTOR_FAULT_PROGRAM)" \
+	  BE_ARGS="+VECTOR_STORE_FAULT +VECTOR_B_DELAY=12 +VECTOR_B_FAULT=$(VECTOR_FAULT_ADDR)"
 
 vector-core-smoke: vector-smoke-data
 	@test "$(XLEN)" = 32 || { echo 'RNP core smoke supports RV32 only'; exit 1; }
@@ -179,19 +182,23 @@ vector-pmp-na4: vector-smoke-data
 
 # Run against a matching NPC and NEMU reference. The benchmark reports warm
 # kernel cycles including call/return. The compute rows contain 32 instructions.
-.PHONY: vector-stream-bench vector-page-cache-diff vector-retire-diff vector-first-use-diff
+.PHONY: vector-pair-diff vector-stream-bench vector-page-cache-diff vector-retire-diff vector-first-use-diff
 vector-stream-bench: STREAM_CASES := bare $(if $(filter 64,$(XLEN)),sv39)
+vector-pair-diff: STREAM_CASES := pair cache $(if $(filter 64,$(XLEN)),cache48)
 vector-page-cache-diff: override XLEN := 64
 vector-page-cache-diff: STREAM_CASES := cache
-vector-retire-diff: STREAM_CASES := retire
+vector-retire-diff: STREAM_CASES := retire fixed-retire
 vector-first-use-diff: STREAM_CASES := first-use
-vector-stream-bench vector-page-cache-diff vector-retire-diff vector-first-use-diff: vector-smoke-data
+vector-pair-diff vector-stream-bench vector-page-cache-diff vector-retire-diff vector-first-use-diff: vector-smoke-data
 	@test -x "$(VECTOR_NPC)" && test -f "$(VECTOR_REFERENCE)"
 	@set -e -o pipefail; for mode in $(STREAM_CASES); do \
 	  src=vector_stream_bench.S; flags=(); \
+	  if [[ $$mode == pair ]]; then src=vector_pair.S; fi; \
+	  if [[ $$mode == cache48 ]]; then src=vector_page_cache.S; flags+=(-DBENCH_SV48); fi; \
 	  if [[ $$mode == cache ]]; then src=vector_page_cache.S; fi; \
 	  if [[ $$mode == sv39 ]]; then flags+=(-DBENCH_SV39); fi; \
-	  if [[ $$mode == retire ]]; then src=vector_retire.S; fi; \
+	  if [[ $$mode == retire || $$mode == fixed-retire ]]; then src=vector_retire.S; fi; \
+	  if [[ $$mode == fixed-retire ]]; then flags+=(-DFIXED_RETIRE); fi; \
 	  if [[ $$mode == first-use ]]; then src=vector_first_use.S; fi; \
 	  out="$(abspath $(BUILD_DIR))/vector-smoke/stream-$$mode"; \
 	  $(RISCV_CC) -march=rv$(XLEN)gcv -mabi=$(VECTOR_ABI) -nostdlib -nostartfiles "$${flags[@]}" \
@@ -201,6 +208,11 @@ vector-stream-bench vector-page-cache-diff vector-retire-diff vector-first-use-d
 	    -t 1200 -d "$(abspath $(VECTOR_REFERENCE))" -r vector-smoke/boot.bin "$$out.bin") \
 	    >"$$out.log" 2>&1 || { tail -30 "$$out.log"; exit 1; }; \
 	  grep 'HIT GOOD TRAP' "$$out.log"; \
+	  if [[ $$mode == pair ]]; then \
+	    for row in vle32m1 vse32m1 vle32m4 vse32m4 vle32m8 vse32m8 vlseg4e8 vsseg4e8 copy512 rgba512 sum32m4 gather8m4 gather32m4; do \
+	      grep -E "^$$row [[:xdigit:]]{$(if $(filter 64,$(XLEN)),16,8)}" "$$out.log"; \
+	    done; \
+	  fi; \
 	  if [[ $$mode == bare || $$mode == sv39 ]]; then \
 	    for row in copy512 copy4096 copy512off2 copy4096off2 memset4096 strlen4096 \
 	      move32 add32 compare32 copy64 strlen16 vsaddu32 vaadd32 vssra32 vsmul32 vnclip32 \
@@ -210,10 +222,30 @@ vector-stream-bench vector-page-cache-diff vector-retire-diff vector-first-use-d
 	  fi; \
 	done
 
-.PHONY: vector-loop-bench
+# Independent SEW/opcode groups share a boot ROM and use private run directories.
+GATHER_GROUPS := $(foreach s,0 1 2 3,vector-gather-$(s)-vv vector-gather-$(s)-ei16)
+.PHONY: vector-gather-diff $(GATHER_GROUPS)
+vector-gather-diff: $(GATHER_GROUPS) ## Run the full RVV gather matrix with NEMU Difftest
+$(GATHER_GROUPS): vector-gather-%: vector-smoke-data
+	@test -x "$(VECTOR_NPC)" && test -f "$(VECTOR_REFERENCE)"
+	@set -e; out="$(abspath $(BUILD_DIR))/vector-smoke/$@"; mkdir -p "$$out"; \
+	  $(RISCV_CC) -march=rv$(XLEN)gcv -mabi=$(VECTOR_ABI) -nostdlib -nostartfiles \
+	    -DSEW_CODE=$(firstword $(subst -, ,$*)) -DEI16=$(if $(filter %-ei16,$*),1,0) \
+	    -Wl,-Ttext=0x80000000,-e,_start,--no-relax vector_gather.S -o "$$out/test.elf"; \
+	  $(RISCV_OBJCOPY) -O binary -j .text "$$out/test.elf" "$$out/test.bin"; \
+	  (cd "$$out" && "$(abspath $(VECTOR_NPC))" -b -n --no-lightsss -t 1200 \
+	    -d "$(abspath $(VECTOR_REFERENCE))" -r ../boot.bin test.bin) \
+	    >"$$out/run.log" 2>&1 || { tail -30 "$$out/run.log"; exit 1; }; \
+	  grep -Fq '[difftest] V enabled' "$$out/run.log" && grep -q 'HIT GOOD TRAP' "$$out/run.log" \
+	    || { tail -30 "$$out/run.log"; exit 1; }; \
+	  echo "PASS RV$(XLEN) $@"
+
+.PHONY: vector-loop-bench vector-pixman-bench
 VECTOR_LOOP_BOOT ?= $(BUILD_DIR)/vector-smoke/boot.bin
 vector-loop-bench: vector-smoke-data ## Difftest short strlen, memcpy and vfmacc loops
-	python3 ../performance/rvv_loops.py --xlen "$(XLEN)" --cc "$(RISCV_CC)" \
+vector-pixman-bench: vector-smoke-data ## Difftest and sample the Pixman RGBA32 loop
+vector-loop-bench vector-pixman-bench:
+	python3 ../performance/rvv_loops.py $(if $(filter vector-pixman-bench,$@),--pixman) --xlen "$(XLEN)" --cc "$(RISCV_CC)" \
 	  --objcopy "$(RISCV_OBJCOPY)" --npc "$(abspath $(VECTOR_NPC))" \
 	  --ref "$(abspath $(VECTOR_REFERENCE))" --boot "$(abspath $(VECTOR_LOOP_BOOT))" \
 	  --output "$(abspath $(BUILD_DIR))/vector-loops"

@@ -43,6 +43,8 @@ module rapt_rou #(
     parameter bit FastBranchRewind = 1'b0
 ) (
 `ifdef RAPT_V_EXTENSION
+    input logic vector_fixed_pending,
+    output logic vector_irq_wait,
     input logic [4:0] fp_scalar_rs1_addr,
     output logic [63:0] fp_scalar_rs1_data,
 `endif
@@ -301,7 +303,9 @@ module rapt_rou #(
   logic fp_commit_valid[CommitWidth], fp_retire_valid[CommitWidth];
   logic [4:0] fp_scalar_address;
   logic [63:0] fp_scalar_value;
-  logic head0_valid, head0_flush, flush_pipe, flush_apply, recieved_trap, rob_full_r;
+  logic head0_valid, head0_flush, flush_pipe, flush_apply, rob_full_r;
+  // Difftest injects an interrupt on delivery, after any fixed-point drain.
+  logic recieved_trap  /* verilator public_flat_rd */;
   logic rob_empty  /* verilator public_flat_rd */;
   logic recieved_sw_trap  /* verilator public */;
   logic [XLEN-1:0] trap_cause  /* verilator public */;
@@ -309,6 +313,17 @@ module rapt_rou #(
   logic [PcW-1:0] trap_pc, commit_npc_q, flush_target_r, youngest_npc, recovery_target;
   logic [PcW-1:0] commit_npc[CommitWidth], alloc_next_pc[NumSlots];
   logic async_trap_pending, oldest_exception_valid, fast_rewind_fire, fp_commit_dirty;
+  // Preserve the sampled interrupt and its resume PC while older fixed-point
+  // results drain. Do not authorize the next vector instruction in this gap.
+  logic interrupt_q;
+`ifdef RAPT_V_EXTENSION
+  wire fixed_busy = rapt_pkg::VectorViqEntries > 1 && vector_fixed_pending;
+  assign vector_irq_wait = interrupt_q && fixed_busy;
+`else
+  wire fixed_busy = 1'b0;
+`endif
+  assign recieved_trap = interrupt_q && !fixed_busy;
+  wire hold_retirement = fixed_busy && (interrupt_q || head_trap_q[0] || serialize_in_flight);
   logic [XLEN-1:0] async_trap_cause, oldest_exception_tval;
   logic [RBits-1:0] oldest_exception_owner, recovery_owner;
   logic [5:0] oldest_exception_cause;
@@ -899,7 +914,7 @@ module rapt_rou #(
     if (reset || flush_pipe) begin
       rob_head <= '0;
       rob_tail <= '0;
-      recieved_trap <= 1'b0;
+      interrupt_q <= 1'b0;
       recieved_sw_trap <= 1'b0;
       trap_cause <= '0;
       rob_full_r <= 1'b0;
@@ -910,8 +925,8 @@ module rapt_rou #(
       rob_head <= rob_head_next;
       pmu_rob_full <= (&rob_entry_busy) && !rob_full_r;
       rob_full_r <= &rob_entry_busy;
-      if (commit_count != 0 || rob_empty) begin
-        recieved_trap <= async_trap_pending && !(debug.step && commit_count != 0);
+      if (!interrupt_q && (commit_count != 0 || rob_empty)) begin
+        interrupt_q <= async_trap_pending && !(debug.step && commit_count != 0);
         recieved_sw_trap <= clint_sw_trap;
         if (async_trap_pending) trap_cause <= async_trap_cause;
         trap_pc <= commit_count != 0 ? rou_cmu.next_pc : commit_npc_q;

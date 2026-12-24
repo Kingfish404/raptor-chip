@@ -1,118 +1,69 @@
-// Single-row 128-bit in-row gather engine for vrgather.vv and vrgatherei16.vv
-// when the source operand fits in one VRF register (LMUL <= 1). A registered
-// output stage keeps the 16-lane byte crossbar off the VRF writeback critical
-// path. For vrgatherei16.vv at SEW=8 (two 16-bit index rows), capture fills
-// the lower and upper 64-bit halves on consecutive beats.
+// One 16-byte crossbar, fed by successive vs2 rows. The two existing VALU
+// operand registers hold the indices for a full destination row. Only e8
+// with 16-bit indices needs the second register.
 module rapt_vpu_gather_row (
     input logic clock,
     input logic reset,
     input logic capture,
     input logic gather16,
-    input logic hi_half,
     input logic [1:0] sew,
-    input logic [4:0] vlmax,
+    input logic [7:0] vlmax,
+    input logic [2:0] cur_src_row,
+    input logic [1:0] idx_part,
     input logic [127:0] src_row,
     input logic [127:0] idx_row,
+    input logic [127:0] idx_hi,
     output logic [127:0] result_q
 );
-  logic [15:0][7:0] src_bytes;
-  for (genvar b = 0; b < 16; b++) begin : g_src_bytes
-    assign src_bytes[b] = src_row[b*8+:8];
+  // VLMAX <= 128. Preserve every high index bit in the overflow flag.
+  wire [15:0][15:0] raw16 = {idx_hi, idx_row};
+  logic [15:0][7:0] ei16;
+  for (genvar i = 0; i < 16; i++) begin : g_ei16
+    assign ei16[i] = {|raw16[i][15:7], raw16[i][6:0]};
   end
+  // e32 and e64 consume four and two indices per destination row.
+  wire [1:0][3:0][7:0] halves = ei16[7:0];
+  wire [3:0][1:0][7:0] quarters = ei16[7:0];
 
-  // Share wide upper-bit zero checks per element lane (2x64b, 4x32b, 8x16b)
-  // rather than repeating them across all 16 byte lanes.
-  logic [7:0] ok_e16_lane;
-  logic [7:0][2:0] sel_e16_lane;
-  for (genvar l = 0; l < 8; l++) begin : g_lane16
-    wire [15:0] idx16 = idx_row[l*16+:16];
-    assign ok_e16_lane[l]  = (idx16[15:3] == 13'd0) && ({2'd0, idx16[2:0]} < vlmax);
-    assign sel_e16_lane[l] = idx16[2:0];
-  end
-
-  logic [3:0] ok_e32_lane;
-  logic [3:0][1:0] sel_e32_lane;
-  for (genvar l = 0; l < 4; l++) begin : g_lane32
-    wire [31:0] idx32_vv = idx_row[l*32+:32];
-    wire [15:0] idx16_e32 = idx_row[l*16+:16];
-    assign ok_e32_lane[l] = gather16
-        ? ((idx16_e32[15:2] == 14'd0) && ({3'd0, idx16_e32[1:0]} < vlmax))
-        : ((idx32_vv[31:2] == 30'd0) && ({3'd0, idx32_vv[1:0]} < vlmax));
-    assign sel_e32_lane[l] = gather16 ? idx16_e32[1:0] : idx32_vv[1:0];
-  end
-
-  logic [1:0] ok_e64_lane;
-  logic [1:0] sel_e64_lane;
-  for (genvar l = 0; l < 2; l++) begin : g_lane64
-    wire [63:0] idx64_vv = idx_row[l*64+:64];
-    wire [15:0] idx16_e64 = idx_row[l*16+:16];
-    assign ok_e64_lane[l] = gather16
-        ? ((idx16_e64[15:1] == 15'd0) && ({4'd0, idx16_e64[0]} < vlmax))
-        : ((idx64_vv[63:1] == 63'd0) && ({4'd0, idx64_vv[0]} < vlmax));
-    assign sel_e64_lane[l] = gather16 ? idx16_e64[0] : idx64_vv[0];
-  end
-
-  logic [7:0] ok_e8_g16_lane;
-  logic [7:0][3:0] sel_e8_g16_lane;
-  for (genvar l = 0; l < 8; l++) begin : g_lane8_g16
-    wire [15:0] idx16 = idx_row[l*16+:16];
-    assign ok_e8_g16_lane[l]  = (idx16[15:4] == 12'd0) && ({1'b0, idx16[3:0]} < vlmax);
-    assign sel_e8_g16_lane[l] = idx16[3:0];
-  end
-
-  logic [15:0] byte_valid;
-  logic [15:0][3:0] byte_sel;
-  logic [127:0] next_result;
-
-  for (genvar b = 0; b < 16; b++) begin : g_gather_byte
-    localparam int HalfLane = b % 8;
-    localparam int Lane16   = b / 2;
-    localparam int Lane32   = b / 4;
-    localparam int Lane64   = b / 8;
-
-    wire [7:0] idx8 = idx_row[b*8+:8];
-    wire ok_e8 = gather16
-        ? ok_e8_g16_lane[HalfLane]
-        : ((idx8[7:4] == 4'd0) && ({1'b0, idx8[3:0]} < vlmax));
-    wire [3:0] sel_e8 = gather16 ? sel_e8_g16_lane[HalfLane] : idx8[3:0];
-    wire [3:0] sel_e16 = {sel_e16_lane[Lane16], 1'(b & 1)};
-    wire [3:0] sel_e32 = {sel_e32_lane[Lane32], 2'(b & 3)};
-    wire [3:0] sel_e64 = {sel_e64_lane[Lane64], 3'(b & 7)};
-
-    always_comb begin
-      case (sew)
-        2'd0: begin
-          byte_valid[b] = ok_e8;
-          byte_sel[b] = sel_e8;
-        end
-        2'd1: begin
-          byte_valid[b] = ok_e16_lane[Lane16];
-          byte_sel[b] = sel_e16;
-        end
-        2'd2: begin
-          byte_valid[b] = ok_e32_lane[Lane32];
-          byte_sel[b] = sel_e32;
-        end
-        default: begin
-          byte_valid[b] = ok_e64_lane[Lane64];
-          byte_sel[b] = sel_e64;
-        end
-      endcase
-    end
-
-    assign next_result[b*8+:8] = byte_valid[b] ? src_bytes[byte_sel[b]] : 8'd0;
-  end
-
-  always_ff @(posedge clock) begin
-    if (reset) begin
-      result_q <= 128'd0;
-    end else if (capture) begin
-      if (gather16 && sew == 2'd0) begin
-        if (hi_half) result_q[127:64] <= next_result[127:64];
-        else result_q[63:0] <= next_result[63:0];
-      end else begin
-        result_q <= next_result;
+  logic [3:0][15:0] byte_hit;
+  logic [3:0][15:0][3:0] byte_sel;
+  for (genvar s = 0; s < 4; s++) begin : g_sew
+    localparam int Bytes = 1 << s;
+    localparam int Bits  = 8 * Bytes;
+    localparam int Lanes = 16 / Bytes;
+    // VLMAX is a power of two. Only the low in-row bits below VLMAX
+    // may vary. All other bits must match the current source row base.
+    wire [7:0] lane_mask = (vlmax - 8'd1) & 8'(Lanes - 1);
+    wire [7:0] row_base = 8'(cur_src_row) << (4 - s);
+    for (genvar l = 0; l < Lanes; l++) begin : g_lane
+      wire [Bits-1:0] raw = idx_row[l*Bits+:Bits];
+      wire [7:0] vv_idx = {|raw[Bits-1:7], raw[6:0]};
+      logic [7:0] ei_idx;
+      if (s == 3) begin : g_quarter
+        assign ei_idx = quarters[idx_part][l];
+      end else if (s == 2) begin : g_half
+        assign ei_idx = halves[idx_part[1]][l];
+      end else begin : g_full
+        assign ei_idx = ei16[l];
       end
+      wire [7:0] idx = gather16 ? ei_idx : vv_idx;
+      wire hit = (idx & ~lane_mask) == row_base;
+      for (genvar b = 0; b < Bytes; b++) begin : g_byte
+        assign byte_hit[s][l*Bytes+b] = hit;
+        assign byte_sel[s][l*Bytes+b] = (idx[3:0] << s) | 4'(b);
+      end
+    end
+  end
+
+  wire first_src = cur_src_row == 3'd0;
+  wire [15:0][7:0] src_bytes = src_row;
+  for (genvar b = 0; b < 16; b++) begin : g_crossbar
+    wire hit = byte_hit[sew][b];
+    wire [7:0] data = src_bytes[byte_sel[sew][b]];
+    // Seed unmatched bytes with zero. A later row only writes its hits.
+    always_ff @(posedge clock) begin
+      if (reset) result_q[b*8+:8] <= 8'd0;
+      else if (capture && (first_src || hit)) result_q[b*8+:8] <= hit ? data : 8'd0;
     end
   end
 endmodule

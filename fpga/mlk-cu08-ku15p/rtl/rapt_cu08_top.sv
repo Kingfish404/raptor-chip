@@ -121,7 +121,7 @@ module rapt_cu08_top (
     soc_reset_q <= soc_reset_s1_q;
   end
 
-  axi4_if ddr ();
+  axi4_if #(.DataW(`RAPT_XLEN)) ddr ();
 `ifdef FPGA_WITH_DDR
   // Avoid "memory": it is reserved by the MIG calibration BMM parser.
   // Watchdog hard reset cleanly resets MIG + AXI bridge while cm005_bridge
@@ -164,7 +164,7 @@ module rapt_cu08_top (
 `endif
 
 `ifdef FPGA_WITH_SAMPLING
-  axi4_if replay ();
+  axi4_if #(.DataW(`RAPT_XLEN)) replay ();
   rapt_replay_jtag_port replay_transport (
       .clk,
       .reset(soc_reset_q),
@@ -279,13 +279,14 @@ module rapt_cu08_top (
       .WithPeripheral(`FPGA_CM005_BRIDGE),
       .WithLocalVirtioNet(`FPGA_LOCAL_VIRTIO_NET),
       .WithQemuBridge(`FPGA_QEMU_BRIDGE),
-      .CoherentDma(`FPGA_LOCAL_VIRTIO_NET || `FPGA_QEMU_BRIDGE),
       .RqioUdpMode(1'b1),
       .FilterUnicast(1'b1),
       .LocalMac(48'h0115_5041_5202),
       .BridgeMac(48'h0215_5041_5202),
       .BridgeIp(32'hc0a8_325d),
       .HostIp(32'hc0a8_3201),
+      .With2dBlitter(`FPGA_2D_BLITTER),
+      .WithLocalVirtioBlk(`FPGA_LOCAL_VIRTIO_BLK),
       .RamBytes(`FPGA_RAM_BYTES),
       .ClockHz(ClockHz),
       .RomFile(`FPGA_ROM_FILE)

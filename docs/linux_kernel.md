@@ -118,8 +118,9 @@ Buildroot, see [FPGA netboot](#fpga-netboot).
 
 OpenSBI provides the M-mode execution environment. On the default RV64
 configuration Linux can use [RVA23S64](./README.md#rva23s64-support),
-including Sv39, Sstc and the H extension. The host kernel runs in HS-mode
-when H is enabled and can run guests with VS-stage Sv39 and G-stage Sv39x4.
+including Sv39/Sv48, Sstc and the H extension. The host kernel runs in HS-mode
+when H is enabled and can run guests with VS-stage Sv39/Sv48 and G-stage
+Sv39x4/Sv48x4. Default RV64 device trees advertise `riscv,sv48`.
 It exposes [RVA23U64](./README.md#rva23u64-support) features to userspace through
 the matching kernel configuration and device tree.
 
@@ -128,10 +129,10 @@ the matching kernel configuration and device tree.
 | Mode                | RTL path                              | Status                                                |
 | ------------------- | ------------------------------------- | ----------------------------------------------------- |
 | RV32 Linux          | Sv32 PTW/TLB + PMP + CLINT/PLIC       | Primary NPC/NEMU flow                                 |
-| RV64 Linux | Sv39 host, H and Sv39x4 for guests | NPC kernel entry, NEMU boot and KVM probe |
+| RV64 Linux | Sv39/Sv48 host, H and Sv39x4/Sv48x4 for guests | NPC kernel entry, NEMU boot and KVM probe |
 | RV32/RV64 hard-float | `*gc` DTB + Buildroot F/D payload    | NPC targets are wired; payloads are built separately  |
 | RV32/RV64 FPGA | LiteX BIOS + MIG DDR4 + OpenSBI/Linux | Ethernet/TFTP netboot targets for KU15P and KU5P |
-| Ubuntu EBBR | RV64 QEMU virt or single-hart KU15P | `ubuntu-ebbr-boot` with a signed cloud image |
+| Ubuntu EBBR | RV64 QEMU virt or single-hart KU15P / KU5P | `ubuntu-ebbr-boot` with a signed cloud image |
 | Custom FPGA kernel | RV64 KU5P and KU15P | Legacy / Optional with NFS, DDR4 or block storage |
 | RV64 xv6 smoke path | Sv39 PTW/TLB + Svade (software-managed A/D) | Available via `app/tinyos` helpers               |
 
@@ -160,7 +161,7 @@ select a vector-enabled preset explicitly for RVV on KU5P.
 
 ### Linux Distributions on FPGA SoCs
 
-For stock Ubuntu on a single-hart KU15P, use [`ubuntu-ebbr-boot`](./ebbr.md).
+For stock Ubuntu on a single-hart KU15P or KU5P, use [`ubuntu-ebbr-boot`](./ebbr.md).
 
 **Legacy / Optional** workflows use [`distro.py`](../fpga/common/scripts/distro.py)
 and [`distro_lib`](../fpga/common/scripts/distro_lib/) for a custom kernel or an

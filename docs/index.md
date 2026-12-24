@@ -7,7 +7,7 @@ description: Superscalar RV32/RV64 RISC-V core with V 1.0 and the RV64 superviso
 # Raptor RV32 and RV64 out-of-order core
 
 A configurable, superscalar out-of-order processor with TAGE prediction,
-scalar floating point, [V 1.0](./vpu.md) and Sv32/Sv39 virtual memory.
+scalar floating point, [V 1.0](./vpu.md) and Sv32/Sv39/Sv48 virtual memory.
 The default RV64 preset enables the
 [RVA23U64 user profile](./README.md#rva23u64-support) and
 [RVA23S64 supervisor profile](./README.md#rva23s64-support), with hardware guest translation

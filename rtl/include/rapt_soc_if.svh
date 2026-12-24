@@ -11,7 +11,8 @@
 
 interface axi4_if #(
     parameter int XLEN = `RAPT_XLEN,
-    parameter int ID_W = 4
+    parameter int ID_W = 4,
+    parameter int DataW = `RAPT_MEM_DATA_W
 );
   logic [       3:0] arcache;
   logic [       1:0] arburst;
@@ -24,7 +25,7 @@ interface axi4_if #(
 
   logic [  ID_W-1:0] rid;
   logic              rlast;
-  logic [  XLEN-1:0] rdata;
+  logic [  DataW-1:0] rdata;
   logic [       1:0] rresp;
   logic              rvalid;
   logic              rready;
@@ -39,8 +40,8 @@ interface axi4_if #(
   logic              awready;
 
   logic              wlast;
-  logic [  XLEN-1:0] wdata;
-  logic [XLEN/8-1:0] wstrb;
+  logic [  DataW-1:0] wdata;
+  logic [DataW/8-1:0] wstrb;
   logic              wvalid;
   logic              wready;
 
@@ -88,7 +89,8 @@ endinterface
 // address and data together; protocol adapters own channel splitting.
 interface mem_link_if #(
     parameter int XLEN = `RAPT_XLEN,
-    parameter int ID_W = 4
+    parameter int ID_W = 4,
+    parameter int DataW = `RAPT_MEM_DATA_W
 );
   logic              rd_req_valid;
   logic              rd_req_ready;
@@ -103,19 +105,22 @@ interface mem_link_if #(
   logic              rd_rsp_valid;
   logic              rd_rsp_ready;
   logic [  ID_W-1:0] rd_rsp_id;
-  logic [  XLEN-1:0] rd_rsp_data;
+  logic [  DataW-1:0] rd_rsp_data;
   logic              rd_rsp_last;
   logic              rd_rsp_error;
 
   logic                wr_req_valid;
   logic                wr_req_zero; // Generate a 64-byte INCR zero burst.
+  // Consecutive aligned 64B line beats share one response. Address
+  // offsets identify first and last beats, including across stalls.
+  bit                  wr_req_line;
   logic                wr_req_ready;
   logic [    ID_W-1:0] wr_req_id;
   logic [    XLEN-1:0] wr_req_addr;
   logic [         2:0] wr_req_size;
   logic [         1:0] wr_req_pbmt;
-  logic [    XLEN-1:0] wr_req_data;
-  logic [XLEN/8-1:0] wr_req_strb;
+  logic [    DataW-1:0] wr_req_data;
+  logic [DataW/8-1:0] wr_req_strb;
 
   logic              wr_rsp_valid;
   logic              wr_rsp_ready;
@@ -129,7 +134,7 @@ interface mem_link_if #(
       input rd_rsp_valid, rd_rsp_id, rd_rsp_data, rd_rsp_last, rd_rsp_error,
       output rd_rsp_ready,
 
-      output wr_req_valid, wr_req_zero, wr_req_id, wr_req_addr, wr_req_size,
+      output wr_req_valid, wr_req_zero, wr_req_line, wr_req_id, wr_req_addr, wr_req_size,
              wr_req_pbmt, wr_req_data, wr_req_strb,
       input wr_req_ready,
       input wr_rsp_valid, wr_rsp_id, wr_rsp_error,
@@ -143,7 +148,8 @@ interface mem_link_if #(
       output rd_rsp_valid, rd_rsp_id, rd_rsp_data, rd_rsp_last, rd_rsp_error,
       input rd_rsp_ready,
 
-      input wr_req_valid, wr_req_zero, wr_req_id, wr_req_addr, wr_req_size, wr_req_pbmt, wr_req_data, wr_req_strb,
+      input wr_req_valid, wr_req_zero, wr_req_line, wr_req_id, wr_req_addr, wr_req_size,
+            wr_req_pbmt, wr_req_data, wr_req_strb,
       output wr_req_ready,
       output wr_rsp_valid, wr_rsp_id, wr_rsp_error,
       input wr_rsp_ready
@@ -164,7 +170,8 @@ endinterface
 // probes and keeps release_ready low.
 interface l2_client_if #(
     parameter int XLEN = `RAPT_XLEN,
-    parameter int ID_W = 4
+    parameter int ID_W = 4,
+    parameter int DataW = `RAPT_MEM_DATA_W
 );
   // A: reads. The client resolves the PMA once and carries it with the request.
   logic              rd_req_valid;
@@ -181,19 +188,22 @@ interface l2_client_if #(
   logic              rd_rsp_valid;
   logic              rd_rsp_ready;
   logic [  ID_W-1:0] rd_rsp_id;
-  logic [  XLEN-1:0] rd_rsp_data;
+  logic [  DataW-1:0] rd_rsp_data;
   logic              rd_rsp_last;
   logic              rd_rsp_error;
   // A: writes.
   logic                wr_req_valid;
   logic                wr_req_zero;  // Generate a 64-byte INCR zero burst.
+  // Consecutive aligned 64B line beats share one response. Address
+  // offsets identify first and last beats, including across stalls.
+  bit                  wr_req_line;
   logic                wr_req_ready;
   logic [    ID_W-1:0] wr_req_id;
   logic [    XLEN-1:0] wr_req_addr;
   logic [         2:0] wr_req_size;
   logic [         1:0] wr_req_pbmt;
-  logic [    XLEN-1:0] wr_req_data;
-  logic [XLEN/8-1:0] wr_req_strb;
+  logic [    DataW-1:0] wr_req_data;
+  logic [DataW/8-1:0] wr_req_strb;
   // D: write acknowledgements.
   logic              wr_rsp_valid;
   logic              wr_rsp_ready;
@@ -211,13 +221,13 @@ interface l2_client_if #(
   logic              probe_release_ready;
   logic [  XLEN-1:0] probe_release_addr;
   logic [  XLEN-1:0] probe_release_data;
-  // C: voluntary releases, one XLEN beat at a time.
+  // C: voluntary releases, one memory beat at a time.
   logic              release_valid;
   logic              release_ready;
   logic [  XLEN-1:0] release_addr;
-  logic [  XLEN-1:0] release_data;
+  logic [  DataW-1:0] release_data;
   logic              release_has_data;
-  logic              release_mask;
+  logic [DataW/XLEN-1:0] release_mask;
   logic              release_last;
   logic              release_ack;
   // Client state the L2 orders against: a victim write-back is on the A
@@ -235,7 +245,8 @@ interface l2_client_if #(
       input rd_req_ready,
       input rd_rsp_valid, rd_rsp_id, rd_rsp_data, rd_rsp_last, rd_rsp_error,
       output rd_rsp_ready,
-      output wr_req_valid, wr_req_zero, wr_req_id, wr_req_addr, wr_req_size, wr_req_pbmt,
+      output wr_req_valid, wr_req_zero, wr_req_line, wr_req_id, wr_req_addr, wr_req_size,
+            wr_req_pbmt,
       output wr_req_data, wr_req_strb,
       input wr_req_ready,
       input wr_rsp_valid, wr_rsp_id, wr_rsp_error,
@@ -258,7 +269,8 @@ interface l2_client_if #(
       output rd_req_ready,
       output rd_rsp_valid, rd_rsp_id, rd_rsp_data, rd_rsp_last, rd_rsp_error,
       input rd_rsp_ready,
-      input wr_req_valid, wr_req_zero, wr_req_id, wr_req_addr, wr_req_size, wr_req_pbmt,
+      input wr_req_valid, wr_req_zero, wr_req_line, wr_req_id, wr_req_addr, wr_req_size,
+            wr_req_pbmt,
       input wr_req_data, wr_req_strb,
       output wr_req_ready,
       output wr_rsp_valid, wr_rsp_id, wr_rsp_error,

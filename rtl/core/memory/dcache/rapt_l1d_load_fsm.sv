@@ -15,6 +15,8 @@ module rapt_l1d_load_fsm #(
     parameter int L1dLineOffset = 6,
     parameter int DataChunks = 8,
     parameter int DataBanks = 8,
+    parameter int WayStride = 1,
+    parameter int WaysPerGroup = DataChunks / WayStride,
     parameter bit LineRefill = 1'b1
 ) (
     input logic clock,
@@ -55,6 +57,9 @@ module rapt_l1d_load_fsm #(
     input logic [L1dTagW-1:0] addr_tag,
     input logic [L1D_LINE_LEN-1:0] addr_offset,
     input logic [L1D_N_WAYS-1:0] load_way_hit,
+    load_pair_hit,
+    output logic pair_hit,
+    output logic [63:0] pair_data_hi,
     input logic [DataBanks-1:0] sram_bank_valid,
     input logic [L1D_LEN-1:0] sram_read_idx_r,
     input logic [L1D_LINE_LEN-1:0] sram_read_word_r,
@@ -122,8 +127,8 @@ module rapt_l1d_load_fsm #(
 
   // Diagonal bank read-ready check & hit-data mux.
   for (genvar way = 0; way < L1D_N_WAYS; way++) begin : g_load_bank_ready
-    wire bank_ready = sram_bank_valid[(way / DataChunks) * DataChunks
-        + ((way + int'(addr_offset) / (64 / XLEN)) % DataChunks)];
+    wire bank_ready = sram_bank_valid[(way / WaysPerGroup) * DataChunks
+        + ((way * WayStride + int'(addr_offset) / (64 / XLEN)) % DataChunks)];
     assign load_way_data_ready[way] = bank_ready && sram_read_idx_r == addr_idx
         && int'(sram_read_word_r) / (64 / XLEN) == int'(addr_offset) / (64 / XLEN)
         && sram_read_authorized_r;
@@ -133,24 +138,40 @@ module rapt_l1d_load_fsm #(
       && cacheable_r && !l1d_sram_busy && |load_way_hit;
   assign data_hit = (l1d_state == LD_A) && tag_hit && !wb_i.load_hit_wb_hold;
 
+  // The same low-bank select addresses its odd neighbour. Never combine
+  // different tags, a refill beat, or the output of a bank reserved for write.
+  logic [DataBanks-1:0] upper_valid;
+  logic [63:0] upper_data[DataBanks];
   logic [XLEN-1:0] bank_data_masked[DataBanks];
   for (genvar bank = 0; bank < DataBanks; bank++) begin : g_load_bank_select
     logic selected;
     always_comb begin
       selected = 1'b0;
       for (
-          int way = (bank / DataChunks) * DataChunks;
-          way < L1D_N_WAYS && way < (bank / DataChunks + 1) * DataChunks;
+          int way = (bank / DataChunks) * WaysPerGroup;
+          way < L1D_N_WAYS && way < (bank / DataChunks + 1) * WaysPerGroup;
           way++
       ) begin
         selected |= load_way_hit[way]
-            && (way + int'(addr_offset) / (64 / XLEN)) % DataChunks == bank % DataChunks;
+            && (way * WayStride + int'(addr_offset) / (64 / XLEN)) % DataChunks
+                == bank % DataChunks;
       end
+    end
+    if (WayStride == 2 && bank % 2 == 0) begin : g_adjacent
+      assign upper_valid[bank] = selected && sram_bank_valid[bank+1];
+      assign upper_data[bank] = selected ? data_bank_rdata[bank+1] : '0;
+    end else begin : g_single
+      assign upper_valid[bank] = 1'b0;
+      assign upper_data[bank] = '0;
     end
     assign bank_data_masked[bank] = selected
         ? XLEN'(data_bank_rdata[bank] >> ((int'(addr_offset) % (64 / XLEN)) * XLEN)) : '0;
   end
+  assign pair_hit = data_hit && !vector_probe && l1d_addr[3:0] == 0
+      && (|load_pair_hit) && (|upper_valid);
   always_comb begin
+    pair_data_hi = '0;
+    for (int bank = 0; bank < DataBanks; bank++) pair_data_hi |= upper_data[bank];
     l1d_data = '0;
     for (int bank = 0; bank < DataBanks; bank++) l1d_data |= bank_data_masked[bank];
   end
@@ -166,7 +187,10 @@ module rapt_l1d_load_fsm #(
   assign refill_base = {l1d_addr[XLEN-1:L1dLineOffset], {L1dLineOffset{1'b0}}};
   wire refill_in_ram = rapt_pkg::refill_ram_span(refill_base, refill_last);
   assign line_read_request = LineRefill && refill_safe;
-  wire demand_beat = !refill_line || refill_word == addr_offset;
+  localparam int BeatWords = `RAPT_MEM_DATA_W / XLEN;
+  wire demand_beat = !refill_line || refill_word == (addr_offset & ~L1D_LINE_LEN'(BeatWords - 1));
+  wire [XLEN-1:0] demand_word = req_i.bus_rdata[
+      (int'(addr_offset) % BeatWords)*XLEN+:XLEN];
 
   logic [7:0] rstrb_rv64;
 `ifdef RAPT_RV64
@@ -232,7 +256,7 @@ module rapt_l1d_load_fsm #(
   end
 
   assign s_rdata = l1d_state == LD_MSHR_RSP ? mshr_rsp_data_q
-      : data_hit ? l1d_data : l1d_state == LD_D ? req_i.bus_rdata : '0;
+      : data_hit ? l1d_data : l1d_state == LD_D ? demand_word : '0;
   assign s_difftest_skip = (l1d_state == LD_MSHR_RSP || data_hit || s_trap)
       ? 1'b0 : req_i.bus_difftest_skip;
   assign s_trap = (l1d_state == TRAP) && !rec_store && (rec_addr == req_i.raddr)
@@ -531,7 +555,7 @@ module rapt_l1d_load_fsm #(
                 reservation_size_m1 <= l1d_ralu[1:0] == 2'b11 ? 4'd7 : 4'd3;
               end
             end
-            refill_word <= refill_word + 1'b1;
+            refill_word <= refill_word + L1D_LINE_LEN'(BeatWords);
             if (!refill_line || req_i.bus_rlast) begin
               if (load_killed || cmu_bcast.flush_pipe || demand_done
                   || (demand_beat && !req_i.bus_rerr))
@@ -602,7 +626,7 @@ module rapt_l1d_load_fsm #(
 `endif
 
   `RAPT_SVA_IMPLY(clock, reset, L1D_REFILL_LAST, l1d_state == LD_D && refill_line && legacy_rvalid,
-                  req_i.bus_rlast == (refill_word == L1D_LINE_LEN'(L1D_LINE_SIZE - 1)))
+                  req_i.bus_rlast == (refill_word == L1D_LINE_LEN'(L1D_LINE_SIZE - BeatWords)))
   `RAPT_SVA_IMPLY(clock, reset, L1D_MMIO_READ_REQUIRES_ORDER,
                   legacy_arvalid && !bus_ar_ptw && !cacheable_r, req_i.ordered)
   `RAPT_SVA_IMPLY(clock, reset, L1D_RETRY_NO_COMPLETION_OR_READ, s_rretry,

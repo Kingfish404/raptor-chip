@@ -79,7 +79,8 @@ static void memory_before_tick() {
     if (bus_delay) --bus_delay;
     if(r.write&&!r.probe&&!bus_finish){
         ++store_wait_cycles;
-        require(dut.busy&&!dut.rsp_valid,"store owner completed before final response");
+        require(dut.busy && (!dut.rsp_valid || dut.rsp_tag != r.tag),
+                "store owner completed before final response");
     }
 }
 static void memory_after_tick() {

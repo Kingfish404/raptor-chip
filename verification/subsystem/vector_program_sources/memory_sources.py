@@ -12,18 +12,26 @@ _start:
     li s4, 0
     li a1, FAULT_BASE
 #if !FAULT_WRITE
-    /* Partial scalar stores initialize the SRAM without allocating L1D words. */
+    /* A merged pair of halfword stores can allocate a full L1D word and
+       hide the injected read fault. Keep each initialization write partial. */
     li t0, 0x1111
     sh t0, 0(a1)
+    fence rw, rw
     sh t0, 2(a1)
+    fence rw, rw
     li t0, 0x2222
     sh t0, 4(a1)
+    fence rw, rw
     sh t0, 6(a1)
+    fence rw, rw
     li t0, 0x3333
     sh t0, 64(a1)
+    fence rw, rw
     sh t0, 66(a1)
+    fence rw, rw
     li t0, 0x4444
     sh t0, 68(a1)
+    fence rw, rw
     sh t0, 70(a1)
     fence rw, rw
 #endif
@@ -579,6 +587,39 @@ _start:
     lw t0, 12(s3)
     li t1, 0x12345678
     bne t0, t1, fail
+    # Guard against stale vm_pf_buf hits across scalar stores and fences.
+    addi s3, s0, 256
+    sd zero, 0(s3)
+    sd zero, 8(s3)
+    sd zero, 16(s3)
+    sd zero, 24(s3)
+    fence rw, rw
+    vsetivli zero, 2, e64, m1, tu, mu
+    li t0, 1
+    vmv.v.x v0, t0
+    vle64.v v10, (s0)
+    vle64.v v14, (s3), v0.t
+    li t1, 0x1122334455667788
+    sd t1, 8(s3)
+    fence rw, rw
+    vsetivli zero, 1, e64, m1, tu, mu
+    addi t2, s3, 8
+    vle64.v v16, (t2)
+    vmv.x.s t0, v16
+    bne t0, t1, fail
+    # Unaligned splice load + scalar store + reload on prefetched word.
+    vsetvli t0, zero, e64, m1, tu, mu
+    li t1, 0x5a6b7c8d
+    addi t2, s3, 21
+    vle8.v v14, (t2)
+    addi t2, s3, 30
+    sw t1, 0(t2)
+    vle8.v v16, (t2)
+    vmv.x.s t0, v16
+    li t3, 0xffff
+    and t0, t0, t3
+    li t3, 0x7c8d
+    bne t0, t3, fail
 #endif
     li a0, 10
     ebreak

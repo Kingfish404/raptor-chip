@@ -9,6 +9,9 @@
 
 // Application presets include V 1.0 (VLEN=128, ELEN=64).
 // Define RAPT_NO_VPU to build the scalar configuration explicitly.
+`ifndef RAPT_VPU_FP_WIDE
+`define RAPT_VPU_FP_WIDE 1
+`endif
 `ifndef RAPT_NO_VPU
 `ifndef RAPT_V_EXTENSION
 `define RAPT_V_EXTENSION

@@ -27,6 +27,7 @@ module rapt_vpu_elem_subsys #(
     input logic [6:0] elem_fp_in,
     input logic [AddrBits+3*IndexBits+68:0] fp_elem_links,
     input logic [192:0] md_simd_req,
+    input logic mul_stall,
     input logic [27:0] elem_state_oh,
     input logic [AddrBits+68:0] host_req,
     output logic [66:0] host_rsp,
@@ -119,7 +120,7 @@ module rapt_vpu_elem_subsys #(
 
   logic host_ready, host_pending, host_rsp_valid;
   logic [63:0] host_rdata;
-  logic [Banks-1:0] bank_valid, bank_write, bank_rsp_ready;
+  logic [Banks-1:0] bank_select, bank_write, bank_rsp_ready;
   logic [Banks-1:0][RowBits-1:0] bank_row;
   logic [Banks-1:0][BankBits-1:0] bank_wdata;
   logic [Banks-1:0][BankBits/8-1:0] bank_be;
@@ -283,6 +284,7 @@ module rapt_vpu_elem_subsys #(
       .result(md_result),
       .full_product(md_full_product),
       .simd_valid(md_simd_valid),
+      .simd_stall(mul_stall),
       .simd_op(d_widen ? {1'b0, d_a_signed, d_b_signed} : d_mac ? 3'd5 : insn[28:26]),
       .simd_sew(vtype_sew),
       .simd_widen(d_widen),
@@ -549,7 +551,7 @@ module rapt_vpu_elem_subsys #(
       .rsp_valid(elem_rsp_valid),
       .rsp_ready(elem_rsp_ready),
       .rsp_rdata(elem_rdata),
-      .bank_valid(bank_valid),
+      .bank_select(bank_select),
       .bank_ready(bank_ready),
       .bank_write(bank_write),
       .bank_row(bank_row),
@@ -561,6 +563,7 @@ module rapt_vpu_elem_subsys #(
   );
 
   assign host_rsp = {host_ready, host_pending, host_rsp_valid, host_rdata};
+  wire [Banks-1:0] bank_valid = bank_select & {Banks{elem_valid}};
   assign elem_bank_req = {bank_valid, bank_write, bank_row, bank_wdata, bank_be, bank_rsp_ready};
   assign elem_ctrl_out = {elem_valid, elem_write, elem_rsp_valid, elem_rsp_ready,
       mask_cache_hit, mask_event, mask_value, fixed_saturated, slide_write, slide_read,

@@ -1,27 +1,34 @@
 `include "rapt.svh"
 `include "rapt_soc_if.svh"
 
-// Real harts, VirtIO NIC and QEMU Ethernet tunnel, with native BRAM or
-// backpressured AXI DDR. The host and completion peripheral are test models.
+// Real harts, VirtIO NIC and QEMU Ethernet tunnel with optional local block
+// and blitter DMA. The host and completion peripheral are test models.
 module tb_io_coherent_dma #(
     parameter bit WriteBack = 1'b1,
-    parameter bit WithDdr = 0
+    parameter bit WithDdr = 0,
+    parameter bit WithLocalDma = 0
 );
   localparam int XLEN  = `RAPT_XLEN;
   localparam int Bytes = XLEN / 8;
   logic clk = 0, reset = 1;
   always #5 clk = !clk;
-  axi4_if #(.XLEN(XLEN)) ddr ();
+  axi4_if #(
+      .XLEN(XLEN),
+      .DataW(XLEN)
+  ) ddr ();
   logic [7:0] rx_data, tx_data;
   logic rx_valid, rx_last, rx_ready, tx_valid, tx_last, peripheral_wr, wb_error;
   logic [15:0] raddr, waddr;
   logic [31:0] wdata;
   logic [3:0] flags;
   rapt_fpga_soc #(
-      .CoherentDma(1),
       .WithDdr(WithDdr),
       .WithLocalVirtioNet(1),
       .WithQemuBridge(1),
+      .With2dBlitter(WithLocalDma),
+      .WithLocalVirtioBlk(WithLocalDma),
+      .VblkBackingBase(64'h8000_1c00),
+      .VblkCapacitySectors(64'd2),
       .WithPeripheral(1),
       .SocL1dWriteBack(WriteBack),
       .RamBytes(8192),
@@ -42,7 +49,7 @@ module tb_io_coherent_dma #(
       .peripheral_waddr(waddr),
       .peripheral_wdata(wdata),
       .peripheral_wstrb(),
-      .peripheral_rdata({31'b0, flags[raddr[3:2]]}),
+      .peripheral_rdata({31'b0, raddr == 20 ? WithLocalDma : flags[raddr[3:2]]}),
       .peripheral_irq(1'b0),
       .eth_link_up_i(1'b1),
       .eth_rx_data_i(rx_data),
@@ -78,11 +85,43 @@ module tb_io_coherent_dma #(
   bit exchanged;
   logic [2:0] dirty_seen;
   bit reservation_seen;
+  bit [16:15] irq_seen;
+  // NIC 1, local disk 1^4, bridge 2^8 and blitter 1^4^8.
+  localparam logic [15:0] DmaIds = 16'h2422;
+  bit [15:0] read_ids, write_ids;
+  // The final 256 bytes of the blit have no preceding CPU stores. Count
+  // accepted writes before L2 and reads leaving L2, before CPU verification.
+  function automatic bit cold_dst(input logic [XLEN-1:0] addr);
+    return addr >= XLEN'('h80001540) && addr < XLEN'('h80001640);
+  endfunction
+  int cold_aw, cold_lines, cold_ar;
+  always @(posedge clk) begin
+    if (reset) begin
+      cold_aw <= 0;
+      cold_lines <= 0;
+      cold_ar <= 0;
+    end else if (WithLocalDma && !irq_seen[15]) begin
+      if (dut.core.l2_subsystem.l2_axi.awvalid && dut.core.l2_subsystem.l2_axi.awready && cold_dst(
+              dut.core.l2_subsystem.l2_axi.awaddr
+          )) begin
+        cold_aw <= cold_aw + 1;
+        if (dut.core.l2_subsystem.l2_axi.awlen == 3 && dut.core.l2_subsystem.l2_axi.awsize == 4)
+          cold_lines <= cold_lines + 1;
+      end
+      if (dut.cluster.arvalid && dut.cluster.arready && cold_dst(dut.cluster.araddr))
+        cold_ar <= cold_ar + 1;
+    end
+  end
   wire [XLEN-1:0] probe_addr = dut.core.core_l2.probe_addr;
   always @(posedge clk) begin
     if (reset) flags <= dut.core.NHARTS == 1 ? 4'b1010 : '0;
     else begin
       if (wb_error) $fatal(1, "writeback error");
+      if (dut.dma_req.ar.valid && dut.dma_rsp.arready) read_ids[dut.dma_req.ar.id] <= 1;
+      if (dut.dma_req.aw.valid && dut.dma_rsp.awready) write_ids[dut.dma_req.aw.id] <= 1;
+      irq_seen <= irq_seen | dut.core_irq[16:15];
+      if (dut.core_irq[16:15] != {dut.vblk_irq, dut.blitter_irq})
+        $fatal(1, "local interrupt routed to wrong PLIC source");
       if (dut.core.core_l2.probe_release_valid && dut.core.core_l2.probe_release_ready) begin
         case (probe_addr[8:6])
           0: dirty_seen[0] <= 1'b1;
@@ -104,6 +143,10 @@ module tb_io_coherent_dma #(
       end
       if (peripheral_wr && waddr < 16) flags[waddr[3:2]] <= wdata[0];
       if (peripheral_wr && waddr == 16) begin
+        if (WithLocalDma && (irq_seen != 2'b11 || dut.core_irq[16:15] != 0))
+          $fatal(1, "local IRQ delivery or acknowledgement failed: %b", irq_seen);
+        if (WithLocalDma && (read_ids != DmaIds || write_ids != DmaIds))
+          $fatal(1, "unexpected DMA ID masks AR=%h AW=%h", read_ids, write_ids);
         if (wdata != 1 || !exchanged || !reservation_seen)
           $fatal(
               1,
@@ -114,6 +157,15 @@ module tb_io_coherent_dma #(
           );
         if (dut.core.CoreL1dWriteBack && dirty_seen != 3'b111)
           $fatal(1, "expected dirty read/full/partial releases, got %b", dirty_seen);
+        if (WithLocalDma) begin
+          $display("Blitter cold 256 B: AW=%0d full lines=%0d outer AR=%0d", cold_aw, cold_lines,
+                   cold_ar);
+          if (rapt_pkg::L2LinkConfig.cache && rapt_pkg::L2LinkConfig.store_writeback
+              && !rapt_pkg::L2LinkConfig.inclusive && `RAPT_MEM_DATA_W == 128
+              && (cold_aw != 4 || cold_lines != 4 || cold_ar != 0))
+            $fatal(1, "expected four complete line writes without RFO");
+          $display("PASS: blitter fill, sector read, four DMA IDs and IRQs 15/16");
+        end
         $display("PASS: coherent DMA RX/TX, byte merge and LR/SC, RV%0d harts=%0d L2=%0d", XLEN,
                  dut.core.NHARTS, rapt_pkg::L2LinkConfig.cache);
         $finish;

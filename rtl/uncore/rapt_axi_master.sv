@@ -18,8 +18,9 @@ module rapt_axi_master #(
     input logic rd_req_cacheable,
     axi4_if.master axi
 );
+  localparam int DataW = `RAPT_MEM_DATA_W;
   localparam int ReadCountW = $clog2(MAX_READ_OUTSTANDING + 1);
-  localparam int AddrLsbW   = $clog2(XLEN / 8);
+  localparam int AddrLsbW = $clog2(DataW / 8);
 
   logic [ReadCountW-1:0] read_outstanding;
   logic read_capacity;
@@ -93,16 +94,17 @@ module rapt_axi_master #(
   end
 `endif
 
-  localparam int ZeroBeats   = 64 / (XLEN / 8);
+  localparam int ZeroBeats   = 64 / (DataW / 8);
   localparam int WriteCountW = $clog2(MAX_WRITE_OUTSTANDING + 1);
   typedef struct packed {
+    logic line;
     logic zero;
     logic [ID_W-1:0] id;
     logic [XLEN-1:0] addr;
     logic [2:0] size;
     logic [3:0] cache;
-    logic [XLEN-1:0] data;
-    logic [XLEN/8-1:0] strb;
+    logic [DataW-1:0] data;
+    logic [DataW/8-1:0] strb;
   } write_request_t;
   // `write_*` is the AXI-facing stage; `write_skid` holds one accepted request
   // while the stage is still handshaking, so acceptance never depends on the
@@ -123,8 +125,9 @@ module rapt_axi_master #(
   logic [AddrLsbW:0] write_last_lane;
   logic [2:0] write_cover_size;
 
+  wire continuation = mem.wr_req_line && (|mem.wr_req_addr[5:AddrLsbW]);
   assign mem.wr_req_ready = !write_skid_valid
-      && write_outstanding < WriteCountW'(MAX_WRITE_OUTSTANDING);
+      && (continuation || write_outstanding < WriteCountW'(MAX_WRITE_OUTSTANDING));
   assign write_request_fire = mem.wr_req_valid && mem.wr_req_ready;
   assign write_addr_offset = mem.wr_req_addr[AddrLsbW-1:0];
 
@@ -136,7 +139,7 @@ module rapt_axi_master #(
   // their requested size. The upstream store splitter owns bus-word spans.
   always_comb begin
     write_last_byte = '0;
-    for (int byte_idx = 0; byte_idx < XLEN / 8; byte_idx++) begin
+    for (int byte_idx = 0; byte_idx < DataW / 8; byte_idx++) begin
       if (mem.wr_req_strb[byte_idx]) write_last_byte = AddrLsbW'(byte_idx);
     end
     write_last_lane = {1'b0, write_addr_offset} + {1'b0, write_last_byte};
@@ -149,10 +152,11 @@ module rapt_axi_master #(
   end
 
   always_comb begin
+    write_accept.line = mem.wr_req_line;
     write_accept.zero = mem.wr_req_zero;
     write_accept.id = mem.wr_req_id;
     write_accept.addr = mem.wr_req_zero ? {mem.wr_req_addr[XLEN-1:6], 6'b0} : mem.wr_req_addr;
-    write_accept.size = mem.wr_req_zero ? 3'($clog2(XLEN/8)) : write_cover_size;
+    write_accept.size = mem.wr_req_zero ? 3'($clog2(DataW/8)) : write_cover_size;
     // The BOOM-layout L2 owns cacheable store completion and needs the
     // bufferable attribute to perform local write-back/allocate. Other
     // presets retain the final-destination B response for SQ/MBERR.
@@ -170,13 +174,14 @@ module rapt_axi_master #(
   assign axi.awaddr = write_stage.addr;
   assign axi.awsize = write_stage.size;
   assign axi.awcache = write_stage.cache;
-  assign axi.awlen = write_stage.zero ? 8'(ZeroBeats - 1) : 8'h00;
-  assign axi.awburst = write_stage.zero ? 2'b01 : 2'b00;
+  assign axi.awlen = (write_stage.zero || write_stage.line) ? 8'(ZeroBeats - 1) : 8'h00;
+  assign axi.awburst = (write_stage.zero || write_stage.line) ? 2'b01 : 2'b00;
 
   assign axi.wvalid = write_w_pending;
   assign axi.wdata = write_stage.data;
   assign axi.wstrb = write_stage.strb;
-  assign axi.wlast = !write_stage.zero || write_beat == $clog2(ZeroBeats)'(ZeroBeats - 1);
+  assign axi.wlast = write_stage.line ? (&write_stage.addr[5:AddrLsbW])
+      : !write_stage.zero || write_beat == $clog2(ZeroBeats)'(ZeroBeats - 1);
 
   // B can only follow a completed AW/W pair; with a single outstanding write
   // this is the original "stage drained" condition.
@@ -189,7 +194,7 @@ module rapt_axi_master #(
   assign write_response_fire = mem.wr_rsp_valid && mem.wr_rsp_ready;
 
   assign write_stage_done = (!write_aw_pending || axi.awready)
-      && (!write_w_pending || (axi.wready && axi.wlast));
+      && (!write_w_pending || (axi.wready && (axi.wlast || write_stage.line)));
   assign write_stage_free = !write_aw_pending && !write_w_pending;
 
   always_ff @(posedge clock) begin
@@ -203,7 +208,7 @@ module rapt_axi_master #(
       write_outstanding <= '0;
     end else begin
       unique case ({
-        write_request_fire, write_response_fire
+        write_request_fire && !continuation, write_response_fire
       })
         2'b10: write_outstanding <= write_outstanding + 1'b1;
         2'b01: write_outstanding <= write_outstanding - 1'b1;
@@ -211,7 +216,7 @@ module rapt_axi_master #(
       endcase
       if (axi.awvalid && axi.awready) write_aw_pending <= 1'b0;
       if (axi.wvalid && axi.wready) begin
-        if (axi.wlast) write_w_pending <= 1'b0;
+        if (axi.wlast || write_stage.line) write_w_pending <= 1'b0;
         else write_beat <= write_beat + 1'b1;
       end
       // Refill the AXI stage once its current request has issued both
@@ -219,13 +224,13 @@ module rapt_axi_master #(
       if (write_stage_free || write_stage_done) begin
         if (write_skid_valid) begin
           write_stage <= write_skid;
-          write_aw_pending <= 1'b1;
+          write_aw_pending <= !write_skid.line || !(|write_skid.addr[5:AddrLsbW]);
           write_w_pending <= 1'b1;
           write_beat <= '0;
           write_skid_valid <= 1'b0;
         end else if (write_request_fire) begin
           write_stage <= write_accept;
-          write_aw_pending <= 1'b1;
+          write_aw_pending <= !continuation;
           write_w_pending <= 1'b1;
           write_beat <= '0;
         end
@@ -251,8 +256,8 @@ module rapt_axi_master #(
   `RAPT_SVA_IMPLY(clock, reset, AXI_WRITE_SKID_BEHIND_STAGE, write_skid_valid,
                   write_aw_pending || write_w_pending)
   `RAPT_SVA_IMPLY(clock, reset, AXI_WRITE_REQUEST_FITS_WORD, write_request_fire && !mem.wr_req_zero,
-                  write_last_lane < (AddrLsbW + 1)'(XLEN / 8) && mem.wr_req_size <= 3'(AddrLsbW))
-  for (genvar lane = 0; lane < XLEN / 8; lane++) begin : g_write_lane_check
+                  write_last_lane < (AddrLsbW + 1)'(DataW / 8) && mem.wr_req_size <= 3'(AddrLsbW))
+  for (genvar lane = 0; lane < DataW / 8; lane++) begin : g_write_lane_check
     `RAPT_SVA_IMPLY(clock, reset, AXI_WRITE_STROBE_WITHIN_SIZE,
                     axi.wvalid && write_stage.strb[lane],
                     lane >= int'(write_stage.addr[AddrLsbW-1:0])

@@ -114,7 +114,7 @@ module rapt_rk_top (
     soc_reset_q <= soc_reset_s1_q;
   end
 
-  axi4_if ddr ();
+  axi4_if #(.DataW(`RAPT_XLEN)) ddr ();
 `ifdef FPGA_WITH_DDR
   // Avoid "memory": it is reserved by the MIG calibration BMM parser.
   rapt_rk_ddr ddr_subsystem (
@@ -252,7 +252,8 @@ module rapt_rk_top (
       .WithPeripheral(`FPGA_ETHERNET),
       .WithLocalVirtioNet(`FPGA_LOCAL_VIRTIO_NET),
       .WithQemuBridge(`FPGA_QEMU_BRIDGE),
-      .CoherentDma(`FPGA_LOCAL_VIRTIO_NET || `FPGA_QEMU_BRIDGE),
+      .With2dBlitter(`FPGA_2D_BLITTER),
+      .WithLocalVirtioBlk(`FPGA_LOCAL_VIRTIO_BLK),
       .RamBytes(`FPGA_RAM_BYTES),
       .ClockHz(ClockHz),
       .RomFile(`FPGA_ROM_FILE)

@@ -63,7 +63,14 @@ disabled:
     csrc mstatus, t0
 
     vsetvli t0, zero, e8, m8, tu, mu
+#ifdef FIXED_RETIRE
+    // Lane zero counts updates. Every other lane saturates on the first add.
+    csrwi vxsat, 0
+    vmv.v.i v8, -1
+    vmv.s.x v8, zero
+#else
     vmv.v.i v8, 0
+#endif
     li s1, 0x02004000
     li t0, 128
     csrw mie, t0
@@ -76,7 +83,11 @@ disabled:
     fence iorw, iorw
 updates:
     .rept 64
+#ifdef FIXED_RETIRE
+    vsaddu.vi v8, v8, 1
+#else
     vadd.vi v8, v8, 1
+#endif
     .endr
 updates_end:
     vmv.x.s t0, v8
@@ -258,6 +269,16 @@ timer:
     bleu t4, t5, fail
     la t5, updates_end
     bgtu t4, t5, fail
+#ifdef FIXED_RETIRE
+    // The saved PC is inside the fixed-point stream. Its older operations
+    // must have published saturation before the first handler CSR access.
+    csrr t5, vxsat
+    beqz t5, fail
+    csrwi vxsat, 0
+    csrr t5, vcsr
+    andi t5, t5, 1
+    bnez t5, fail
+#endif
     li t5, -1
     sw t5, 4(s1)
     fence iorw, iorw

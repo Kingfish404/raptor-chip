@@ -207,10 +207,8 @@ package rapt_pkg;
       completion_dependencies: 3
   };
 
-  // Contract between a hart's memory block and the L2 subsystem outside the
-  // core (see l2_client_if). The L2 presets are interpreted only here; the
-  // L1s, rapt_bus, the L2 subsystem and the cluster router receive these
-  // capabilities as parameters, so a core never tests an L2 macro itself.
+  // L2 presets are interpreted here. Cores receive the l2_client_if
+  // capabilities as parameters and never test L2 macros directly.
   typedef struct packed {
     bit cache;  // the L2 subsystem holds a cache; otherwise it only manages AXI
     bit inclusive;  // the L2 tracks L1D lines; probes and CBO invalidates pass through it
@@ -230,7 +228,7 @@ package rapt_pkg;
       && (`RAPT_L2_LEN == 9 || `RAPT_L2_LEN == 10)
       && `RAPT_CACHE_LINE_BYTES == 64
       && (1 << `RAPT_L2_LINE_LEN) * `RAPT_XLEN == 512;
-  // The L2 cache owns write ordering; clients wait for every B response.
+  // The L2 owns write ordering. Buffered victims retain data through B.
   localparam l2_link_config_t L2LinkConfig = '{
       cache: 1'b1,
       inclusive: `RAPT_L2_INCLUSIVE,
@@ -249,11 +247,14 @@ package rapt_pkg;
       posted_writes: `RAPT_POSTED_WRITES
   };
 `endif
-  // Completion slot layout shared by rapt_backend, its consumers and
-  // testbenches: integer ports, then branch, memory, MUL and FPU. Index slots
-  // through these helpers rather than offsets from the port count.
-  localparam int unsigned CompletionFixedPorts = 4;
   /* verilator lint_off UNUSEDSIGNAL */
+  // Internal writeback credits leave the outer AXI posting policy unchanged.
+  function automatic int l2_write_credits(input l2_link_config_t link, input int xlen);
+    return link.cache && link.store_writeback && !link.inclusive && link.line_offset == 6
+        ? 512 / xlen : link.posted_writes;
+  endfunction
+  // Shared completion slots follow the integer ports in branch, memory, MUL and FPU order.
+  localparam int unsigned CompletionFixedPorts = 4;
   function automatic int unsigned completion_branch_port(input core_config_t cfg);
     return cfg.integer_issue_ports;
   endfunction

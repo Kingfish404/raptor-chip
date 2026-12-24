@@ -10,7 +10,8 @@
 module tb_rapt_smp_smoke;
   localparam int XLEN = `RAPT_XLEN;
   localparam int NHARTS = 2;
-  localparam int WordBytes = XLEN / 8;
+  localparam int DataW = `RAPT_MEM_DATA_W;
+  localparam int WordBytes = DataW / 8;
 
   logic clock = 1'b0;
   logic reset = 1'b1;
@@ -29,7 +30,7 @@ module tb_rapt_smp_smoke;
 
   logic [       3:0] io_master_rid;
   logic              io_master_rlast;
-  logic [  XLEN-1:0] io_master_rdata;
+  logic [DataW-1:0] io_master_rdata;
   logic [       1:0] io_master_rresp;
   logic              io_master_rvalid;
   logic              io_master_rready;
@@ -44,8 +45,8 @@ module tb_rapt_smp_smoke;
   logic              io_master_awready;
 
   logic              io_master_wlast;
-  logic [  XLEN-1:0] io_master_wdata;
-  logic [XLEN/8-1:0] io_master_wstrb;
+  logic [DataW-1:0] io_master_wdata;
+  logic [WordBytes-1:0] io_master_wstrb;
   logic              io_master_wvalid;
   logic              io_master_wready;
 
@@ -165,9 +166,9 @@ module tb_rapt_smp_smoke;
     rom[26] = 32'h0000006f;  // j    hart0_done
   end
 
-  function automatic logic [XLEN-1:0] read_mem_word(input logic [XLEN-1:0] addr);
+  function automatic logic [DataW-1:0] read_mem_word(input logic [XLEN-1:0] addr);
     logic [XLEN-1:0] base;
-    logic [XLEN-1:0] val;
+    logic [DataW-1:0] val;
     base = addr & ~XLEN'(WordBytes - 1);
     val  = '0;
     if (base >= XLEN'(32'h2000_0000) && base < XLEN'(32'h2000_0080)) begin
@@ -228,10 +229,12 @@ module tb_rapt_smp_smoke;
   logic            wr_w_seen;
   logic [     3:0] wr_id_q;
   logic [XLEN-1:0] wr_addr_q;
-  logic [XLEN-1:0] wr_data_q;
+  logic [DataW-1:0] wr_data_q;
   logic [WordBytes-1:0] wr_strb_q;
   logic            wr_b_valid;
 
+  logic wr_last_q;
+  logic [2:0] wr_size_q;
   assign io_master_awready = !wr_aw_seen && !wr_b_valid;
   assign io_master_wready  = !wr_w_seen && !wr_b_valid;
   assign io_master_bvalid  = wr_b_valid;
@@ -251,25 +254,30 @@ module tb_rapt_smp_smoke;
       finisher_val <= '0;
     end else begin
       automatic logic take_aw = io_master_awvalid && io_master_awready;
-      automatic logic take_w  = io_master_wvalid && io_master_wready && io_master_wlast;
+      automatic logic take_w  = io_master_wvalid && io_master_wready;
+      automatic logic last = take_w ? io_master_wlast : wr_last_q;
+      automatic logic [2:0] size = take_aw ? io_master_awsize : wr_size_q;
       automatic logic [XLEN-1:0] eff_addr = take_aw ? io_master_awaddr : wr_addr_q;
-      automatic logic [XLEN-1:0] eff_data = take_w ? io_master_wdata : wr_data_q;
+      automatic logic [DataW-1:0] eff_data = take_w ? io_master_wdata : wr_data_q;
       automatic logic [WordBytes-1:0] eff_strb = take_w ? io_master_wstrb : wr_strb_q;
 
       if (take_aw) begin
+        wr_size_q <= io_master_awsize;
         wr_aw_seen <= 1'b1;
         wr_id_q    <= io_master_awid;
         wr_addr_q  <= io_master_awaddr;
       end
       if (take_w) begin
+        wr_last_q <= io_master_wlast;
         wr_w_seen <= 1'b1;
         wr_data_q <= io_master_wdata;
         wr_strb_q <= io_master_wstrb;
       end
       if ((wr_aw_seen || take_aw) && (wr_w_seen || take_w) && !wr_b_valid) begin
-        wr_aw_seen <= 1'b0;
-        wr_w_seen  <= 1'b0;
-        wr_b_valid <= 1'b1;
+        wr_aw_seen <= !last;
+        wr_w_seen <= 1'b0;
+        wr_b_valid <= last;
+        if (!last) wr_addr_q <= eff_addr + (XLEN'(1) << size);
         if (eff_addr == XLEN'(32'h0010_0000)) begin
           finisher_hit <= 1'b1;
           finisher_val <= eff_data[31:0];
@@ -326,7 +334,8 @@ endmodule
 module tb_rapt_smp_coherence_atomics;
   localparam int XLEN = `RAPT_XLEN;
   localparam int NHARTS = 2;
-  localparam int WordBytes = XLEN / 8;
+  localparam int DataW = `RAPT_MEM_DATA_W;
+  localparam int WordBytes = DataW / 8;
 
   logic clock = 1'b0;
   logic reset = 1'b1;
@@ -345,7 +354,7 @@ module tb_rapt_smp_coherence_atomics;
 
   logic [       3:0] io_master_rid;
   logic              io_master_rlast;
-  logic [  XLEN-1:0] io_master_rdata;
+  logic [DataW-1:0] io_master_rdata;
   logic [       1:0] io_master_rresp;
   logic              io_master_rvalid;
   logic              io_master_rready;
@@ -360,8 +369,8 @@ module tb_rapt_smp_coherence_atomics;
   logic              io_master_awready;
 
   logic              io_master_wlast;
-  logic [  XLEN-1:0] io_master_wdata;
-  logic [XLEN/8-1:0] io_master_wstrb;
+  logic [DataW-1:0] io_master_wdata;
+  logic [WordBytes-1:0] io_master_wstrb;
   logic              io_master_wvalid;
   logic              io_master_wready;
 
@@ -519,9 +528,9 @@ module tb_rapt_smp_coherence_atomics;
     rom[62] = 32'h0000006f;  // j    .
   end
 
-  function automatic logic [XLEN-1:0] read_mem_word(input logic [XLEN-1:0] addr);
+  function automatic logic [DataW-1:0] read_mem_word(input logic [XLEN-1:0] addr);
     logic [XLEN-1:0] base;
-    logic [XLEN-1:0] val;
+    logic [DataW-1:0] val;
     base = addr & ~XLEN'(WordBytes - 1);
     val  = '0;
     if (base >= XLEN'(32'h2000_0000) && base < XLEN'(32'h2000_0100)) begin
@@ -582,10 +591,12 @@ module tb_rapt_smp_coherence_atomics;
   logic                 wr_w_seen;
   logic [          3:0] wr_id_q;
   logic [     XLEN-1:0] wr_addr_q;
-  logic [     XLEN-1:0] wr_data_q;
+  logic [DataW-1:0] wr_data_q;
   logic [WordBytes-1:0] wr_strb_q;
   logic                 wr_b_valid;
 
+  logic wr_last_q;
+  logic [2:0] wr_size_q;
   assign io_master_awready = !wr_aw_seen && !wr_b_valid;
   assign io_master_wready  = !wr_w_seen && !wr_b_valid;
   assign io_master_bvalid  = wr_b_valid;
@@ -605,25 +616,30 @@ module tb_rapt_smp_coherence_atomics;
       finisher_val <= '0;
     end else begin
       automatic logic take_aw = io_master_awvalid && io_master_awready;
-      automatic logic take_w  = io_master_wvalid && io_master_wready && io_master_wlast;
+      automatic logic take_w  = io_master_wvalid && io_master_wready;
+      automatic logic last = take_w ? io_master_wlast : wr_last_q;
+      automatic logic [2:0] size = take_aw ? io_master_awsize : wr_size_q;
       automatic logic [XLEN-1:0] eff_addr = take_aw ? io_master_awaddr : wr_addr_q;
-      automatic logic [XLEN-1:0] eff_data = take_w ? io_master_wdata : wr_data_q;
+      automatic logic [DataW-1:0] eff_data = take_w ? io_master_wdata : wr_data_q;
       automatic logic [WordBytes-1:0] eff_strb = take_w ? io_master_wstrb : wr_strb_q;
 
       if (take_aw) begin
+        wr_size_q <= io_master_awsize;
         wr_aw_seen <= 1'b1;
         wr_id_q    <= io_master_awid;
         wr_addr_q  <= io_master_awaddr;
       end
       if (take_w) begin
+        wr_last_q <= io_master_wlast;
         wr_w_seen <= 1'b1;
         wr_data_q <= io_master_wdata;
         wr_strb_q <= io_master_wstrb;
       end
       if ((wr_aw_seen || take_aw) && (wr_w_seen || take_w) && !wr_b_valid) begin
-        wr_aw_seen <= 1'b0;
-        wr_w_seen  <= 1'b0;
-        wr_b_valid <= 1'b1;
+        wr_aw_seen <= !last;
+        wr_w_seen <= 1'b0;
+        wr_b_valid <= last;
+        if (!last) wr_addr_q <= eff_addr + (XLEN'(1) << size);
         if (eff_addr == XLEN'(32'h0010_0000)) begin
           finisher_hit <= 1'b1;
           finisher_val <= eff_data[31:0];
@@ -681,7 +697,8 @@ endmodule
 module tb_rapt_smp4_stress;
   localparam int XLEN = `RAPT_XLEN;
   localparam int NHARTS = 4;
-  localparam int WordBytes = XLEN / 8;
+  localparam int DataW = `RAPT_MEM_DATA_W;
+  localparam int WordBytes = DataW / 8;
 
   logic clock = 1'b0;
   logic reset = 1'b1;
@@ -698,7 +715,7 @@ module tb_rapt_smp4_stress;
 
   logic [       3:0] io_master_rid;
   logic              io_master_rlast;
-  logic [  XLEN-1:0] io_master_rdata;
+  logic [DataW-1:0] io_master_rdata;
   logic [       1:0] io_master_rresp;
   logic              io_master_rvalid;
   logic              io_master_rready;
@@ -713,8 +730,8 @@ module tb_rapt_smp4_stress;
   logic              io_master_awready;
 
   logic              io_master_wlast;
-  logic [  XLEN-1:0] io_master_wdata;
-  logic [XLEN/8-1:0] io_master_wstrb;
+  logic [DataW-1:0] io_master_wdata;
+  logic [WordBytes-1:0] io_master_wstrb;
   logic              io_master_wvalid;
   logic              io_master_wready;
 
@@ -856,9 +873,9 @@ module tb_rapt_smp4_stress;
     rom[58] = 32'h0000006f;  // j    .
   end
 
-  function automatic logic [XLEN-1:0] read_mem_word(input logic [XLEN-1:0] addr);
+  function automatic logic [DataW-1:0] read_mem_word(input logic [XLEN-1:0] addr);
     logic [XLEN-1:0] base;
-    logic [XLEN-1:0] val;
+    logic [DataW-1:0] val;
     base = addr & ~XLEN'(WordBytes - 1);
     val  = '0;
     if (base >= XLEN'(32'h2000_0000) && base < XLEN'(32'h2000_0100)) begin
@@ -916,10 +933,12 @@ module tb_rapt_smp4_stress;
   logic                 wr_w_seen;
   logic [          3:0] wr_id_q;
   logic [     XLEN-1:0] wr_addr_q;
-  logic [     XLEN-1:0] wr_data_q;
+  logic [DataW-1:0] wr_data_q;
   logic [WordBytes-1:0] wr_strb_q;
   logic                 wr_b_valid;
 
+  logic wr_last_q;
+  logic [2:0] wr_size_q;
   assign io_master_awready = !wr_aw_seen && !wr_b_valid;
   assign io_master_wready  = !wr_w_seen && !wr_b_valid;
   assign io_master_bvalid  = wr_b_valid;
@@ -939,25 +958,30 @@ module tb_rapt_smp4_stress;
       finisher_val <= '0;
     end else begin
       automatic logic take_aw = io_master_awvalid && io_master_awready;
-      automatic logic take_w  = io_master_wvalid && io_master_wready && io_master_wlast;
+      automatic logic take_w  = io_master_wvalid && io_master_wready;
+      automatic logic last = take_w ? io_master_wlast : wr_last_q;
+      automatic logic [2:0] size = take_aw ? io_master_awsize : wr_size_q;
       automatic logic [XLEN-1:0] eff_addr = take_aw ? io_master_awaddr : wr_addr_q;
-      automatic logic [XLEN-1:0] eff_data = take_w ? io_master_wdata : wr_data_q;
+      automatic logic [DataW-1:0] eff_data = take_w ? io_master_wdata : wr_data_q;
       automatic logic [WordBytes-1:0] eff_strb = take_w ? io_master_wstrb : wr_strb_q;
 
       if (take_aw) begin
+        wr_size_q <= io_master_awsize;
         wr_aw_seen <= 1'b1;
         wr_id_q    <= io_master_awid;
         wr_addr_q  <= io_master_awaddr;
       end
       if (take_w) begin
+        wr_last_q <= io_master_wlast;
         wr_w_seen <= 1'b1;
         wr_data_q <= io_master_wdata;
         wr_strb_q <= io_master_wstrb;
       end
       if ((wr_aw_seen || take_aw) && (wr_w_seen || take_w) && !wr_b_valid) begin
-        wr_aw_seen <= 1'b0;
-        wr_w_seen  <= 1'b0;
-        wr_b_valid <= 1'b1;
+        wr_aw_seen <= !last;
+        wr_w_seen <= 1'b0;
+        wr_b_valid <= last;
+        if (!last) wr_addr_q <= eff_addr + (XLEN'(1) << size);
         if (eff_addr == XLEN'(32'h0010_0000)) begin
           finisher_hit <= 1'b1;
           finisher_val <= eff_data[31:0];

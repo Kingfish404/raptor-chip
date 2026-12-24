@@ -627,6 +627,12 @@ static void test_row_latency() {
     test_row_predicate_writeback();
 }
 
+#include "test_fp_latency.h"
+#include "test_fp_chain.h"
+#ifdef TEST_FP_ORACLE
+#include "test_fp_oracle.h"
+#endif
+
 int main(int argc, char** argv) {
     Verilated::commandArgs(argc, argv);
     try {
@@ -645,6 +651,23 @@ int main(int argc, char** argv) {
             test_vector_fixed();
             test_vector_muldiv();
             test_row_predicate_writeback();
+            dut.final();
+            return 0;
+        }
+#ifdef TEST_FP_ORACLE
+        if (argc == 2 && std::string(argv[1]) == "--fp-oracle") {
+            test_fp_oracle();
+            dut.final();
+            return 0;
+        }
+#endif
+        if (argc == 2 && std::string(argv[1]) == "--fp-chain") {
+            test_fp_chain();
+            dut.final();
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--fp-latency") {
+            test_fp_latency();
             dut.final();
             return 0;
         }

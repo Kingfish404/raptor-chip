@@ -64,7 +64,9 @@ module rapt_vpu_move #(
   // Both 64-bit banks read one row together while the independent write port
   // commits the previous row, streaming aligned copies at one row per cycle.
   assign row_write = state == WRITE_ROW;
-  assign row_access = RowCopy && !reset && (row_write || (state == READ_REQ && offset_q[3:0] == 0));
+  // This selects addresses and data only. The VRF suppresses both SRAM
+  // enables at reset and row_rd_valid qualifies the read handshake.
+  assign row_access = RowCopy && (row_write || (state == READ_REQ && offset_q[3:0] == 0));
   assign row_rd_valid = RowCopy && !reset
       && ((state == READ_REQ && offset_q[3:0] == 0) || (row_write && next_offset < limit));
   assign row_rd_addr = AddrBits'(int'(insn_q[24:20]) * (VLEN / 8)

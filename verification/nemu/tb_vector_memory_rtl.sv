@@ -1,6 +1,10 @@
+`include "rapt.svh"
+
 module tb_vector_memory_rtl #(
     parameter int XLEN = 64
 );
+  localparam int MemBits  = `RAPT_VLSU_MEM_BITS;
+  localparam int SizeBits = MemBits == 128 ? 3 : 2;
   logic clock;
   always #5 clock = ~clock;
 
@@ -12,20 +16,22 @@ module tb_vector_memory_rtl #(
   logic done_valid, done_ready = 0, done_trap, done_update, done_fof;
   logic [XLEN-1:0] done_cause, done_tval, done_vl;
   logic [6:0] done_vstart;
-  logic vr_valid, vr_ready, vr_write, vr_rsp_valid, vr_rsp_ready;
+  logic vr_valid, vr_read_valid, vr_ready, vr_write, vr_rsp_valid, vr_rsp_ready;
   logic [8:0] vr_addr;
-  logic [1:0] vr_size;
-  logic [63:0] vr_wdata, vr_rdata;
+  logic [SizeBits-1:0] vr_size;
+  logic [MemBits-1:0] vr_wdata, vr_rdata;
   logic [7:0] vr_byte_enable;
+  logic vr_wr_last;
+  logic [31:0] store_row_done, released_rows;
   logic mem_valid, mem_ready, mem_write, mem_probe;
   logic [XLEN-1:0] mem_addr;
-  logic [1:0] mem_size;
-  logic [63:0] mem_wdata, mem_rdata;
+  logic [SizeBits-1:0] mem_size;
+  logic [MemBits-1:0] mem_wdata, mem_rdata;
   logic [9:0] mem_tag, mem_rsp_tag;
   logic [7:0] mem_index, mem_rsp_index;
   logic [2:0] mem_field, mem_rsp_field;
   logic mem_rsp_valid, mem_rsp_ready, mem_rsp_probe, response_dropped;
-  logic mem_fault;
+  logic mem_fault, mem_pair_more;
   logic [XLEN-1:0] mem_cause, mem_tval;
   logic [7:0] vector_storage[0:511];
   logic [7:0] memory_storage[0:511];
@@ -36,10 +42,14 @@ module tb_vector_memory_rtl #(
   int vector_requests, memory_requests;
   int vector_request_baseline, memory_request_baseline;
 
-  assign vr_ready = 1;
+  // Model the element port's one response slot. A prefetched store operand
+  // can wait here until the previous memory beat succeeds or is replayed.
+  assign vr_ready = !vr_rsp_valid || vr_rsp_ready;
   assign mem_ready = 1;
   rapt_vpu_memory #(
       .XLEN(XLEN),
+      .MemBits(MemBits),
+      .SegTranspose(`RAPT_VPU_SEG_TRANSPOSE != 0),
       .VLEN(128),
       .ELEN(64)
   ) dut (
@@ -64,6 +74,7 @@ module tb_vector_memory_rtl #(
       .done_vl,
       .done_vstart,
       .vr_valid,
+      .vr_read_valid,
       .vr_ready,
       .vr_write,
       .vr_addr,
@@ -77,6 +88,7 @@ module tb_vector_memory_rtl #(
       .mem_ready,
       .mem_write,
       .mem_probe,
+      .mem_pair_more,
       .mem_addr,
       .mem_size,
       .mem_wdata,
@@ -90,12 +102,32 @@ module tb_vector_memory_rtl #(
       .mem_rsp_field,
       .mem_rsp_probe,
       .mem_rdata,
+      .mem_retry(1'b0),
       .mem_fault,
       .mem_non_idempotent(1'b0),
       .mem_cause,
       .mem_tval,
+      .vr_wr_last,
+      .store_row_done,
       .response_dropped
   );
+
+  // All fields advance independently. A later beat must never write a
+  // released load row or read a released store row, even after a replay.
+  always_ff @(posedge clock) begin
+    if (reset || (cmd_valid && cmd_ready)) released_rows <= '0;
+    else begin
+      if (vr_read_valid != (vr_valid && !vr_write))
+        $fatal(1, "Early VRF read request disagrees with the committed port direction");
+      if (vr_valid && vr_ready && released_rows[vr_addr[8:4]])
+        $fatal(1, "Reused released row v%0d for %h", vr_addr[8:4], cmd_insn);
+      if (|(store_row_done & released_rows)) $fatal(1, "Duplicate store row completion");
+      if (|store_row_done && (!mem_rsp_valid || mem_rsp_probe || mem_fault || !mem_write))
+        $fatal(1, "Store row released without data acceptance");
+      released_rows <= released_rows | store_row_done
+          | ((vr_valid && vr_ready && vr_wr_last) ? (32'd1 << vr_addr[8:4]) : 32'd0);
+    end
+  end
 
   always_ff @(posedge clock) begin
     if (reset) begin
@@ -113,18 +145,19 @@ module tb_vector_memory_rtl #(
       mem_cause <= 0;
       mem_tval <= 0;
     end else begin
-      vr_rsp_valid <= vr_valid && vr_ready;
+      if (vr_ready) vr_rsp_valid <= vr_valid;
       mem_rsp_valid <= mem_valid && mem_ready;
-      if (vr_rsp_valid && !vr_rsp_ready) $fatal(1, "Unaccepted vector response");
+      if (done_valid && vr_rsp_valid && !vr_rsp_ready) $fatal(1, "Undrained vector response");
       if (mem_rsp_valid && !mem_rsp_ready) $fatal(1, "Unaccepted memory response");
+      if (|(store_row_done & ((32'd1 << cmd_insn[11:7]) - 1))) $fatal(1, "Invalid store release");
       if (response_dropped) $fatal(1, "Dropped memory response");
       if (vr_valid && vr_ready) begin
         vector_requests <= vector_requests + 1;
         vr_rdata <= '0;
-        for (int byte_index = 0; byte_index < 8; byte_index++) begin
+        for (int byte_index = 0; byte_index < MemBits / 8; byte_index++) begin
           if (byte_index < (1 << vr_size)) begin
             if (vr_write) begin
-              if (vr_byte_enable[byte_index])
+              if (3'(vr_size) == 4 || vr_byte_enable[byte_index%8])
                 vector_storage[int'(vr_addr)+byte_index] <= vr_wdata[byte_index*8+:8];
             end else vr_rdata[byte_index*8+:8] <= vector_storage[int'(vr_addr)+byte_index];
           end
@@ -132,6 +165,8 @@ module tb_vector_memory_rtl #(
       end
       if (mem_valid && mem_ready) begin
         memory_requests <= memory_requests + 1;
+        if (mem_pair_more && (mem_write || mem_probe || 3'(mem_size) != 4 || mem_addr[3:0] != 0))
+          $fatal(1, "Invalid contiguous pair");
         mem_rsp_tag <= mem_tag;
         mem_rsp_index <= mem_index;
         mem_rsp_field <= mem_field;
@@ -140,7 +175,7 @@ module tb_vector_memory_rtl #(
         mem_cause <= mem_write ? XLEN'(7) : XLEN'(5);
         mem_tval <= mem_addr;
         if (mem_addr + (XLEN'(1) << mem_size) <= XLEN'(512)) begin
-          for (int byte_index = 0; byte_index < 8; byte_index++) begin
+          for (int byte_index = 0; byte_index < MemBits / 8; byte_index++) begin
             if (byte_index < (1 << mem_size)) begin
               if (mem_write && !mem_probe)
                 memory_storage[int'(mem_addr)+byte_index] <= mem_wdata[byte_index*8+:8];

@@ -7,6 +7,7 @@
 /* verilator lint_off UNUSEDSIGNAL */
 module rapt_l2_read_ctrl #(
     parameter int XLEN = 64,
+    parameter int DataW = XLEN,
     parameter int ID_W = 4,
     parameter int L2_LEN = 10,
     parameter int L2_LINE_LEN = 3,
@@ -17,24 +18,23 @@ module rapt_l2_read_ctrl #(
     parameter bit Inclusive = 1'b1,
     parameter int LineSize = 1 << L2_LINE_LEN,
     parameter int WayBits = (L2_N_WAYS <= 1) ? 1 : $clog2(L2_N_WAYS),
-    parameter int BoomNormalMshrs = (40 + LineSize - 1) / LineSize > 3
-                                    ? (40 + LineSize - 1) / LineSize : 3,
-    parameter int ReadWrapBits = $clog2(16 * (XLEN / 8)),
+    parameter int BoomNormalMshrs = `RAPT_L2_NORMAL_MSHRS,
+    parameter int ReadWrapBits = $clog2(16 * (DataW / 8)),
     parameter int SecondaryPayloadBits = XLEN + ID_W + 18,
-    parameter int WordBytes = XLEN / 8,
+    parameter int WordBytes = DataW / 8,
     parameter int SArBusW = XLEN + ID_W + 19,
-    parameter int DirLkpBusW = WayBits + TagBits + 6,
+    parameter int DirLkpBusW = WayBits + TagBits + 5,
     parameter int RReqBusW = XLEN + ID_W + ReadWrapBits + 2 * L2_LINE_LEN + 24,
-    parameter int RsRBusW = XLEN + ID_W + 5,
+    parameter int RsRBusW = DataW + ID_W + 5,
     parameter int InstallBusW = 2 * L2_LEN + TagBits + WayBits + 4,
     parameter int VictimBusW = WayBits + TagBits + L2_LINE_LEN + 2,
     parameter int MArBusW = XLEN + ID_W + 18,
-    parameter int MsRetireBusW = 2 * XLEN + ID_W + ReadWrapBits + 19,
-    parameter int MsSourceBusW = XLEN + ID_W + L2_LEN + WayBits + L2_LINE_LEN + 15,
-    parameter int DrainBusW = 2 * XLEN + WordBytes + ID_W + WayBits + TagBits + 9,
+    parameter int MsRetireBusW = XLEN + DataW + ID_W + ReadWrapBits + 19,
+    parameter int MsSourceBusW = DataW + ID_W + L2_LEN + WayBits + L2_LINE_LEN + 15,
+    parameter int DrainBusW = XLEN + DataW + WordBytes + ID_W + WayBits + TagBits + 9,
     parameter int BurstBusW = 2 * XLEN + ID_W + WayBits + TagBits + L2_LINE_LEN + 20,
     parameter int MsCtrlBusW = 44,
-    parameter int RelBusW = 2 * XLEN + L2_LINE_LEN + WayBits + 19
+    parameter int RelBusW = XLEN + DataW + L2_LINE_LEN + WayBits + 19
 ) (
     input  logic                            clock,
     input  logic                            reset,
@@ -50,7 +50,7 @@ module rapt_l2_read_ctrl #(
     input  logic                            m_rvalid_i,
     input  logic                            m_rready_i,
     input  logic [ID_W-1:0]                 m_rid_i,
-    input  logic [XLEN-1:0]                 m_rdata_i,
+    input  logic [DataW-1:0]                 m_rdata_i,
     input  logic [1:0]                      m_rresp_i,
     input  logic                            m_rlast_i,
     input  logic                            m_aw_fire_i,
@@ -77,9 +77,9 @@ module rapt_l2_read_ctrl #(
     input  logic                            blocking_refill_streamed_i,
     input  logic                            burst_put_word_valid_i,
     input  logic [15:0]                     victim_lfsr_i,
-    input  logic [XLEN-1:0]                 hit_read_data_i,
-    input  logic [XLEN-1:0]                 sel_read_data_i,
-    input  logic [XLEN-1:0]                 merge_old_data_i,
+    input  logic [DataW-1:0]                 hit_read_data_i,
+    input  logic [DataW-1:0]                 sel_read_data_i,
+    input  logic [DataW-1:0]                 merge_old_data_i,
     // MSHR engine inputs
     input  logic [MsCtrlBusW-1:0]           ms_ctrl_bus_i,
     input  logic [SecondaryPayloadBits-1:0] ms_secondary_reload_payload_i,
@@ -98,9 +98,11 @@ module rapt_l2_read_ctrl #(
     input  logic [1:0]                      ws_i,
     input  logic                            any_write_in_flight_i,
     input  logic [DrainBusW-1:0]            drain_bus_i,
+    input  logic                            drain_group_i,
+    input  logic                            drain_owned_hit_i,
     input  logic [BurstBusW-1:0]            burst_bus_i,
     input  logic                            burst_direct_commit_i,
-    input  logic [XLEN-1:0]                 burst_merge_data_i,
+    input  logic [DataW-1:0]                 burst_merge_data_i,
     input  logic [WordBytes-1:0]            burst_merge_mask_i,
     input  logic                            forward_cache_pending_i,
     input  logic                            forward_scalar_pending_i,
@@ -120,8 +122,8 @@ module rapt_l2_read_ctrl #(
     output logic [VictimBusW-1:0]           victim_bus_o,
     output logic [RReqBusW-1:0]             r_req_bus_o,
     output logic [XLEN-1:0]                 r_next_addr_o,
-    output logic [XLEN-1:0]                 r_store_merge_data_o,
-    output logic [XLEN-1:0]                 r_line_buf_o[LineSize],
+    output logic [DataW-1:0]                 r_store_merge_data_o,
+    output logic [DataW-1:0]                 r_line_buf_o[LineSize],
     output logic [WayBits-1:0]              r_selected_way_o,
     output logic                            hit_capture_addr_valid_o,
     output logic [XLEN-1:0]                 hit_capture_addr_o,
@@ -171,7 +173,7 @@ module rapt_l2_read_ctrl #(
 
   logic ms_source_active_i, ms_source_response_send_i, ms_source_primary_secondary_i;
   logic ms_source_read_req_unused;
-  logic [XLEN-1:0] ms_source_data_i;
+  logic [DataW-1:0] ms_source_data_i;
   logic [ID_W-1:0] ms_source_id_i;
   logic [7:0] ms_source_len_i;
   logic [L2_LEN-1:0] ms_source_set_unused;
@@ -183,7 +185,8 @@ module rapt_l2_read_ctrl #(
           ms_source_set_unused, ms_source_way_unused, ms_source_chunk_unused,
           ms_source_word_unused} = ms_source_bus_i;
 
-  logic [XLEN-1:0] ms_retire_data_i, ms_retire_addr_i;
+  logic [XLEN-1:0] ms_retire_addr_i;
+  logic [DataW-1:0] ms_retire_data_i;
   logic [1:0] ms_retire_resp_i, ms_retire_burst_i;
   logic [ID_W-1:0] ms_retire_id_i;
   logic [7:0] ms_retire_len_i;
@@ -205,7 +208,8 @@ module rapt_l2_read_ctrl #(
           ms_arcache_i} = ms_ar_bus_i;
 
   logic drain_local_miss_ready_i, drain_lookup_dirty_i, drain_lookup_clients_i;
-  logic [XLEN-1:0] drain_addr_i, drain_wdata_i;
+  logic [XLEN-1:0] drain_addr_i;
+  logic [DataW-1:0] drain_wdata_i;
   logic [ID_W-1:0] drain_id_i;
   logic [3:0] drain_cache_i;
   logic [WayBits-1:0] drain_lookup_way_i;
@@ -251,7 +255,8 @@ module rapt_l2_read_ctrl #(
   logic [1:0] rel_st_u, rel_dst_u;
   logic release_pending_i, rel_hv_u, rel_hc_u, release_head_has_data_i, release_dir_dirty_i;
   logic rel_nst_u, rel_nc_u, rel_nr_u, rel_lf_u, rel_wr_u, rel_wf_u, release_dir_write_fire_i;
-  logic [XLEN-1:0] release_head_addr_i, rel_hd_u;
+  logic [XLEN-1:0] release_head_addr_i;
+  logic [DataW-1:0] rel_hd_u;
   logic [L2_LINE_LEN-1:0] rel_w_u;
   logic [WayBits-1:0] rel_way_u;
   logic [2:0] rel_ns_u;
@@ -265,7 +270,8 @@ module rapt_l2_read_ctrl #(
   logic [WayBits-1:0] victim_way_o, install_way_o;
   logic [TagBits-1:0] victim_tag_o, install_tag_o;
   logic victim_dirty_o, victim_clients_o;
-  logic [XLEN-1:0] r_addr_o, rs_rdata_o, axi_m_araddr_o;
+  logic [XLEN-1:0] r_addr_o, axi_m_araddr_o;
+  logic [DataW-1:0] rs_rdata_o;
   logic [ID_W-1:0] r_id_o, rs_rid_o, axi_m_arid_o;
   logic [7:0] r_len_o, axi_m_arlen_o;
   logic [2:0] r_size_o, axi_m_arsize_o;
@@ -335,10 +341,10 @@ module rapt_l2_read_ctrl #(
     endcase
   endfunction
 
-  function automatic logic [XLEN-1:0] merge_store_word(input logic [XLEN-1:0] old_data,
-                                                       input logic [XLEN-1:0] new_data,
-                                                       input logic [WordBytes-1:0] byte_enable);
-    logic [XLEN-1:0] merged;
+  function automatic logic [DataW-1:0] merge_store_word(input logic [DataW-1:0] old_data,
+                                                        input logic [DataW-1:0] new_data,
+                                                        input logic [WordBytes-1:0] byte_enable);
+    logic [DataW-1:0] merged;
     merged = old_data;
     for (int byte_idx = 0; byte_idx < WordBytes; byte_idx++) begin
       if (byte_enable[byte_idx]) merged[byte_idx*8+:8] = new_data[byte_idx*8+:8];
@@ -434,6 +440,7 @@ module rapt_l2_read_ctrl #(
 
   rapt_l2_prefetcher #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .ID_W(ID_W),
       .L2_LEN(L2_LEN),
       .L2_LINE_LEN(L2_LINE_LEN),
@@ -492,13 +499,20 @@ module rapt_l2_read_ctrl #(
   wire r_idle_ar_direct = r_idle_ar_take_o && !ar_cache_lookup_i
       && !ms_busy_i && !any_write_in_flight_i && !(s_awvalid_i && s_awready_i);
   wire r_bypass_wait_issue = rs == R_BYPASS_WAIT && !ms_busy_i && !any_write_in_flight_i;
+  // A directory miss reports the selected victim's metadata. Only a hit
+  // can name the target's owner. Even a complete overwrite must probe a
+  // resident owner or write back a dirty victim before changing the way.
+  wire full_put = (r_burst_fill_o || r_store_fill_o) && burst_all_full_i;
+  wire owned_put_hit = (r_burst_fill_o && burst_lookup_hit_i)
+      || (r_store_fill_o && drain_owned_hit_i);
+  wire dirty_victim = victim_state_q != 2'b00 && (victim_dirty_o || probe_release_fire_i);
   wire r_evict_probe_legacy_issue = rs == R_EVICT_PROBE && !BoomBankedStore
       && !release_pending_i && (!victim_clients_o || probe_ready_i)
       && !(r_burst_fill_o && burst_lookup_hit_i)
       && !(victim_dirty_o && victim_state_q != 2'b00)
-      && !(r_burst_fill_o && burst_all_full_i);
+      && !full_put;
   wire r_evict_b_legacy_issue = rs == R_EVICT_B && !BoomBankedStore
-      && evict_done_valid && m_bresp_i == 2'b00 && !(r_burst_fill_o && burst_all_full_i);
+      && evict_done_valid && m_bresp_i == 2'b00 && !full_put;
   wire evict_nested_release = BoomBankedStore
       && (rs == R_EVICT_PROBE || hit_probe_active) && release_dir_write_fire_i
       && release_head_addr_i[IndexMsb:IndexLsb] == r_idx_q
@@ -555,17 +569,19 @@ module rapt_l2_read_ctrl #(
     end
   end
 
+  `RAPT_SVA_IMPLY(clock, reset, L2_FULL_PUT_NO_RFO, full_put && rs != R_IDLE,
+                  rs != R_MISS_AR && rs != R_MISS_R)
   wire refill_beat_fire = rs == R_MISS_R && m_rvalid_i && m_rready_i && m_rid_i == m_arid;
   wire refill_early_fire = refill_beat_fire && !r_store_fill_o && !r_burst_fill_o
       && !r_up_done_o && r_len_o == 8'd0 && r_fill_cnt_o == r_word_o
       && m_rresp_i == 2'b00 && r_resp_o == 2'b00 && (!rs_rvalid_o || s_rready_i);
   wire refill_probe_burst_clear = rs == R_EVICT_PROBE && !release_pending_i
-      && (!victim_clients_o || probe_ready_i) && r_burst_fill_o && burst_all_full_i
-      && (burst_lookup_hit_i ? BoomBankedStore : !(victim_dirty_o && victim_state_q != 2'b00));
+      && (!victim_clients_o || probe_ready_i) && full_put
+      && (owned_put_hit ? BoomBankedStore : !dirty_victim);
   wire refill_count_clear = (r_idle_burst_branch && !burst_direct_hit_i)
       || r_idle_store_branch || r_hit_blocking_miss || refill_probe_burst_clear
       || (rs == R_EVICT_B && evict_done_valid && m_bresp_i == 2'b00
-          && r_burst_fill_o && burst_all_full_i)
+          && full_put)
       || (rs == R_BURST_HIT_MERGE && r_fill_cnt_o == L2_LINE_LEN'(LineSize - 1) && BoomBankedStore)
       || (refill_beat_fire && m_rlast_i && m_rresp_i == 2'b00
           && r_resp_o == 2'b00 && blocking_refill_streamed_i);
@@ -738,7 +754,7 @@ module rapt_l2_read_ctrl #(
   wire hit_error_advance = rs == R_ERROR && r_len_o != 8'd0 && (!rs_rvalid_o || s_rready_i);
 
   typedef struct packed {
-    logic [XLEN-1:0] data;
+    logic [DataW-1:0] data;
     logic [ID_W-1:0] id;
     logic [1:0] code;
     logic last;
@@ -801,7 +817,7 @@ module rapt_l2_read_ctrl #(
       R_ERROR:
       if (!rs_rvalid_o || s_rready_i) begin
         read_response_write = 1'b1;
-        read_response = {{XLEN{1'b0}}, r_id_o, r_resp_o, r_len_o == 8'd0};
+        read_response = {{DataW{1'b0}}, r_id_o, r_resp_o, r_len_o == 8'd0};
         if (r_response_secondary) begin
           read_response_secondary_write = 1'b1;
           read_response_secondary = 1'b1;
@@ -818,6 +834,7 @@ module rapt_l2_read_ctrl #(
 
   rapt_l2_hit_ctrl #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .LINE_LEN(L2_LINE_LEN),
       .ID_W(ID_W)
   ) u_hit_ctrl (
@@ -868,6 +885,7 @@ module rapt_l2_read_ctrl #(
 
   rapt_l2_refill_ctrl #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .LINE_LEN(L2_LINE_LEN),
       .LINE_SIZE(LineSize)
   ) u_refill_ctrl (
@@ -950,7 +968,8 @@ module rapt_l2_read_ctrl #(
             if (drain_lookup_clients_i && drain_lookup_state_i != 2'b00) rs_parent <= R_EVICT_PROBE;
             else if (drain_lookup_dirty_i && drain_lookup_state_i != 2'b00) begin
               if (evict_ready) rs_parent <= R_EVICT_AW;
-            end else if (refill_ready) rs_parent <= R_MISS_INVALIDATE;
+            end else if (burst_all_full_i) rs_parent <= R_BURST_PUT_WRITE;
+            else if (refill_ready) rs_parent <= R_MISS_INVALIDATE;
           end else if (pf_issue_o) begin
             rs_parent <= R_HIT;
           end
@@ -986,13 +1005,13 @@ module rapt_l2_read_ctrl #(
           rs_parent <= R_IDLE;
         R_EVICT_PROBE:
         if (!release_pending_i && (!victim_clients_o || probe_ready_i)) begin
-          if (r_burst_fill_o && burst_lookup_hit_i) begin
-            if (burst_all_full_i)
+          if (owned_put_hit) begin
+            if (burst_all_full_i || r_store_fill_o)
               rs_parent <= BoomBankedStore ? R_BURST_PUT_WRITE : R_INSTALL_WAIT;
             else rs_parent <= R_BURST_HIT_READ;
-          end else if (victim_dirty_o && victim_state_q != 2'b00) begin
+          end else if (dirty_victim) begin
             if (evict_ready) rs_parent <= R_EVICT_AW;
-          end else if (r_burst_fill_o && burst_all_full_i) rs_parent <= R_BURST_PUT_WRITE;
+          end else if (full_put) rs_parent <= R_BURST_PUT_WRITE;
           else if (BoomBankedStore) begin
             if (refill_ready) rs_parent <= R_MISS_INVALIDATE;
           end else if (refill_ready) rs_parent <= R_MISS_AR;
@@ -1001,7 +1020,7 @@ module rapt_l2_read_ctrl #(
         if (evict_done_valid) begin
           if (m_bresp_i != 2'b00)
             rs_parent <= r_burst_fill_o ? R_BURST_ERROR : r_store_fill_o ? R_STORE_ERROR : R_ERROR;
-          else if (r_burst_fill_o && burst_all_full_i) rs_parent <= R_BURST_PUT_WRITE;
+          else if (full_put) rs_parent <= R_BURST_PUT_WRITE;
           else if (BoomBankedStore) begin
             if (refill_ready) rs_parent <= R_MISS_INVALIDATE;
           end else if (refill_ready) rs_parent <= R_MISS_AR;
@@ -1026,6 +1045,7 @@ module rapt_l2_read_ctrl #(
                 : blocking_refill_streamed_i ? R_BURST_HIT_READ : R_INSTALL_WAIT;
           else if (r_store_fill_o)
             rs_parent <= (m_rresp_i != 2'b00 || r_resp_o != 2'b00) ? R_STORE_ERROR
+                : drain_group_i ? R_BURST_PUT_WRITE
                 : blocking_refill_streamed_i ? R_STORE_MERGE_READ : R_INSTALL_WAIT;
           else if (r_up_done_o || ((r_len_o == 8'd0) && (r_fill_cnt_o == r_word_o)
                    && (m_rresp_i == 2'b00) && (r_resp_o == 2'b00)
@@ -1162,12 +1182,13 @@ module rapt_l2_read_ctrl #(
                          || (!(burst_lookup_dirty_i && burst_lookup_state_i != 2'b00)
                              && burst_all_full_i)))
           r_selected_way_o <= burst_lookup_way_i;
+        else if (r_idle_store_branch) r_selected_way_o <= drain_lookup_way_i;
       end
       if (rs == R_HIT && !(dir_client_mark_i && !dir_write_ready_i) && !l2_sram_wblock_i
           && r_hit_i && BoomBankedStore)
         r_selected_way_o <= r_hit_way_i;
       if (rs == R_EVICT_PROBE && !release_pending_i && (!victim_clients_o || probe_ready_i)) begin
-        if (r_burst_fill_o && burst_lookup_hit_i) begin
+        if (owned_put_hit) begin
           if (!burst_all_full_i || BoomBankedStore) r_selected_way_o <= victim_way_o;
           if (burst_all_full_i && !BoomBankedStore) begin
             cache_install_o <= 1'b1;
@@ -1176,12 +1197,9 @@ module rapt_l2_read_ctrl #(
             install_tag_o <= r_tag_q;
             install_way_o <= victim_way_o;
           end
-        end else if (!(victim_dirty_o && victim_state_q != 2'b00) && r_burst_fill_o
-                     && burst_all_full_i)
-          r_selected_way_o <= victim_way_o;
+        end else if (!dirty_victim && full_put) r_selected_way_o <= victim_way_o;
       end
-      if (rs == R_EVICT_B && evict_done_valid && m_bresp_i == 2'b00
-          && r_burst_fill_o && burst_all_full_i)
+      if (rs == R_EVICT_B && evict_done_valid && m_bresp_i == 2'b00 && full_put)
         r_selected_way_o <= victim_way_o;
       if (rs == R_STORE_MERGE_LATCH)
         r_store_merge_data_o <= merge_store_word(sel_read_data_i, drain_wdata_i, drain_wstrb_i);

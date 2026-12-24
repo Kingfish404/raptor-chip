@@ -97,9 +97,9 @@ module rapt_l1d_wb_ctrl #(
     output logic probe_ready_o,
     output logic release_valid_o,
     output logic [XLEN-1:0] release_addr_o,
-    output logic [XLEN-1:0] release_data_o,
+    output logic [`RAPT_MEM_DATA_W-1:0] release_data_o,
     output logic release_has_data_o,
-    output logic release_mask_o,
+    output logic [`RAPT_MEM_DATA_W/XLEN-1:0] release_mask_o,
     output logic release_last_o
 );
   localparam logic [2:0] IDLE = 3'b000, PTWAIT = 3'b100, LD_CHECK = 3'b011,
@@ -195,18 +195,20 @@ module rapt_l1d_wb_ctrl #(
   logic [L1D_LINE_SIZE-1:0] release_mask_q;
   logic release_has_data_q;
   logic [XLEN-1:0] release_line_addr_q;
+  localparam int BeatWords = `RAPT_MEM_DATA_W / XLEN;
   logic [L1D_LINE_LEN-1:0] release_word_q;
 
   assign release_clearing = wb_state == WB_RELEASE_CLEAR;
   assign line_clearing = release_clearing || probe_clearing || local_cbo_line_clear || target_clear;
+  // Read the candidate tag in parallel with deciding whether a store
+  // needs maintenance. Only an actual probe or target can consume it.
   assign line_clear_set = release_clearing ? wb_set
       : local_cbo_line_clear ? cbo_addr[L1dLineOffset+:L1D_LEN]
-      : (!probe_valid_i && target_request) ? target_addr[L1dLineOffset+:L1D_LEN] : probe_set;
+      : probe_valid_i ? probe_set : target_addr[L1dLineOffset+:L1D_LEN];
   assign line_clear_tag = release_clearing
       ? release_line_addr_q[L1dLineOffset+L1D_LEN+:L1dTagW]
       : local_cbo_line_clear ? cbo_addr[L1dLineOffset+L1D_LEN+:L1dTagW]
-      : (!probe_valid_i && target_request)
-      ? target_addr[L1dLineOffset+L1D_LEN+:L1dTagW] : probe_tag;
+      : probe_valid_i ? probe_tag : target_addr[L1dLineOffset+L1D_LEN+:L1dTagW];
   assign mshr_evict_valid = release_clearing || (!L2Inclusive && probe_valid_i)
       || local_cbo_line_clear || target_clear;
   assign mshr_evict_addr = XLEN'({line_clear_tag, line_clear_set, {L1dLineOffset{1'b0}}});
@@ -296,17 +298,18 @@ module rapt_l1d_wb_ctrl #(
 
   wire release_victim = L2Release && (wb_victim_request || wb_store_victim || wb_fill_victim);
   wire capture_available = wb_state == WB_IDLE && !st_i.l1d_update
-      && (wb_capture_ready || release_victim) && !st_i.local_store_ready
-      && !st_i.bus_store_hit_update;
+      && (wb_capture_ready || release_victim) && !st_i.local_store_ready;
   wire local_bus_available =
       !st_i.lsu_bus_write_pending_q && !req_i.bus_posted_busy && !l1d_is_ld_d;
   wire ordinary_state = l1d_is_idle || l1d_is_ld_a || l1d_is_ptwait || l1d_is_ld_check;
   logic ordinary_reserved_q;
   assign dma_busy_o = WriteBack && (store_mshr_pending || wb_busy || wb_state != WB_IDLE
       || st_i.l1d_update || ordinary_reserved_q);
+  // On the local bus a hit update requires a pending write. Exclude it
+  // with the registered pending bit, keeping bus ready off the L2 request.
   wire ordinary_base = (!dma_hold_i || store_mshr_pending || ordinary_reserved_q)
       && capture_available && ordinary_state
-      && (L2Inclusive ? req_i.bus_idle : local_bus_available)
+      && (L2Inclusive ? req_i.bus_idle && !st_i.bus_store_hit_update : local_bus_available)
       && ordinary_request && (dirty_any || release_victim);
   wire ordinary_candidate = ordinary_base && !probe_window_i;
   always_ff @(posedge clock) begin
@@ -314,16 +317,18 @@ module rapt_l1d_wb_ctrl #(
         && (ordinary_candidate || (L2Inclusive && ordinary_reserved_q && ordinary_base));
   end
   wire ordinary_start = ordinary_candidate && (!L2Inclusive || ordinary_reserved_q);
-  wire probe_start = capture_available && probe_dirty_request && !wb_busy
+  wire probe_start = capture_available && !st_i.bus_store_hit_update
+      && probe_dirty_request && !wb_busy
       && (L2Inclusive || dma_hold_i || local_bus_available) && (dirty_any || release_victim);
   wire wb_start = probe_valid_i ? probe_start : ordinary_start;
   wire ordinary_pending = L2Inclusive ? ordinary_reserved_q : ordinary_start;
   assign writeback_bus_pending_o = WriteBack && !probe_valid_i
       && (ordinary_pending || (wb_state != WB_IDLE && !wb_probe_mode) || wb_busy);
 
-  wire wb_queue_hold = (wb_busy && (L2Inclusive || probe_valid_i || wb_global_request
+  wire wb_queue_busy = (wb_busy && (L2Inclusive || probe_valid_i || wb_global_request
       || (l1d_is_ld_a && !cacheable_r && req_i.ordered)))
-      || (target_request && wb_target_hold)
+      || (target_request && wb_target_hold);
+  wire wb_queue_hold = wb_queue_busy
       || (l1d_is_ld_a && wb_read_match && (!mshr_eligible || mshr_buffered || |load_way_hit));
   wire probe_hold = WriteBack && ((dirty_any && wb_drain_request)
       || wb_queue_hold
@@ -347,13 +352,17 @@ module rapt_l1d_wb_ctrl #(
           || wb_state != WB_IDLE || writeback_error
           || (st_i.update_dirty && st_i.l1d_update)
           || (L2Release && (load_victim_request || wb_fill_victim)));
+  // A tag hit implies LD_A and a matching way. A queued victim at this
+  // address always blocks the hit, independently of the MSHR lookup.
   assign load_hit_wb_hold = WriteBack
       && ((dirty_any && (wb_probe_dirty_hold || wb_global_pending))
-          || wb_queue_hold
+          || wb_queue_busy || wb_read_match
           || target_dirty_request
           || wb_state != WB_IDLE || writeback_error
           || (st_i.update_dirty && st_i.l1d_update));
   `RAPT_SVA_IMPLY(clock, reset, L1D_LOAD_HOLD_EQUIVALENT, l1d_is_ld_a, load_miss_wb_hold == wb_hold)
+  `RAPT_SVA_IMPLY(clock, reset, L1D_HIT_QUEUE_HOLD, ld_i.tag_hit,
+                  wb_queue_hold == (wb_queue_busy || wb_read_match))
 
   assign writeback_idle = (!WriteBack || (!dirty_any && !wb_busy && wb_state == WB_IDLE
       && !writeback_error && !st_i.l1d_update && !store_mshr_pending)) && !req_i.bus_posted_busy;
@@ -369,12 +378,13 @@ module rapt_l1d_wb_ctrl #(
 
   assign release_valid_o = wb_state == WB_RELEASE_SEND;
   assign release_addr_o = release_line_addr_q | (XLEN'(release_word_q) << L1dOffsetBits);
-  assign release_data_o = release_line_q[release_word_q*XLEN+:XLEN];
+  assign release_data_o = release_line_q[release_word_q*XLEN+:`RAPT_MEM_DATA_W];
   assign release_has_data_o = release_has_data_q;
   `RAPT_SVA_IMPLY(clock, reset, L1D_RELEASE_HAS_DATA, release_valid_o,
                   release_has_data_q == (|release_mask_q))
-  assign release_mask_o = release_mask_q[release_word_q];
-  assign release_last_o = !release_has_data_o || &release_word_q;
+  assign release_mask_o = release_mask_q[release_word_q+:BeatWords];
+  assign release_last_o = !release_has_data_o
+      || release_word_q == L1D_LINE_LEN'(L1D_LINE_SIZE - BeatWords);
 
   logic store_lost_q;
   always_ff @(posedge clock) begin
@@ -442,7 +452,7 @@ module rapt_l1d_wb_ctrl #(
         WB_RELEASE_SEND:
         if (release_valid_o && release_ready_i) begin
           if (release_last_o) wb_state <= WB_RELEASE_ACK;
-          else release_word_q <= release_word_q + 1'b1;
+          else release_word_q <= release_word_q + L1D_LINE_LEN'(BeatWords);
         end
         WB_RELEASE_ACK: if (release_ack_i) wb_state <= WB_CLEAN;
         WB_RELEASE_CLEAR: begin

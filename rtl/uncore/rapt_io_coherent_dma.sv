@@ -39,6 +39,9 @@ module rapt_io_coherent_dma #(
   localparam int ByteBits = $clog2(Bytes);
   localparam int LineBits = $clog2(`RAPT_CACHE_LINE_BYTES);
   localparam int Words = 1 << (LineBits - ByteBits);
+  localparam bit PackLine = XLEN == 64 && `RAPT_MEM_DATA_W == 128 && LineBits == 6
+      && rapt_pkg::L2LinkConfig.cache && rapt_pkg::L2LinkConfig.store_writeback
+      && rapt_pkg::L2LinkConfig.line_offset == 6 && !rapt_pkg::L2LinkConfig.inclusive;
   typedef logic [LineBits-ByteBits-1:0] word_t;
   typedef enum logic [3:0] {
     Idle,
@@ -114,13 +117,17 @@ module rapt_io_coherent_dma #(
   logic [XLEN-1:0] addr_q, wdata_q, rdata_q;
   logic [Bytes-1:0] wstrb_q;
   logic [NHARTS-1:0] pending_q;
+  logic line_q, line_ready, line_bad;
+  logic [`RAPT_MEM_DATA_W-1:0] line_data;
+  logic [`RAPT_MEM_DATA_W/8-1:0] line_strb;
   wire rd_offer = rd_pending_q && !rvalid_q;
-  wire wr_offer = wr_pending_q && dma_i.wvalid;
+  wire wr_offer = wr_pending_q && (line_q ? line_ready : dma_i.wvalid);
   wire pick_write = wr_offer && (!rd_offer || prefer_write_q);
   wire pick = state_q == Idle && (start_allowed_i || writeback_error_o) && !reset;
   wire start = pick && (rd_offer || wr_offer);
   wire read_space = !rvalid_q || dma_i.rready;
-  wire done = (state_q == ReadR && mem.rd_rsp_valid && read_space) || (state_q == WriteB && mem.wr_rsp_valid)
+  wire done = (state_q == ReadR && mem.rd_rsp_valid && read_space)
+      || (state_q == WriteB && mem.wr_rsp_valid)
       || state_q == Reject;
   wire failed = state_q == Reject || (write_q ? mem.wr_rsp_error : mem.rd_rsp_error);
   wire [11:0] wr_next_off = next_offset(wr_q);
@@ -134,7 +141,7 @@ module rapt_io_coherent_dma #(
   wire wr_same_line = stays_in_line(wr_q);
   wire rd_same_line = stays_in_line(rd_q);
   wire wr_fast_ok = (state_q == WriteB) && write_q && mem.wr_rsp_valid && !mem.wr_rsp_error
-      && !bad_q && !wr_q.bad && !writeback_error_o
+      && !line_q && !bad_q && !wr_q.bad && !writeback_error_o
       && (wr_q.left != 8'd0) && wr_same_line && !reset;
   wire wr_fast_fire = wr_fast_ok && dma_i.wvalid
       && (dma_i.wlast == (wr_q.left == 8'd1));
@@ -146,7 +153,8 @@ module rapt_io_coherent_dma #(
   assign idle_o = state_q == Idle && !rd_pending_q && !wr_pending_q && !rvalid_q && !bvalid_q;
   assign dma_o.arready = !reset && !block_i && !rd_pending_q && !rvalid_q;
   assign dma_o.awready = !reset && !block_i && !wr_pending_q && !bvalid_q;
-  assign dma_o.wready = (pick && wr_pending_q && (!rd_offer || prefer_write_q)) || wr_fast_fire;
+  assign dma_o.wready = line_q ? !line_ready && !reset
+      : (pick && wr_pending_q && (!rd_offer || prefer_write_q)) || wr_fast_fire;
   assign dma_o.rvalid = rvalid_q;
   assign dma_o.rlast = rlast_q;
   assign dma_o.rdata = rdata_q;
@@ -163,6 +171,39 @@ module rapt_io_coherent_dma #(
   assign probe_valid_o = state_q == Probe ? pending_q : '0;
   assign probe_addr_o = {addr_q[XLEN-1:LineBits], {LineBits{1'b0}}};
   assign release_ready_o = WriteBack && state_q == Probe;
+
+  // Collect exactly one aligned INCR line before requesting ownership. A
+  // stalled W channel cannot hold the harts or interrupt a partially issued
+  // L2 burst. Preserve sparse strobes so L2 can fetch any uncovered bytes.
+  if (PackLine) begin : g_line
+    logic [3:0] count_q;
+    logic [511:0] data_q;
+    logic [63:0] strb_q;
+    assign line_ready = count_q[3];
+    assign line_data = data_q[addr_q[5:4]*128+:128];
+    assign line_strb = strb_q[addr_q[5:4]*16+:16];
+    always_ff @(posedge clock) begin
+      if (reset || (done && write_q)) line_q <= 1'b0;
+      else if (dma_i.aw.valid && dma_o.awready) begin
+        line_q <= dma_i.aw.burst == 2'b01 && dma_i.aw.size == 3 && dma_i.aw.len == 7
+            && dma_i.aw.addr[5:0] == 0 && rapt_pkg::addr_cacheable(dma_i.aw.addr)
+            && rapt_pkg::addr_cacheable(dma_i.aw.addr | XLEN'(63));
+        count_q <= '0;
+        line_bad <= 1'b0;
+      end else if (line_q && dma_i.wvalid && dma_o.wready) begin
+        data_q[count_q[2:0]*64+:64] <= dma_i.wdata;
+        strb_q[count_q[2:0]*8+:8] <= dma_i.wstrb;
+        count_q <= count_q + 1'b1;
+        if (dma_i.wlast != (count_q == 7)) line_bad <= 1'b1;
+      end
+    end
+  end else begin : g_scalar
+    assign line_q = 1'b0;
+    assign line_ready = 1'b0;
+    assign line_bad = 1'b0;
+    assign line_data = '0;
+    assign line_strb = '0;
+  end
 
   wire flush_response = state_q == FlushB;
   logic [Words-1:0] dirty_q;
@@ -208,13 +249,17 @@ module rapt_io_coherent_dma #(
   assign mem.rd_req_noallocate = 1'b0;
   assign rd_cacheable_o = rapt_pkg::addr_cacheable(addr_q);
   assign mem.rd_rsp_ready = state_q == ReadR || state_q == ReadDrain;
+  wire send_line = line_q && state_q == Access && write_q;
+  assign mem.wr_req_line = send_line;
   assign mem.wr_req_valid = (flush_word && |dirty_q) || (state_q == Access && write_q);
   assign mem.wr_req_addr = flush_word
       ? {addr_q[XLEN-1:LineBits], word_idx, {ByteBits{1'b0}}} : word_addr;
-  assign mem.wr_req_data = flush_word ? flush_data : wdata_q;
-  assign mem.wr_req_strb = flush_word ? '1 : wstrb_q;
+  assign mem.wr_req_data = send_line ? line_data
+      : `RAPT_MEM_DATA_W'(flush_word ? flush_data : wdata_q);
+  assign mem.wr_req_strb = send_line ? line_strb
+      : (`RAPT_MEM_DATA_W/8)'(flush_word ? {Bytes{1'b1}} : wstrb_q);
   assign mem.wr_req_zero = 1'b0;
-  assign mem.wr_req_size = 3'(ByteBits);
+  assign mem.wr_req_size = send_line ? 3'd4 : 3'(ByteBits);
   assign mem.wr_req_id = '0;
   assign mem.wr_req_pbmt = '0;
   assign mem.wr_rsp_ready = flush_response || state_q == WriteB;
@@ -244,7 +289,7 @@ module rapt_io_coherent_dma #(
         wr_q.addr[11:0] <= next_offset(wr_q);
         wr_q.left <= wr_q.left - 1'b1;
         wr_error_q <= wr_error_q || failed;
-        if (wr_q.left == 0) begin
+        if (line_q || wr_q.left == 0) begin
           wr_pending_q <= 1'b0;
           bvalid_q <= 1'b1;
           bresp_q <= wr_q.bad ? 2'b11 : {wr_error_q || failed, 1'b0};
@@ -255,7 +300,8 @@ module rapt_io_coherent_dma #(
         rd_pending_q <= rd_q.left != 0;
         rvalid_q <= 1'b1;
         rlast_q <= rd_q.left == 0;
-        rdata_q <= state_q == Reject ? '0 : mem.rd_rsp_data;
+        rdata_q <= state_q == Reject ? '0 :
+            mem.rd_rsp_data[(int'(rd_q.addr[ByteBits]) % (`RAPT_MEM_DATA_W/XLEN))*XLEN+:XLEN];
         rresp_q <= rd_q.bad ? 2'b11 : {failed, 1'b0};
       end
 
@@ -267,7 +313,8 @@ module rapt_io_coherent_dma #(
           if (!writeback_error_o) addr_q <= pick_write ? wr_q.addr : rd_q.addr;
           wdata_q <= dma_i.wdata;
           wstrb_q <= dma_i.wstrb;
-          bad_q <= pick_write ? wr_q.bad || (dma_i.wlast != (wr_q.left == 0)) : rd_q.bad;
+          bad_q <= pick_write ? wr_q.bad || (line_q ? line_bad : dma_i.wlast != (wr_q.left == 0))
+              : rd_q.bad;
           state_q <= writeback_error_o ? Reject : Drain;
         end
         Drain: begin
@@ -292,9 +339,13 @@ module rapt_io_coherent_dma #(
           if (mem.wr_rsp_error) writeback_error_o <= 1'b1;
           state_q <= mem.wr_rsp_error ? Reject : Flush;
         end
-        Access: if (write_q ? mem.wr_req_ready : mem.rd_req_ready)
-          state_q <= write_q ? WriteB : ReadR;
-        ReadR: if (mem.rd_rsp_valid) begin
+        Access:
+        if (write_q ? mem.wr_req_ready : mem.rd_req_ready) begin
+          if (send_line && !(&addr_q[5:4])) addr_q[5:4] <= addr_q[5:4] + 1'b1;
+          else state_q <= write_q ? WriteB : ReadR;
+        end
+        ReadR:
+        if (mem.rd_rsp_valid) begin
           // The response register normally turns over every cycle. On a
           // stall, drain the unused RAM suffix without advancing rd_q. Resume
           // at the first undelivered word after a fresh ownership transfer.

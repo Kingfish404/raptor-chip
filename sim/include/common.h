@@ -277,6 +277,8 @@ typedef struct
   uint8_t *mcountinhibit;
   uint8_t *mstateen_se0;
   uint8_t *mstateen0_envcfg;
+  // Deferred fixed-point retirement observation (NPC only).
+  uint8_t *vector_fixed_pending;
 } NPCState;
 
 typedef struct

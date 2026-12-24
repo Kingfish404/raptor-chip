@@ -2,6 +2,7 @@
 // capture its request and advance the address, word, and remaining beat count.
 module rapt_l2_hit_ctrl #(
     parameter int XLEN = 64,
+    parameter int DataW = XLEN,
     parameter int LINE_LEN = 3,
     parameter int ID_W = 4
 ) (
@@ -35,7 +36,7 @@ module rapt_l2_hit_ctrl #(
     output logic [LINE_LEN-1:0] word_o,
     output logic [7:0] len_o,
     input  logic response_write_i,
-    input  logic [XLEN-1:0] response_data_i,
+    input  logic [DataW-1:0] response_data_i,
     input  logic [ID_W-1:0] response_id_i,
     input  logic [1:0] response_code_i,
     input  logic response_last_i,
@@ -43,7 +44,7 @@ module rapt_l2_hit_ctrl #(
     input  logic response_secondary_i,
     input  logic response_ready_i,
     output logic response_valid_o,
-    output logic [XLEN-1:0] response_data_o,
+    output logic [DataW-1:0] response_data_o,
     output logic [ID_W-1:0] response_id_o,
     output logic [1:0] response_code_o,
     output logic response_last_o,

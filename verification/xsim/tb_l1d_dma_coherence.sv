@@ -18,6 +18,8 @@ module tb_l1d_dma_coherence #(
 );
   localparam int XLEN = `RAPT_XLEN;
   localparam int Bytes = XLEN / 8;
+  localparam int BeatBytes = `RAPT_MEM_DATA_W / 8;
+  localparam int BeatWords = BeatBytes / Bytes;
   localparam int LineBytes = `RAPT_CACHE_LINE_BYTES;
   localparam int LineWords = LineBytes / Bytes;
   localparam int SetBits = 2;
@@ -51,8 +53,10 @@ module tb_l1d_dma_coherence #(
   logic [XLEN-1:0] probe_addr = '0;
   logic probe_release_valid, probe_release_ready = 1'b0;
   logic [XLEN-1:0] probe_release_addr, probe_release_data;
-  logic release_valid, release_has_data, release_mask, release_last;
-  logic [XLEN-1:0] release_addr, release_data;
+  logic release_valid, release_has_data, release_last;
+  logic [BeatWords-1:0] release_mask;
+  logic [`RAPT_MEM_DATA_W-1:0] release_data;
+  logic [XLEN-1:0] release_addr;
   logic release_ready = 1'b1, release_ack = 1'b0;
 
   rapt_l1d #(
@@ -134,7 +138,7 @@ module tb_l1d_dma_coherence #(
 
   // Minimal controllable downstream memory & parked MMIO responder.
   logic hold_mmio_on_dma_busy = 1'b0;
-  logic hold_wr_rsp = 1'b0;
+  logic hold_wr_rsp = 1'b0, stall_w = 1'b0;
   logic rd_busy = 1'b0, wr_busy = 1'b0;
   logic [XLEN-1:0] rd_addr_q = '0, wr_addr_q = '0;
   logic [3:0] rd_id_q = '0, wr_id_q = '0;
@@ -150,14 +154,17 @@ module tb_l1d_dma_coherence #(
   assign l1i_bus.noallocate = 1'b0;
 
   assign mem.rd_req_ready = !reset && !rd_busy;
-  assign mem.wr_req_ready = !reset && !wr_busy;
+  assign mem.wr_req_ready = !reset && !wr_busy && !stall_w;
   wire mmio_rsp_blocked = hold_mmio_on_dma_busy && (rd_addr_q == MmioAddr) && dma_busy;
   assign mem.rd_rsp_valid = !reset && rd_busy && !mmio_rsp_blocked;
   assign mem.rd_rsp_last = rd_rem_q == 8'd0;
   assign mem.rd_rsp_id = rd_id_q;
   assign mem.rd_rsp_error = 1'b0;
-  assign mem.rd_rsp_data = (rd_addr_q == MmioAddr)
-      ? XLEN'('h1357_2468) : (rd_addr_q ^ XLEN'('h0000_55aa));
+  for (genvar lane = 0; lane < BeatWords; lane++) begin : g_read
+    wire [XLEN-1:0] addr = (rd_addr_q & ~XLEN'(BeatBytes - 1)) + XLEN'(lane * Bytes);
+    assign mem.rd_rsp_data[lane*XLEN+:XLEN] = addr == MmioAddr
+        ? XLEN'('h1357_2468) : (addr ^ XLEN'('h0000_55aa));
+  end
   assign mem.wr_rsp_valid = !reset && wr_busy && !hold_wr_rsp;
   assign mem.wr_rsp_id = wr_id_q;
   assign mem.wr_rsp_error = 1'b0;
@@ -175,6 +182,11 @@ module tb_l1d_dma_coherence #(
       if (probe_release_valid && probe_release_ready) probe_rel_beats <= probe_rel_beats + 1;
 
       if (mem.rd_req_valid && mem.rd_req_ready) begin
+        if (mem.rd_req_len != 0 && (mem.rd_req_len != 8'(LineBytes/BeatBytes-1)
+            || mem.rd_req_size != 3'($clog2(
+                BeatBytes
+            ))))
+          $fatal(1, "wrong refill shape");
         rd_busy <= 1'b1;
         rd_addr_q <= mem.rd_req_addr;
         rd_id_q <= mem.rd_req_id;
@@ -183,12 +195,12 @@ module tb_l1d_dma_coherence #(
         if (rd_rem_q == 8'd0) rd_busy <= 1'b0;
         else begin
           rd_rem_q <= rd_rem_q - 8'd1;
-          rd_addr_q <= rd_addr_q + XLEN'(Bytes);
+          rd_addr_q <= rd_addr_q + XLEN'(BeatBytes);
         end
       end
 
       if (mem.wr_req_valid && mem.wr_req_ready) begin
-        wr_busy <= 1'b1;
+        wr_busy <= !mem.wr_req_line || &mem.wr_req_addr[5:$clog2(BeatBytes)];
         wr_addr_q <= mem.wr_req_addr;
         wr_id_q <= mem.wr_req_id;
       end else if (mem.wr_rsp_valid && mem.wr_rsp_ready) begin
@@ -329,8 +341,7 @@ module tb_l1d_dma_coherence #(
       probe_window = 1'b0;
       wait_idle(120);
       do_load(BaseRam, 80, rdata);
-      if (rdata[15:0] != 16'hbeef)
-        $fatal(1, "Bug #3 store bytes lost after probe: got %h", rdata);
+      if (rdata[15:0] != 16'hbeef) $fatal(1, "Bug #3 store bytes lost after probe: got %h", rdata);
       $display("PASS: RV%0d Bug #3 invalidate_line preserves store_dirty MSHR", XLEN);
     end
   endtask
@@ -415,10 +426,9 @@ module tb_l1d_dma_coherence #(
       if (c >= 80) $fatal(1, "Bug #4 AB-BA deadlock: probe_ready never asserted");
       wait_idle(80);
       do_load(addr_set1_dirty, 80, rdata);
-      if (rdata[31:0] != 32'h1122_3344)
-        $fatal(1, "Bug #4 dirty set 1 corrupted: got %h", rdata);
-      $display("PASS: RV%0d Bug #4 wb_probe_mode does not alias bus store hit_w (inc=%0d)",
-               XLEN, L2Inclusive);
+      if (rdata[31:0] != 32'h1122_3344) $fatal(1, "Bug #4 dirty set 1 corrupted: got %h", rdata);
+      $display("PASS: RV%0d Bug #4 wb_probe_mode does not alias bus store hit_w (inc=%0d)", XLEN,
+               L2Inclusive);
     end
   endtask
 
@@ -479,13 +489,65 @@ module tb_l1d_dma_coherence #(
       end
       if (c >= 120) $fatal(1, "Bug #2b livelock: local_store starved under dma_hold + loads");
       wait_idle(80);
-      $display("PASS: RV%0d Bug #2/#2b inclusive dma_hold fairness (rel=%0d)",
-               XLEN, release_count - rel_before);
+      $display("PASS: RV%0d Bug #2/#2b inclusive dma_hold fairness (rel=%0d)", XLEN,
+               release_count - rel_before);
     end
+  endtask
+
+  // A partial store to the high lane precedes the refill. Its low byte
+  // must survive without changing any other byte in either lane.
+  task automatic test_line_beats;
+    logic [XLEN-1:0] data, addr, expected;
+    int accepted;
+    step_reset();
+    do_store(BaseRam + XLEN'(Bytes), XLEN'('hdb), 8'h01, 0, 80);
+    for (int word_idx = 0; word_idx < LineWords; word_idx++) begin
+      addr = BaseRam + XLEN'(word_idx * Bytes);
+      do_load(addr, 80, data);
+      expected = addr ^ XLEN'('h55aa);
+      if (word_idx == 1) expected[7:0] = 8'hdb;
+      if (data != expected) $fatal(1, "word %0d data %h expected %h", word_idx, data, expected);
+    end
+
+    for (int word_idx = 0; word_idx < LineWords; word_idx++)
+      do_store(BaseRam + XLEN'(word_idx * Bytes), XLEN'(word_idx + 32), XLEN == 64 ? 8'hff : 8'h0f,
+               0, 80);
+    wait_idle(100);
+    accepted = 0;
+    @(negedge clock);
+    writeback_drain = 1;
+    hold_wr_rsp = 1;
+    for (int cycle = 0; cycle < 100; cycle++) begin
+      @(posedge clock);
+      if (mem.wr_req_valid) begin
+        if (!mem.wr_req_line || mem.wr_req_addr != BaseRam + XLEN'(accepted*BeatBytes)
+            || mem.wr_req_strb != '1 || mem.wr_req_size != 3'($clog2(
+                BeatBytes
+            )))
+          $fatal(1, "writeback beat %0d framing", accepted);
+        for (int lane = 0; lane < BeatWords; lane++)
+        if (mem.wr_req_data[lane*XLEN+:XLEN] != XLEN'(accepted * BeatWords + lane + 32))
+          $fatal(1, "writeback beat %0d lane %0d", accepted, lane);
+        if (mem.wr_req_ready) accepted++;
+      end
+      if (accepted == LineWords / BeatWords) break;
+      @(negedge clock);
+      stall_w = accepted == 1 && !stall_w;
+    end
+    if (accepted != LineWords / BeatWords) $fatal(1, "incomplete writeback");
+    repeat (4) begin
+      @(negedge clock);
+      if (!dut.wb_busy || writeback_idle || mem.wr_req_valid)
+        $fatal(1, "dirty ownership lost before B");
+    end
+    hold_wr_rsp = 0;
+    wait_idle(100);
+    $display("PASS: merged refill, stalled %0d-beat writeback, single B", accepted);
   endtask
 
   initial begin
     if (!L2Inclusive) begin
+      if (BeatWords > 1) test_line_beats();
       test_mmio_load_drains_store_mshr();
       test_probe_preserves_store_dirty_mshr();
     end else begin

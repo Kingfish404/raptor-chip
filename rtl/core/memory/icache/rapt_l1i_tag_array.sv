@@ -9,7 +9,8 @@ module rapt_l1i_tag_array #(
     parameter unsigned L1I_N_WAYS = `RAPT_L1I_N_WAYS,
     parameter unsigned L1iTagW = 22,
     parameter unsigned L1iSize = 2 ** L1I_LEN,
-    parameter unsigned L1iWayW = L1I_N_WAYS > 1 ? $clog2(L1I_N_WAYS) : 1
+    parameter unsigned L1iWayW = L1I_N_WAYS > 1 ? $clog2(L1I_N_WAYS) : 1,
+    parameter int InstallW = 64
 ) (
     input logic clock,
     input logic reset,
@@ -56,7 +57,8 @@ module rapt_l1i_tag_array #(
 
 `ifdef RAPT_SVA_ACTIVE
   wire [L1I_LINE_SIZE-1:0] fill_word_mask =
-      (install_pair_q ? L1I_LINE_SIZE'(3) : L1I_LINE_SIZE'(1)) << install_valid_off_q;
+      (install_pair_q ? L1I_LINE_SIZE'({(InstallW/32){1'b1}}) : L1I_LINE_SIZE'(1))
+      << install_valid_off_q;
 `endif
 
   // The second tag read tracks the line containing pc+4, which also
@@ -95,7 +97,8 @@ module rapt_l1i_tag_array #(
     for (genvar word_idx = 0; word_idx < L1I_LINE_SIZE; word_idx++) begin : g_word
       logic words[L1iSize];
       wire selected_word = install_valid_off_q == L1I_LINE_LEN'(word_idx)
-          || (install_pair_q && install_valid_off_q == L1I_LINE_LEN'(word_idx & ~1));
+          || (install_pair_q
+              && install_valid_off_q == L1I_LINE_LEN'(word_idx & ~(InstallW/32 - 1)));
       always_ff @(posedge clock) begin
         if (fill_write && (!fill_tag_match[w] || selected_word))
           words[install_valid_idx_q] <= selected_word;

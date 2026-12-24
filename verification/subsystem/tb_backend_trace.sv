@@ -31,6 +31,7 @@ module tb_backend_trace;
   logic [7:0] restore_phr;
   logic sim_finish;
   logic [31:0] sim_exit_code;
+  int cycles;
 
   rapt_debug_if debug ();
   assign debug.enable = 1'b0;
@@ -135,7 +136,7 @@ module tb_backend_trace;
   logic [31:0] trace_inst[MaxTrace];
   rapt_pkg::fetch_slot_t fetched[rapt_pkg::DecodeWidth];
   rapt_pkg::decoded_slot_t decoded[rapt_pkg::DecodeWidth];
-  int trace_count, image_size, feed_index, commit_index, feed_width, cycles;
+  int trace_count, image_size, feed_index, commit_index, feed_width;
 `ifdef RAPT_V_EXTENSION
   int vector_issued, vector_completed, vector_configs, vector_authorized_cycles, vector_write_wait;
   bit vector_fault_seen;
@@ -317,26 +318,33 @@ module tb_backend_trace;
       if (dut.rou_cmu.slot[c].valid && dut.rou_cmu.slot[c].vset) vector_configs++;
       if (dut.vector_wb) begin
         if (dut.vector_trap && $test$plusargs("VECTOR_STORE_FAULT")) begin
-          if (dut.vector_cause != XLEN'(7) || dut.vector_tval != XLEN'(32'sh80001008)
-              || dut.vpu.u_vpu.vstart != 2 || vector_write_wait < 12)
+          logic [31:0] fault_addr;
+          if (!$value$plusargs("VECTOR_B_FAULT=%h", fault_addr))
+            $fatal(1, "Missing vector store fault address");
+          // The LUI sign-extends on RV64. Sample the live trap on its handshake.
+          if (dut.vector_cause != XLEN'(7) || dut.vector_tval != XLEN'($signed(
+                  fault_addr
+              )) || vector_write_wait < 12)
             $fatal(
                 1,
-                "vector store fault cause=%h tval=%h vstart=%0d wait=%0d",
+                "vector store fault cause=%h tval=%h wait=%0d",
                 dut.vector_cause,
                 dut.vector_tval,
-                dut.vpu.u_vpu.vstart,
                 vector_write_wait
             );
-          // fault.bin forms its RV64 base with a sign-extending LUI and stores
-          // three e32 elements. Check their bytes independently of the AXI width.
+          // Fast response may write vstart on this very edge. Check the
+          // architectural CSR and all three e32 words after the NBA update.
+          @(negedge clock);
+          if (dut.vpu.u_vpu.vstart != 2)
+            $fatal(1, "vector store fault vstart=%0d", dut.vpu.u_vpu.vstart);
           for (int b = 0; b < 12; b++) begin
             if (external_memory.memory_model.rd_byte(
-                    32'h80001000 + b
+                    fault_addr - 8 + b
                 ) != ((b == 0 || b == 4) ? 8'd5 : 8'd0))
               $fatal(1, "vector store fault prefix mismatch at byte %0d", b);
           end
           vector_fault_seen = 1;
-          $display("PASS vector store fault vstart=2 tval=%h wait=%0d", dut.vector_tval,
+          $display("PASS vector store fault vstart=2 tval=%h wait=%0d", XLEN'($signed(fault_addr)),
                    vector_write_wait);
           $finish;
         end else if (dut.vector_trap) $fatal(1, "unexpected vector trap: %h", dut.vector_cause);

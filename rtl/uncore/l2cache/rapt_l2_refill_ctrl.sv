@@ -2,6 +2,7 @@
 // phase; the data ports own the returned line and its merge writes.
 module rapt_l2_refill_ctrl #(
     parameter int XLEN = 64,
+    parameter int DataW = XLEN,
     parameter int LINE_LEN = 3,
     parameter int LINE_SIZE = 8
 ) (
@@ -15,18 +16,18 @@ module rapt_l2_refill_ctrl #(
     input  logic ar_done_i,
     input  logic merge_valid_i,
     input  logic [LINE_LEN-1:0] merge_word_i,
-    input  logic [XLEN-1:0] merge_old_i,
-    input  logic [XLEN-1:0] merge_data_i,
-    input  logic [XLEN/8-1:0] merge_mask_i,
+    input  logic [DataW-1:0] merge_old_i,
+    input  logic [DataW-1:0] merge_data_i,
+    input  logic [DataW/8-1:0] merge_mask_i,
     input  logic beat_valid_i,
     input  logic beat_streamed_i,
     input  logic [LINE_LEN-1:0] beat_word_i,
-    input  logic [XLEN-1:0] beat_data_i,
+    input  logic [DataW-1:0] beat_data_i,
     input  logic beat_store_i,
     input  logic [LINE_LEN-1:0] wanted_word_i,
-    input  logic [XLEN-1:0] store_data_i,
-    input  logic [XLEN/8-1:0] store_mask_i,
-    output logic [XLEN-1:0] line_o[LINE_SIZE],
+    input  logic [DataW-1:0] store_data_i,
+    input  logic [DataW/8-1:0] store_mask_i,
+    output logic [DataW-1:0] line_o[LINE_SIZE],
     input  logic count_clear_i,
     input  logic count_inc_i,
     output logic [LINE_LEN-1:0] count_o,
@@ -46,12 +47,12 @@ module rapt_l2_refill_ctrl #(
   assign ready_o = !valid_i;
   assign phase_o = started_q ? phase_q : (start_ar_i ? AR : INVALIDATE);
 
-  function automatic logic [XLEN-1:0] merge_word(input logic [XLEN-1:0] old_data,
-                                                 input logic [XLEN-1:0] new_data,
-                                                 input logic [XLEN/8-1:0] mask);
-    logic [XLEN-1:0] result;
+  function automatic logic [DataW-1:0] merge_word(input logic [DataW-1:0] old_data,
+                                                  input logic [DataW-1:0] new_data,
+                                                  input logic [DataW/8-1:0] mask);
+    logic [DataW-1:0] result;
     result = old_data;
-    for (int byte_idx = 0; byte_idx < XLEN / 8; byte_idx++)
+    for (int byte_idx = 0; byte_idx < DataW / 8; byte_idx++)
     if (mask[byte_idx]) result[byte_idx*8+:8] = new_data[byte_idx*8+:8];
     return result;
   endfunction

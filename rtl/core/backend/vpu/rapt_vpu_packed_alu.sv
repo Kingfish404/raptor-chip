@@ -161,7 +161,21 @@ module rapt_vpu_packed_alu #(
       wire sign_fill = fixed_point ? fixed_op[0] : funct6 == 6'h29;
       wire [Width-1:0] high = rotate ? low : {Width{sign_fill && a[Width-1]}};
       wire guard_bit;
-      assign {shifted, guard_bit} = (Width+1)'({high, low, 1'b0} >> amount);
+      // Keep each lane's shifter local. Cross-lane resource sharing would
+      // put write arbitration and saturation enables on the data inputs.
+      logic [2*Width:0] shift_data;
+      logic [Width-1:0] retained;
+      always_comb begin
+        shift_data = {high, low, 1'b0};
+        retained = '1;
+        for (int step = 0; step < ShiftBits; step++) begin
+          if (amount[step]) begin
+            shift_data = shift_data >> (1 << step);
+            retained = retained << (1 << step);
+          end
+        end
+      end
+      assign {shifted, guard_bit} = shift_data[Width:0];
       assign shifts[s][i*Width+:Width] = left ? reversed_shift : shifted;
 
       wire extension = fixed_op[0] ? ts ^ overflow : carry;
@@ -171,7 +185,7 @@ module rapt_vpu_packed_alu #(
 
       // A right shift of zero discards nothing. The mask excludes the
       // rounding bit, which travels through the common barrel shifter.
-      wire [Width-1:0] discarded = ~( {Width{1'b1}} << amount);
+      wire [Width-1:0] discarded = ~retained;
       wire sticky = fixed_op[3] && |((a << 1) & discarded);
       wire half = fixed_op[3] ? guard_bit : total[0];
       wire [Width-1:0] base = fixed_op[3] ? shifted : {extension, total[Width-1:1]};

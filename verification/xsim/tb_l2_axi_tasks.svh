@@ -39,14 +39,15 @@ endtask
 
 
 task automatic send_l2_aw(input logic [XLEN-1:0] addr, input logic [IdW-1:0] id,
-                          input logic [3:0] cache_attr = 4'hf);
+                          input logic [3:0] cache_attr = 4'hf,
+                          input logic [2:0] size = 3'($clog2(XLEN / 8)));
   bit accepted;
   begin
     axi_s.awaddr = addr;
     axi_s.awcache = cache_attr;
     axi_s.awid = id;
     axi_s.awlen = 8'd0;
-    axi_s.awsize = 3'($clog2(XLEN / 8));
+    axi_s.awsize = size;
     axi_s.awburst = 2'b01;
     axi_s.awvalid = 1'b1;
     accepted = 1'b0;
@@ -60,7 +61,8 @@ task automatic send_l2_aw(input logic [XLEN-1:0] addr, input logic [IdW-1:0] id,
   end
 endtask
 
-task automatic send_l2_w(input logic [XLEN-1:0] data, input logic [XLEN/8-1:0] strb);
+task automatic send_l2_w(input logic [`RAPT_MEM_DATA_W-1:0] data,
+                         input logic [`RAPT_MEM_DATA_W/8-1:0] strb);
   bit accepted;
   begin
     axi_s.wdata = data;
@@ -79,9 +81,9 @@ task automatic send_l2_w(input logic [XLEN-1:0] data, input logic [XLEN/8-1:0] s
   end
 endtask
 
-task automatic send_l2_w_full(input logic [XLEN-1:0] data);
+task automatic send_l2_w_full(input logic [`RAPT_MEM_DATA_W-1:0] data);
   begin
-    send_l2_w(data, {(XLEN / 8) {1'b1}});
+    send_l2_w(data, {(`RAPT_MEM_DATA_W / 8) {1'b1}});
   end
 endtask
 
@@ -118,7 +120,8 @@ endtask
 
 task automatic accept_l2_downstream_write(
     output logic [IdW-1:0] id_seen, output logic [XLEN-1:0] addr_seen,
-    output logic [XLEN-1:0] data_seen, output logic [XLEN/8-1:0] strb_seen, output logic last_seen);
+    output logic [`RAPT_MEM_DATA_W-1:0] data_seen, output logic [`RAPT_MEM_DATA_W/8-1:0] strb_seen,
+    output logic last_seen);
   bit accepted;
   begin
     axi_m.awready = 1'b1;
@@ -185,8 +188,9 @@ task automatic accept_l2_downstream_ar(
   end
 endtask
 
-task automatic return_l2_downstream_r(input logic [IdW-1:0] id, input logic [XLEN-1:0] data,
-                                      input logic last, input logic [1:0] resp = 2'b00);
+task automatic return_l2_downstream_r(input logic [IdW-1:0] id,
+                                      input logic [`RAPT_MEM_DATA_W-1:0] data, input logic last,
+                                      input logic [1:0] resp = 2'b00);
   bit accepted;
   begin
     axi_m.rid = id;

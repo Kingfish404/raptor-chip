@@ -71,20 +71,21 @@ module rapt_coherence_hub #(
     output logic [NHARTS-1:0] rd_rsp_valid_o,
     input  logic [NHARTS-1:0] rd_rsp_ready_i,
     output logic [  ID_W-1:0] rd_rsp_id_o        [NHARTS],
-    output logic [  XLEN-1:0] rd_rsp_data_o      [NHARTS],
+    output logic [  `RAPT_MEM_DATA_W-1:0] rd_rsp_data_o      [NHARTS],
     output logic [NHARTS-1:0] rd_rsp_last_o,
     output logic [NHARTS-1:0] rd_rsp_error_o,
 
     // Per-hart write requests
     input  logic [NHARTS-1:0] wr_req_valid_i,
     input  logic [NHARTS-1:0] wr_req_zero_i,
+    input  logic [NHARTS-1:0] wr_req_line_i,
     output logic [NHARTS-1:0] wr_req_ready_o,
     input  logic [  ID_W-1:0] wr_req_id_i        [NHARTS],
     input  logic [  XLEN-1:0] wr_req_addr_i      [NHARTS],
     input  logic [       2:0] wr_req_size_i      [NHARTS],
     input  logic [       1:0] wr_req_pbmt_i      [NHARTS],
-    input  logic [  XLEN-1:0] wr_req_data_i      [NHARTS],
-    input  logic [XLEN/8-1:0] wr_req_strb_i      [NHARTS],
+    input  logic [  `RAPT_MEM_DATA_W-1:0] wr_req_data_i      [NHARTS],
+    input  logic [`RAPT_MEM_DATA_W/8-1:0] wr_req_strb_i      [NHARTS],
 
     // Per-hart write responses
     output logic [NHARTS-1:0] wr_rsp_valid_o,
@@ -182,6 +183,7 @@ module rapt_coherence_hub #(
   typedef enum logic [2:0] {
     WR_IDLE,
     WR_ISSUE,
+    WR_STREAM,
     WR_WAIT_B,
     WR_PROBE,
     WR_PROBE_NEXT,
@@ -193,13 +195,14 @@ module rapt_coherence_hub #(
   logic [   HartW-1:0]   wr_hart_q;
   logic                  wr_is_cbo_q;
   logic                  wr_is_cacheable_q;
-  logic                  wr_zero_q;
+  logic wr_zero_q, wr_line_q;
+  localparam int BeatLsb = $clog2(`RAPT_MEM_DATA_W / 8);
   logic [    ID_W-1:0]   wr_id_q;
   logic [    XLEN-1:0]   wr_addr_q;
   logic [         2:0]   wr_size_q;
   logic [         1:0]   wr_pbmt_q;
-  logic [    XLEN-1:0]   wr_data_q;
-  logic [  XLEN/8-1:0]   wr_strb_q;
+  logic [    `RAPT_MEM_DATA_W-1:0]   wr_data_q;
+  logic [  `RAPT_MEM_DATA_W/8-1:0]   wr_strb_q;
   logic                  wr_error_q;
   logic [  NHARTS-1:0]   probe_pending_q;
   logic [SubLineW-1:0]   probe_sub_q;
@@ -472,15 +475,23 @@ module rapt_coherence_hub #(
 
   logic writes_drained, may_park_write;
   if (DirectHart) begin : g_direct_write
-    localparam int Credits = rapt_pkg::L2LinkConfig.posted_writes > 0
-        ? rapt_pkg::L2LinkConfig.posted_writes : 1;
+    // Count every buffered writeback word through B before handing the
+    // link to DMA, including a complete line in the non-inclusive L2.
+    localparam int WriteCredits = L1dWriteBack ? rapt_pkg::l2_write_credits(
+        rapt_pkg::L2LinkConfig, XLEN
+    ) : rapt_pkg::L2LinkConfig.posted_writes;
+    localparam int Credits = WriteCredits > 0 ? WriteCredits : 1;
     localparam int CountBits = $clog2(Credits + 1);
     logic [CountBits-1:0] count_q;
     logic stalled_q;
-    wire admit = (!dma_block_harts || stalled_q) && !mmio_write_live
-        && count_q < CountBits'(Credits);
+    // Once the first line beat owns a credit, finish the line even if a
+    // DMA drain starts. A single B retires the entire write.
+    logic streaming;
+    wire admit = streaming || ((!dma_block_harts || stalled_q) && !mmio_write_live
+        && count_q < CountBits'(Credits));
     assign cpu_mem.wr_req_valid = admit && wr_req_valid_i[0];
     assign cpu_mem.wr_req_zero = wr_req_zero_i[0];
+    assign cpu_mem.wr_req_line = wr_req_line_i[0];
     assign cpu_mem.wr_req_id = wr_req_id_i[0];
     assign cpu_mem.wr_req_addr = wr_req_addr_i[0];
     assign cpu_mem.wr_req_size = wr_req_size_i[0];
@@ -503,10 +514,12 @@ module rapt_coherence_hub #(
       if (reset) begin
         count_q <= '0;
         stalled_q <= 1'b0;
+        streaming <= 1'b0;
       end else begin
         stalled_q <= cpu_mem.wr_req_valid && !cpu_mem.wr_req_ready;
+        if (push) streaming <= cpu_mem.wr_req_line && !(&cpu_mem.wr_req_addr[5:BeatLsb]);
         case ({
-          push, pop
+          push && !streaming, pop
         })
           2'b10: count_q <= count_q + 1'b1;
           2'b01: count_q <= count_q - 1'b1;
@@ -523,17 +536,22 @@ module rapt_coherence_hub #(
       wr_req_ready_o = '0;
       if (wr_state_q == WR_IDLE && wr_pick_valid) begin
         wr_req_ready_o[wr_pick_hart] = 1'b1;
+      end else if (wr_state_q == WR_STREAM) begin
+        wr_req_ready_o[wr_hart_q] = cpu_mem.wr_req_ready;
       end
     end
 
     // Downstream write channel
-    assign cpu_mem.wr_req_valid = (wr_state_q == WR_ISSUE);
+    wire streaming = wr_state_q == WR_STREAM;
+    assign cpu_mem.wr_req_valid = (wr_state_q == WR_ISSUE)
+        || (streaming && wr_req_valid_i[wr_hart_q]);
+    assign cpu_mem.wr_req_line = wr_line_q;
     assign cpu_mem.wr_req_zero  = wr_zero_q;
     assign cpu_mem.wr_req_id    = ID_W'(wr_hart_q);
-    assign cpu_mem.wr_req_addr  = wr_addr_q;
+    assign cpu_mem.wr_req_addr  = streaming ? wr_req_addr_i[wr_hart_q] : wr_addr_q;
     assign cpu_mem.wr_req_size  = wr_size_q;
     assign cpu_mem.wr_req_pbmt  = wr_pbmt_q;
-    assign cpu_mem.wr_req_data  = wr_data_q;
+    assign cpu_mem.wr_req_data  = streaming ? wr_req_data_i[wr_hart_q] : wr_data_q;
     assign cpu_mem.wr_req_strb  = wr_strb_q;
     assign cpu_mem.wr_rsp_ready = (wr_state_q == WR_WAIT_B) && !l2_probe_busy;
     assign out_cbo_inval_o      = (wr_state_q == WR_IDLE) && cbo_pick_valid;
@@ -625,8 +643,8 @@ module rapt_coherence_hub #(
         mmio_write_q <= mmio_capture_wr;
         io_mmio_o.addr <= mmio_capture_wr ? cpu_mem.wr_req_addr : cpu_mem.rd_req_addr;
         io_mmio_o.size <= mmio_capture_wr ? cpu_mem.wr_req_size : cpu_mem.rd_req_size;
-        io_mmio_o.data <= cpu_mem.wr_req_data;
-        io_mmio_o.strb <= cpu_mem.wr_req_strb;
+        io_mmio_o.data <= cpu_mem.wr_req_data[XLEN-1:0];
+        io_mmio_o.strb <= cpu_mem.wr_req_strb[XLEN/8-1:0];
         mmio_id <= mmio_capture_wr ? cpu_mem.wr_req_id : cpu_mem.rd_req_id;
       end else if (mmio_valid_q && io_mmio_i.done) begin
         mmio_valid_q <= 1'b0;
@@ -722,7 +740,8 @@ module rapt_coherence_hub #(
       : !dma_owns_link && out_mem.rd_rsp_valid;
   assign cpu_mem.rd_rsp_id = mmio_read_live ? mmio_id : out_mem.rd_rsp_id;
   assign dma_mem.rd_rsp_id = out_mem.rd_rsp_id;
-  assign cpu_mem.rd_rsp_data = mmio_read_live ? mmio_rdata : out_mem.rd_rsp_data;
+  assign cpu_mem.rd_rsp_data = mmio_read_live
+      ? {(`RAPT_MEM_DATA_W/XLEN){mmio_rdata}} : out_mem.rd_rsp_data;
   assign dma_mem.rd_rsp_data = out_mem.rd_rsp_data;
   assign cpu_mem.rd_rsp_last = mmio_read_live ? 1'b1 : out_mem.rd_rsp_last;
   assign dma_mem.rd_rsp_last = out_mem.rd_rsp_last;
@@ -734,6 +753,7 @@ module rapt_coherence_hub #(
   assign cpu_mem.wr_req_ready = mmio_select_write ? mmio_capture_wr
       : !dma_owns_link && out_mem.wr_req_ready;
   assign dma_mem.wr_req_ready = dma_owns_link && out_mem.wr_req_ready;
+  assign out_mem.wr_req_line = dma_owns_link ? dma_mem.wr_req_line : cpu_mem.wr_req_line;
   assign out_mem.wr_req_zero = dma_owns_link ? dma_mem.wr_req_zero : cpu_mem.wr_req_zero;
   assign out_mem.wr_req_id = dma_owns_link ? dma_mem.wr_req_id : cpu_mem.wr_req_id;
   assign out_mem.wr_req_addr = dma_owns_link ? dma_mem.wr_req_addr : cpu_mem.wr_req_addr;
@@ -769,6 +789,7 @@ module rapt_coherence_hub #(
       wr_hart_q         <= '0;
       wr_is_cbo_q       <= 1'b0;
       wr_is_cacheable_q <= 1'b0;
+      wr_line_q <= 1'b0;
       wr_zero_q         <= 1'b0;
       wr_id_q           <= '0;
       wr_addr_q         <= '0;
@@ -911,6 +932,7 @@ module rapt_coherence_hub #(
             wr_hart_q         <= cbo_pick_hart;
             wr_is_cbo_q       <= 1'b1;
             wr_is_cacheable_q <= 1'b1;
+            wr_line_q <= 1'b0;
             wr_zero_q         <= 1'b0;
             wr_addr_q <= {cbo_fifo_block[cbo_pick_hart][cbo_fifo_head[cbo_pick_hart]], 6'b0};
             cbo_rr_q <= (int'(cbo_pick_hart) == NHARTS - 1) ? '0 : cbo_pick_hart + HartW'(1);
@@ -921,6 +943,7 @@ module rapt_coherence_hub #(
             wr_hart_q         <= wr_pick_hart;
             wr_is_cbo_q       <= 1'b0;
             wr_is_cacheable_q <= wr_pick_cacheable;
+            wr_line_q <= wr_req_line_i[wr_pick_hart];
             wr_zero_q         <= wr_req_zero_i[wr_pick_hart];
             wr_id_q           <= wr_req_id_i[wr_pick_hart];
             wr_addr_q         <= wr_req_addr_i[wr_pick_hart];
@@ -933,9 +956,11 @@ module rapt_coherence_hub #(
           end
         end
         WR_ISSUE: begin
-          if (cpu_mem.wr_req_ready) begin
+          if (cpu_mem.wr_req_ready) wr_state_q <= wr_line_q ? WR_STREAM : WR_WAIT_B;
+        end
+        WR_STREAM: begin
+          if (cpu_mem.wr_req_valid && cpu_mem.wr_req_ready && (&cpu_mem.wr_req_addr[5:BeatLsb]))
             wr_state_q <= WR_WAIT_B;
-          end
         end
         WR_WAIT_B: begin
           if (cpu_mem.wr_rsp_valid && cpu_mem.wr_rsp_ready) begin

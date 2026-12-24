@@ -262,10 +262,11 @@ module rapt_vpu_fma #(
 endmodule
 
 // Each accepted request reserves a slot through retirement. Forward a completing result when
-// the FIFO is empty so the eighth stage can return its credit on the same edge as a new launch.
+// the FIFO is empty so the final stage can return its credit on the same edge as a new launch.
 /* verilator lint_off DECLFILENAME */
 module rapt_vpu_fma_fifo #(
-    parameter int Width = 64
+    parameter int Width = 64,
+    parameter int Latency = 8
 ) (
     input logic clock,
     input logic reset,
@@ -282,20 +283,22 @@ module rapt_vpu_fma_fifo #(
     output logic [4:0] flags,
     output logic illegal
 );
-  logic [3:0] inflight_q, head_q, tail_q;
-  logic [Width+5:0] fifo_res_q[8];
-  logic [7:0] illegal_pipe_q;
+  // The power-of-two credit limit covers the complete fixed-latency pipe.
+  localparam int PtrBits = $clog2(Latency);
+  logic [PtrBits:0] inflight_q, head_q, tail_q;
+  logic [Width+5:0] fifo_res_q[Latency];
+  logic [Latency-1:0] illegal_pipe_q;
   wire buffered = head_q != tail_q;
-  wire completing = pipe_valid || illegal_pipe_q[7];
-  wire [Width+5:0] payload = illegal_pipe_q[7] ? {1'b1, 5'b0, {Width{1'b0}}}
+  wire completing = pipe_valid || illegal_pipe_q[Latency-1];
+  wire [Width+5:0] payload = illegal_pipe_q[Latency-1] ? {1'b1, 5'b0, {Width{1'b0}}}
       : {1'b0, pipe_flags, pipe_result};
   wire retire = rsp_valid && rsp_ready;
   wire accept = req_valid && req_ready;
   wire enqueue = completing && (buffered || !rsp_ready);
 
   assign rsp_valid = !reset && (buffered || completing);
-  assign req_ready = !reset && pipe_ready && (inflight_q < 4'd8 || retire);
-  assign {illegal, flags, result} = buffered ? fifo_res_q[head_q[2:0]] : payload;
+  assign req_ready = !reset && pipe_ready && (inflight_q < (PtrBits+1)'(Latency) || retire);
+  assign {illegal, flags, result} = buffered ? fifo_res_q[head_q[PtrBits-1:0]] : payload;
 
   always_ff @(posedge clock) begin
     if (reset) begin
@@ -305,15 +308,15 @@ module rapt_vpu_fma_fifo #(
       illegal_pipe_q <= '0;
     end else begin
       // Illegal requests occupy a pipeline bubble and retire in request order.
-      illegal_pipe_q <= {illegal_pipe_q[6:0], accept && bad_rm};
+      illegal_pipe_q <= {illegal_pipe_q[Latency-2:0], accept && bad_rm};
       if (accept != retire) inflight_q <= accept ? inflight_q + 1'b1 : inflight_q - 1'b1;
       if (enqueue) tail_q <= tail_q + 1'b1;
       if (buffered && retire) head_q <= head_q + 1'b1;
     end
   end
   always_ff @(posedge clock) begin
-    if (enqueue) fifo_res_q[tail_q[2:0]] <= payload;
+    if (enqueue) fifo_res_q[tail_q[PtrBits-1:0]] <= payload;
   end
-  `RAPT_SVA(clock, reset, VPU_FMA_CREDITS, inflight_q <= 4'd8)
+  `RAPT_SVA(clock, reset, VPU_FMA_CREDITS, inflight_q <= (PtrBits + 1)'(Latency))
 endmodule
 /* verilator lint_on DECLFILENAME */

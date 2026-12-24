@@ -39,7 +39,7 @@ module rapt_l1d_store_ctrl #(
     input logic wb_busy,
     input logic wb_blocked,
     input logic [XLEN-1:0] wb_addr,
-    input logic [XLEN-1:0] wb_data,
+    input logic [`RAPT_MEM_DATA_W-1:0] wb_data,
     input logic wb_dirty_any,
     input logic [L1dTagW-1:0] wb_tag,
     input logic wb_read_match,
@@ -53,6 +53,8 @@ module rapt_l1d_store_ctrl #(
     input logic ptw_busy,
     input logic coherent_request,
     input logic hit_w,
+    store_pair_hit,
+    output logic pair_retry,
     input logic [L1dWayW-1:0] store_hit_way,
     input logic [L1dWayW-1:0] store_fill_way,
     input logic write_precise,
@@ -81,7 +83,7 @@ module rapt_l1d_store_ctrl #(
     output logic [1:0] bus_wpbmt,
     output logic [7:0] bus_wstrb,
     output logic bus_wvalid,
-    output logic [XLEN-1:0] bus_wdata,
+    output logic [`RAPT_MEM_DATA_W-1:0] bus_wdata,
     output logic bus_wzero,
     output logic bus_wmore,
     output logic bus_wbuffered,
@@ -117,7 +119,21 @@ module rapt_l1d_store_ctrl #(
   logic [L1D_LEN-1:0] l1d_idx, l1d_data_idx;
   logic [L1D_LINE_LEN-1:0] l1d_off, l1d_data_off;
   logic [L1dWayW-1:0] l1d_way;
-  logic [XLEN-1:0] l1d_data_u;
+  // Both wide refills and aligned VLSU stores merge two adjacent sectors.
+  // Keep their mask and payload in the same update slot through stalls.
+  // A narrow external bus can still service paired resident stores.
+  localparam int BeatWords   = `RAPT_MEM_DATA_W / XLEN;
+  localparam int UpdateWords = `RAPT_VLSU_MEM_BITS == 128 ? 2 : BeatWords;
+  localparam int UpdateBits  = UpdateWords * XLEN;
+  logic beat_update;
+  logic [UpdateBits-1:0] l1d_data_u, refill_data;
+  // A word-only response occupies its addressed lane. Steer that lane to
+  // the scalar port and leave the high half on the direct refill path.
+  always_comb begin
+    refill_data = UpdateBits'(req_i.bus_rdata);
+    if (BeatWords > 1 && !ld_i.refill_line)
+      refill_data[XLEN-1:0] = req_i.bus_rdata[(int'(addr_offset)%BeatWords)*XLEN+:XLEN];
+  end
   logic [XLEN/8-1:0] l1d_strobe_u;
   logic [L1D_LINE_SIZE-1:0] line_update_mask, line_update_dirty;
   logic [L1D_LINE_SIZE*XLEN-1:0] line_update_data;
@@ -189,11 +205,11 @@ module rapt_l1d_store_ctrl #(
       && !tag_probe_fill && !hit_w && wb_dirty_any && (wb_tag != waddr_tag);
   assign local_zero = LocalZeroEn && !write_precise && !lsu_bus_write_pending_q
       && cacheable_w && req_i.wzero && !local_zero_victim_dirty;
-  assign store_allocate = !L2Inclusive && cacheable_w
+  assign store_allocate = !req_i.wpair && !L2Inclusive && cacheable_w
       && ((!req_i.wzero && req_i.walu == FullStoreWstrb
               && req_i.waddr[L1dOffsetBits-1:0] == '0)
           || local_zero);
-  wire store_mergeable = MergeStores && !write_precise && cacheable_w
+  wire store_mergeable = !req_i.wpair && MergeStores && !write_precise && cacheable_w
       && !req_i.wzero && rapt_pkg::refill_ram_span(
       {req_i.waddr[XLEN-1:GuardOffset], {GuardOffset{1'b0}}},
       req_i.waddr | XLEN'((1 << GuardOffset) - 1)
@@ -218,12 +234,14 @@ module rapt_l1d_store_ctrl #(
       && req_i.bus_wready && wb_bus_idle;
   assign bus_store_hit_update = WriteBack && req_i.wvalid && lsu_bus_write_response
       && !store_error && cacheable_w && !req_i.wzero && hit_w;
-  assign local_store = WriteBack && !write_precise && !lsu_bus_write_pending_q
+  // Pair requests are hit-only. Never expose the low half to a bus store
+  // or an MSHR. A retry returns the original descriptor to the narrow path.
+  assign local_store = req_i.wpair || (WriteBack && !write_precise && !lsu_bus_write_pending_q
       && cacheable_w
       && (local_zero
           || (!req_i.wzero
               && (store_mergeable || hit_w
-                  || (!L2Inclusive && store_allocate && !wb_i.wb_store_victim))));
+                  || (!L2Inclusive && store_allocate && !wb_i.wb_store_victim)))));
   wire store_mshr_blocked = (!WriteBack || !cacheable_w
       || (req_i.wzero && !local_zero) || write_precise)
       ? mshr_busy : store_mshr_conflict;
@@ -236,10 +254,14 @@ module rapt_l1d_store_ctrl #(
   wire resident_target = !local_zero && hit_w && !tag_probe_fill && !store_mshr_match;
   wire pipeline_hit = resident_update_q && resident_target && !wb_i.wb_store_hold
       && !writeback_drain && !external_write_valid_i;
+  wire pair_resident = WriteBack && resident_target && store_pair_hit && cacheable_w
+      && rapt_pkg::addr_in_pmem(req_i.waddr) && req_i.waddr[3:0] == 0
+      && req_i.walu == FullStoreWstrb && !req_i.wzero;
+  assign pair_retry = req_i.wvalid && req_i.wpair && !pair_resident;
   assign resident_store_ack = local_store_ready && resident_target;
   always_ff @(posedge clock) resident_update_q <= !reset && resident_store_ack;
-  assign local_store_ready = !dma_hold_i && req_i.wvalid && !store_rsp_valid_q && local_store
-      && l1d_is_idle && wb_is_idle && !wb_i.wb_store_hold
+  assign local_store_ready = !pair_retry && !dma_hold_i && req_i.wvalid && !store_rsp_valid_q
+      && local_store && l1d_is_idle && wb_is_idle && !wb_i.wb_store_hold
       && !wb_i.writeback_error && (!l1d_update || pipeline_hit) && !ptw_busy
       && !coherent_request && !wb_i.target_clear && !wb_i.fence_clear_busy && store_lookup_ready;
   assign store_mshr_fire = MergeStores && local_store_ready && !local_zero
@@ -264,7 +286,7 @@ module rapt_l1d_store_ctrl #(
   assign bus_wpbmt = wb_bus_valid ? 2'b00 : req_i.wpbmt;
   assign bus_wstrb = wb_bus_valid ? FullStoreWstrb : req_i.walu;
   assign bus_wvalid = wb_bus_valid || bus_store_offer;
-  assign bus_wdata = wb_bus_valid ? wb_data : req_i.wdata;
+  assign bus_wdata = wb_bus_valid ? wb_data : `RAPT_MEM_DATA_W'(req_i.wdata);
 
   wire bus_store_ready = (!wb_i.wb_hold
       || (!wb_valid && wb_is_idle && !req_i.bus_idle && req_i.bus_wready))
@@ -304,6 +326,7 @@ module rapt_l1d_store_ctrl #(
       l1d_update <= 1'b0;
       update_dirty <= 1'b0;
       line_update <= 1'b0;
+      beat_update <= 1'b0;
       l1d_inv_all_ways <= 1'b0;
       d_replace_bit <= '0;
       l1d_way <= '0;
@@ -318,12 +341,14 @@ module rapt_l1d_store_ctrl #(
           l1d_update <= 1'b0;
           update_dirty <= 1'b0;
           line_update <= 1'b0;
+          beat_update <= 1'b0;
           l1d_inv_all_ways <= 1'b0;
         end
       end else if (l1d_update && !wb_blocked) begin
         l1d_update <= 1'b0;
         update_dirty <= 1'b0;
         line_update <= 1'b0;
+        beat_update <= 1'b0;
         l1d_inv_all_ways <= 1'b0;
       end
 
@@ -360,7 +385,9 @@ module rapt_l1d_store_ctrl #(
             || (write_precise && WriteBack && hit_w);
         if (hit_w || (store_allocate && !store_to_mshr)) begin
           l1d_update <= 1'b1;
-          l1d_data_u <= req_i.wdata << (req_i.waddr[L1dOffsetBits-1:0] * 8);
+          beat_update <= req_i.wpair;
+          l1d_data_u <= UpdateBits'({req_i.wdata_hi,
+              req_i.wdata << (req_i.waddr[L1dOffsetBits-1:0] * 8)});
           l1d_strobe_u <= req_i.walu[XLEN/8-1:0] << req_i.waddr[L1dOffsetBits-1:0];
           l1d_valid_u <= 1'b1;
           l1d_tag_u <= waddr_tag;
@@ -389,7 +416,8 @@ module rapt_l1d_store_ctrl #(
             && !external_write_valid_i) begin
           if (cacheable_r && (!(L2Inclusive || L2Release) || ld_i.refill_line)) begin
             l1d_update <= 1'b1;
-            l1d_data_u <= req_i.bus_rdata;
+            beat_update <= BeatWords > 1 && ld_i.refill_line;
+            l1d_data_u <= refill_data;
             l1d_strobe_u <= '1;
             l1d_valid_u <= 1'b1;
             l1d_tag_u <= addr_tag;
@@ -440,14 +468,20 @@ module rapt_l1d_store_ctrl #(
   assign st_o.l1d_data_idx = l1d_data_idx;
   assign st_o.l1d_data_off = l1d_data_off;
   assign st_o.l1d_way = l1d_way;
-  assign st_o.l1d_data_u = l1d_data_u;
+  assign st_o.l1d_data_u = l1d_data_u[XLEN-1:0];
   assign st_o.l1d_strobe_u = l1d_strobe_u;
-  assign st_o.line_update_mask = line_update_mask;
+  assign st_o.line_update_mask = beat_update
+      ? L1D_LINE_SIZE'({UpdateWords{1'b1}}) << l1d_off : line_update_mask;
   assign st_o.line_update_dirty = line_update_dirty;
-  assign st_o.line_update_data = line_update_data;
+  assign st_o.line_update_data = beat_update
+      ? {(L1D_LINE_SIZE/UpdateWords){l1d_data_u}} : line_update_data;
+  assign st_o.beat_update = beat_update;
   assign st_o.d_replace_bit = d_replace_bit;
   assign st_o.data_write_blocked = data_write_blocked;
 
+  `RAPT_SVA_IMPLY(clock, reset, L1D_PAIR_NO_PARTIAL_STORE, req_i.wvalid && req_i.wpair,
+                  !bus_store_offer && !store_mshr_fire && (!store_accept || resident_store_ack))
+  `RAPT_SVA_IMPLY(clock, reset, L1D_PAIR_DECLINED, pair_retry, !store_accept && !s_wready)
   `RAPT_SVA_NEXT(clock, reset, L1D_STORE_RESPONSE_REGISTERED,
                  req_i.wvalid && store_accept && !resident_store_ack, s_wready)
   `RAPT_SVA_IMPLY(clock, reset, L1D_STORE_RESPONSE_NO_REACCEPT, store_rsp_valid_q,

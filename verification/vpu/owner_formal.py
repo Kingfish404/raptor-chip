@@ -61,7 +61,7 @@ def main():
         print(f'PASS witnesses {name}: {len(EVENTS)}',flush=True)
 
     mutations = {
-        'early_issue': ('assign engine_valid = !reset && state == ISSUE;',
+        'early_issue': ('assign engine_valid = !reset && (state == ISSUE || (DirectIssue && pending_grant));',
                         'assign engine_valid = !reset && (state == ISSUE || state == PENDING);'),
         'wrong_tag': ('result_tag == tag_q\n', "1'b1\n"),
         'grant_kill': ('authorize_tag == tag_q && !kill_match;', 'authorize_tag == tag_q;'),

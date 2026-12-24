@@ -2,6 +2,12 @@
 `define RAPT_SVH
 `include "rapt_config.svh"
 
+// Memory beats may contain multiple architectural words. Addresses, LSU
+// operands and page-table entries retain their architectural widths.
+`ifndef RAPT_MEM_DATA_W
+`define RAPT_MEM_DATA_W `RAPT_XLEN
+`endif
+
 // RV64 application presets with V and F/D implement the RVA23 user profile.
 // The scalar and baseline V builds remain selectable for existing platforms.
 `ifdef RAPT_RV64
@@ -83,8 +89,22 @@
 `define RAPT_VRF_BANKS 2
 `endif
 // Decoupled Vector Issue Queue depth (1..4), row-level VLSU <-> VALU chaining,
-// single-row 128-bit vrgather crossbar, and 32B segment transpose engine.
-// Compact presets retain VIQ=1 and element-wise gather/segment; wide presets opt in.
+// shared 128-bit vrgather crossbar, and 32B segment transpose engine.
+// Only a full dual-bank VRF and a page-uniform PMP can use paired cache hits.
+// Keep the standalone 64-bit port for RV32, scalar and compact configurations.
+`ifndef RAPT_VLSU_128
+`define RAPT_VLSU_128 0
+`endif
+`ifdef RAPT_V_EXTENSION
+`define RAPT_VLSU_MEM_BITS ((`RAPT_VLSU_128 != 0 && `RAPT_XLEN == 64 && `RAPT_VLEN == 128 \
+  && `RAPT_VRF_BANKS == 2 && `RAPT_VRF_BANK_BITS == 64 && `RAPT_CACHE_SRAMLEN >= 128 \
+  && `RAPT_L1D_WRITEBACK != 0 && `RAPT_PMP_GRANULARITY_LOG2 >= 12) ? 128 : 64)
+`else
+`define RAPT_VLSU_MEM_BITS 64
+`endif
+`ifndef RAPT_VPU_FP_WIDE
+`define RAPT_VPU_FP_WIDE 0
+`endif
 `ifndef RAPT_VPU_VIQ_ENTRIES
 `define RAPT_VPU_VIQ_ENTRIES 1
 `endif
@@ -95,7 +115,7 @@
 `define RAPT_VPU_ROW_GATHER 0
 `endif
 `ifndef RAPT_VPU_SEG_TRANSPOSE
-`define RAPT_VPU_SEG_TRANSPOSE 0
+`define RAPT_VPU_SEG_TRANSPOSE (`RAPT_VLSU_MEM_BITS == 128)
 `endif
 `include "rapt_sva.svh"
 // Safe memory-macro control setting for presets without an explicit override.
@@ -440,6 +460,15 @@
 // selecting one. Only rapt_pkg::L2LinkConfig and the L2 subsystem read these.
 `ifndef RAPT_L2_INCLUSIVE
 `define RAPT_L2_INCLUSIVE 1
+`endif
+// Normal refill contexts, excluding the two reserved scheduler slots.
+// Keep the original 64-byte-line budgets unless explicitly overridden.
+`ifndef RAPT_L2_NORMAL_MSHRS
+`ifdef RAPT_RV64
+`define RAPT_L2_NORMAL_MSHRS 5
+`else
+`define RAPT_L2_NORMAL_MSHRS 3
+`endif
 `endif
 `ifndef RAPT_L2_WBUF_DEPTH
 `define RAPT_L2_WBUF_DEPTH 40

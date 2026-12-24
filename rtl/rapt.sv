@@ -74,7 +74,7 @@ module rapt #(
 
     input  [     3:0] io_master_rid,
     input             io_master_rlast,
-    input  [XLEN-1:0] io_master_rdata,
+    input  [`RAPT_MEM_DATA_W-1:0] io_master_rdata,
     input  [     1:0] io_master_rresp,
     input             io_master_rvalid,
     output            io_master_rready,
@@ -89,8 +89,8 @@ module rapt #(
     input             io_master_awready,
 
     output              io_master_wlast,
-    output [  XLEN-1:0] io_master_wdata,
-    output [XLEN/8-1:0] io_master_wstrb,
+    output [  `RAPT_MEM_DATA_W-1:0] io_master_wdata,
+    output [`RAPT_MEM_DATA_W/8-1:0] io_master_wstrb,
     output              io_master_wvalid,
     input               io_master_wready,
 
@@ -162,7 +162,10 @@ module rapt #(
   localparam int PlicNctx = (NHARTS == 1) ? `RAPT_PLIC_NCTX : (2 * NHARTS);
   axi4_if #(.XLEN(XLEN)) core_axi ();
   axi4_if #(.XLEN(XLEN)) offchip_axi ();
-  axi4_if #(.XLEN(XLEN)) sb_axi ();
+  axi4_if #(
+      .XLEN(XLEN),
+      .DataW(XLEN)
+  ) sb_axi ();
   axi4_if #(.XLEN(XLEN)) merged_axi ();
   logic core_reset, core_block, core_bus_idle, core_axi_idle, dma_idle;
   logic ndmreset_pending_q, ndmreset_active_q;
@@ -559,6 +562,7 @@ module rapt #(
     assign l2_sub_client.rd_rsp_ready        = core_l2.rd_rsp_ready;
     assign l2_sub_client.wr_req_valid        = core_l2.wr_req_valid;
     assign l2_sub_client.wr_req_zero         = core_l2.wr_req_zero;
+    assign l2_sub_client.wr_req_line         = core_l2.wr_req_line;
     assign l2_sub_client.wr_req_id           = core_l2.wr_req_id;
     assign l2_sub_client.wr_req_addr         = core_l2.wr_req_addr;
     assign l2_sub_client.wr_req_size         = core_l2.wr_req_size;
@@ -607,19 +611,20 @@ module rapt #(
     logic [NHARTS-1:0] hart_rd_rsp_valid;
     logic [NHARTS-1:0] hart_rd_rsp_ready;
     logic [       3:0] hart_rd_rsp_id        [NHARTS];
-    logic [  XLEN-1:0] hart_rd_rsp_data      [NHARTS];
+    logic [  `RAPT_MEM_DATA_W-1:0] hart_rd_rsp_data      [NHARTS];
     logic [NHARTS-1:0] hart_rd_rsp_last;
     logic [NHARTS-1:0] hart_rd_rsp_error;
 
     logic [NHARTS-1:0] hart_wr_req_valid;
     logic [NHARTS-1:0] hart_wr_req_zero;
+    logic [NHARTS-1:0] hart_wr_req_line;
     logic [NHARTS-1:0] hart_wr_req_ready;
     logic [       3:0] hart_wr_req_id        [NHARTS];
     logic [  XLEN-1:0] hart_wr_req_addr      [NHARTS];
     logic [       2:0] hart_wr_req_size      [NHARTS];
     logic [       1:0] hart_wr_req_pbmt      [NHARTS];
-    logic [  XLEN-1:0] hart_wr_req_data      [NHARTS];
-    logic [XLEN/8-1:0] hart_wr_req_strb      [NHARTS];
+    logic [  `RAPT_MEM_DATA_W-1:0] hart_wr_req_data      [NHARTS];
+    logic [`RAPT_MEM_DATA_W/8-1:0] hart_wr_req_strb      [NHARTS];
 
     logic [NHARTS-1:0] hart_wr_rsp_valid;
     logic [NHARTS-1:0] hart_wr_rsp_ready;
@@ -659,6 +664,7 @@ module rapt #(
     assign hart_rd_rsp_ready[0]        = core_l2.rd_rsp_ready;
     assign hart_wr_req_valid[0]        = core_l2.wr_req_valid;
     assign hart_wr_req_zero[0]         = core_l2.wr_req_zero;
+    assign hart_wr_req_line[0]         = core_l2.wr_req_line;
     assign hart_wr_req_id[0]           = core_l2.wr_req_id;
     assign hart_wr_req_addr[0]         = core_l2.wr_req_addr;
     assign hart_wr_req_size[0]         = core_l2.wr_req_size;
@@ -742,6 +748,7 @@ module rapt #(
       assign hart_rd_rsp_ready[h]        = hart_l2.rd_rsp_ready;
       assign hart_wr_req_valid[h]        = hart_l2.wr_req_valid;
       assign hart_wr_req_zero[h]         = hart_l2.wr_req_zero;
+      assign hart_wr_req_line[h]         = hart_l2.wr_req_line;
       assign hart_wr_req_id[h]           = hart_l2.wr_req_id;
       assign hart_wr_req_addr[h]         = hart_l2.wr_req_addr;
       assign hart_wr_req_size[h]         = hart_l2.wr_req_size;
@@ -844,6 +851,7 @@ module rapt #(
         .rd_rsp_error_o(hart_rd_rsp_error),
         .wr_req_valid_i(hart_wr_req_valid),
         .wr_req_zero_i(hart_wr_req_zero),
+        .wr_req_line_i(hart_wr_req_line),
         .wr_req_ready_o(hart_wr_req_ready),
         .wr_req_id_i(hart_wr_req_id),
         .wr_req_addr_i(hart_wr_req_addr),
@@ -890,6 +898,7 @@ module rapt #(
     assign l2_sub_client.rd_rsp_ready        = merged_mem_link.rd_rsp_ready;
     assign l2_sub_client.wr_req_valid        = merged_mem_link.wr_req_valid;
     assign l2_sub_client.wr_req_zero         = merged_mem_link.wr_req_zero;
+    assign l2_sub_client.wr_req_line         = merged_mem_link.wr_req_line;
     assign l2_sub_client.wr_req_id           = merged_mem_link.wr_req_id;
     assign l2_sub_client.wr_req_addr         = merged_mem_link.wr_req_addr;
     assign l2_sub_client.wr_req_size         = merged_mem_link.wr_req_size;
@@ -909,7 +918,7 @@ module rapt #(
     assign l2_sub_client.release_addr        = core_l2.release_addr;
     assign l2_sub_client.release_data        = core_l2.release_data;
     assign l2_sub_client.release_has_data    = core_l2.release_has_data;
-    assign l2_sub_client.release_mask        = NHARTS == 1 && core_l2.release_mask;
+    assign l2_sub_client.release_mask        = NHARTS == 1 ? core_l2.release_mask : '0;
     assign l2_sub_client.release_last        = NHARTS == 1 && core_l2.release_last;
     assign l2_sub_client.writeback_pending   = NHARTS == 1 && core_l2.writeback_pending;
     assign l2_sub_client.atomic_lock_req     = 1'b0;

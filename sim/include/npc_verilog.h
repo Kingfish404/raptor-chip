@@ -139,11 +139,13 @@ static inline void verilog_connect(TOP_NAME *top, NPCState *npc)
   npc->vreg = (uint8_t *)&VERILOG_BACKEND(vector_byte_view);
   npc->vector_csrs = (word_t *)&VERILOG_BACKEND(vector_csr_view);
   npc->vector_wr_busy = (uint32_t *)&VERILOG_BACKEND(vector_wr_busy_view);
+  npc->vector_fixed_pending = (uint8_t *)&VERILOG_BACKEND(vector_fixed_pending);
   npc->vector_vlenb = RAPT_VECTOR_VLEN / 8;
 #else
   npc->vreg = nullptr;
   npc->vector_csrs = nullptr;
   npc->vector_wr_busy = nullptr;
+  npc->vector_fixed_pending = nullptr;
   npc->vector_vlenb = 0;
 #endif
 #ifdef CONFIG_ISA64

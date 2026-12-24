@@ -1,3 +1,4 @@
+`include "rapt.svh"
 // Indexed 1RW banks serve a fetch window across adjacent sets. The diagonal
 // layout shares unused chunk rows across ways without copying data or read ports.
 module rapt_l1i_data #(
@@ -5,7 +6,8 @@ module rapt_l1i_data #(
     parameter int WordBits = 2,
     parameter int Ways = 2,
     parameter int Words = 2 ** WordBits,
-    parameter int WayBits = Ways > 1 ? $clog2(Ways) : 1
+    parameter int WayBits = Ways > 1 ? $clog2(Ways) : 1,
+    parameter int InstallW = 64
 ) (
     input rapt_pkg::sram_ctrl_t sram_ctrl_i,
     input logic clock,
@@ -21,7 +23,7 @@ module rapt_l1i_data #(
     input logic [SetBits-1:0] write_set,
     input logic [WordBits-1:0] write_word,
     input logic [WayBits-1:0] write_way,
-    input logic [63:0] write_data,
+    input logic [InstallW-1:0] write_data,
     input logic write_pair,
     output wire [31:0] read_data[Ways][Words],
     output logic [SetBits-1:0] read_index[Ways][Words],
@@ -64,7 +66,8 @@ module rapt_l1i_data #(
             | BankAddrBits'(int'(read_chunk) / Lanes);
         always_ff @(posedge clock) read_chunk_q[lane][bank] <= read_chunk;
         wire write_bank = write_valid && int'(write_way) < Ways
-            && write_word[2:1] == 2'(lane)
+            && (write_word[2:1] == 2'(lane)
+                || (InstallW == 128 && write_pair && write_word[2] == 1'(lane / 2)))
             && (int'(write_way) + int'(write_word) / 8) % Ways == bank;
         rapt_sram_1rw #(
             .ADDR_WIDTH(BankAddrBits),
@@ -77,7 +80,7 @@ module rapt_l1i_data #(
             .wen(write_bank),
             .addr(write_bank ? write_row : read_row),
             .rdata(bank_rdata[lane][bank]),
-            .wdata(write_data),
+            .wdata(write_data[(lane % (InstallW/64))*64+:64]),
             .bwe(write_pair ? 8'hff : write_word[0] ? 8'hf0 : 8'h0f)
         );
         always_ff @(posedge clock) bank_read_valid[lane][bank] <= !reset && !write_bank;
@@ -96,7 +99,7 @@ module rapt_l1i_data #(
   end else begin : g_word_banks
     // Small-line presets keep independently addressed words, including the
     // 16-byte line whose first and last words would share one quad bank.
-    wire unused_pair = ^{write_pair, write_data[63:32]};
+    wire unused_pair = ^{write_pair, write_data[InstallW-1:32]};
     logic [SetBits-1:0] read_index_q[Words];
     wire [SetBits-1:0] word_read_addr[Words];
     for (genvar word_idx = 0; word_idx < Words; word_idx++) begin : g_read_index

@@ -498,11 +498,11 @@ module bpu_pipeline_isolation_case #(
     ifu_bpu.nextpc = UserSite + PcW'('h100);
     tick(1);
     #1;
-    check(bpu.lp_rd_match_q && bpu.lp_override, "User loop predictor trained to confidence 3");
+    check(bpu.lp_rd_match && bpu.lp_override, "User loop predictor trained to confidence 3");
     ifu_bpu.nextpc = KernelSite + PcW'('h100);
     tick(1);
     #1;
-    check(!bpu.lp_rd_match_q && !bpu.lp_override, "Kernel loop lookup isolated from User loop");
+    check(!bpu.lp_rd_match && !bpu.lp_override, "Kernel loop lookup isolated from User loop");
     ifu_bpu.pc_update = 1'b0;
 
     // 3. RAS cross-domain return-stack gating:

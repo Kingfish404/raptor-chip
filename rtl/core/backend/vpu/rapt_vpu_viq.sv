@@ -18,6 +18,7 @@ module rapt_vpu_viq #(
     parameter bit FastHandshake = 0,
     parameter bit FastResponse = FastHandshake,
     parameter bit Zvbb = 0,
+    parameter bit PreviewFp = 0,
     parameter bit AllowFastCommit = (Entries > 1),
     parameter int IndexBits = $clog2(VLEN) + 1,
     parameter int StartBits = $clog2(VLEN),
@@ -74,6 +75,8 @@ module rapt_vpu_viq #(
     input  logic                              valu_active,
     input  logic                              vlsu_active,
     input  logic                              valu_changes_csr,
+    input  logic                              fast_fixed_done,
+    output logic                              fixed_pending,
     input  logic                              vlsu_changes_csr,
     input  logic [TagBits-1:0]                valu_active_tag,
     input  logic [TagBits-1:0]                vlsu_active_tag,
@@ -87,6 +90,8 @@ module rapt_vpu_viq #(
     output logic [31:0]                       cand_wr_mask,
     output logic [31:0]                       cand_rd_mask,
     // Launch to VALU / VLSU
+    output logic                              fp_pending,
+    output logic                              fp_cancel,
     output logic                              valu_issue_valid,
     input  logic                              valu_issue_ready,
     output logic                              vlsu_issue_valid,
@@ -226,9 +231,11 @@ module rapt_vpu_viq #(
       auth_cnt_q = 3'(head_q ^ auth_q);
       spec_cnt_q = 3'(auth_q ^ tail_q);
     end else begin
-      occ_q      = 3'(tail_q - head_q);
-      auth_cnt_q = 3'(auth_q - head_q);
-      spec_cnt_q = 3'(tail_q - auth_q);
+      // Subtract modulo the ring before extending to the status width.
+      // At depth two, subtracting in three bits breaks on every fourth pop.
+      occ_q      = 3'(WrapBits'(tail_q - head_q));
+      auth_cnt_q = 3'(WrapBits'(auth_q - head_q));
+      spec_cnt_q = 3'(WrapBits'(tail_q - auth_q));
     end
   end
 
@@ -263,21 +270,20 @@ module rapt_vpu_viq #(
   // Single-entry mode (Entries == 1) executes strictly one instruction at a time
   // with no fast-commit or dual-pipe scoreboard overlap, so omit the secondary
   // decode/geometry/mask cones cleanly.
-  logic        auth_fast_commit_ok;
+  logic auth_fast_commit_ok, auth_fixed, fp_can_preview;
   logic [31:0] a_wr_mask, a_rd_mask;
   logic a_uses_v0, a_chain_ok, a_chain_wr, a_chain_rd, a_serial_exec, a_changes_csr;
 
   if (Entries > 1) begin : g_multi_decode
     wire [31:0] a_insn = q[auth_idx].insn;
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [XLEN-1:0] a_rs1 = q[auth_idx].rs1;
-    logic a_a_signed, a_b_signed, a_fraction;
+    logic a_a_signed, a_b_signed, a_fraction, a_muldiv;
     /* verilator lint_on UNUSEDSIGNAL */
     logic a_config, a_csr, a_integer, a_memory, a_reduce, a_move, a_scalar_move;
     logic a_elem_idx, a_mask_scan, a_mask_prefix, a_iota, a_compress, a_slide;
-    logic a_gather, a_gather16, a_src_vector, a_vs2, a_merge, a_muldiv, a_mac;
+    logic a_gather, a_gather16, a_src_vector, a_vs2, a_merge, a_mac;
     logic a_mask_result, a_mask_logic, a_carry, a_widen, a_wide_a, a_narrow;
-    logic a_extend, a_fixed, a_illegal;
+    logic a_extend, a_illegal;
     /* verilator lint_off UNUSEDSIGNAL */
     logic [3:0] a_fixed_op;
     logic [1:0] a_extend_shift;
@@ -319,7 +325,7 @@ module rapt_vpu_viq #(
         .extend(a_extend),
         .a_signed(a_a_signed),
         .b_signed(a_b_signed),
-        .fixed_point(a_fixed),
+        .fixed_point(auth_fixed),
         .fraction(a_fraction),
         .fixed_op(a_fixed_op),
         .extend_shift(a_extend_shift),
@@ -328,6 +334,11 @@ module rapt_vpu_viq #(
     );
 
     wire a_is_fp = a_insn[6:0] == 7'h57 && (a_insn[14:12] == 3'b001 || a_insn[14:12] == 3'b101);
+    // Equal-width, lane-local operations are the only FP commands that can
+    // chain. In particular, widening groups and mask destinations still drain.
+    wire fp_fused = a_insn[31:29] == 3'b101;
+    wire fp_stream = a_is_fp && (fp_fused || a_insn[31:26] inside {6'h00, 6'h02, 6'h24}
+        || (a_insn[31:26] == 6'h27 && a_insn[14]));
     rapt_vpu_geometry #(
         .ELEN(ELEN)
     ) u_auth_geom (
@@ -335,8 +346,8 @@ module rapt_vpu_viq #(
         .vd(a_insn[11:7]),
         .vs2(a_insn[24:20]),
         .vs1(a_insn[19:15]),
-        .uses_vs2(a_vs2),
-        .src_vector(a_src_vector),
+        .uses_vs2(a_vs2 || fp_stream),
+        .src_vector(fp_stream ? !a_insn[14] : a_src_vector),
         .masked(!a_insn[25]),
         .mask_result(a_mask_result),
         .mask_logic(a_mask_logic),
@@ -366,7 +377,11 @@ module rapt_vpu_viq #(
       && (a_insn[24:20] & a_move_mask) == 5'd0 && (a_insn[11:7] & a_move_mask) == 5'd0;
     wire signed [3:0] a_lm_s = {eff_vtype[2], eff_vtype[2:0]};
     wire [3:0] a_base_regs = (a_lm_s > 0) ? (4'd1 << eff_vtype[1:0]) : 4'd1;
-    wire [3:0] a_wide_regs = (a_lm_s >= 0 && a_lm_s < 3) ? (4'd2 << eff_vtype[1:0]) : 4'd8;
+    wire [3:0] a_wide_regs = a_lm_s < 0 ? 4'd1
+        : a_lm_s < 3 ? (4'd2 << eff_vtype[1:0]) : 4'd8;
+    // vrgatherei16 reads EMUL = LMUL * 16 / SEW index registers.
+    wire signed [3:0] a_idx_lm = a_lm_s + 4'sd1 - $signed({2'b00, eff_vtype[4:3]});
+    wire [3:0] a_idx_regs = a_idx_lm > 0 ? (4'd1 << a_idx_lm[1:0]) : 4'd1;
     wire a_red_wide = a_insn[14:12] == 3'd0;
     wire a_reduce_legal = a_reduce && !eff_vtype[XLEN-1] && eff_vstart == '0
       && !(|eff_vtype[XLEN-1:8])
@@ -378,10 +393,14 @@ module rapt_vpu_viq #(
       && ((a_insn[14:12] == 3'd2 && a_insn[31:29] == 3'd0)
           || (a_red_wide && a_insn[31:27] == 5'b11000 && (16 << eff_vtype[5:3]) <= ELEN));
 
+    assign fp_can_preview = fp_stream && vector_enabled && live_fp_enabled && live_frm <= 3'd4
+        && !eff_vtype[XLEN-1] && !a_bad_group && eff_vstart == 0 && eff_vl != 0
+        && (eff_vtype[5:3] == 3'd2 || (ELEN >= 64 && eff_vtype[5:3] == 3'd3));
+
     assign auth_fast_commit_ok = AllowFastCommit && vector_enabled
       && !eff_vtype[XLEN-1] && (eff_vstart == '0) && (eff_vl <= XLEN'(VLEN))
       && !a_illegal && !a_is_fp && !a_config && !a_csr && !a_memory
-      && !a_scalar_move && !a_mask_scan && !a_fixed
+      && !a_scalar_move && !a_mask_scan
       && ((a_integer && !a_bad_group) || a_move_legal || a_reduce_legal);
 
     // Conservative 32-bit VRF read/write masks & chaining eligibility at authorization.
@@ -421,6 +440,10 @@ module rapt_vpu_viq #(
         automatic int signed d_emul = int'(a_lm_s) + int'(d_sz) - int'(eff_vtype[5:3]);
         automatic int signed i_emul = int'(a_lm_s) + int'(w_sz) - int'(eff_vtype[5:3]);
         automatic int unsigned flds = int'(a_insn[31:29]) + 1;
+        // Each field has its own monotonic VRF byte stream. Memory beat
+        // alignment does not imply a complete register, even for one field.
+        automatic logic chain_stream = !indexed && (flds == 1 || whole
+            || (a_insn[27:26] == 2'd0 && !fof));
         automatic int unsigned span_i = whole ? flds : mask_xfer ? 1
           : (d_emul > 0 ? (flds << d_emul) : flds);
         automatic int unsigned idx_i = i_emul > 0 ? (1 << i_emul) : 1;
@@ -431,20 +454,22 @@ module rapt_vpu_viq #(
         a_uses_v0 = masked && !whole && !mask_xfer;
         a_rd_v0 = a_uses_v0;
         a_chain_ok = (eff_vstart == '0);
-        a_chain_wr = is_ld && !indexed && (flds == 1 || whole) && (a_rs1[2:0] == 3'd0);
-        a_chain_rd = !is_ld && !masked && !indexed && (flds == 1 || whole) && (a_rs1[2:0] == 3'd0);
+        a_chain_wr = is_ld && chain_stream;
+        a_chain_rd = !is_ld && !masked && chain_stream;
         a_changes_csr = fof || (eff_vstart != '0);
       end else if (a_is_fp) begin
-        // Conservative FP group mask; FP executes in VALU (serializes to avoid
-        // lockstep FP_STREAM contention with VLSU on the shared 1R1W VRF).
-        a_vd_cnt = a_wide_regs;
+        // Fused ops read vd even with vm=1. Other equal-width operations
+        // preserve disabled bytes through write enables, without reading vd.
+        a_vd_cnt = fp_stream ? a_base_regs : a_wide_regs;
         a_vd_is_wr = 1'b1;
-        a_vd_is_rd = 1'b1;
-        a_vs2_cnt = a_wide_regs;
-        a_vs1_cnt = a_wide_regs;
+        a_vd_is_rd = !fp_stream || fp_fused;
+        a_vs2_cnt = a_vd_cnt;
+        a_vs1_cnt = fp_stream && a_insn[14] ? 4'd0 : a_vd_cnt;
         a_uses_v0 = masked;
         a_rd_v0 = masked;
-        a_serial_exec = 1'b1;
+        a_chain_ok = fp_stream && eff_vstart == '0 && VLEN == 128;
+        a_chain_wr = a_chain_ok;
+        a_serial_exec = !fp_stream;
         a_changes_csr = (eff_vstart != '0);
       end else if (a_move) begin
         automatic logic [3:0] nr = 4'(a_insn[17:15]) + 4'd1;
@@ -482,18 +507,19 @@ module rapt_vpu_viq #(
         a_vs2_cnt = a_vs2 ? ((a_narrow || a_wide_a) ? a_wide_regs
             : (a_mask_logic || a_mask_prefix || a_iota) ? 4'd1 : a_base_regs) : 4'd0;
         a_vs1_cnt = a_src_vector ? ((a_mask_logic || a_compress) ? 4'd1
-            : a_gather16 ? a_wide_regs : a_base_regs) : 4'd0;
+            : a_gather16 ? a_idx_regs : a_base_regs) : 4'd0;
         a_uses_v0 = masked || a_merge || a_carry;
         a_rd_v0 = a_uses_v0;
-        // Monotonic row-order ALU ops check rd_ready/wr_ready on every beat and
-        // safely chain behind an older VLSU load; mul/div uses lockstep ROW_MUL_*.
-        a_chain_ok = (eff_vstart == '0) && !a_muldiv && !a_gather && !a_compress
+        // Both the row multiplier and the element divider honor the older
+        // memory operation's remaining read and write masks.
+        a_chain_ok = (eff_vstart == '0) && !a_gather && !a_compress
           && !a_iota && !a_mask_prefix;
         a_chain_wr = (eff_vstart == '0) && !a_mask_result && !a_gather && !a_compress
-          && !a_iota && !a_mask_prefix && !a_extend && !a_elem_idx
-          && !(a_muldiv && !a_widen && !a_mac && !a_insn[28]);
-        a_serial_exec = a_muldiv;
-        a_changes_csr = a_fixed || (eff_vstart != '0);
+          && !a_iota && !a_mask_prefix && !a_extend && !a_elem_idx;
+        a_serial_exec = 1'b0;
+        // Only vstart needs the general CSR barrier. The sticky bit is
+        // accumulated independently, and vxrm is frozen at authorization.
+        a_changes_csr = (eff_vstart != '0);
       end else begin
         a_serial_exec = 1'b1;
       end
@@ -508,7 +534,9 @@ module rapt_vpu_viq #(
     /* verilator lint_off UNUSEDSIGNAL */
     wire unused_eff_vl = |eff_vl[XLEN-1:IndexBits];
     /* verilator lint_on UNUSEDSIGNAL */
+    assign fp_can_preview = 1'b0;
     assign auth_fast_commit_ok = 1'b0;
+    assign auth_fixed = 1'b0;
     assign a_wr_mask           = 32'd0;
     assign a_rd_mask           = 32'd0;
     assign a_uses_v0           = 1'b0;
@@ -552,7 +580,7 @@ module rapt_vpu_viq #(
           if (q[idx].tag == kill_tag) auth_kill_match = 1'b1;
         end
       end
-      if (valu_active && valu_active_tag == kill_tag) auth_kill_match = 1'b1;
+      if (valu_active && !fp_pending && valu_active_tag == kill_tag) auth_kill_match = 1'b1;
       if (vlsu_active && vlsu_active_tag == kill_tag) auth_kill_match = 1'b1;
       if (fast_rsp_valid_q && fast_rsp_tag_q == kill_tag) auth_kill_match = 1'b1;
     end
@@ -582,63 +610,100 @@ module rapt_vpu_viq #(
   wire auth_tag_match = authorize_valid && head_safe && has_spec_entry
       && !auth_slot_killed && (authorize_tag == q[auth_idx].tag);
   wire fast_rsp_can_accept = !fast_rsp_valid_q;
+  // Count irrevocable fixed ops, including queued entries and the active
+  // VALU. A bypassed response or speculative flush cannot release this fence.
+  // Serial/CSR operations wait through the last OR edge. Memory can overlap.
+  logic [$clog2(Entries+2)-1:0] fixed_count_q;
+  assign fixed_pending = AllowFastCommit && fixed_count_q != '0;
   assign authorize_ready = !reset && auth_tag_match && !csr_barrier_busy
+      && !(fixed_pending && a_serial_exec)
       && (!auth_fast_commit_ok || fast_rsp_can_accept);
   wire auth_fire = authorize_valid && authorize_ready;
+  wire fast_fixed_auth = auth_fire && auth_fast_commit_ok && auth_fixed;
+  always_ff @(posedge clock) begin
+    if (reset) fixed_count_q <= '0;
+    else if (fast_fixed_auth != fast_fixed_done) begin
+      if (fast_fixed_auth) fixed_count_q <= fixed_count_q + 1'b1;
+      else fixed_count_q <= fixed_count_q - 1'b1;
+    end
+  end
+  `RAPT_SVA_IMPLY(clock, reset, VPU_FIXED_OWNER, fast_fixed_done, fixed_pending)
 
   // ---- Head launch to VALU or VLSU ----
   // Support optional 0-cycle DirectIssue (FastHandshake) when VIQ has no older authorized entry.
-  wire direct_auth_launch = FastHandshake && !has_auth_entry && auth_fire;
-  wire head_is_mem = direct_auth_launch ? q[auth_idx].is_memory : q[head_idx].is_memory;
-  wire [PtrBits-1:0] launch_idx = direct_auth_launch ? auth_idx : head_idx;
+  // A core grants architectural ownership only to the ROB head. While an
+  // immediately preceding VLSU instruction is at the head, let the next FP
+  // instruction read released rows and compute into the private result FIFO.
+  // Keep the speculative VIQ entry until authorization. No VRF/CSR writes,
+  // completion or retirement may escape before the matching grant.
+  wire preview = PreviewFp && !has_auth_entry && auth_head_valid && !auth_fire
+      && !csr_barrier_busy && !valu_active && vlsu_active && fp_can_preview
+      && q[auth_idx].tag[RobBits-1:0] == vlsu_active_tag[RobBits-1:0] + 1'b1;
+  wire same_snapshot = vector_enabled && live_fp_enabled && !eff_vtype[XLEN-1]
+      && eff_vstart == '0 && eff_vl[IndexBits-1:0] == q[auth_idx].snap_vl
+      && eff_vtype[7:0] == q[auth_idx].snap_vtype_low && live_frm == q[auth_idx].frm
+      && (!q[auth_idx].insn[14] || live_frs1 == q[auth_idx].frs1);
+  wire promote = fp_pending && auth_fire && same_snapshot;
+  assign fp_cancel = fp_pending && (auth_slot_killed || (auth_fire && !same_snapshot));
+  wire direct_auth_launch = FastHandshake && !has_auth_entry && auth_fire && !fp_pending;
+  wire direct = direct_auth_launch || preview;
+  // Direct launch and FP preview require an empty authorized prefix.
+  // The stored payload is always at head. Select the live CSR snapshot
+  // from registered occupancy, keeping kill/rewind on the valid path only.
+  wire use_live = !has_auth_entry;
+  wire head_is_mem = q[head_idx].is_memory;
+  `RAPT_SVA_IMPLY(clock, reset, VPU_VIQ_DIRECT_HEAD, direct, head_idx == auth_idx)
 
-  assign cand_valid    = !reset && (has_auth_entry || direct_auth_launch);
+  assign cand_valid    = !reset && (has_auth_entry || direct);
   assign cand_is_mem   = head_is_mem;
   assign cand_serial   = (Entries == 1) ? 1'b1
-      : (direct_auth_launch ? a_serial_exec : q[head_idx].serial_exec);
+      : (use_live ? a_serial_exec : q[head_idx].serial_exec);
   assign cand_chain_ok = (Entries == 1) ? 1'b0
-      : (direct_auth_launch ? a_chain_ok : q[head_idx].chain_ok);
+      : (use_live ? a_chain_ok : q[head_idx].chain_ok);
   assign cand_uses_v0  = (Entries == 1) ? 1'b0
-      : (direct_auth_launch ? a_uses_v0 : q[head_idx].uses_v0);
+      : (use_live ? a_uses_v0 : q[head_idx].uses_v0);
   assign cand_wr_mask  = (Entries == 1) ? 32'd0
-      : (direct_auth_launch ? a_wr_mask : q[head_idx].wr_mask);
+      : (use_live ? a_wr_mask : q[head_idx].wr_mask);
   assign cand_rd_mask  = (Entries == 1) ? 32'd0
-      : (direct_auth_launch ? a_rd_mask : q[head_idx].rd_mask);
+      : (use_live ? a_rd_mask : q[head_idx].rd_mask);
 
   assign valu_issue_valid = cand_valid && !head_is_mem && sb_can_launch;
   assign vlsu_issue_valid = cand_valid && head_is_mem && sb_can_launch;
   wire valu_launch_fire = valu_issue_valid && valu_issue_ready;
   wire vlsu_launch_fire = vlsu_issue_valid && vlsu_issue_ready;
   wire launch_fire = valu_launch_fire || vlsu_launch_fire;
+  wire preview_fire = preview && valu_launch_fire;
+  always_ff @(posedge clock) begin
+    if (reset || fp_cancel || promote) fp_pending <= 1'b0;
+    else if (preview_fire) fp_pending <= 1'b1;
+  end
 
-  assign issue_tag            = q[launch_idx].tag;
-  assign issue_metadata       = q[launch_idx].metadata;
-  assign issue_insn           = q[launch_idx].insn;
-  assign issue_rs1            = q[launch_idx].rs1;
-  assign issue_rs2            = q[launch_idx].rs2;
-  assign issue_frs1           = direct_auth_launch
-      ? (ScalarFpAtHead ? live_frs1 : q[auth_idx].frs1) : q[head_idx].frs1;
-  assign issue_frm            = direct_auth_launch
-      ? (ScalarFpAtHead ? live_frm : q[auth_idx].frm) : q[head_idx].frm;
-  assign issue_fp_enabled     = direct_auth_launch
-      ? (ScalarFpAtHead ? live_fp_enabled : q[auth_idx].fp_enabled) : q[head_idx].fp_enabled;
+  assign issue_tag            = q[head_idx].tag;
+  assign issue_metadata       = q[head_idx].metadata;
+  assign issue_insn           = q[head_idx].insn;
+  assign issue_rs1            = q[head_idx].rs1;
+  assign issue_rs2            = q[head_idx].rs2;
+  assign issue_frs1           = use_live && ScalarFpAtHead ? live_frs1 : q[head_idx].frs1;
+  assign issue_frm            = use_live && ScalarFpAtHead ? live_frm : q[head_idx].frm;
+  assign issue_fp_enabled     = use_live && ScalarFpAtHead
+      ? live_fp_enabled : q[head_idx].fp_enabled;
   assign issue_fast_committed = !AllowFastCommit ? 1'b0
-      : (direct_auth_launch ? auth_fast_commit_ok : q[head_idx].fast_committed);
-  assign issue_snap_enabled   = direct_auth_launch ? vector_enabled : q[head_idx].snap_enabled;
-  assign issue_snap_vill      = direct_auth_launch ? eff_vtype[XLEN-1] : q[head_idx].snap_vill;
-  assign issue_snap_vtype_low = direct_auth_launch ? eff_vtype[7:0] : q[head_idx].snap_vtype_low;
-  assign issue_snap_vl        = direct_auth_launch
+      : (use_live ? auth_fast_commit_ok : q[head_idx].fast_committed);
+  assign issue_snap_enabled   = use_live ? vector_enabled : q[head_idx].snap_enabled;
+  assign issue_snap_vill      = use_live ? eff_vtype[XLEN-1] : q[head_idx].snap_vill;
+  assign issue_snap_vtype_low = use_live ? eff_vtype[7:0] : q[head_idx].snap_vtype_low;
+  assign issue_snap_vl        = use_live
       ? eff_vl[IndexBits-1:0] : q[head_idx].snap_vl;
-  assign issue_snap_vstart    = direct_auth_launch ? eff_vstart : q[head_idx].snap_vstart;
-  assign issue_snap_vxrm      = direct_auth_launch ? eff_vxrm : q[head_idx].snap_vxrm;
+  assign issue_snap_vstart    = use_live ? eff_vstart : q[head_idx].snap_vstart;
+  assign issue_snap_vxrm      = use_live ? eff_vxrm : q[head_idx].snap_vxrm;
   assign issue_chain_wr       = (Entries == 1) ? 1'b0
-      : (direct_auth_launch ? a_chain_wr : q[head_idx].chain_wr);
+      : (use_live ? a_chain_wr : q[head_idx].chain_wr);
   assign issue_chain_rd       = (Entries == 1) ? 1'b0
-      : (direct_auth_launch ? a_chain_rd : q[head_idx].chain_rd);
+      : (use_live ? a_chain_rd : q[head_idx].chain_rd);
   assign issue_wr_mask        = cand_wr_mask;
   assign issue_rd_mask        = cand_rd_mask;
   assign issue_changes_csr    = (Entries == 1) ? 1'b0
-      : (direct_auth_launch ? a_changes_csr : q[head_idx].changes_csr);
+      : (use_live ? a_changes_csr : q[head_idx].changes_csr);
 
   // ---- Response arbiter: fast_rsp_q > vlsu_rsp > valu_rsp > fast_rsp_bypass ----
   // Lock selected source while stalled so rsp_* stays stable under backpressure.
@@ -672,10 +737,12 @@ module rapt_vpu_viq #(
   assign response_dropped = 1'b0;
 
   // Status outputs (purely registered so downstream blocks cannot loop back into VIQ).
-  assign authorized = !reset && (has_auth_entry || valu_active || vlsu_active || fast_rsp_valid_q);
-  assign busy = !reset && ((occ_q != 3'd0) || valu_active || vlsu_active || fast_rsp_valid_q);
-  assign post_commit_busy = !reset && (has_auth_entry || valu_active || vlsu_active
-      || fast_rsp_valid_q);
+  assign authorized = !reset && (has_auth_entry || (valu_active && !fp_pending)
+      || vlsu_active || fast_rsp_valid_q);
+  // Ownership drives the host/engine address mux. Mask only the external
+  // busy indication on reset, leaving the internal select purely registered.
+  assign busy = (occ_q != 3'd0) || valu_active || vlsu_active || fast_rsp_valid_q;
+  assign post_commit_busy = authorized;
   assign viq_count = occ_q;
 
   // ---- Sequential VIQ state update ----
@@ -714,7 +781,7 @@ module rapt_vpu_viq #(
 
       // Enqueue into tail (after any cancellation applied to speculative suffix).
       // Auth-only fields (fast_committed, changes_csr, wr_mask, rd_mask, snap_*)
-      // and ScalarFpAtHead fields are written solely on auth_fire (single writer).
+      // are captured on authorization. Previewed operands are revalidated there.
       if (cmd_fire && !cmd_same_cycle_kill) begin
         automatic logic [PtrBits-1:0] enq_idx = slot_idx(tail_after_kill);
         q[enq_idx].tag       <= cmd_tag;
@@ -733,7 +800,14 @@ module rapt_vpu_viq #(
         tail_q <= tail_after_kill;
       end
 
-      // Authorization at auth_q
+      // Recheck speculative FP operands at authorization. On a changed
+      // snapshot discard the private results and issue normally from head_q.
+      if (preview_fire) begin
+        q[auth_idx].frs1 <= live_frs1;
+        q[auth_idx].frm <= live_frm;
+        q[auth_idx].snap_vtype_low <= eff_vtype[7:0];
+        q[auth_idx].snap_vl <= eff_vl[IndexBits-1:0];
+      end
       if (auth_fire) begin
         if (ScalarFpAtHead) begin
           q[auth_idx].frs1       <= live_frs1;
@@ -761,7 +835,7 @@ module rapt_vpu_viq #(
       end
 
       // Launch from head_q (or direct launch of auth_q)
-      if (launch_fire) begin
+      if ((launch_fire && !preview) || promote) begin
         head_q <= ptr_add(head_q, 3'd1);
       end
     end
@@ -786,13 +860,16 @@ module rapt_vpu_viq #(
       sva_rsp_payload_q <= rsp_payload;
     end
   end
+  wire sva_fp_owner = has_spec_entry && !has_auth_entry && valu_active
+      && valu_active_tag == q[auth_idx].tag && !valu_rsp_valid;
   wire sva_rsp_stable = rsp_valid && (rsp_tag == sva_rsp_tag_q)
       && (rsp_metadata == sva_rsp_meta_q) && (rsp_payload == sva_rsp_payload_q);
 `endif
   `RAPT_SVA(clock, reset, VPU_VIQ_PTR_ORDER,
             occ_q <= 3'(Entries) && (auth_cnt_q + spec_cnt_q) == occ_q)
-  `RAPT_SVA_IMPLY(clock, reset, VPU_VIQ_NO_SPEC_LAUNCH, valu_issue_valid || vlsu_issue_valid,
-                  has_auth_entry || direct_auth_launch)
+  `RAPT_SVA_IMPLY(clock, reset, VPU_VIQ_LAUNCH_OWNER, valu_issue_valid || vlsu_issue_valid,
+                  has_auth_entry || direct_auth_launch || preview_fire)
+  `RAPT_SVA_IMPLY(clock, reset, VPU_VIQ_PENDING_FP, fp_pending, sva_fp_owner)
   `RAPT_SVA_IMPLY(clock, reset, VPU_VIQ_RSP_HOLD, sva_rsp_hold_q, sva_rsp_stable)
   `RAPT_SVA_IMPLY(clock, reset, VPU_VIQ_NO_DUAL_LAUNCH, 1'b1,
                   !(valu_launch_fire && vlsu_launch_fire))

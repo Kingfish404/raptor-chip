@@ -10,7 +10,7 @@ define DIRECTED_TEST
 VERILATOR_DIRECTED_REGISTERED += $(addprefix verilator-,$(1))
 .PHONY: $(addprefix verilator-,$(1))
 $(addprefix verilator-,$(1)):
-	$$(call VERILATOR_DIRECTED_RUN,$(2),$(3),$(4),$(5),$(6),$(7))
+	$$(call VERILATOR_DIRECTED_RUN,$(2),$(3),$(4),$$(strip $(5) $$(DIRECTED_MEMORY_FLAGS)),$(6),$(7))
 endef
 
 # Paired directed regressions: name, top, extra sources, defines, plusargs, follow-up.
@@ -20,7 +20,7 @@ define XLEN_TEST
 VERILATOR_DIRECTED_REGISTERED += verilator-$(1)-rv32 verilator-$(1)-rv64
 .PHONY: verilator-$(1)-rv32 verilator-$(1)-rv64
 verilator-$(1)-rv32 verilator-$(1)-rv64:
-	$$(call VERILATOR_DIRECTED_XLEN_RUN,$(2),$(3),$(4),$(5),$(6))
+	$$(call VERILATOR_DIRECTED_XLEN_RUN,$(2),$(3),$$(strip $(4) $$(DIRECTED_MEMORY_FLAGS)),$(5),$(6))
 endef
 
 # DIRECTED_PRESET: target names, preset. Builds those targets against
@@ -126,6 +126,11 @@ $(eval $(call XLEN_TEST,ioq-zero-pma,tb_ioq_zero_pma,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,l1d-sram-pma,tb_l1d_pma,,-d RAPT_ASSERT_EN,+SRAM))
 $(eval $(call XLEN_TEST,ioq-data-span,tb_ioq_data_span,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,l1d-read-error,tb_l1d_read_error,,-d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_PRESET,verilator-l1d-vector-pair-rv64 \
+    verilator-l1d-vector-pair-bus64,default-w4))
+$(eval $(call XLEN_TEST,l1d-vector-pair,tb_l1d_vector_pair,,-d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_TEST,l1d-vector-pair-bus64,l1d_vector_pair_bus64,tb_l1d_vector_pair,,\
+    -d RAPT_RV64 -d RAPT_MEM_DATA_W=64 -d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,l1d-ptw-axi-error,tb_l1d_ptw_axi_error,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,l1d-write-error,tb_l1d_write_error,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,sq-write-error,tb_sq_write_error,,-d RAPT_ASSERT_EN))
@@ -226,8 +231,20 @@ $(eval $(call DIRECTED_TEST,alu-clmul-rv32 alu-clmul-rv64,$$(subst -,_,$$@),tb_a
   rv64,$$@),-d RAPT_RV64)))
 $(eval $(call DIRECTED_TEST,l2,l2,tb_l2_ordered_mmio,,-d RAPT_L2_EN))
 $(eval $(call DIRECTED_TEST,l2-pmem2g,l2_pmem2g,tb_l2_ordered_mmio,,-d RAPT_L2_EN -d RAPT_PMEM_BYTES=2147483648))
+$(eval $(call XLEN_TEST,l2-prefetcher,tb_l2_prefetcher))
+$(eval $(call DIRECTED_TEST,l2-prefetcher-wide-rv64,l2_prefetcher_wide_rv64,tb_l2_prefetcher,,\
+  -d RAPT_RV64 -d RAPT_L2_NORMAL_MSHRS=8 -d RAPT_PADDR_BITS=34 -d RAPT_PMEM_MB=4096))
+$(eval $(call DIRECTED_PRESET,verilator-l2-mshr-ids-rv32 verilator-l2-mshr-ids-rv64 \
+    verilator-l2-mshr-ids-five-rv64,default-w4-l2))
+$(eval $(call XLEN_TEST,l2-mshr-ids,tb_l2_mshr_ids,,-d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_TEST,l2-mshr-ids-five-rv64,l2_mshr_ids_five_rv64,tb_l2_mshr_ids,,\
+  -d RAPT_RV64 -d RAPT_ASSERT_EN -d RAPT_L2_NORMAL_MSHRS=5))
 $(eval $(call DIRECTED_PRESET,verilator-l2-hit-stream-rv32 \
     verilator-l2-hit-stream-rv64,default-w4-l2))
+$(eval $(call XLEN_TEST,l2-write-coalesce,tb_l2_write_coalesce,,-d RAPT_ASSERT_EN))
+$(eval $(call XLEN_TEST,l2-write-coalesce-inclusive,tb_l2_write_coalesce,,-d RAPT_ASSERT_EN -GInclusive=1))
+$(eval $(call DIRECTED_PRESET,verilator-l2-write-coalesce-rv32 verilator-l2-write-coalesce-rv64 \
+    verilator-l2-write-coalesce-inclusive-rv32 verilator-l2-write-coalesce-inclusive-rv64,default-w4-l2))
 $(eval $(call XLEN_TEST,l2-cbo-pending,tb_l2_cbo_pending,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,l2-cbo-pending-512,tb_l2_cbo_pending,,-d RAPT_ASSERT_EN -GSetBits=9))
 $(eval $(call XLEN_TEST,l2-hit-stream,tb_l2_hit_stream,,-d RAPT_ASSERT_EN))
@@ -604,6 +621,8 @@ $(eval $(call DIRECTED_TEST,frontend-recovery-stage-rv32 frontend-recovery-stage
   $$(findstring rv64,$$@),-d RAPT_RV64)))
 
 # Public help descriptions remain visible to the Makefile help scanner.
+verilator-l2-write-coalesce-rv32 verilator-l2-write-coalesce-rv64: ## Check byte coverage, RFO suppression and ordered write responses
+verilator-l2-write-coalesce-inclusive-rv32 verilator-l2-write-coalesce-inclusive-rv64: ## Check coalesced writes with L1D probes and dirty victim retries
 verilator-l2-line-local-put-rv32 verilator-l2-line-local-put-rv64: ## Check short cacheable Put line allocation and refill merge
 verilator-l2-cross-line-put-rv32 verilator-l2-cross-line-put-rv64: ## Check segmented cacheable Put and failed-refill W drain
 verilator-l2-forwarded-error-rv32 verilator-l2-forwarded-error-rv64: ## Check failed cacheable forwarded B preserves resident dirty data
@@ -762,17 +781,12 @@ $(eval $(call DIRECTED_PRESET,verilator-l1i-window-8way-rv32 \
     verilator-l1i-window-8way-rv64,default-w4))
 
 # FPGA-realistic KU15P SoC scene (SYNTHESIS + LUTRAM + 34-bit High-PA + Sv39/RVV/Zkn).
-FPGA_SOC_SCENE_SOURCES := \
-  "$(VERIFY_HOME)/xsim/rapt_fpga_map_pkg.sv" \
-  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_uart.sv" \
-  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_goldfish_rtc.sv" \
-  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_axi4_dma_arb.sv" \
-  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_eth_rqio_mux.sv" \
-  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_virtio_mmio_net.sv" \
-  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_qemu_io_bridge.sv" \
-  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_soc_bus.sv" \
-  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_fpga_jtag_mux.sv" \
-  "$(RAPTOR_HOME)/fpga/common/rtl/rapt_fpga_soc.sv"
+DMA_SOC_RTL := rapt_uart rapt_goldfish_rtc rapt_axi4_dma_idle rapt_axi4_dma_arb \
+	rapt_eth_rqio_mux rapt_virtio_mmio_net rapt_qemu_io_bridge rapt_virtio_mmio_blk \
+	rapt_2d_blitter_crc rapt_2d_blitter_pixel rapt_2d_blitter \
+	rapt_soc_bus rapt_fpga_jtag_mux rapt_fpga_soc
+FPGA_SOC_SCENE_SOURCES := $(XSIM_DIR)/rapt_fpga_map_pkg.sv \
+	$(addprefix $(RAPTOR_HOME)/fpga/common/rtl/,$(addsuffix .sv,$(DMA_SOC_RTL)))
 FPGA_SOC_SCENE_DEFINES := \
   -d RAPT_RV64 -d SYNTHESIS -d RAPT_FPGA_LUTRAM=1 -d RAPT_FPGA_DSP=1 \
   -d RAPT_PMEM_MB=4096 -d RAPT_PADDR_BITS=34 -d RAPT_V_EXTENSION \
@@ -786,15 +800,20 @@ $(eval $(call DIRECTED_TEST,fpga-soc-scene-w4-l2,fpga_soc_scene_w4_l2,tb_fpga_so
   $$(FPGA_SOC_SCENE_SOURCES),$$(FPGA_SOC_SCENE_DEFINES)))
 $(eval $(call DIRECTED_PRESET,verilator-fpga-soc-scene-w4-l2,default-w4-l2))
 
-$(eval $(call XLEN_TEST,vpu-viq-chaining,tb_vpu_viq_chaining,,-d RAPT_ASSERT_EN))
+# Exercise the multi-entry VIQ and wide vector datapaths on both ISAs.
 $(eval $(call DIRECTED_PRESET,verilator-vpu-viq-chaining-rv32 \
-    verilator-vpu-viq-chaining-rv64,default-w4-l2))
+    verilator-vpu-viq-chaining-rv64 verilator-vpu-seg-gather-rv32 \
+    verilator-vpu-seg-gather-rv64,default-w4))
+$(eval $(call XLEN_TEST,vpu-viq-chaining,tb_vpu_viq_chaining,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,vpu-seg-gather,tb_vpu_seg_gather,,--build-jobs 8 -d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,io-dma-bursts,tb_io_dma_bursts))
+$(eval $(call DIRECTED_PRESET,verilator-io-dma-bursts-l2-rv64,default-w4-l2))
+$(eval $(call DIRECTED_TEST,io-dma-bursts-l2-rv64,io_dma_bursts_l2_rv64,tb_io_dma_bursts,,\
+    -d RAPT_RV64 -d RAPT_ASSERT_EN))
 
 # The same uncompressed RV32I/A program runs on either XLEN.
 DMA_TEST_ROM := $(abspath $(BUILD_DIR)/io-coherent-dma/boot.bin)
-$(DMA_TEST_ROM): $(XSIM_DIR)/io_coherent_dma.S
+$(DMA_TEST_ROM): $(XSIM_DIR)/io_coherent_dma.S $(GUEST_INCLUDE)/raptor_platform.h
 	@mkdir -p "$(@D)"
 	@set -e; tmpdir=$$(mktemp -d "$(@D)/rom.XXXXXX"); trap 'rm -rf "$$tmpdir"' EXIT; \
 		$(CC) -nostdlib -static -march=rv32ima_zicsr -mabi=ilp32 -Wl,--build-id=none \
@@ -802,12 +821,7 @@ $(DMA_TEST_ROM): $(XSIM_DIR)/io_coherent_dma.S
 		$(OBJCOPY) -j .text -O binary "$$tmpdir/boot.elf" "$$tmpdir/boot.bin"; \
 		mv "$$tmpdir/boot.bin" "$@"
 
-DMA_SOC_RTL := rapt_uart rapt_goldfish_rtc rapt_axi4_dma_arb rapt_eth_rqio_mux \
-	rapt_fpga_jtag_mux rapt_soc_bus rapt_fpga_soc rapt_qemu_io_bridge \
-	rapt_virtio_mmio_net
-DMA_SOC_SOURCES := $(XSIM_DIR)/rapt_fpga_map_pkg.sv \
-	$(RAPTOR_HOME)/fpga/common/tests/ddr_model.svh \
-	$(addprefix $(RAPTOR_HOME)/fpga/common/rtl/,$(addsuffix .sv,$(DMA_SOC_RTL)))
+DMA_SOC_SOURCES := $(RAPTOR_HOME)/fpga/common/tests/ddr_model.svh $(FPGA_SOC_SCENE_SOURCES)
 define IO_DMA_TEST
 $(eval $(call XLEN_TEST,io-coherent-dma$(1),tb_io_coherent_dma,$$(DMA_SOC_SOURCES),$(3),\
     +ROM=$$(DMA_TEST_ROM)))
@@ -816,6 +830,8 @@ $(eval $(call DIRECTED_PRESET,verilator-io-coherent-dma$(1)-rv32 \
     verilator-io-coherent-dma$(1)-rv64,$(2)))
 endef
 $(eval $(call IO_DMA_TEST,,default))
+$(eval $(call IO_DMA_TEST,-local,default,-GWithLocalDma=1))
+$(eval $(call IO_DMA_TEST,-local-l2,default-w4-l2,-GWithLocalDma=1))
 $(eval $(call IO_DMA_TEST,-l2,default-w4-l2))
 $(eval $(call IO_DMA_TEST,-smp2,default-smp2,-fno-dfg-break-cycles))
 $(eval $(call IO_DMA_TEST,-wt,default,-GWriteBack=0))
@@ -824,3 +840,40 @@ $(eval $(call IO_DMA_TEST,-inclusive,default-w4-l2,-d RAPT_L2_INCLUSIVE=1))
 $(eval $(call IO_DMA_TEST,-smp2-l2,default-w4-l2,-d RAPT_NHARTS=2 -fno-dfg-break-cycles))
 $(eval $(call IO_DMA_TEST,-ddr,default,-GWithDdr=1))
 $(eval $(call IO_DMA_TEST,-l2-ddr,default-w4-l2,-GWithDdr=1))
+
+# These reference memories transfer one XLEN word per beat and check word
+# offsets or count eight beats per line. Keep the RV64 cases as explicit
+# 64-bit regressions. The native-width tests below, L1D/DMA and multi-hart
+# tests use the selected preset's bus width.
+WORD_BEAT_CASES := coherence-hub axi-write-lanes l1i-response-error l1i-mapping-epoch \
+    ifu-l1i-wide l1i-burst-wide l1i-fdip-translation l1i-window-8way l1i-width-window \
+    l1i-window-short l1i-window-tiny l1i-nru l1i-partial-window \
+    l1i-sret-priv-epoch l1i-zero-va l2tlb-l1i-epoch l2tlb-l1i-sret \
+    l1d-writeback l1d-writeback-line l1d-writeback-bscan l1d-wb-resume l1d-merge-stress \
+    l1d-refill-store l1d-read-error l1d-ptw-axi-error mshr-cache mshr-ioq mshr-ioq-translated \
+    wb-mshr wb-mshr-noninclusive wb-ptw cbo-refill-order cache-stream cache-stream-wb \
+    cache-stream-l2 cache-default wb-mshr-l2 l2-hit-stream l2-pbmt l2-response-error \
+    l2-response-error-boom
+$(addprefix verilator-,$(addsuffix -rv64,$(WORD_BEAT_CASES))): DIRECTED_MEMORY_FLAGS := -d RAPT_MEM_DATA_W=64
+
+$(eval $(call DIRECTED_PRESET,verilator-l2-mem-width-rv32 verilator-l2-mem-width-rv64 \
+    verilator-l2-mem-width-bus64,default-w4-l2))
+$(eval $(call XLEN_TEST,l2-mem-width,tb_l2_mem_width,,-d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_TEST,l2-mem-width-bus64,l2_mem_width_bus64,tb_l2_mem_width,,\
+    -d RAPT_RV64 -d RAPT_MEM_DATA_W=64 -d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_PRESET,verilator-l2-prefetcher-bus64 verilator-l2-mshr-ids-bus64 \
+    verilator-l2-write-coalesce-bus64 verilator-l2-write-coalesce-inclusive-bus64,default-w4-l2))
+$(eval $(call DIRECTED_TEST,l2-prefetcher-bus64,l2_prefetcher_bus64,tb_l2_prefetcher,,\
+    -d RAPT_RV64 -d RAPT_MEM_DATA_W=64))
+$(eval $(call DIRECTED_TEST,l2-mshr-ids-bus64,l2_mshr_ids_bus64,tb_l2_mshr_ids,,\
+    -d RAPT_RV64 -d RAPT_MEM_DATA_W=64 -d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_TEST,l2-write-coalesce-bus64,l2_write_coalesce_bus64,tb_l2_write_coalesce,,\
+    -d RAPT_RV64 -d RAPT_MEM_DATA_W=64 -d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_TEST,l2-write-coalesce-inclusive-bus64,l2_write_coalesce_inc_64,tb_l2_write_coalesce,,\
+    -d RAPT_RV64 -d RAPT_MEM_DATA_W=64 -d RAPT_ASSERT_EN -GInclusive=1))
+$(eval $(call DIRECTED_TEST,axi4-width-conv,axi4_width_conv,tb_axi4_width_conv,,\
+    -d RAPT_RV64 -d RAPT_MEM_DATA_W=128 -d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_TEST,l1i-mem-width-rv64,l1i_mem_width_rv64,tb_l1i_mem_width,,\
+    -d RAPT_RV64 -d RAPT_MEM_DATA_W=128 -d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_TEST,l1i-mem-width-bus64,l1i_mem_width_bus64,tb_l1i_mem_width,,\
+    -d RAPT_RV64 -d RAPT_MEM_DATA_W=64 -d RAPT_ASSERT_EN))

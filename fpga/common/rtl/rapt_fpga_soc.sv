@@ -2,6 +2,7 @@
 //   - Raptor cluster (`rapt`, including CLINT, PLIC, DesignWare APB WDT +
 //     Sticky Flight Recorder, JTAG Debug Module, and optional Coherent DMA hub)
 //   - Unified SoC interconnect (`rapt_soc_bus`: DDR4/BRAM, ROM, SRAM, UART, RTC)
+//   - Optional 2D blitter and RAM-backed VirtIO block device
 //   - Optional OASIS VirtIO 1.2 virtio-mmio NIC (`rapt_virtio_mmio_net`)
 //   - Optional FPGA-to-QEMU RQIO I/O & DMA bridge (`rapt_qemu_io_bridge`)
 //   - Optional JTAG replay / hardware sampling bridge (`RAPT_SAMPLING`)
@@ -12,7 +13,14 @@ module rapt_fpga_soc #(
     parameter bit WithRtc = 1,
     parameter bit WithLocalVirtioNet = 0,
     parameter bit WithQemuBridge = 0,
-    parameter bit CoherentDma = (WithLocalVirtioNet || WithQemuBridge),
+    parameter bit With2dBlitter = 0,
+    parameter bit WithLocalVirtioBlk = 0,
+    parameter logic [63:0] VblkBackingBase = 64'h9000_0000,
+    parameter logic [63:0] VblkCapacitySectors = 64'd32768,
+    parameter bit VblkReadOnly = 1'b0,
+    localparam bit WithIo = WithLocalVirtioNet || WithQemuBridge || With2dBlitter
+        || WithLocalVirtioBlk,
+    parameter bit CoherentDma = WithIo,
     parameter bit RqioUdpMode = 1'b0,
     parameter bit FilterUnicast = 1'b0,
     parameter logic [47:0] LocalMac = 48'h0105_5041_5202,
@@ -75,10 +83,22 @@ module rapt_fpga_soc #(
 `endif
     axi4_if.master ddr
 );
-  localparam bit WithIo = WithLocalVirtioNet || WithQemuBridge;
-
-  axi4_if #(.XLEN(XLEN)) cpu ();
-  axi4_if #(.XLEN(XLEN)) legacy_dma ();
+  axi4_if #(
+      .XLEN(XLEN),
+      .DataW(XLEN)
+  ) cpu ();
+  axi4_if #(
+      .XLEN(XLEN),
+      .DataW(XLEN)
+  ) legacy_dma ();
+  axi4_if #(
+      .XLEN(XLEN),
+      .DataW(XLEN)
+  ) dma_vblk ();
+  axi4_if #(
+      .XLEN(XLEN),
+      .DataW(XLEN)
+  ) dma_blitter ();
 
   localparam int RstCntW = (ResetQuiesceCycles > 256) ? $clog2(ResetQuiesceCycles + 1) : 9;
   localparam logic [3:0] CauseCold = 4'd0;
@@ -87,7 +107,8 @@ module rapt_fpga_soc #(
   localparam logic [3:0] CauseWdtWarm = 4'd3;
   localparam logic [3:0] CauseWdtHardFallback = 4'd4;
 
-  logic uart_irq, rtc_irq, vnet_irq, bus_idle, core_reset;
+  logic uart_irq, rtc_irq, vnet_irq, blitter_irq, vblk_irq, bus_idle, core_reset;
+  logic unused_core_reset;
   logic core_wdt_reset_req, bus_sw_reset_req;
   typedef enum logic [1:0] {
     SwRstIdle,
@@ -105,6 +126,7 @@ module rapt_fpga_soc #(
     8'd0, hard_fallback_cnt_q, wdt_warm_cnt_q, 4'd0, last_reset_cause_q
   };
   logic [31:0] bridge_irq_mask;
+  wire unused_irq_zero = bridge_irq_mask[0];
   logic [31:1] core_irq;
   logic ext_wr_valid, ext_wr_pending;
   logic [XLEN-1:0] ext_wr_first, ext_wr_last;
@@ -127,7 +149,10 @@ module rapt_fpga_soc #(
   rapt_pkg::io_mmio_rsp_t mmio_rsp;
 
 `ifdef RAPT_SAMPLING
-  axi4_if #(.XLEN(XLEN)) memory_bus ();
+  axi4_if #(
+      .XLEN(XLEN),
+      .DataW(XLEN)
+  ) memory_bus ();
   logic replay_reset;
   rapt_sample_if #(.XLEN(XLEN)) sample ();
   rapt_sample_bridge #(
@@ -146,7 +171,7 @@ module rapt_fpga_soc #(
   );
   assign core_reset = reset || replay_reset;
   // Hardware sampling captures use the virt UART's PLIC source 10.
-  assign core_irq = {21'b0, uart_irq, 9'b0};
+  assign core_irq = {15'b0, vblk_irq, blitter_irq, 4'b0, uart_irq, 9'b0};
 `else
   assign core_reset = reset;
   // PLIC interrupt assignment (IRQ 8 is also ORed internally inside `rapt`
@@ -160,13 +185,18 @@ module rapt_fpga_soc #(
   //   IRQ 7: VirtIO-Blk1 (remote QEMU bridge)
   //   IRQ 8: DesignWare APB Watchdog (cluster-internal) / remote QEMU bridge
   //   IRQ 9..31: Remote QEMU devices (PCIe/NVMe INTx=11..14)
+  //   IRQ 15: Local 2D blitter
+  //   IRQ 16: Local VirtIO block
   assign core_irq[1] = uart_irq | (WithQemuBridge ? bridge_irq_mask[1] : 1'b0);
   assign core_irq[2] = (WithLocalVirtioNet ? vnet_irq : 1'b0)
                      | (WithQemuBridge ? bridge_irq_mask[2] : 1'b0)
                      | (WithPeripheral ? peripheral_irq : 1'b0);
   assign core_irq[5:3] = WithQemuBridge ? bridge_irq_mask[5:3] : 3'b0;
   assign core_irq[6] = rtc_irq | (WithQemuBridge ? bridge_irq_mask[6] : 1'b0);
-  assign core_irq[31:7] = WithQemuBridge ? bridge_irq_mask[31:7] : 25'b0;
+  assign core_irq[14:7] = bridge_irq_mask[14:7];
+  assign core_irq[15] = blitter_irq | bridge_irq_mask[15];
+  assign core_irq[16] = vblk_irq | bridge_irq_mask[16];
+  assign core_irq[31:17] = bridge_irq_mask[31:17];
 `endif
 
   logic jtag_reset_n, jtag_tick, dtm_tms, dtm_tdi, dtm_tdo;
@@ -186,6 +216,15 @@ module rapt_fpga_soc #(
       .tms(dtm_tms),
       .tdi(dtm_tdi),
       .tdo(dtm_tdo)
+  );
+
+  // The board bus, sampling bridge and DDR peripherals retain XLEN lanes.
+  axi4_if #(.XLEN(XLEN)) cluster ();
+  rapt_axi4_width_conv bridge_to_board (
+      .clock(clk),
+      .reset(core_reset),
+      .upstream(cluster),
+      .downstream(cpu)
   );
 
   rapt #(
@@ -208,7 +247,7 @@ module rapt_fpga_soc #(
 `ifdef RAPT_SAMPLING
       .sample,
 `endif
-      .core_reset_o(),
+      .core_reset_o(unused_core_reset),
       .writeback_error_o(writeback_error),
       .external_write_valid_i(ext_wr_valid),
       .external_write_pending_i(ext_wr_pending),
@@ -221,44 +260,48 @@ module rapt_fpga_soc #(
       .jtag_tdi(dtm_tdi),
       .jtag_tdo(dtm_tdo),
       .jtag_tck_en(jtag_tick),
-      .io_master_arcache(cpu.arcache),
-      .io_master_arburst(cpu.arburst),
-      .io_master_arsize(cpu.arsize),
-      .io_master_arlen(cpu.arlen),
-      .io_master_arid(cpu.arid),
-      .io_master_araddr(cpu.araddr),
-      .io_master_arvalid(cpu.arvalid),
-      .io_master_arready(cpu.arready),
-      .io_master_rid(cpu.rid),
-      .io_master_rlast(cpu.rlast),
-      .io_master_rdata(cpu.rdata),
-      .io_master_rresp(cpu.rresp),
-      .io_master_rvalid(cpu.rvalid),
-      .io_master_rready(cpu.rready),
-      .io_master_awcache(cpu.awcache),
-      .io_master_awburst(cpu.awburst),
-      .io_master_awsize(cpu.awsize),
-      .io_master_awlen(cpu.awlen),
-      .io_master_awid(cpu.awid),
-      .io_master_awaddr(cpu.awaddr),
-      .io_master_awvalid(cpu.awvalid),
-      .io_master_awready(cpu.awready),
-      .io_master_wlast(cpu.wlast),
-      .io_master_wdata(cpu.wdata),
-      .io_master_wstrb(cpu.wstrb),
-      .io_master_wvalid(cpu.wvalid),
-      .io_master_wready(cpu.wready),
-      .io_master_bid(cpu.bid),
-      .io_master_bresp(cpu.bresp),
-      .io_master_bvalid(cpu.bvalid),
-      .io_master_bready(cpu.bready)
+      .io_master_arcache(cluster.arcache),
+      .io_master_arburst(cluster.arburst),
+      .io_master_arsize(cluster.arsize),
+      .io_master_arlen(cluster.arlen),
+      .io_master_arid(cluster.arid),
+      .io_master_araddr(cluster.araddr),
+      .io_master_arvalid(cluster.arvalid),
+      .io_master_arready(cluster.arready),
+      .io_master_rid(cluster.rid),
+      .io_master_rlast(cluster.rlast),
+      .io_master_rdata(cluster.rdata),
+      .io_master_rresp(cluster.rresp),
+      .io_master_rvalid(cluster.rvalid),
+      .io_master_rready(cluster.rready),
+      .io_master_awcache(cluster.awcache),
+      .io_master_awburst(cluster.awburst),
+      .io_master_awsize(cluster.awsize),
+      .io_master_awlen(cluster.awlen),
+      .io_master_awid(cluster.awid),
+      .io_master_awaddr(cluster.awaddr),
+      .io_master_awvalid(cluster.awvalid),
+      .io_master_awready(cluster.awready),
+      .io_master_wlast(cluster.wlast),
+      .io_master_wdata(cluster.wdata),
+      .io_master_wstrb(cluster.wstrb),
+      .io_master_wvalid(cluster.wvalid),
+      .io_master_wready(cluster.wready),
+      .io_master_bid(cluster.bid),
+      .io_master_bresp(cluster.bresp),
+      .io_master_bvalid(cluster.bvalid),
+      .io_master_bready(cluster.bready)
   );
 
-  if (WithIo) begin : g_io
-    axi4_if #(.XLEN(XLEN)) dma_vnet ();
-    axi4_if #(.XLEN(XLEN)) dma_bridge ();
-    axi4_if #(.XLEN(XLEN)) dma_bus ();
-
+  axi4_if #(
+      .XLEN(XLEN),
+      .DataW(XLEN)
+  ) dma_vnet ();
+  axi4_if #(
+      .XLEN(XLEN),
+      .DataW(XLEN)
+  ) dma_bridge ();
+  if (WithLocalVirtioNet || WithQemuBridge) begin : g_network
     logic [7:0] rqio_rx_data, rqio_tx_data, vnet_rx_data, vnet_tx_data;
     logic rqio_rx_valid, rqio_rx_last, rqio_rx_ready;
     logic rqio_tx_valid, rqio_tx_last, rqio_tx_ready;
@@ -337,26 +380,7 @@ module rapt_fpga_soc #(
       assign vnet_tx_data    = 8'h00;
       assign vnet_tx_valid   = 1'b0;
       assign vnet_tx_last    = 1'b0;
-      assign dma_vnet.arvalid = 1'b0;
-      assign dma_vnet.araddr  = '0;
-      assign dma_vnet.arid    = '0;
-      assign dma_vnet.arlen   = '0;
-      assign dma_vnet.arsize  = '0;
-      assign dma_vnet.arburst = '0;
-      assign dma_vnet.arcache = '0;
-      assign dma_vnet.rready  = 1'b0;
-      assign dma_vnet.awvalid = 1'b0;
-      assign dma_vnet.awaddr  = '0;
-      assign dma_vnet.awid    = '0;
-      assign dma_vnet.awlen   = '0;
-      assign dma_vnet.awsize  = '0;
-      assign dma_vnet.awburst = '0;
-      assign dma_vnet.awcache = '0;
-      assign dma_vnet.wvalid  = 1'b0;
-      assign dma_vnet.wdata   = '0;
-      assign dma_vnet.wstrb   = '0;
-      assign dma_vnet.wlast   = 1'b0;
-      assign dma_vnet.bready  = 1'b0;
+      rapt_axi4_dma_idle idle (.dma(dma_vnet));
     end
 
     if (WithQemuBridge) begin : g_qemu_bridge
@@ -409,37 +433,106 @@ module rapt_fpga_soc #(
       assign slip_rx_ready_o    = 1'b1;
       assign slip_tx_data_o     = 8'h00;
       assign slip_tx_valid_o    = 1'b0;
-      assign dma_bridge.arvalid = 1'b0;
-      assign dma_bridge.araddr  = '0;
-      assign dma_bridge.arid    = '0;
-      assign dma_bridge.arlen   = '0;
-      assign dma_bridge.arsize  = '0;
-      assign dma_bridge.arburst = '0;
-      assign dma_bridge.arcache = '0;
-      assign dma_bridge.rready  = 1'b0;
-      assign dma_bridge.awvalid = 1'b0;
-      assign dma_bridge.awaddr  = '0;
-      assign dma_bridge.awid    = '0;
-      assign dma_bridge.awlen   = '0;
-      assign dma_bridge.awsize  = '0;
-      assign dma_bridge.awburst = '0;
-      assign dma_bridge.awcache = '0;
-      assign dma_bridge.wvalid  = 1'b0;
-      assign dma_bridge.wdata   = '0;
-      assign dma_bridge.wstrb   = '0;
-      assign dma_bridge.wlast   = 1'b0;
-      assign dma_bridge.bready  = 1'b0;
+      rapt_axi4_dma_idle idle (.dma(dma_bridge));
     end
 
-    rapt_axi4_dma_arb #(
-        .XLEN(XLEN)
-    ) u_dma_arb (
-        .clk(clk),
-        .reset(reset),
-        .m0(dma_vnet),
-        .m1(dma_bridge),
-        .out(dma_bus)
-    );
+  end else begin : g_no_network
+    wire unused_io_in = &{
+      1'b0,
+      eth_link_up_i,
+      eth_rx_data_i,
+      eth_rx_valid_i,
+      eth_rx_last_i,
+      eth_tx_ready_i,
+      bridge_use_slip_i,
+      slip_rx_data_i,
+      slip_rx_valid_i,
+      slip_tx_ready_i
+    };
+    assign eth_rx_ready_o     = 1'b1;
+    assign eth_tx_data_o      = 8'h00;
+    assign eth_tx_valid_o     = 1'b0;
+    assign eth_tx_last_o      = 1'b0;
+    assign slip_rx_ready_o    = 1'b1;
+    assign slip_tx_data_o     = 8'h00;
+    assign slip_tx_valid_o    = 1'b0;
+    assign vnet_resp_valid    = 1'b1;
+    assign vnet_resp_rdata    = 64'd0;
+    assign vnet_resp_err      = 1'b1;
+    assign vnet_irq           = 1'b0;
+    assign bridge_resp_valid  = 1'b1;
+    assign bridge_resp_rdata  = 64'd0;
+    assign bridge_resp_err    = 1'b1;
+    assign bridge_irq_mask    = 32'd0;
+    rapt_axi4_dma_idle idle_net (.dma(dma_vnet));
+    rapt_axi4_dma_idle idle_bridge (.dma(dma_bridge));
+  end
+
+  if (!WithLocalVirtioNet) begin : g_unused_vnet
+    wire unused_vnet = &{1'b0, vnet_req_valid, vnet_req_write, vnet_req_addr, vnet_req_size,
+                         vnet_req_wdata, vnet_req_wstrb};
+  end
+  if (!WithQemuBridge) begin : g_unused_bridge
+    wire unused_bridge = &{1'b0, bridge_req_valid, bridge_req_write, bridge_req_addr,
+                           bridge_req_size, bridge_req_wdata, bridge_req_wstrb};
+  end
+
+  if (WithIo) begin : g_io
+    axi4_if #(
+        .XLEN(XLEN),
+        .DataW(XLEN)
+    ) dma_bus ();
+    // Preserve the original network-only path when both extra masters are off.
+    if (WithLocalVirtioBlk || With2dBlitter) begin : g_dma_tree
+      axi4_if #(
+          .XLEN(XLEN),
+          .DataW(XLEN)
+      ) virtio ();
+      axi4_if #(
+          .XLEN(XLEN),
+          .DataW(XLEN)
+      ) graphics ();
+      rapt_axi4_dma_arb #(
+          .XLEN(XLEN),
+          .IdBit(2)
+      ) u_virtio (
+          .clk,
+          .reset,
+          .m0(dma_vnet),
+          .m1(dma_vblk),
+          .out(virtio)
+      );
+      rapt_axi4_dma_arb #(
+          .XLEN(XLEN),
+          .IdBit(2)
+      ) u_graphics (
+          .clk,
+          .reset,
+          .m0(dma_bridge),
+          .m1(dma_blitter),
+          .out(graphics)
+      );
+      rapt_axi4_dma_arb #(
+          .XLEN(XLEN),
+          .IdBit(3)
+      ) u_root (
+          .clk,
+          .reset,
+          .m0(virtio),
+          .m1(graphics),
+          .out(dma_bus)
+      );
+    end else begin : g_network_dma
+      rapt_axi4_dma_arb #(
+          .XLEN(XLEN)
+      ) u_dma_arb (
+          .clk,
+          .reset,
+          .m0(dma_vnet),
+          .m1(dma_bridge),
+          .out(dma_bus)
+      );
+    end
 
     assign dma_req.wvalid     = CoherentDma ? dma_bus.wvalid  : 1'b0;
     assign legacy_dma.wvalid  = CoherentDma ? 1'b0            : dma_bus.wvalid;
@@ -493,57 +586,9 @@ module rapt_fpga_soc #(
     assign dma_bus.bvalid     = CoherentDma ? dma_rsp.bvalid  : legacy_dma.bvalid;
     assign dma_bus.bresp      = CoherentDma ? dma_rsp.bresp   : legacy_dma.bresp;
   end else begin : g_no_io
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire unused_io_in = &{
-      1'b0,
-      eth_link_up_i,
-      eth_rx_data_i,
-      eth_rx_valid_i,
-      eth_rx_last_i,
-      eth_tx_ready_i,
-      bridge_use_slip_i,
-      slip_rx_data_i,
-      slip_rx_valid_i,
-      slip_tx_ready_i,
-      dma_rsp
-    };
-    /* verilator lint_on UNUSEDSIGNAL */
-    assign eth_rx_ready_o     = 1'b1;
-    assign eth_tx_data_o      = 8'h00;
-    assign eth_tx_valid_o     = 1'b0;
-    assign eth_tx_last_o      = 1'b0;
-    assign slip_rx_ready_o    = 1'b1;
-    assign slip_tx_data_o     = 8'h00;
-    assign slip_tx_valid_o    = 1'b0;
-    assign vnet_resp_valid    = 1'b1;
-    assign vnet_resp_rdata    = 64'd0;
-    assign vnet_resp_err      = 1'b1;
-    assign vnet_irq           = 1'b0;
-    assign bridge_resp_valid  = 1'b1;
-    assign bridge_resp_rdata  = 64'd0;
-    assign bridge_resp_err    = 1'b1;
-    assign bridge_irq_mask    = 32'd0;
-    assign dma_req            = '0;
-    assign legacy_dma.arvalid = 1'b0;
-    assign legacy_dma.araddr  = '0;
-    assign legacy_dma.arid    = '0;
-    assign legacy_dma.arlen   = '0;
-    assign legacy_dma.arsize  = '0;
-    assign legacy_dma.arburst = '0;
-    assign legacy_dma.arcache = '0;
-    assign legacy_dma.rready  = 1'b0;
-    assign legacy_dma.awvalid = 1'b0;
-    assign legacy_dma.awaddr  = '0;
-    assign legacy_dma.awid    = '0;
-    assign legacy_dma.awlen   = '0;
-    assign legacy_dma.awsize  = '0;
-    assign legacy_dma.awburst = '0;
-    assign legacy_dma.awcache = '0;
-    assign legacy_dma.wvalid  = 1'b0;
-    assign legacy_dma.wdata   = '0;
-    assign legacy_dma.wstrb   = '0;
-    assign legacy_dma.wlast   = 1'b0;
-    assign legacy_dma.bready  = 1'b0;
+    wire unused_dma_rsp = &{1'b0, dma_rsp};
+    assign dma_req = '0;
+    rapt_axi4_dma_idle idle (.dma(legacy_dma));
   end
 
   rapt_soc_bus #(
@@ -553,6 +598,11 @@ module rapt_fpga_soc #(
       .WithRtc(WithRtc),
       .WithLocalVirtioNet(WithLocalVirtioNet),
       .WithQemuBridge(WithQemuBridge),
+      .With2dBlitter(With2dBlitter),
+      .WithLocalVirtioBlk(WithLocalVirtioBlk),
+      .VblkBackingBase(VblkBackingBase),
+      .VblkCapacitySectors(VblkCapacitySectors),
+      .VblkReadOnly(VblkReadOnly),
       .CoherentDma(CoherentDma),
       .RamBytes(RamBytes),
       .ClockHz(ClockHz),
@@ -571,6 +621,10 @@ module rapt_fpga_soc #(
       .uart_tx(uart_tx),
       .uart_irq(uart_irq),
       .rtc_irq(rtc_irq),
+      .blitter_irq_o(blitter_irq),
+      .vblk_irq_o(vblk_irq),
+      .dma_blitter,
+      .dma_vblk,
       .sw_reset_req_o(bus_sw_reset_req),
       .sw_poweroff_o(sw_poweroff_o),
       .peripheral_rd(peripheral_rd),

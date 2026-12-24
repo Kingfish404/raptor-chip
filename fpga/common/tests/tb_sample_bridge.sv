@@ -5,11 +5,13 @@
 module tb_sample_bridge;
   logic clk = 0, reset = 1;
   always #5 clk = ~clk;
-  axi4_if host ();
-  axi4_if cpu ();
-  axi4_if mem ();
-  axi4_if ddr ();
-  axi4_if dma ();
+  axi4_if #(.DataW(`RAPT_XLEN)) dma_blitter ();
+  axi4_if #(.DataW(`RAPT_XLEN)) dma_vblk ();
+  axi4_if #(.DataW(`RAPT_XLEN)) host ();
+  axi4_if #(.DataW(`RAPT_XLEN)) cpu ();
+  axi4_if #(.DataW(`RAPT_XLEN)) mem ();
+  axi4_if #(.DataW(`RAPT_XLEN)) ddr ();
+  axi4_if #(.DataW(`RAPT_XLEN)) dma ();
   assign dma.arvalid = 1'b0;
   assign dma.araddr = '0;
   assign dma.arid = '0;
@@ -63,6 +65,10 @@ module tb_sample_bridge;
       .uart_tx(),
       .uart_irq(),
       .rtc_irq(),
+      .blitter_irq_o(),
+      .vblk_irq_o(),
+      .dma_blitter,
+      .dma_vblk,
       .sw_reset_req_o(),
       .sw_poweroff_o(),
       .peripheral_rd(),
@@ -113,8 +119,7 @@ module tb_sample_bridge;
   assign ddr.rlast = '0;
   assign ddr.rvalid = '0;
 
-  task automatic write_word(input bit h, input logic [63:0] addr, data,
-                            input logic [1:0] expected = 0);
+  task automatic write_word(input bit h, input logic [63:0] addr, data, input logic [1:0] expected);
     @(negedge clk);
     if (h) begin
       host.awaddr = addr;
@@ -149,7 +154,7 @@ module tb_sample_bridge;
   endtask
 
   task automatic read_word(input logic [63:0] addr, output logic [63:0] data,
-                           input logic [1:0] expected = 0, input bit h = 1);
+                           input logic [1:0] expected, input bit h);
     @(negedge clk);
     if (h) begin
       host.araddr = addr;
@@ -223,51 +228,51 @@ module tb_sample_bridge;
     repeat (4) @(negedge clk);
     reset = 0;
     repeat (8) @(negedge clk);
-    read_word(64'h1f000000, value);
+    read_word(64'h1f000000, value, 0, 1);
     if (value != 64'h5250545300010001) $fatal(1, "Bad replay ABI");
-    read_word(64'h1f0000b0, value);
+    read_word(64'h1f0000b0, value, 0, 1);
     if (value != 64'h123456789abcdef0) $fatal(1, "Bad build identity");
-    write_word(1, 64'h80000000, 64'h123456789abcdef0);
-    read_word(64'h80000000, value);
+    write_word(1, 64'h80000000, 64'h123456789abcdef0, 0);
+    read_word(64'h80000000, value, 0, 1);
     if (value != 64'h123456789abcdef0) $fatal(1, "Host RAM load/readback failed");
-    write_word(1, 64'h1f0000a0, 1);
-    do read_word(64'h1f0000a0, value); while (value[1]);
+    write_word(1, 64'h1f0000a0, 1, 0);
+    do read_word(64'h1f0000a0, value, 0, 1); while (value[1]);
     if (!value[2] || value[3]) $fatal(1, "Zero DMA did not finish correctly");
-    read_word(64'h80000000, value);
+    read_word(64'h80000000, value, 0, 1);
     if (value != 0) $fatal(1, "DMA did not clear first word");
-    read_word(64'h8003fff8, value);
+    read_word(64'h8003fff8, value, 0, 1);
     if (value != 0) $fatal(1, "DMA did not clear last word");
-    write_word(1, 64'h1f000010, 0);
-    write_word(1, 64'h1f000018, 128);
-    write_word(1, 64'h1f000020, 64'h80001000);
-    write_word(1, 64'h1f000028, 64'h0f000244);
-    write_word(1, 64'h1f000008, 1);
+    write_word(1, 64'h1f000010, 0, 0);
+    write_word(1, 64'h1f000018, 128, 0);
+    write_word(1, 64'h1f000020, 64'h80001000, 0);
+    write_word(1, 64'h1f000028, 64'h0f000244, 0);
+    write_word(1, 64'h1f000008, 1, 0);
     if (cpu_reset) $fatal(1, "Hart did not start");
-    read_word(64'h80000000, value, 2'b11);
+    read_word(64'h80000000, value, 2'b11, 1);
     write_word(1, 64'h80000000, 0, 2'b10);
-    write_word(0, 64'h80001000, 64'habcdef);
-    write_word(0, 64'h80002000, 64'h987654);
-    write_word(0, 64'h8003f000, 64'h112233);
-    write_word(1, 64'h1f000008, 2);
+    write_word(0, 64'h80001000, 64'habcdef, 0);
+    write_word(0, 64'h80002000, 64'h987654, 0);
+    write_word(0, 64'h8003f000, 64'h112233, 0);
+    write_word(1, 64'h1f000008, 2, 0);
     repeat (10) @(negedge clk);
-    read_word(64'h1f000080, value);
+    read_word(64'h1f000080, value, 0, 1);
     if (value != 64'hf00d) $fatal(1, "Halted GPR read failed");
-    write_word(1, 64'h1f000008, 3);
+    write_word(1, 64'h1f000008, 3, 0);
     repeat (10) @(negedge clk);
     if (!cpu_reset) $fatal(1, "Drain/reset did not complete");
-    read_word(64'h80001000, value);
+    read_word(64'h80001000, value, 0, 1);
     if (value != 64'habcdef) $fatal(1, "CPU memory owner lost data");
-    read_word(64'h1f010000, value);
+    read_word(64'h1f010000, value, 0, 1);
     if (value != ((64'b1 << 1) | (64'b1 << 2) | (64'b1 << 63)))
       $fatal(1, "Dirty bitmap missed pages or counted host writes: %h", value);
-    write_word(1, 64'h1f0000a0, 2);
+    write_word(1, 64'h1f0000a0, 2, 0);
     repeat (10) @(negedge clk);
-    read_word(64'h1f010000, value);
+    read_word(64'h1f010000, value, 0, 1);
     if (value != 0) $fatal(1, "Dirty bitmap clear failed");
     // A restored Linux 8250 timer may access quiet control/status registers.
     // Neither RBR/THR traffic nor NIC activity is admitted by this scope.
     for (int kind = 0; kind < 2; kind++) begin
-      write_word(1, 64'h1f000008, 1);
+      write_word(1, 64'h1f000008, 1, 0);
       @(negedge clk);
       sample.pc[0] = 64'h0f000244;
       sample.count = 1;
@@ -280,16 +285,16 @@ module tb_sample_bridge;
       cpu.arsize = 0;
       cpu.awsize = 0;
       read_word(64'h10000001, value, 0, 0);
-      write_word(0, 64'h10000001, 0);
+      write_word(0, 64'h10000001, 0, 0);
       read_word(64'h10000002, value, 0, 0);
       read_word(64'h10000005, value, 0, 0);
-      read_word(64'h1f000090, value);
+      read_word(64'h1f000090, value, 0, 1);
       if (value != 0) $fatal(1, "Quiet UART timer access was rejected");
       read_word(kind == 0 ? 64'h10000000 : 64'h18000000, value, kind == 0 ? 2'b00 : 2'b11, 0);
       repeat (10) @(negedge clk);
-      read_word(64'h1f000090, value);
+      read_word(64'h1f000090, value, 0, 1);
       if (value != 7) $fatal(1, "External data activity was not rejected");
-      write_word(1, 64'h1f000008, 3);
+      write_word(1, 64'h1f000008, 3, 0);
       repeat (10) @(negedge clk);
       if (!cpu_reset) $fatal(1, "Device-scope error did not reset cleanly");
     end

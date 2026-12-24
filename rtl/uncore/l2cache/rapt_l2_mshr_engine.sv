@@ -7,6 +7,7 @@
 /* verilator lint_off UNUSEDSIGNAL */
 module rapt_l2_mshr_engine #(
     parameter int XLEN = 64,
+    parameter int DataW = XLEN,
     parameter int ID_W = 4,
     parameter int L2_LEN = 10,
     parameter int L2_LINE_LEN = 3,
@@ -16,22 +17,21 @@ module rapt_l2_mshr_engine #(
     parameter bit Inclusive = 1'b1,
     parameter int LineSize = 1 << L2_LINE_LEN,
     parameter int WayBits = (L2_N_WAYS <= 1) ? 1 : $clog2(L2_N_WAYS),
-    parameter int BoomNormalMshrs = (40 + LineSize - 1) / LineSize > 3
-                                    ? (40 + LineSize - 1) / LineSize : 3,
+    parameter int BoomNormalMshrs = `RAPT_L2_NORMAL_MSHRS,
     parameter int BoomMshrs = BoomNormalMshrs + 2,
-    parameter int ReadWrapBits = $clog2(16 * (XLEN / 8)),
+    parameter int ReadWrapBits = $clog2(16 * (DataW / 8)),
     parameter int SecondaryPayloadBits = XLEN + ID_W + 18,
     parameter int SArBusW = XLEN + ID_W + 19,
-    parameter int DirLkpBusW = WayBits + TagBits + 6,
+    parameter int DirLkpBusW = WayBits + TagBits + 5,
     parameter int DirWrBusW = L2_LEN + WayBits + TagBits + 6,
     parameter int RReqBusW = XLEN + ID_W + ReadWrapBits + 2 * L2_LINE_LEN + 24,
-    parameter int RsRBusW = XLEN + ID_W + 5,
+    parameter int RsRBusW = DataW + ID_W + 5,
     parameter int MArBusW = XLEN + ID_W + 18,
-    parameter int MsRetireBusW = 2 * XLEN + ID_W + ReadWrapBits + 19,
-    parameter int MsSourceBusW = XLEN + ID_W + L2_LEN + WayBits + L2_LINE_LEN + 15,
+    parameter int MsRetireBusW = XLEN + DataW + ID_W + ReadWrapBits + 19,
+    parameter int MsSourceBusW = DataW + ID_W + L2_LEN + WayBits + L2_LINE_LEN + 15,
     parameter int MsMetaBusW = XLEN + ID_W + L2_LEN + 2 * WayBits + TagBits + 5,
     parameter int MsCtrlBusW = 44,
-    parameter int RelBusW = 2 * XLEN + L2_LINE_LEN + WayBits + 19,
+    parameter int RelBusW = XLEN + DataW + L2_LINE_LEN + WayBits + 19,
     parameter int WStatBusW = XLEN + WayBits + ID_W + 17
 ) (
     input  logic                            clock,
@@ -59,13 +59,13 @@ module rapt_l2_mshr_engine #(
     input  logic                            boom_bank_read_result_valid_i,
     input  logic                            boom_bank_sinkd_ready_i,
     input  logic                            boom_bank_line_busy_i,
-    input  logic [XLEN-1:0]                 source_read_data_i,
+    input  logic [DataW-1:0]                 source_read_data_i,
     input  logic                            l2_sram_wblock_i,
     // Outer AXI AR/R
     input  logic                            ms_arready_i,
     input  logic                            m_rvalid_i,
     input  logic [ID_W-1:0]                 m_rid_i,
-    input  logic [XLEN-1:0]                 m_rdata_i,
+    input  logic [DataW-1:0]                 m_rdata_i,
     input  logic [1:0]                      m_rresp_i,
     input  logic                            m_rlast_i,
     input  logic [ID_W-1:0]                 m_arid_i,
@@ -84,10 +84,10 @@ module rapt_l2_mshr_engine #(
     output logic [MsCtrlBusW-1:0]           ms_ctrl_bus_o,
     output logic [3*BoomMshrs-1:0]          ms_secondary_queue_valid_o,
     output logic [BoomMshrs-1:0]            ms_secondary_schedule_onehot_o,
-    output logic [BoomMshrs-1:0]            ms_slot_valid_o,
-    output logic [BoomMshrs-1:0]            ms_slot_done_o,
-    output logic [1:0]                      ms_slot_resp_o[BoomMshrs],
-    output logic [LineSize-1:0]             ms_beat_valid_o[BoomMshrs],
+    output logic [BoomNormalMshrs-1:0]      ms_slot_valid_o,
+    output logic [BoomNormalMshrs-1:0]      ms_slot_done_o,
+    output logic [1:0]                      ms_slot_resp_o[BoomNormalMshrs],
+    output logic [LineSize-1:0]             ms_beat_valid_o[BoomNormalMshrs],
     output logic [BoomNormalMshrs-1:0]      ms_installed_o,
     output logic [BoomNormalMshrs-1:0]      ms_early_sent_o,
     output logic [BoomNormalMshrs-1:0]      ms_prefetch_o,
@@ -110,7 +110,7 @@ module rapt_l2_mshr_engine #(
     output logic [MArBusW-1:0]              ms_ar_bus_o,
     output logic [MsRetireBusW-1:0]         ms_retire_bus_o
 );
-  localparam int WordBytes = XLEN / 8;
+  localparam int WordBytes = DataW / 8;
   localparam int OffsetBits = L2_LINE_LEN + $clog2(WordBytes);
   localparam int IndexBits = L2_LEN;
   localparam int ByteOffsetBits = $clog2(WordBytes);
@@ -161,7 +161,7 @@ module rapt_l2_mshr_engine #(
   wire [L2_LEN-1:0] r_idx_i = r_addr_i[IndexMsb:IndexLsb];
 
   logic rs_rvalid_i, rs_rlast_i, ms_response_secondary_i;
-  logic [XLEN-1:0] rs_rdata_unused;
+  logic [DataW-1:0] rs_rdata_unused;
   logic [1:0] rs_rresp_i;
   logic [ID_W-1:0] rs_rid_i;
   assign {rs_rvalid_i, rs_rdata_unused, rs_rlast_i, rs_rresp_i, rs_rid_i,
@@ -196,7 +196,8 @@ module rapt_l2_mshr_engine #(
   logic release_pending_i, release_head_valid_i, release_head_complete_i, rel_hdata_en_u;
   logic rel_ddirty_u, release_nested_i, rel_ncand_u, release_nested_retry_i;
   logic rel_lfire_u, rel_wreq_u, rel_wfire_u, release_dir_write_fire_i;
-  logic [XLEN-1:0] release_head_addr_i, rel_hdata_u;
+  logic [XLEN-1:0] release_head_addr_i;
+  logic [DataW-1:0] rel_hdata_u;
   logic [L2_LINE_LEN-1:0] rel_word_u;
   logic [WayBits-1:0] rel_way_u;
   logic [2:0] release_nested_slot_i;
@@ -258,12 +259,12 @@ module rapt_l2_mshr_engine #(
          int'(addr[OffsetBits-1:0]) + (int'(len) << int'(size)) < (1 << OffsetBits));
   endfunction
 
-  logic [BoomMshrs-1:0] ms_slot_valid, ms_slot_done;
-  logic [1:0] ms_slot_resp[BoomMshrs];
+  logic [BoomNormalMshrs-1:0] ms_slot_valid, ms_slot_done;
+  logic [1:0] ms_slot_resp[BoomNormalMshrs];
   logic [BoomMshrs-1:0] ms_sched_valid, ms_secondary_schedule_onehot;
   logic [BoomMshrs-1:0] ms_secondary_schedule_stalled;
-  logic [BoomMshrs-1:0] ms_critical_ready;
-  logic [LineSize-1:0] ms_beat_valid[BoomMshrs];
+  logic [BoomNormalMshrs-1:0] ms_critical_ready;
+  logic [LineSize-1:0] ms_beat_valid[BoomNormalMshrs];
   logic [IndexBits-1:0] ms_set[BoomNormalMshrs];
   logic [XLEN-1:0] ms_line_addr[BoomNormalMshrs];
   logic [XLEN-1:IndexMsb+1] ms_line_hi[BoomNormalMshrs];
@@ -298,8 +299,10 @@ module rapt_l2_mshr_engine #(
   logic [2:0] ms_source_start_size;
   logic [1:0] ms_source_start_burst;
   logic [ID_W-1:0] ms_source_start_id;
-  logic [XLEN-1:0] ms_source_addr, ms_source_data;
-  logic [XLEN-1:0] ms_source_issue_addr, ms_source_fifo[3];
+  logic [XLEN-1:0] ms_source_addr;
+  logic [DataW-1:0] ms_source_data;
+  logic [XLEN-1:0] ms_source_issue_addr;
+  logic [DataW-1:0] ms_source_fifo[3];
   logic [ID_W-1:0] ms_source_id;
   logic [7:0] ms_source_len, ms_source_issue_len;
   logic [2:0] ms_source_size;
@@ -357,7 +360,7 @@ module rapt_l2_mshr_engine #(
   logic [2:0] ms_arsize;
   logic [1:0] ms_arburst;
   logic [3:0] ms_arcache;
-  logic [XLEN-1:0] ms_retire_data;
+  logic [DataW-1:0] ms_retire_data;
   logic [1:0] ms_retire_resp;
   logic [XLEN-1:0] ms_retire_addr;
   logic [ID_W-1:0] ms_retire_id;
@@ -384,9 +387,7 @@ module rapt_l2_mshr_engine #(
     end
   end
 
-  assign ms_sched_valid = {
-    BoomBankedStore && release_head_valid_i, 1'b0, ms_slot_valid[BoomNormalMshrs-1:0]
-  };
+  assign ms_sched_valid = {BoomBankedStore && release_head_valid_i, 1'b0, ms_slot_valid};
 
   for (genvar slot = 0; slot < BoomNormalMshrs; slot++) begin : g_complete_eligible
     assign ms_secondary_staged[slot] = ms_secondary_stage_valid && ms_secondary_slot == 3'(slot);
@@ -474,7 +475,7 @@ module rapt_l2_mshr_engine #(
   assign ms_alloc_valid = BoomBankedStore && rs_is_hit_i && !r_hit_i
       && |r_cache_i[3:2]
       && !dir_lookup_clients_i && !dir_lookup_dirty_i && (ms_replay_active || ms_free)
-      && (!r_prefetch_i || (ms_free_two && !cbo_busy_i && !s_awvalid_i))
+      && (!r_prefetch_i || (ms_free_two && !cbo_busy_i && !any_write_in_flight_i && !s_awvalid_i))
       && (!l2_sram_wblock_i || r_prefetch_i) && (!any_write_in_flight_i || local_writes_only_i)
       && dir_write_ready_i
       && !release_dir_write_fire_i && !cache_install_i && !dir_error_inv_i
@@ -525,7 +526,7 @@ module rapt_l2_mshr_engine #(
   assign ms_source_start_id = ms_source_secondary_start
       ? ms_secondary_reload_payload[0+:ID_W] : ms_id[int'(ms_late_response_slot)];
   assign ms_source_chunk = 3'(int'(ms_source_issue_addr[WordOffsetMsb:WordOffsetLsb])
-      / (64 / XLEN));
+      / (DataW == 32 ? 2 : 1));
   assign ms_source_data_valid = ms_source_count != 2'd0;
   assign ms_source_data = ms_source_fifo[ms_source_head];
   assign ms_source_read_capture = ms_source_read_pending && boom_bank_read_result_valid_i;
@@ -907,10 +908,10 @@ module rapt_l2_mshr_engine #(
   end
 
   if (BoomBankedStore) begin : g_read_refill_mshrs
-    logic [$clog2(BoomMshrs)-1:0] unused_allocate_index;
+    localparam int MshrBits = $clog2(BoomMshrs);
+    logic [MshrBits-1:0] unused_allocate_index, pop_slot;
     logic unused_schedule_valid, unused_reload_from_request, unused_secondary_push_ready;
     logic pop_valid, pop_needs_directory;
-    logic [2:0] pop_slot;
     logic [TagBits-1:0] pop_tag;
     logic [SecondaryPayloadBits-1:0] pop_payload;
 
@@ -918,12 +919,15 @@ module rapt_l2_mshr_engine #(
       if (reset) ms_secondary_stage_valid <= 1'b0;
       else if (pop_valid) begin
         ms_secondary_stage_valid <= 1'b1;
-        ms_secondary_slot <= pop_slot;
+        // Only normal slots can own secondary reads.
+        ms_secondary_slot <= 3'(pop_slot);
         ms_secondary_reload_payload <= pop_payload;
         ms_secondary_reload_tag <= pop_tag;
         ms_secondary_reload_needs_directory <= pop_needs_directory;
       end else if (ms_secondary_reload_valid) ms_secondary_stage_valid <= 1'b0;
     end
+    `RAPT_SVA_IMPLY(clock, reset, L2_SECONDARY_NORMAL_SLOT, pop_valid,
+                    int'(pop_slot) < BoomNormalMshrs)
     `RAPT_SVA_IMPLY(clock, reset, L2_SECONDARY_FREE_STAGE, pop_valid, !ms_secondary_stage_valid)
     `RAPT_SVA_IMPLY(clock, reset, L2_SECONDARY_OWNS_SLOT, ms_secondary_stage_valid,
                     ms_slot_valid[int'(ms_secondary_slot)])
@@ -972,20 +976,24 @@ module rapt_l2_mshr_engine #(
         .secondary_queue_valid(ms_secondary_queue_valid)
     );
 
+    // BC and C reserve scheduler contexts only. Keeping them out of the
+    // refill RAM and AR rotation removes two unreachable line buffers.
+    localparam int RefillBits = $clog2(BoomNormalMshrs);
     rapt_l2_refill_mshrs #(
         .XLEN(XLEN),
+        .DataW(DataW),
         .ID_W(ID_W),
         .LineBytes(64),
-        .NumMshrs(BoomMshrs)
+        .NumMshrs(BoomNormalMshrs)
     ) u_refills (
         .clock,
         .reset,
         .alloc_valid(ms_alloc_valid),
         .alloc_ready(ms_alloc_ready),
         .alloc_reload(ms_alloc_reload),
-        .alloc_slot(ms_alloc_slot),
+        .alloc_slot(RefillBits'(ms_alloc_slot)),
         .retry_valid(ms_refill_retry),
-        .retry_slot(ms_refill_retry_slot),
+        .retry_slot(RefillBits'(ms_refill_retry_slot)),
         .alloc_addr(r_addr_i),
         .alloc_inner_id(r_id_i),
         .alloc_inner_len(r_len_i),
@@ -1015,7 +1023,7 @@ module rapt_l2_mshr_engine #(
         .slot_beat_valid(ms_beat_valid),
         .slot_resp(ms_slot_resp),
         .retire_valid(ms_retire_valid),
-        .retire_slot(ms_collector_slot),
+        .retire_slot(RefillBits'(ms_collector_slot)),
         .retire_beat_valid(unused_retire_beat_valid),
         .retire_word(ms_early_send ? ms_word[int'(ms_early_slot)]
                                    : ms_secondary_reload_addr[WordOffsetMsb:WordOffsetLsb]),
@@ -1033,10 +1041,10 @@ module rapt_l2_mshr_engine #(
     assign ms_slot_valid = '0;
     assign ms_slot_done = '0;
     assign ms_critical_ready = '0;
-    for (genvar slot = 0; slot < BoomMshrs; slot++) begin : g_no_refill_beats
+    for (genvar slot = 0; slot < BoomNormalMshrs; slot++) begin : g_no_refill_beats
       assign ms_beat_valid[slot] = '0;
     end
-    for (genvar slot = 0; slot < BoomMshrs; slot++) begin : g_no_slot_resp
+    for (genvar slot = 0; slot < BoomNormalMshrs; slot++) begin : g_no_slot_resp
       assign ms_slot_resp[slot] = '0;
     end
     assign ms_alloc_ready = 1'b0;
@@ -1134,7 +1142,7 @@ module rapt_l2_mshr_engine #(
     ms_retire_data, ms_retire_resp, ms_retire_addr, ms_retire_id, ms_retire_len,
     ms_retire_size, ms_retire_wrap_mask, ms_retire_burst, ms_retire_cache
   };
-  for (genvar s = 0; s < BoomMshrs; s++) begin : g_ms_slot_out
+  for (genvar s = 0; s < BoomNormalMshrs; s++) begin : g_ms_slot_out
     assign ms_slot_resp_o[s] = ms_slot_resp[s];
     assign ms_beat_valid_o[s] = ms_beat_valid[s];
   end

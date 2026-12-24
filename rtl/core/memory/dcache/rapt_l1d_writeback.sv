@@ -2,6 +2,7 @@
 
 module rapt_l1d_writeback #(
     parameter int Xlen = `RAPT_XLEN,
+    parameter int DataW = Xlen,
     parameter int LineWords = 16,
     parameter int WordBits = $clog2(LineWords),
     parameter int Entries = 1,
@@ -12,6 +13,7 @@ module rapt_l1d_writeback #(
     input logic clock,
     input logic reset,
     input logic capture_valid,
+    input logic capture_probe,
     output logic capture_ready,
     input logic [Xlen-1:0] capture_addr,
     input logic [LineWords-1:0] capture_dirty,
@@ -21,7 +23,8 @@ module rapt_l1d_writeback #(
     input logic retry,
     output logic write_valid,
     output logic [Xlen-1:0] write_addr,
-    output logic [Xlen-1:0] write_data,
+    output logic [DataW-1:0] write_data,
+    output logic write_line,
     input logic write_accept,
     input logic write_ready,
     input logic write_error,
@@ -45,6 +48,9 @@ module rapt_l1d_writeback #(
   logic [Xlen-1:LineBits] line_addr_q[Entries];
   logic [LineWords-1:0] dirty[Entries];
   logic [LineWords-1:0] issued[Entries];
+  localparam int BeatWords   = DataW / Xlen;
+  localparam bit BurstEnable = Pipelined && DataW > Xlen && LineBits == 6;
+  logic [Entries-1:0] burst;
   logic [LineWords*Xlen-1:0] data[Entries];
   logic [WordBits-1:0] word_index, retire_word;
   logic [PtrBits-1:0] issue_entry;
@@ -107,10 +113,13 @@ module rapt_l1d_writeback #(
   assign capture_ready = int'(count) < Entries && !error;
   assign write_valid = busy && issue_valid && !error;
   assign write_addr = {line_addr_q[issue_entry], word_index, {ByteBits{1'b0}}};
-  assign write_data = data[issue_entry][word_index*Xlen+:Xlen];
+  assign write_line = BurstEnable && write_valid && burst[issue_entry];
+  // The issue cursor always points to the first word of an aligned beat.
+  assign write_data = write_line ? data[issue_entry][word_index*Xlen+:DataW]
+      : DataW'(data[issue_entry][word_index*Xlen+:Xlen]);
   assign push = capture_valid && capture_ready && |capture_dirty;
   assign pop = busy && !error && write_ready && !write_error
-      && dirty[head] == (LineWords'(1) << retire_word);
+      && (burst[head] || dirty[head] == (LineWords'(1) << retire_word));
 
   always_ff @(posedge clock) begin
     if (reset) begin
@@ -118,6 +127,7 @@ module rapt_l1d_writeback #(
         dirty[i] <= '0;
         issued[i] <= '0;
       end
+      burst <= '0;
       head <= '0;
       tail <= '0;
       count <= '0;
@@ -133,15 +143,20 @@ module rapt_l1d_writeback #(
       if (push) begin
         line_addr_q[tail] <= capture_addr[Xlen-1:LineBits];
         dirty[tail] <= capture_dirty;
+        burst[tail] <= BurstEnable && !capture_probe && (&capture_dirty);
         issued[tail] <= '0;
         data[tail] <= capture_data;
         tail <= int'(tail) == Entries-1 ? '0 : tail + 1'b1;
       end
-      if (Pipelined && write_valid && write_accept) issued[issue_entry][word_index] <= 1'b1;
+      if (Pipelined && write_valid && write_accept) begin
+        if (write_line) issued[issue_entry][word_index+:BeatWords] <= '1;
+        else issued[issue_entry][word_index] <= 1'b1;
+      end
       if (busy && !error && write_ready) begin
         if (write_error) error <= 1'b1;
         else begin
-          dirty[head][retire_word] <= 1'b0;
+          if (burst[head]) dirty[head] <= '0;
+          else dirty[head][retire_word] <= 1'b0;
           if (pop) head <= int'(head) == Entries - 1 ? '0 : head + 1'b1;
         end
       end else if (AllowRetry && error && retry && !Pipelined) error <= 1'b0;

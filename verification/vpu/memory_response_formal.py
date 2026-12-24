@@ -39,14 +39,15 @@ def wrapper(source):
     head = head.replace(anchor, "module vpu_response_model #(\n    parameter bit Alternate = 0,")
     head = head.replace(
         "    output logic response_dropped",
-        "    input logic [63:0] alternate_mem_rdata,\n"
+        "    input logic [MemBits-1:0] alternate_mem_rdata,\n"
         "    input logic [XLEN-1:0] alternate_mem_cause, alternate_mem_tval,\n"
         "    input logic alternate_mem_fault, alternate_mem_non_idempotent,\n"
         "    output logic response_dropped",
     )
     return head + """
   wire replace_payload = Alternate && mem_rsp_valid && !dut.accepted_response;
-  rapt_vpu_memory #(.XLEN(XLEN), .VLEN(VLEN), .ELEN(ELEN), .TagBits(TagBits)) dut (
+  rapt_vpu_memory #(.XLEN(XLEN), .VLEN(VLEN), .ELEN(ELEN), .MemBits(MemBits),
+      .MisalignedMemory(MemBits == 128), .TagBits(TagBits)) dut (
     .mem_rdata(replace_payload ? alternate_mem_rdata : mem_rdata),
     .mem_fault(replace_payload ? alternate_mem_fault : mem_fault),
     .mem_non_idempotent(replace_payload ? alternate_mem_non_idempotent : mem_non_idempotent),
@@ -78,7 +79,7 @@ def register_bits(module):
 # All state aliases used as induction points must consist only of flop bits and
 # constants. Arbitrary common combinational names are blacklisted. The caller
 # separately proves reset correspondence and its public request-ledger invariant.
-def prove_payload_relation(dut, output, name, xlen, elen, tag, base, timeout):
+def prove_payload_relation(dut, output, name, xlen, elen, tag, mem_bits, base, timeout):
     """Compose reset base, public-ledger induction, and full-state equivalence."""
     for path in (dut, output):
         if any(char.isspace() or char in ';"' for char in str(path)):
@@ -108,7 +109,7 @@ def prove_payload_relation(dut, output, name, xlen, elen, tag, base, timeout):
         json_paths[label] = path
         commands += [
             f"read_slang --single-unit -I{ROOT}/rtl/include --top vpu_response_model "
-            f"-GAlternate={alternate} -GXLEN={xlen} -GELEN={elen} -GTagBits={tag} {dut} {model}",
+            f"-GAlternate={alternate} -GXLEN={xlen} -GELEN={elen} -GTagBits={tag} -GMemBits={mem_bits} {TRANSPOSE} {dut} {model}",
             "prep -top vpu_response_model -flatten", "memory_map", "opt -full", "check -assert",
             f"write_json {path}", f"design -stash {label}",
         ]
@@ -190,7 +191,12 @@ def main():
     # The frontend cannot resolve a hierarchical enum literal. Validate the
     # state value used by the proved ledger invariant against current RTL.
     states = re.search(r"typedef enum logic \[4:0\] \{(.*?)\} state_t", DUT.read_text(), re.S)
-    assert states and [x.strip() for x in states[1].split(",")].index("RESPONSE") == 11
+    assert states
+    names = [x.strip() for x in states[1].split(",")]
+    for name, index in (("IDLE", 0), ("CHECK", 1), ("STORE_REQ", 8), ("STORE_RSP", 9),
+                        ("RESPONSE", 11), ("COMPLETE", 14), ("SEG_LOAD_RSP", 17),
+                        ("SEG_STORE_VRF", 19), ("SEG_STORE_RSP", 21)):
+        assert names.index(name) == index
     records = []
     bases = []
     files = [DUT, TRANSPOSE, HARNESS, Path(__file__), ROOT / "rtl/include/rapt_sva.svh"]
@@ -198,10 +204,12 @@ def main():
         str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in files
     }
-    for xlen, elen, tag in ((32,32,2),(32,64,2),(64,64,10)):
-        name = f"response-{xlen}-{elen}-{tag}"
+    for xlen, elen, tag, mem_bits in (
+        (32, 32, 2, 64), (32, 64, 2, 64), (64, 64, 10, 64), (64, 64, 10, 128),
+    ):
+        name = f"response-{xlen}-{elen}-{tag}" + ("-pair" if mem_bits == 128 else "")
         base = ("read_slang --top formal_vpu_memory_response -Irtl/include "
-                f"-GOwnershipOnly={int(args.ownership_only)} -GXLEN={xlen} -GVLEN=128 -GELEN={elen} -GTagBits={tag} "
+                f"-GOwnershipOnly={int(args.ownership_only)} -GXLEN={xlen} -GVLEN=128 -GELEN={elen} -GTagBits={tag} -GMemBits={mem_bits} "
                 f"{TRANSPOSE} {DUT} {HARNESS}; prep -top formal_vpu_memory_response; "
                 "flatten; memory_map; opt; ")
         bases.append(base)
@@ -219,7 +227,7 @@ def main():
                 raise RuntimeError(f"{name} proof failed: {text[-3000:]}")
         else:
             composition = prove_payload_relation(
-                DUT, out, name, xlen, elen, tag, base, args.timeout,
+                DUT, out, name, xlen, elen, tag, mem_bits, base, args.timeout,
             )
         print(f"PASS induction {name}", flush=True)
         script = out / f"{name}-cover.ys"
@@ -236,12 +244,12 @@ def main():
         if p.returncode or "SAT solving finished - model found:" not in text:
             raise RuntimeError(f"{name} stale pending response unreachable")
         print(f"PASS stale response witness {name}", flush=True)
-        records.append(dict(XLEN=xlen,VLEN=128,ELEN=elen,TagBits=tag,inductive_safety=True,
+        records.append(dict(XLEN=xlen,VLEN=128,ELEN=elen,TagBits=tag,MemBits=mem_bits,inductive_safety=True,
                             cover_depth=20,composition=composition))
     mutations = []
     if args.ownership_only:
         for field, signal in (("tag", "tag_q"), ("index", "index_q"),
-                              ("field", "field_q"), ("probe", "mem_probe")):
+                              ("field", "mem_field"), ("probe", "mem_probe")):
             source = DUT.read_text()
             old = f"mem_rsp_{field} == {signal}"
             assert source.count(old) == 1
@@ -249,7 +257,7 @@ def main():
             mutant.write_text(source.replace(old, "1'b1"))
             prefix = ("read_slang --top formal_vpu_memory_response -Irtl/include "
                       "-GOwnershipOnly=1 -GXLEN=32 -GVLEN=128 -GELEN=32 -GTagBits=2 "
-                      f"{mutant} {HARNESS}; prep -top formal_vpu_memory_response; "
+                      f"{TRANSPOSE} {mutant} {HARNESS}; prep -top formal_vpu_memory_response; "
                       "flatten; memory_map; opt; ")
             rsp = {k: 0 for k in ("tag", "index", "field", "probe")}
             rsp["tag"] = 1
@@ -272,11 +280,11 @@ def main():
             print(f"PASS mutation detected missing {field} comparison", flush=True)
     else:
         source = DUT.read_text()
-        old = "if (accepted_response && !fault_event) begin"
+        old = "if (!in_seg_state && accepted_response && !fault_event) begin"
         if source.count(old) != 1:
             raise ValueError("Cannot locate stale-response mutation point")
         mutant = out / "mutant-stale-payload.sv"
-        mutant.write_text(source.replace(old, "if (mem_rsp_valid && !fault_event) begin"))
+        mutant.write_text(source.replace(old, old.replace("accepted_response", "mem_rsp_valid")))
         command = bases[0].replace(str(DUT), str(mutant))
         command += (
             "sat -seq 12 -set reset 0 -set-at 1 reset 1 "

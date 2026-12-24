@@ -31,7 +31,8 @@ interface l1d_req_if #(
   logic [XLEN-1:0] waddr, wdata;
   logic [1:0] wpbmt;
   logic [7:0] walu;
-  logic wzero, wvalid, wmore;
+  logic wzero, wvalid, wmore, wpair;
+  logic [63:0] wdata_hi;
   // exu_l1d request inputs
   logic exu_mmu_en, exu_valid, exu_cmo_mgmt, exu_misaligned, exu_reservation_clear;
   rapt_pkg::mem_context_t exu_mem_context;
@@ -40,7 +41,7 @@ interface l1d_req_if #(
   // l1d_bus response inputs
   logic bus_idle, bus_rvalid, bus_r_mshr, bus_ptw_rvalid, bus_ptw_rerr;
   logic bus_rlast, bus_difftest_skip, bus_rerr;
-  logic [XLEN-1:0] bus_rdata;
+  logic [`RAPT_MEM_DATA_W-1:0] bus_rdata;
   logic bus_wready, bus_werr, bus_posted_busy, bus_posted_error;
   logic [XLEN-1:0] bus_posted_error_addr;
   logic ptw_arvalid;
@@ -50,7 +51,7 @@ interface l1d_req_if #(
       input raddr, rcontext, ralu, rvalid, rprobe, rmisaligned, rcheck_valid,
       input rcheck_offset, rcheck_size_m1, rorig_size_m1, atomic_lock, ordered,
       input rpc_hash, rguest, rexec, raddr_b, rcontext_b, ralu_b, rvalid_b,
-      input waddr, wdata, wpbmt, walu, wzero, wvalid, wmore,
+      input waddr, wdata, wpbmt, walu, wzero, wvalid, wmore, wpair, wdata_hi,
       input exu_mmu_en, exu_valid, exu_cmo_mgmt, exu_misaligned, exu_reservation_clear,
       input exu_mem_context, exu_vaddr, exu_walu,
       input bus_idle, bus_rvalid, bus_r_mshr, bus_ptw_rvalid, bus_ptw_rerr,
@@ -63,7 +64,7 @@ interface l1d_req_if #(
       input raddr, rcontext, ralu, rvalid, rprobe, rmisaligned, rcheck_valid,
       input rcheck_offset, rcheck_size_m1, rorig_size_m1, atomic_lock, ordered,
       input rpc_hash, raddr_b, rcontext_b, ralu_b, rvalid_b,
-      input waddr, wdata, wpbmt, walu, wzero, wvalid, wmore,
+      input waddr, wdata, wpbmt, walu, wzero, wvalid, wmore, wpair, wdata_hi,
       input exu_mmu_en, exu_valid, exu_cmo_mgmt, exu_misaligned, exu_reservation_clear,
       input exu_mem_context, exu_vaddr, exu_walu,
       input bus_idle, bus_rvalid, bus_r_mshr, bus_ptw_rvalid, bus_ptw_rerr,
@@ -331,7 +332,7 @@ interface l1d_store_if #(
   logic [L1D_SIZE-1:0] fence_clear_set;
   logic l1d_update;
   logic l1d_valid_u;
-  logic line_update;
+  logic line_update, beat_update;
   logic update_dirty;
   logic l1d_inv_all_ways;
   logic [L1dTagW-1:0] l1d_tag_u;
@@ -355,7 +356,7 @@ interface l1d_store_if #(
       output mshr_track_valid, lsu_bus_write_pending_q, lsu_bus_write_allowed,
       output bus_store_hit_update, store_bus_waits_mshr, bus_store_offer, store_accept,
       output store_error, store_rsp_valid_q, fence_clear_set, l1d_update, l1d_valid_u,
-      output line_update, update_dirty, l1d_inv_all_ways, l1d_tag_u, l1d_idx, l1d_off,
+      output line_update, beat_update, update_dirty, l1d_inv_all_ways, l1d_tag_u, l1d_idx, l1d_off,
       output l1d_data_idx, l1d_data_off, l1d_way, l1d_data_u, l1d_strobe_u,
       output line_update_mask, line_update_dirty, line_update_data, d_replace_bit,
       output data_write_blocked
@@ -367,7 +368,7 @@ interface l1d_store_if #(
       input mshr_track_valid, lsu_bus_write_pending_q, lsu_bus_write_allowed,
       input bus_store_hit_update, store_bus_waits_mshr, bus_store_offer, store_accept,
       input store_error, store_rsp_valid_q, fence_clear_set, l1d_update, l1d_valid_u,
-      input line_update, update_dirty, l1d_inv_all_ways, l1d_tag_u, l1d_idx, l1d_off,
+      input line_update, beat_update, update_dirty, l1d_inv_all_ways, l1d_tag_u, l1d_idx, l1d_off,
       input l1d_data_idx, l1d_data_off, l1d_way, l1d_data_u, l1d_strobe_u,
       input line_update_mask, line_update_dirty, line_update_data, d_replace_bit,
       input data_write_blocked

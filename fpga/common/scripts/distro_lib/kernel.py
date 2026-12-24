@@ -232,6 +232,10 @@ def board_directory(args):
         else:
             command += ["--ethernet", "1"]
         command += ["--virtio-net", str(args.virtio_net)]
+        if getattr(args, "blitter", 0):
+            command += ["--blitter", "1"]
+        if getattr(args, "virtio_blk", 0):
+            command += ["--virtio-blk", "1"]
         if getattr(args, "coherent_dma", None) is not None:
             command += ["--coherent-dma", str(args.coherent_dma)]
         if getattr(args, "qemu_bridge", 0):
@@ -268,7 +272,7 @@ def board_directory(args):
         (config["preset"], config["clock_mhz"]) == (args.preset, args.clock_mhz),
         f"board build preset/clock differs from the {distro_name} request",
     )
-    for name in ("virtio_net", "qemu_bridge", "coherent_dma"):
+    for name in ("virtio_net", "qemu_bridge", "blitter", "virtio_blk", "coherent_dma"):
         requested = getattr(args, name, None)
         if requested is not None:
             distro.require(

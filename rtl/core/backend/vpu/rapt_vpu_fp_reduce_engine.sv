@@ -1,5 +1,5 @@
 `include "rapt_sva.svh"
-// Already-authorized FP reduction over an exclusive element VRF port.
+// Already-authorized FP reduction with scalar and row VRF services.
 // All source/mask reads precede the sole destination write, including when
 // vd overlaps vs1, vs2 or v0. Tail bytes are preserved. External numeric and
 // VRF services must reset/drain with the engine before reuse.
@@ -8,6 +8,7 @@ module rapt_vpu_fp_reduce_engine #(
     parameter int VLEN=128,
     parameter int ELEN=64,
     parameter bit CacheMask=1,
+    parameter bit RowTree=0,
     parameter int AddrBits=$clog2(32*VLEN/8),
     parameter int IndexBits=$clog2(VLEN)+1
 ) (
@@ -25,6 +26,10 @@ module rapt_vpu_fp_reduce_engine #(
     input logic done_ready,
     output logic done_trap,
     output logic [4:0] done_flags,
+    output logic tree_start,
+    output logic tree_active,
+    input logic tree_done,
+    input logic [4:0] tree_flags,
     output logic vr_valid,
     input logic vr_ready,
     output logic vr_write,
@@ -50,6 +55,7 @@ module rapt_vpu_fp_reduce_engine #(
   typedef enum logic [3:0] {
     IDLE,
     CHECK,
+    TREE,
     SEED_REQ,
     SEED_RSP,
     START,
@@ -80,7 +86,7 @@ module rapt_vpu_fp_reduce_engine #(
   logic geometry_legal;
   /* verilator lint_off UNUSEDSIGNAL */
   logic [XLEN-1:0] unused_type, unused_vl;
-  logic unused_recognized, unused_ordered;
+  logic unused_recognized, ordered;
   /* verilator lint_on UNUSEDSIGNAL */
   rapt_vpu_vtype #(
       .XLEN(XLEN),
@@ -111,7 +117,7 @@ module rapt_vpu_fp_reduce_engine #(
       .operation(operation),
       .source_double(source_double),
       .widen(widen),
-      .ordered_sum(unused_ordered)
+      .ordered_sum(ordered)
   );
   assign input_size = type_q[4:3];
   assign output_size = input_size + 2'(widen);
@@ -158,6 +164,11 @@ module rapt_vpu_fp_reduce_engine #(
       .service_flags(service_flags),
       .service_illegal(service_illegal)
   );
+  // Reuse the same admission and geometry checks for both implementations.
+  // Widening and ordered sums always use the element stream.
+  assign tree_start = RowTree && state == CHECK && decode_legal && geometry_legal
+      && vl_q != 0 && !ordered && !widen;
+  assign tree_active = state == TREE;
   assign cmd_ready = !reset && state == IDLE;
   assign done_valid = !reset && state == DONE;
   assign vr_valid = !reset && (state == SEED_REQ || state == MASK_REQ
@@ -216,7 +227,13 @@ module rapt_vpu_fp_reduce_engine #(
         if (!decode_legal || !geometry_legal) begin
           done_trap <= 1;
           state <= DONE;
-        end else state <= vl_q == 0 ? DONE : SEED_REQ;
+        end else if (tree_start) state <= TREE;
+        else state <= vl_q == 0 ? DONE : SEED_REQ;
+        TREE:
+        if (tree_done) begin
+          done_flags <= tree_flags;
+          state <= DONE;
+        end
         SEED_REQ: if (vr_ready) state <= SEED_RSP;
         SEED_RSP: if (vr_rsp_valid) begin seed_q <= vr_rdata; state <= START; end
         START: if (stream_ready) state <= NEXT;

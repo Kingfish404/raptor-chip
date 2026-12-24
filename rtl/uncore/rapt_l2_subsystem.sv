@@ -58,6 +58,7 @@ module rapt_l2_subsystem #(
   assign memory_link.rd_rsp_ready = client.rd_rsp_ready;
   assign memory_link.wr_req_valid = client.wr_req_valid;
   assign memory_link.wr_req_zero = client.wr_req_zero;
+  assign memory_link.wr_req_line = client.wr_req_line;
   assign memory_link.wr_req_id = client.wr_req_id;
   assign memory_link.wr_req_addr = client.wr_req_addr;
   assign memory_link.wr_req_size = client.wr_req_size;
@@ -72,11 +73,13 @@ module rapt_l2_subsystem #(
   assign client.dma_hold = 1'b0;
   assign client.atomic_lock_stall = 1'b0;
 
+  localparam int WriteCredits = rapt_pkg::l2_write_credits(L2Link, XLEN);
+
   rapt_axi_master #(
       .XLEN(XLEN),
       .MAX_READ_OUTSTANDING(MemoryReadCredits),
       .USE_CARRIED_READ_CACHEABLE(1'b1),
-      .MAX_WRITE_OUTSTANDING(L2Link.posted_writes > 0 ? L2Link.posted_writes : 1)
+      .MAX_WRITE_OUTSTANDING(WriteCredits > 0 ? WriteCredits : 1)
   ) axi_master (
       .clock(clock),
       .reset(reset),

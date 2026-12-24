@@ -28,6 +28,11 @@ interface lsu_l1d_if #(
   // Probe checks permissions without reading the target; precise stores wait
   // for the final write response instead of an early posted acknowledgement.
   logic rprobe, rnonidempotent, wprecise, wdebug;
+  // An aligned vector pair uses the ordinary low word and one adjacent word.
+  // A read without rpair_hit returns only the low word. A rejected store
+  // (wpair_retry) has no effect on either word and never reaches the bus.
+  logic rpair, rpair_hit, wpair, wpair_retry;
+  logic [63:0] rdata_hi, wdata_hi;
   logic idle;  // No L1D owner, PTW, maintenance, or incoming request.
   // Original architectural alignment, preserved across aligned split beats.
   logic rmisaligned;
@@ -94,6 +99,8 @@ interface lsu_l1d_if #(
   modport master(
       output raddr, rcontext, ralu, rvalid, rprobe, wprecise, wdebug, rmisaligned,
       output rcheck_valid, rcheck_offset, rcheck_size_m1, rorig_size_m1,
+      output rpair, wpair, wdata_hi,
+      input rpair_hit, rdata_hi, wpair_retry,
       output atomic_lock, ordered, rpc_hash, replay_allowed, rguest, rexec,
       input rpbmt, gpaddr, gptw,
       input idle, rdata, trap, cause, difftest_skip, rready, rretry, rmiss, miss_wake, rnonidempotent,
@@ -105,6 +112,8 @@ interface lsu_l1d_if #(
   modport slave(
       input raddr, rcontext, ralu, rvalid, rprobe, wprecise, wdebug, rmisaligned,
       input rcheck_valid, rcheck_offset, rcheck_size_m1, rorig_size_m1,
+      input rpair, wpair, wdata_hi,
+      output rpair_hit, rdata_hi, wpair_retry,
       input atomic_lock, ordered, rpc_hash, replay_allowed, rguest, rexec,
       output rpbmt, gpaddr, gptw,
       output idle, rdata, trap, cause, difftest_skip, rready, rretry, rmiss, miss_wake, rnonidempotent,
@@ -117,6 +126,8 @@ interface lsu_l1d_if #(
   modport master(
       output raddr, rcontext, ralu, rvalid, rprobe, wprecise, wdebug, rmisaligned,
       output rcheck_valid, rcheck_offset, rcheck_size_m1, rorig_size_m1,
+      output rpair, wpair, wdata_hi,
+      input rpair_hit, rdata_hi, wpair_retry,
       output atomic_lock, ordered, rpc_hash, replay_allowed,
       input idle, rdata, trap, cause, difftest_skip, rready, rretry, rmiss, miss_wake, rnonidempotent,
       output raddr_b, rcontext_b, ralu_b, rvalid_b,
@@ -127,6 +138,8 @@ interface lsu_l1d_if #(
   modport slave(
       input raddr, rcontext, ralu, rvalid, rprobe, wprecise, wdebug, rmisaligned,
       input rcheck_valid, rcheck_offset, rcheck_size_m1, rorig_size_m1,
+      input rpair, wpair, wdata_hi,
+      output rpair_hit, rdata_hi, wpair_retry,
       input atomic_lock, ordered, rpc_hash, replay_allowed,
       output idle, rdata, trap, cause, difftest_skip, rready, rretry, rmiss, miss_wake, rnonidempotent,
       input raddr_b, rcontext_b, ralu_b, rvalid_b,
@@ -147,12 +160,12 @@ interface l1i_bus_if #(
   logic [1:0] rpbmt;
   logic [XLEN-1:0] araddr;
   logic arburst;  // request INCR burst
-  bit arburst64;  // 64B (8-beat 64b) full-line burst when paired with arburst
+  bit arburst64;  // 64B full-line burst when paired with arburst
   logic ar_ptw;
   bit burst_capable;
   logic rready;
 
-  logic [XLEN-1:0] rdata;
+  logic [`RAPT_MEM_DATA_W-1:0] rdata;
   logic rvalid;
   logic ptw_rvalid;
   logic ptw_rerr;
@@ -192,7 +205,7 @@ interface l1d_bus_if #(
   logic ar_ptw;
   logic rready;
 
-  logic [XLEN-1:0] rdata;
+  logic [`RAPT_MEM_DATA_W-1:0] rdata;
   logic rvalid;
   logic ptw_rvalid;
   logic ptw_rerr;  // Qualified PTE read error; separate from ordinary data.
@@ -207,7 +220,7 @@ interface l1d_bus_if #(
   logic [XLEN-1:0] awaddr;
   logic wvalid;
   logic wzero;
-  logic [XLEN-1:0] wdata;
+  logic [`RAPT_MEM_DATA_W-1:0] wdata;
   logic [7:0] wstrb;
   logic [1:0] wpbmt;
   logic wready;
@@ -226,6 +239,7 @@ interface l1d_bus_if #(
   // Buffered writebacks retain payload until wready (B), but may advance
   // their issue cursor at waccept. Ordinary stores use only wready.
   logic wbuffered;
+  bit wline;  // One aligned beat of a full dirty line, one B per line.
   logic waccept;
   // Another committed store waits behind this one (from lsu_l1d.wmore).
   logic wmore;
@@ -238,7 +252,7 @@ interface l1d_bus_if #(
       input rready,
       input idle, rdata, rvalid, r_mshr, r_mshr_id, ptw_rvalid, ptw_rerr, rlast, difftest_skip, rerr,
 
-      output awvalid, awaddr, wvalid, wzero, wdata, wstrb, wpbmt, wpost, wmore, wbuffered,
+      output awvalid, awaddr, wvalid, wzero, wdata, wstrb, wpbmt, wpost, wmore, wbuffered, wline,
       input wready, waccept, werr, posted_busy, posted_error, posted_error_addr
   );
   modport slave(
@@ -246,7 +260,7 @@ interface l1d_bus_if #(
       output rready,
       output idle, rdata, rvalid, r_mshr, r_mshr_id, ptw_rvalid, ptw_rerr, rlast, difftest_skip, rerr,
 
-      input awvalid, awaddr, wvalid, wzero, wdata, wstrb, wpbmt, wpost, wmore, wbuffered,
+      input awvalid, awaddr, wvalid, wzero, wdata, wstrb, wpbmt, wpost, wmore, wbuffered, wline,
       output wready, waccept, werr, posted_busy, posted_error, posted_error_addr
   );
 endinterface

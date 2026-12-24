@@ -76,6 +76,7 @@ def main():
     parser.add_argument('--reference', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--xlen', type=int, choices=(32, 64), required=True)
+    parser.add_argument('--config', default='default', help='RTL preset for memory width and transpose')
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
 
@@ -471,7 +472,9 @@ def main():
     build = args.output / 'obj_dir'
     command = ['verilator', '--binary', '--timing', '-Wall', '--top-module',
                'tb_vector_memory_rtl', '--Mdir', str(build), f'-GXLEN={args.xlen}',
-               '-I' + str(ROOT / 'rtl/include'), str(transpose_rtl), str(rtl), str(testbench)]
+               *(['-DRAPT_RV64'] if args.xlen == 64 else []),
+               '-I' + str(ROOT / 'rtl/configs' / args.config), '-I' + str(ROOT / 'rtl/include'),
+               str(transpose_rtl), str(rtl), str(testbench)]
     with (args.output / 'build.log').open('w') as log:
         subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
     result = subprocess.run([build / 'Vtb_vector_memory_rtl', '+vectors=' + str(vectors)],

@@ -26,7 +26,7 @@ MATRIX_SHARDS ?= 16
 MATRIX_SEED ?= 0x243f6a8885a308d3
 MATRIX_POLICY ?= 0
 GEOMETRY_SHARDS ?= 32
-TOP_SUITES := full fp-stream fp-mixed fp-divsqrt fp-misc fp-wide fp-convert int-fp estimate \
+TOP_SUITES := full fp-latency fp-oracle fp-chain fp-stream fp-mixed fp-divsqrt fp-misc fp-wide fp-convert int-fp estimate \
   transfer fp-reduce encoding config-encoding memory-encoding geometry geometry-overlap catalog \
   catalog-matrix indexed-geometry context \
   store-completion \
@@ -42,8 +42,17 @@ endif
 DIFF_FLAGS := -CFLAGS '-DVPU_SPIKE -I$(SPIKE_BUILD) -I$(SPIKE_BUILD)/riscv -I$(SPIKE_BUILD)/fesvr -I$(SPIKE_BUILD)/softfloat' \
   -LDFLAGS '-Wl,--start-group $(SPIKE_BUILD)/libriscv.a $(SPIKE_BUILD)/libdisasm.a $(SPIKE_BUILD)/libsoftfloat.a $(SPIKE_BUILD)/libfesvr.a $(SPIKE_BUILD)/libfdt.a -Wl,--end-group -lboost_regex -lboost_system -ldl'
 endif
+ifeq ($(TOP_SUITE),fp-oracle)
+ifeq ($(strip $(SPIKE_BUILD)),)
+$(error fp-oracle requires SPIKE_BUILD for independent SoftFloat)
+endif
+DIFF_FLAGS := -CFLAGS '-DTEST_FP_ORACLE -I$(SPIKE_BUILD)/softfloat' -LDFLAGS '$(SPIKE_BUILD)/libsoftfloat.a'
+endif
 VPU_INCLUDES := -I$(ROOT)/rtl/include -I$(ROOT)/rtl/configs/default
 TOP_EXTENSION_FLAGS := $(if $(filter zvkt,$(TOP_SUITE)),-GZvkt=1 -GZvbb=1,)
+ifeq ($(TOP_SUITE),fp-chain)
+TOP_EXTENSION_FLAGS += -GViqEntries=2 -GChaining=1 -GScalarFpAtHead=1
+endif
 FLAGS := --binary --timing --assert -Wall -DRAPT_ASSERT_EN $(VPU_INCLUDES) -j $(JOBS)
 VPU := $(ROOT)/rtl/core/backend/vpu
 # Generate this narrow warning policy from tracked code in each build folder.
@@ -124,7 +133,7 @@ top-build:
 	python3 $(CURDIR)/record_run.py top $(TOP_BUILD)/sources.json $(XLEN) $(VLEN) $(ELEN) \
 		$(BANK_BITS) $(BANKS) $(OPT_READS) $(CACHE_PREDICATE) $(SHARE_INT_FP) \
 		$(DIFF) $(CORE_ADAPTER) $(TOP_SUITE)
-ifeq ($(DIFF),1)
+ifneq ($(filter 1,$(DIFF))$(filter fp-oracle,$(TOP_SUITE)),)
 	python3 $(CURDIR)/reference_manifest.py $(SPIKE_BUILD) $(TOP_BUILD)/reference.json
 endif
 	$(VERILATOR) --cc --exe --build --assert -Wall -Wno-PINCONNECTEMPTY -DRAPT_ASSERT_EN \

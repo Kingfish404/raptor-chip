@@ -17,8 +17,16 @@ module tb_io_dma_bursts;
   logic hold, probe, release_ready, inject_error, released, wb_error;
   logic [X-1:0] probe_addr;
   logic read_live, write_live;
+  bit line_stall, line_error;
+  int line_beats;
   logic [7:0] read_left;
   logic read_error;
+  logic [X-1:0] read_addr;
+  // Only the addressed lane of the wide link carries valid data.
+  always_comb begin
+    mem.rd_rsp_data = '0;
+    mem.rd_rsp_data[(int'(read_addr[$clog2(Bytes)]) % (`RAPT_MEM_DATA_W/X))*X+:X] = read_addr;
+  end
   int reads, writes, probes;
   rapt_io_coherent_dma #(
       .XLEN(X),
@@ -54,15 +62,16 @@ module tb_io_dma_bursts;
   assign mem.rd_rsp_valid = read_live;
   assign mem.rd_rsp_last = read_left == 0;
   assign mem.rd_rsp_id = 0;
-  assign mem.rd_rsp_error = read_error && mem.rd_rsp_data == Base + X'(Bytes);
-  assign mem.wr_req_ready = !write_live;
+  assign mem.rd_rsp_error = read_error && read_addr == Base + X'(Bytes);
+  assign mem.wr_req_ready = !write_live && !line_stall;
   assign mem.wr_rsp_valid = write_live;
-  assign mem.wr_rsp_error = inject_error;
+  assign mem.wr_rsp_error = inject_error || line_error;
   assign mem.wr_rsp_id = 0;
   always_ff @(posedge clk) begin
     if (reset) begin
       reads <= 0;
       writes <= 0;
+      line_beats <= 0;
       probes <= 0;
       read_live <= 0;
       write_live <= 0;
@@ -77,17 +86,31 @@ module tb_io_dma_bursts;
         reads <= reads + 1;
         read_live <= 1;
         read_left <= mem.rd_req_len;
-        mem.rd_rsp_data <= mem.rd_req_addr;
+        read_addr <= mem.rd_req_addr;
       end else if (read_live && mem.rd_rsp_ready) begin
         read_live <= !mem.rd_rsp_last;
         read_left <= read_left - 1'b1;
-        mem.rd_rsp_data <= mem.rd_rsp_data + X'(Bytes);
+        read_addr <= read_addr + X'(Bytes);
       end
-      if (mem.wr_req_valid && mem.wr_req_ready) begin
+      if (mem.wr_req_valid && mem.wr_req_line) begin
+        int lo;
+        logic [15:0] mask;
+        lo = 2 * (line_beats % 4);
+        mask = {~(8'd1 << (lo + 1)), ~(8'd1 << lo)};
+        if (mem.wr_req_addr != Base + X'(64 + 8 * lo) || mem.wr_req_size != 4
+            || 128'(mem.wr_req_data) != {64'(lo + 1), 64'(lo)}
+            || 16'(mem.wr_req_strb) != mask || !hold)
+          $fatal(1, "bad packed beat %0d", line_beats);
+        if (mem.wr_req_ready) begin
+          line_beats <= line_beats + 1;
+          write_live <= lo == 6;
+        end
+      end else if (mem.wr_req_valid && mem.wr_req_ready) begin
         writes <= writes + 1;
         write_live <= 1;
         if (!inject_error && (mem.wr_req_addr != Base + X'(3*Bytes)
-            || mem.wr_req_strb != '1 || mem.wr_req_data != X'(writes)))
+            || mem.wr_req_strb != (`RAPT_MEM_DATA_W/8)'({Bytes{1'b1}})
+            || mem.wr_req_data != `RAPT_MEM_DATA_W'(writes)))
           $fatal(1, "unexpected FIXED write %h, data %h", mem.wr_req_addr, mem.wr_req_data);
       end else if (mem.wr_rsp_ready) write_live <= 0;
     end
@@ -130,6 +153,43 @@ module tb_io_dma_bursts;
     do @(posedge clk); while (!rsp.wready);
     @(negedge clk);
     req.wvalid = 0;
+  endtask
+  task automatic line_write(input bit malformed, error);
+    int before_beats, before_probes;
+    before_beats = line_beats;
+    before_probes = probes;
+    req.aw = address(64, 8, 1);
+    do @(posedge clk); while (!rsp.awready);
+    @(negedge clk);
+    req.aw.valid = 0;
+    req.bready = 0;
+    line_error = error;
+    line_stall = 1;
+    for (int i = 0; i < 8; i++) begin
+      repeat (2) @(negedge clk);
+      if (hold || rsp.bvalid) $fatal(1, "stalled writer blocked CPU or completed early");
+      req.wvalid = 1;
+      req.wdata = X'(i);
+      req.wstrb = ~(Bytes'(1) << i);
+      req.wlast = i == 7 && !malformed;
+      do @(posedge clk); while (!rsp.wready);
+      @(negedge clk);
+      req.wvalid = 0;
+    end
+    if (!malformed) begin
+      wait (mem.wr_req_valid);
+      repeat (3) @(negedge clk);
+    end
+    line_stall = 0;
+    wait (rsp.bvalid);
+    repeat (3) @(negedge clk);
+    if (hold || !rsp.bvalid || rsp.bid != 11 || rsp.bresp != (error || malformed ? 2 : 0)
+        || line_beats != before_beats + (malformed ? 0 : 4)
+        || probes != before_probes + (malformed ? 0 : 1))
+      $fatal(1, "bad DMA line completion");
+    line_error = 0;
+    req.bready = 1;
+    @(negedge clk);
   endtask
   initial begin
     req = '0;
@@ -214,6 +274,13 @@ module tb_io_dma_bursts;
     read_beat(2 * Bytes, 0, 0);
     read_beat(3 * Bytes, 1, 0);
     if (probes != 9 || reads != 11) $fatal(1, "bad retry after R stall");
+
+    if (dut.PackLine) begin
+      line_write(0, 0);
+      line_write(0, 1);
+      line_write(1, 0);
+      $display("PASS: masked DMA lines, W and B stalls, write errors and invalid WLAST");
+    end
 
     inject_error = 1;
     issue_read(0, 1, 1);

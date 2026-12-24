@@ -1,5 +1,5 @@
 // =============================================================================
-// rapt_tb_top — unified testbench for the raptor chip (soc_pad / rng_chip)
+// rapt_tb_top - unified testbench for the raptor chip (soc_pad / rng_chip)
 // -----------------------------------------------------------------------------
 // One harness, three flows (selected by `define`s passed on the sim cmdline):
 //
@@ -29,6 +29,7 @@ module rapt_tb_top;
 
   // Clock period in ns. Override with -pvalue/-G for GLS to match the SDF.
   parameter realtime CLK_PERIOD = 10.0;
+  longint unsigned cyc;
 
   // ---------------------------------------------------------------------------
   // Clock / reset generation.
@@ -341,6 +342,8 @@ module rapt_tb_top;
 `ifdef RAPT_V_EXTENSION
   int vector_issued_count, vector_completed_count, vector_wait_store_cycles;
   int vector_branch_recoveries, vector_poison_issues;
+  wire [31:0] vector_auth_insn = u_dut.cpu.core.backend.vpu.u_vpu.u_viq.q[
+      u_dut.cpu.core.backend.vpu.u_vpu.u_viq.auth_idx].insn;
   int vector_configs;
   logic [rapt_pkg::CommitWidth-1:0] vector_config_commit;
   for (genvar c = 0; c < rapt_pkg::CommitWidth; c++) begin : g_vector_config_commit
@@ -380,8 +383,7 @@ module rapt_tb_top;
     end else begin
       if (u_dut.cpu.core.recovery.redirect_valid && u_dut.cpu.core.recovery.target == 32'h8000002c)
         vector_branch_recoveries <= vector_branch_recoveries + 1;
-      if (u_dut.cpu.core.backend.vector_authorize_ready
-          && u_dut.cpu.core.backend.vpu.u_vpu.u_viq.a_insn == 32'h0280b457)
+      if (u_dut.cpu.core.backend.vector_authorize_ready && vector_auth_insn == 32'h0280b457)
         vector_poison_issues <= vector_poison_issues + 1;
       if (u_dut.cpu.core.backend.vector_authorize_ready)
         vector_issued_count <= vector_issued_count + 1;
@@ -469,7 +471,6 @@ module rapt_tb_top;
   // Exit + watchdog.
   // ---------------------------------------------------------------------------
   longint unsigned max_cycles;
-  longint unsigned cyc;
   int pc_trace_en;
   int commit_trace_en;
   int syscall_trace_en;
@@ -603,6 +604,7 @@ module tb_vector_axi;
   localparam int XLEN = `RAPT_XLEN;
   logic clock = 0, reset = 1;
   logic core_reset_unused, writeback_error, jtag_tdo_unused;
+  logic vector_irq, vector_irq_injected;
   logic sim_finish;
   logic [31:0] sim_exit_code;
   axi4_if #(.XLEN(XLEN)) axi ();
@@ -714,7 +716,6 @@ module tb_vector_axi;
       .sim_exit_code(sim_exit_code)
   );
 
-  logic vector_irq, vector_irq_injected;
 `ifdef RAPT_ZAWRS
   int unsigned wrs_elapsed;
   always_ff @(posedge clock) begin

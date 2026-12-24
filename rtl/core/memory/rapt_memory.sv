@@ -45,7 +45,12 @@ module rapt_memory #(
     input logic [XLEN-1:0] external_write_first_i,
     input logic [XLEN-1:0] external_write_last_i
 );
-  localparam int PostedWrites = L2Link.posted_writes;
+  // Non-inclusive writebacks retain each dirty word and line hazard until
+  // its B, even when all words issue ahead. With a write-back L1D only these
+  // buffered victims assert wpost. Ordinary SQ writes still wait for B.
+  localparam int PostedWrites = L1dWriteBack ? rapt_pkg::l2_write_credits(
+      L2Link, XLEN
+  ) : L2Link.posted_writes;
   pmp_state_if pmp_fetch_state ();
   l1i_bus_if l1i_bus ();
   l1d_bus_if l1d_bus ();
@@ -255,6 +260,7 @@ module rapt_memory #(
   assign l2_client.rd_rsp_ready = memory_link.rd_rsp_ready;
   assign l2_client.wr_req_valid = memory_link.wr_req_valid;
   assign l2_client.wr_req_zero = memory_link.wr_req_zero;
+  assign l2_client.wr_req_line = memory_link.wr_req_line;
   assign l2_client.wr_req_id = memory_link.wr_req_id;
   assign l2_client.wr_req_addr = memory_link.wr_req_addr;
   assign l2_client.wr_req_size = memory_link.wr_req_size;

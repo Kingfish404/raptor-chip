@@ -49,8 +49,8 @@ module raptSoC #(
   logic [1:0] auto_master_out_awburst;
   logic auto_master_out_wready;
   logic auto_master_out_wvalid;
-  logic [XLEN-1:0] auto_master_out_wdata;
-  logic [XLEN/8-1:0] auto_master_out_wstrb;
+  logic [`RAPT_MEM_DATA_W-1:0] auto_master_out_wdata;
+  logic [`RAPT_MEM_DATA_W/8-1:0] auto_master_out_wstrb;
   logic auto_master_out_wlast;
   logic auto_master_out_bready;
   logic auto_master_out_bvalid;
@@ -66,7 +66,7 @@ module raptSoC #(
   logic auto_master_out_rready;
   logic auto_master_out_rvalid;
   logic [3:0] auto_master_out_rid;
-  logic [XLEN-1:0] auto_master_out_rdata;
+  logic [`RAPT_MEM_DATA_W-1:0] auto_master_out_rdata;
   logic [1:0] auto_master_out_rresp;
   logic auto_master_out_rlast;
   logic [3:0] auto_master_out_arcache, auto_master_out_awcache;
@@ -127,6 +127,29 @@ module raptSoC #(
             axi_observe_cycle,
             cpu.core.backend.rou_cmu.slot[c].pc,
             cpu.core.backend.rou_cmu.slot[c].npc
+        );
+`endif
+`ifdef RAPT_L2_EN
+      // Write-back hits and full-line installs can stay entirely inside L2.
+      // Log accepted inner transfers separately from external AXI traffic.
+      if (cpu.l2_subsystem.l2_axi.awvalid && cpu.l2_subsystem.l2_axi.awready)
+        $display(
+            "L2_OBS %0d AW %h %h %h %h %h %h",
+            axi_observe_cycle,
+            cpu.l2_subsystem.l2_axi.awid,
+            cpu.l2_subsystem.l2_axi.awaddr,
+            cpu.l2_subsystem.l2_axi.awsize,
+            cpu.l2_subsystem.l2_axi.awlen,
+            cpu.l2_subsystem.l2_axi.awburst,
+            cpu.l2_subsystem.l2_axi.awcache
+        );
+      if (cpu.l2_subsystem.l2_axi.wvalid && cpu.l2_subsystem.l2_axi.wready)
+        $display(
+            "L2_OBS %0d W %h %h %h",
+            axi_observe_cycle,
+            cpu.l2_subsystem.l2_axi.wdata,
+            cpu.l2_subsystem.l2_axi.wstrb,
+            cpu.l2_subsystem.l2_axi.wlast
         );
 `endif
       if (auto_master_out_arvalid && auto_master_out_arready)
@@ -257,6 +280,7 @@ module raptSoC #(
       .jtag_tck_en(1'b1)
   );
   rapt_npc_soc #(
+      .DataW(`RAPT_MEM_DATA_W),
       .ReadOutstanding(ReadOutstanding)
   ) perip (
       .clock(clock),
@@ -295,6 +319,7 @@ endmodule
 
 module rapt_npc_soc #(
     parameter int XLEN = `RAPT_XLEN,
+    parameter int DataW = XLEN,
     parameter bit SerializeWrites = 1'b0,
     parameter int ReadOutstanding = 8
 ) (
@@ -310,7 +335,7 @@ module rapt_npc_soc #(
 
     output logic [3:0] out_rid,
     output logic out_rlast,
-    output logic [XLEN-1:0] out_rdata,
+    output logic [DataW-1:0] out_rdata,
     output logic [1:0] out_rresp,
     output logic out_rvalid,
     input rready,
@@ -324,8 +349,8 @@ module rapt_npc_soc #(
     output out_awready,
 
     input wlast,
-    input [XLEN-1:0] wdata,
-    input [XLEN/8-1:0] wstrb,
+    input [DataW-1:0] wdata,
+    input [DataW/8-1:0] wstrb,
     input wvalid,
     output logic out_wready,
 
@@ -336,7 +361,9 @@ module rapt_npc_soc #(
 
     input reset
 );
-  localparam int ByteLanes = XLEN / 8;
+  localparam int ByteLanes = DataW / 8;
+  localparam int NativeBytes = XLEN / 8;
+  localparam int NativeSize = $clog2(NativeBytes);
   localparam int MaxSize = $clog2(ByteLanes);
   localparam int ReadIndexWidth = ReadOutstanding > 1 ? $clog2(ReadOutstanding) : 1;
   localparam int ReadCountWidth = $clog2(ReadOutstanding + 1);
@@ -490,7 +517,7 @@ module rapt_npc_soc #(
   logic [XLEN-1:0] ar_first_addr, ar_last_addr, aw_first_addr, aw_last_addr;
   logic r_busy, r_last_q;
   logic [3:0] r_id_q;
-  logic [XLEN-1:0] r_data_q;
+  logic [DataW-1:0] r_data_q;
   logic [1:0] r_resp_q;
   logic r_pop, read_release, accept_ar, accept_aw;
   logic [ReadOutstanding-1:0] read_release_mask;
@@ -499,7 +526,7 @@ module rapt_npc_soc #(
   logic aw_busy;
   logic [31:0] w_delay_q;
   logic w_pending;
-  logic [XLEN-1:0] w_data_q;
+  logic [DataW-1:0] w_data_q;
   logic [ByteLanes-1:0] w_strb_q;
   logic w_last_q;
   logic w_accept, write_space, old_write_ready, old_write_finish;
@@ -724,9 +751,24 @@ module rapt_npc_soc #(
             automatic
             request_t
             selected = accept_ar && index == int'(read_free_slot) ? incoming : read_q[index];
-            automatic logic [XLEN-1:0] data = '0;
-            if (selected.resp == AXIRespOKAY)
-              `RAPT_DPI_C_PMEM_READ(selected.addr, {5'b0, selected.size}, data);
+            // DPI accesses native words. Both halves of a wide DRAM
+            // beat are sampled on this same edge. Narrow accesses (including
+            // MMIO) must call the device exactly once with the original size.
+            automatic logic [DataW-1:0] data = '0;
+            if (selected.resp == AXIRespOKAY) begin
+              for (int lane = 0; lane < DataW / XLEN; lane++) begin
+                automatic logic [XLEN-1:0] word_data = '0;
+                automatic logic [XLEN-1:0] base = (selected.addr & AlignMask)
+                    + XLEN'(lane * NativeBytes);
+                if (selected.size > 3'(NativeSize)) begin
+                  if (base + XLEN'(NativeBytes) > selected.addr)
+                    `RAPT_DPI_C_PMEM_READ(base, 8'(NativeSize), word_data);
+                end else if ((selected.addr >> NativeSize) == (base >> NativeSize)) begin
+                  `RAPT_DPI_C_PMEM_READ(selected.addr, {5'b0, selected.size}, word_data);
+                end
+                data[lane*XLEN+:XLEN] = word_data;
+              end
+            end
             r_busy <= 1'b1;
             r_id_q <= selected.id;
             r_data_q <= data;
@@ -764,7 +806,7 @@ module rapt_npc_soc #(
           end
         end
         if ((aw_busy || accept_aw) && (w_pending || w_accept) && delay == 0 && write_space) begin
-          automatic logic [XLEN-1:0] data = w_pending ? w_data_q : wdata;
+          automatic logic [DataW-1:0] data = w_pending ? w_data_q : wdata;
           automatic logic [ByteLanes-1:0] strb = w_pending ? w_strb_q : wstrb;
           automatic logic last = w_pending ? w_last_q : wlast;
           automatic logic [1:0] resp = current.resp;
@@ -772,8 +814,14 @@ module rapt_npc_soc #(
                   current
               )) != 0 || last != (current.len == 0)))
             resp = AXIRespSlverr;
-          if (resp == AXIRespOKAY && strb != 0)
-            `RAPT_DPI_C_PMEM_WRITE(current.addr & AlignMask, data, 8'(strb));
+          if (resp == AXIRespOKAY) begin
+            for (int lane = 0; lane < DataW / XLEN; lane++) begin
+              automatic logic [XLEN-1:0] base = (current.addr & AlignMask)
+                  + XLEN'(lane * NativeBytes);
+              automatic logic [NativeBytes-1:0] mask = strb[lane*NativeBytes+:NativeBytes];
+              if (|mask) `RAPT_DPI_C_PMEM_WRITE(base, data[lane*XLEN+:XLEN], 8'(mask));
+            end
+          end
           if (!w_pending || !w_accept) w_pending <= 1'b0;
           if (last || current.len == 0) begin
             b_id_q[b_tail_q] <= current.id;

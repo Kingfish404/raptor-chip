@@ -1,4 +1,5 @@
 /* Common RV32/RV64 boot ROM. All communication buffers are cacheable RAM. */
+#include "raptor_platform.h"
 .section .text
 .globl _start
 _start:
@@ -115,6 +116,110 @@ check_rx:
 wait_peer_done:
     lw t0, 12(s1)
     beqz t0, wait_peer_done
+    lw t0, 20(s1)
+    beqz t0, success
+
+    /* Four masters. Keep the sector and first half of the fill dirty.
+       The other four destination lines must be cold for the RFO check. */
+    li s4, RAPTOR_BLITTER_BASE
+    li s5, RAPTOR_VIRTIO_BLK_LOCAL_BASE
+    lw t0, 0(s4)
+    li t1, 0x52424c54
+    bne t0, t1, fail
+    lw t0, 8(s5)
+    li t1, 2
+    bne t0, t1, fail
+    lw t0, 0x100(s5)
+    bne t0, t1, fail
+    li s6, 4096
+    add s6, s6, s0
+    mv t0, s6
+    addi t1, s6, 1344
+clear_local:
+    sw zero, 0(t0)
+    addi t0, t0, 4
+    bne t0, t1, clear_local
+    li t0, 0x1e00                 /* sector 1 of the two-sector backing store */
+    add t0, t0, s0
+    li t1, 128
+seed_sector:
+    sw t1, 0(t0)
+    addi t0, t0, 4
+    addi t1, t1, -1
+    bnez t1, seed_sector
+
+    /* One 128 x 1 fill with a completion interrupt. */
+    li t0, 0x00800011
+    sw t0, 0(s6)
+    li t0, 1
+    sw t0, 4(s6)
+    addi t1, s6, 1088
+    sw t1, 8(s6)
+    li s7, 0x23456789
+    sw s7, 40(s6)
+    sw s6, 0x18(s4)
+    sw t0, 0x20(s4)
+    li t1, 3
+    sw t1, 0x0c(s4)
+
+    /* Block descriptor 0 holds the IN header. Descriptor 1 includes the status. */
+    addi t1, s6, 256
+    sw t1, 64(s6)
+    li t1, 16
+    sw t1, 72(s6)
+    li t1, 0x10001
+    sw t1, 76(s6)
+    addi t1, s6, 512
+    sw t1, 80(s6)
+    li t1, 513
+    sw t1, 88(s6)
+    li t1, 2
+    sw t1, 92(s6)
+    sw t0, 264(s6)                /* sector */
+    sb t0, 1024(s6)               /* status must be overwritten with OK */
+    sh t0, 130(s6)                /* avail.idx */
+    sw t0, 0x24(s5)
+    sw t0, 0x20(s5)               /* VERSION_1 */
+    sw t1, 0x38(s5)
+    addi t1, s6, 64
+    sw t1, 0x80(s5)
+    addi t1, s6, 128
+    sw t1, 0x90(s5)
+    addi t1, s6, 192
+    sw t1, 0xa0(s5)
+    sw t0, 0x44(s5)
+    li t1, 15
+    sw t1, 0x70(s5)
+    fence iorw, iorw
+    sw zero, 0x50(s5)
+    sw t0, 0x28(s4)
+wait_local:
+    lw t1, 0x60(s5)
+    beqz t1, wait_local
+    bne t1, t0, fail
+    lw t1, 0x14(s4)
+    beqz t1, wait_local
+    li t2, 3
+    bne t1, t2, fail
+    sw t0, 0x64(s5)
+    sw t1, 0x14(s4)
+    lbu t1, 1024(s6)
+    bnez t1, fail
+    lhu t1, 194(s6)               /* used.idx */
+    bne t1, t0, fail
+    lw t1, 200(s6)                /* used.len */
+    li t2, 513
+    bne t1, t2, fail
+    li t1, 128
+check_local:
+    lw t2, 512(s6)
+    bne t2, t1, fail
+    lw t2, 1088(s6)
+    bne t2, s7, fail
+    addi s6, s6, 4
+    addi t1, t1, -1
+    bnez t1, check_local
+success:
     li t0, 1
     sw t0, 16(s1)
 park:

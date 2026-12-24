@@ -33,8 +33,9 @@ class LoaderTest(unittest.TestCase):
                                               input=dts.encode())
                 with self.subTest(xlen=xlen), patch.object(netboot.subprocess, "run",
                                                           side_effect=compile_loader) as run:
+                    options = dict(initrd=b"initrd", initrd_start=0x91000000) if xlen == 64 else {}
                     loader = netboot.build(Path(directory) / str(xlen), b"fw", dtb,
-                                           "127.0.0.1", "127.0.0.2", 6969, xlen=xlen)
+                                           "127.0.0.1", "127.0.0.2", 6969, xlen=xlen, **options)
                     self.assertTrue(loader.is_file())
                     compile_args = next(call.args[0] for call in run.call_args_list
                                         if call.args[0][0].endswith("gcc"))
@@ -42,6 +43,10 @@ class LoaderTest(unittest.TestCase):
                     self.assertIn(f"-mabi={abi}", compile_args)
                     config = (loader.parent / "netboot_config.h").read_text()
                     self.assertIn(f"#define NETBOOT_MENVCFG_CMO {cmo_bits}u\n", config)
+                    if options:
+                        self.assertIn(f"#define INITRD_ADDRESS {0x91000000}u\n", config)
+                    else:
+                        self.assertNotIn("INITRD_ADDRESS", config)
 
 
 class TftpTest(unittest.TestCase):

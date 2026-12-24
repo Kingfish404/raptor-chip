@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import fast_upload
 import distro as ubuntu
 import fpga_build
+import netboot
 from unittest.mock import patch
 
 FPGA = Path(__file__).resolve().parents[2]
@@ -110,13 +111,15 @@ class DistroTests(unittest.TestCase):
         for board in ("rk-xcku5p-f", "mlk-cu08-ku15p"):
             ubuntu.configure(FPGA / board)
             fpga_build.configure(FPGA / board)
-            for coherent, alias in ((0, "--blk1"), (1, "--cidata")):
-                with self.subTest(board=board, coherent=coherent), tempfile.TemporaryDirectory() as temp:
+            for coherent, alias, local in ((0, "--blk1", 0), (1, "--cidata", 0), (1, "--cidata", 1)):
+                case = self.subTest(board=board, coherent=coherent, local=local)
+                with case, tempfile.TemporaryDirectory() as temp:
                     out = Path(temp)
                     env = {"PATH": os.environ["PATH"]}
                     info = ubuntu.subprocess.check_output(
                         ["make", "-s", "-C", FPGA / board, "ubuntu-info", "QEMU_BRIDGE=1",
-                         f"COHERENT_DMA={coherent}", f"BUILD_ROOT={out}/hardware"], text=True, env=env)
+                         f"COHERENT_DMA={coherent}", f"WITH_LOCAL_VBLK={local}",
+                         f"BUILD_ROOT={out}/hardware"], text=True, env=env)
                     board_info = json.loads(info)
                     cfg = board_info["configuration"]
                     self.assertEqual((cfg["virtio_net"], cfg["qemu_bridge"], cfg["coherent_dma"]),
@@ -141,6 +144,7 @@ class DistroTests(unittest.TestCase):
                     seed = out / "cidata.img"
                     args = ["distro.py", "bundle", "--output", str(out), "--qemu-bridge", "1",
                             "--coherent-dma", str(coherent), alias, str(seed),
+                            "--virtio-blk", str(local),
                             "--board-build-root", str(out / "hardware")]
                     if coherent:
                         initrd = out / "distribution.initrd"
@@ -167,6 +171,13 @@ class DistroTests(unittest.TestCase):
                             self.assertEqual(actual.strip(), value)
                     self.assertNotIn("ethernet@", (board_build / "board.dts").read_text())
                     if coherent:
+                        start = 0x91000000 if local else 0x90000000
+                        self.assertEqual(record["initrd_address"], hex(start))
+                        for key, addr in (("start", start), ("end", start + initrd.stat().st_size)):
+                            cells = ubuntu.subprocess.check_output(
+                                ["fdtget", "-t", "x", dtb, "/chosen", f"linux,initrd-{key}"],
+                                text=True)
+                            self.assertEqual(cells.strip(), f"0 {addr:x}")
                         self.assertEqual((bundle / "initrd.img").read_bytes(), initrd.read_bytes())
                         self.assertIn("root=/dev/vda", record["bootargs"])
                         baud = 115200 if board == "rk-xcku5p-f" else 312500
@@ -177,13 +188,25 @@ class DistroTests(unittest.TestCase):
                                 patch.object(fast_upload, "upload") as fast:
                             ubuntu.main()
                         command = rom.call_args.args[0]
-                        self.assertIn(f"0x90000000:{bundle / 'initrd.img'}", command)
+                        self.assertIn(f"{start:#x}:{bundle / 'initrd.img'}", command)
                         self.assertIn("--wait-ready", command)
                         if baud == 115200:
                             self.assertIn("--entry", command)
                         else:
                             self.assertNotIn("--entry", command)
                             self.assertFalse(fast.call_args.kwargs["wait_ready"])
+                        boot[boot.index("uart")] = "tftp"
+                        with patch.object(sys, "argv", boot), patch.object(ubuntu, "stamp_runtime_dtb"), \
+                                patch.object(netboot, "upload") as upload:
+                            ubuntu.main()
+                        self.assertEqual(upload.call_args.kwargs["initrd_start"], start)
+                        if local:
+                            ubuntu.inject_phram_dtb(dtb, 4096, start + ubuntu.PHRAM_OFFSET)
+                            reserved = ubuntu.subprocess.check_output(
+                                ["fdtget", "-l", dtb, "/reserved-memory"], text=True).split()
+                            self.assertIn("virtio_blk_backing@90000000", reserved)
+                            self.assertIn("phram_rootfs@91200000", reserved)
+                            self.assertIn("warm_reboot@bfc00000", reserved)
 
     def test_standalone_nfs_prunes_rqio_slots_on_qemu_bridge_bitstream(self):
         ubuntu.configure(FPGA / "mlk-cu08-ku15p")
@@ -412,6 +435,9 @@ class DistroTests(unittest.TestCase):
         self.assertIn("systemd.unit=raptor-minimal.target", debian_cmd)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "alpine-rootfs"
+            # Recent mksquashfs requires the parents of pseudo directories to exist.
+            (root / "usr").mkdir(parents=True)
+            (root / "mnt").mkdir()
             (root / "sbin").mkdir(parents=True)
             (root / "sbin/openrc").write_text("#!/bin/sh\n")
             (root / "sbin/init").write_text("#!/bin/sh\n")
@@ -465,7 +491,10 @@ class DistroTests(unittest.TestCase):
                 "/dts-v1/;\n/ {\n"
                 "  chosen {};\n"
                 "  soc {\n"
+                "    #address-cells = <1>;\n"
+                "    #size-cells = <1>;\n"
                 "    ethernet@18002000 {\n"
+                "      reg = <0x18002000 0x1000>;\n"
                 "      local-mac-address = [02 52 41 50 15 01];\n"
                 "    };\n"
                 "  };\n};\n"

@@ -258,6 +258,7 @@ bool checkpoint_save_tick(void)
    * complex SQ stores must drain normally before the snapshot can proceed. */
   bool rob_q = (npc.rob_empty != NULL) ? (*npc.rob_empty != 0) : true;
   bool vec_q = (npc.vector_wr_busy != NULL) ? (*npc.vector_wr_busy == 0) : true;
+  if (npc.vector_fixed_pending && *npc.vector_fixed_pending) vec_q = false;
   bool cache_q = cpu_cache_snapshot_ready();
   if (!(rob_q && vec_q && cache_q))
   {

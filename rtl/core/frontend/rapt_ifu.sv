@@ -401,6 +401,7 @@ module rapt_ifu #(
   endfunction
   // Classify every potential first halfword while the slot boundaries settle.
   logic [WindowHalfwords-1:0] short_half, cond_half, control_half, serial_half;
+  logic [WindowHalfwords-1:0] legal_cond_half;
   for (genvar h = 0; h < WindowHalfwords; h++) begin : g_predecode
     wire [15:0] first = halfword[h];
     wire [31:0] full;
@@ -414,6 +415,9 @@ module rapt_ifu #(
     wire jr_zero = first[1:0] == 2'b10 && first[15:13] == 3'b100 && first[11:7] == 0;
     assign short_half[h] = first[1:0] != 2'b11;
     assign cond_half[h] = complete && request_conditional(first);
+    // C.BEQZ and C.BNEZ are both legal. For full branches exclude the
+    // reserved funct3 values before selecting a slot for the second TAGE read.
+    assign legal_cond_half[h] = cond_half[h] && (short_half[h] || first[14:13] != 2'b01);
     assign control_half[h] = complete && request_control(first) && !jr_zero;
     assign serial_half[h] = short_half[h] ? first == 16'h9002 : serial_word(full);
   end
@@ -422,6 +426,7 @@ module rapt_ifu #(
     assign boundary_pc[b] = {low[OffsetLow] ? offset_inc : offset_hi, low[OffsetLow-1:0]};
   end
   assign offset[0] = 0;
+  logic legal_branch[Width];
   for (genvar s = 0; s < Width; s++) begin : g_boundary
     logic compressed;
     assign compressed = offset[s] < WindowHalfwords && halfword[offset[s]][1:0] != 2'b11;
@@ -444,6 +449,9 @@ module rapt_ifu #(
     assign candidate_pc[s] = boundary_pc[s];
     assign sequential[s] = boundary_pc[s+1];
     assign is_cond[s] = offset[s] < WindowHalfwords && cond_half[offset[s]];
+    assign legal_branch[s] = offset[s] < WindowHalfwords && legal_cond_half[offset[s]];
+    `RAPT_SVA_IMPLY(clock, reset, IFU_LEGAL_BRANCH, available[s],
+                    legal_branch[s] == (is_cond[s] && expanded[s][14:13] != 2'b01))
     assign is_control[s] = offset[s] < WindowHalfwords && control_half[offset[s]];
     assign is_serial[s] = offset[s] < WindowHalfwords && serial_half[offset[s]];
     wire [12:0] branch_imm = {
@@ -590,7 +598,7 @@ module rapt_ifu #(
     first_cond_index = '0;
     pair_index = '0;
     for (int s = 0; s < Width; s++) begin
-      automatic logic legal_cond = is_cond[s] && !(expanded[s][14:12] inside {3'b010, 3'b011});
+      automatic logic legal_cond = legal_branch[s];
       pair_slot[s] = ExactAux && prefix && first_seen && legal_cond;
       if (pair_slot[s]) pair_index = SlotBits'(s);
       if (prefix && !first_seen && legal_cond) first_cond_index = SlotBits'(s);
@@ -720,8 +728,8 @@ module rapt_ifu #(
     ifu_bpu.history_pc = '0;
     hist_uses_aux = 1'b0;
     for (int s = 0; s < Width; s++) begin
-      cond_accept_no_aux[s] = recv_ready && !stopped_for_cond && available[s] && is_cond[s]
-          && !(s == 0 && response.trap) && !(expanded[s][14:12] inside {3'b010, 3'b011});
+      cond_accept_no_aux[s] = recv_ready && !stopped_for_cond && available[s] && legal_branch[s]
+          && !(s == 0 && response.trap);
       if (cond_accept_no_aux[s]) begin
         ifu_bpu.history_pc = candidate_pc[s][15:1];
         hist_uses_aux = s != 0 || refresh_primary;
@@ -892,7 +900,17 @@ module rapt_ifu #(
   wire [PcW-1:0] sequential_hint = hint_pc
       + (successor_match ? PcW'({hint_q.length, 1'b0}) : PcW'({stride_q, 1'b0}));
   wire [PcW-1:0] next_sector = (hint_pc | PcW'(SectorBytes-1)) + 1'b1;
-  wire [PcW-1:0] hint_target = hint_pc + PcW'($signed(hint_q.delta));
+  // Compute the signed target independently of the late auxiliary direction.
+  // A full-width add shared with the sequential stride puts the TAGE read
+  // ahead of the entire carry chain. Only a wrap changes the upper PC bits.
+  localparam int DeltaBits = $bits(hint_q.delta);
+  wire [DeltaBits:0] target_lo = {1'b0, hint_pc[DeltaBits-1:0]} + {1'b0, hint_q.delta};
+  wire [PcW-DeltaBits-1:0] hint_hi = hint_pc[PcW-1:DeltaBits];
+  wire [PcW-DeltaBits-1:0] target_hi = target_lo[DeltaBits] == hint_q.delta[DeltaBits-1]
+      ? hint_hi : target_lo[DeltaBits] ? hint_hi + 1'b1 : hint_hi - 1'b1;
+  wire [PcW-1:0] hint_target = {target_hi, target_lo[DeltaBits-1:0]};
+  `RAPT_SVA_IMPLY(clock, reset, IFU_HINT_SIGNED_TARGET, successor_match,
+                  hint_target == hint_pc + PcW'($signed(hint_q.delta)))
   // Exact auxiliary ports stay with the demand bytes. A runahead query
   // can use the direction learned for its own packet in the hint table.
   wire live_aux_direction = hint_q.conditional && !(ExactAux && RunAhead && saved_valid_q);

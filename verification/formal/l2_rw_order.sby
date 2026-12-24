@@ -31,6 +31,7 @@ opt_clean -purge
 rapt_sva.svh formal_sva.svh
 ../../rtl/rapt_pkg.sv
 ../../rtl/sram/rapt_sram_1rw.sv
+../../rtl/sram/rapt_sram_1r1w.sv
 ../../rtl/sram/rapt_sram_2rw.sv
 ../../rtl/uncore/l2cache/rapt_l2_burst_ctrl.sv
 ../../rtl/uncore/l2cache/rapt_l2_bypass_ctrl.sv

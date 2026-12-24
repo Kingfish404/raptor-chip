@@ -24,7 +24,8 @@ module rapt_router #(
     INT_WDT
   } int_slave_t;
 
-  localparam int IntByteOffW = $clog2(XLEN / 8);
+  localparam int DataW = `RAPT_MEM_DATA_W;
+  localparam int IntByteOffW = $clog2(DataW / 8);
   localparam int WriteCountW = $clog2(WriteOutstanding + 1);
   logic [WriteCountW-1:0] offchip_write_count;
   logic offchip_write_space, offchip_write_pending;
@@ -34,21 +35,21 @@ module rapt_router #(
     if (WriteOutstanding < 1) $fatal(1, "router write capacity must be positive");
   end
 
-  function automatic logic [XLEN-1:0] internal_rdata_to_axi(input logic [XLEN-1:0] data,
-                                                            input logic [IntByteOffW-1:0] byte_off);
-    logic [$clog2(XLEN)-1:0] shamt;
+  function automatic logic [DataW-1:0] internal_rdata_to_axi(
+      input logic [XLEN-1:0] data, input logic [IntByteOffW-1:0] byte_off);
+    logic [$clog2(DataW)-1:0] shamt;
     begin
       shamt = {byte_off, 3'b000};
-      internal_rdata_to_axi = data << shamt;
+      internal_rdata_to_axi = DataW'(data) << shamt;
     end
   endfunction
 
-  function automatic logic [XLEN-1:0] axi_wdata_to_internal(input logic [XLEN-1:0] data,
+  function automatic logic [XLEN-1:0] axi_wdata_to_internal(input logic [DataW-1:0] data,
                                                             input logic [IntByteOffW-1:0] byte_off);
-    logic [$clog2(XLEN)-1:0] shamt;
+    logic [$clog2(DataW)-1:0] shamt;
     begin
       shamt = {byte_off, 3'b000};
-      axi_wdata_to_internal = data >> shamt;
+      axi_wdata_to_internal = XLEN'(data >> shamt);
     end
   endfunction
 
@@ -107,7 +108,7 @@ module rapt_router #(
 
   typedef struct packed {
     logic [3:0]      id;
-    logic [XLEN-1:0] data;
+    logic [DataW-1:0] data;
   } int_resp_t;
 
   int_resp_t int_resp_q[IntRespDepth];
@@ -319,11 +320,11 @@ module rapt_router #(
   assign w_int_data = axi_wdata_to_internal(core_axi.wdata, w_int_awaddr[IntByteOffW-1:0]);
   assign clint_bus.wdata = w_int_data;
   // Internal data starts at byte zero of the addressed register half.
-  assign clint_bus.wstrb = core_axi.wstrb >> w_int_awaddr[IntByteOffW-1:0];
+  assign clint_bus.wstrb = (XLEN/8)'(core_axi.wstrb >> w_int_awaddr[IntByteOffW-1:0]);
   assign plic_bus.wdata = w_int_data;
-  assign plic_bus.wstrb = core_axi.wstrb >> w_int_awaddr[IntByteOffW-1:0];
+  assign plic_bus.wstrb = (XLEN/8)'(core_axi.wstrb >> w_int_awaddr[IntByteOffW-1:0]);
   assign wdt_bus.wdata = w_int_data;
-  assign wdt_bus.wstrb = core_axi.wstrb >> w_int_awaddr[IntByteOffW-1:0];
+  assign wdt_bus.wstrb = (XLEN/8)'(core_axi.wstrb >> w_int_awaddr[IntByteOffW-1:0]);
   assign clint_bus.wvalid = (w_state == W_INT_W) && core_axi.wvalid && core_axi.wready
                             && (w_int_target == INT_CLINT);
   assign plic_bus.wvalid  = (w_state == W_INT_W) && core_axi.wvalid && core_axi.wready

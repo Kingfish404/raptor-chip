@@ -8,6 +8,7 @@ JOBS      ?= 16
 RTL_SRCS := \
 	$(REPO_ROOT)/rtl/rapt_pkg.sv \
 	$(REPO_ROOT)/rtl/sram/rapt_sram_1rw.sv \
+	$(REPO_ROOT)/rtl/sram/rapt_sram_1r1w.sv \
 	$(REPO_ROOT)/rtl/sram/rapt_sram_2rw.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_burst_ctrl.sv \
 	$(REPO_ROOT)/rtl/uncore/l2cache/rapt_l2_bypass_ctrl.sv \
@@ -47,18 +48,25 @@ define fuzz_cflags
 -CFLAGS -DL2_FUZZ_PADDR_BITS=$(5)
 endef
 
-VARIANTS := w4_l2_rv64_4g l2_rv64_512k l2_rv32_512k legacy_rv64 legacy_rv32
+VARIANTS := w4_l2_rv64_128 w4_l2_rv64_4g l2_rv64_512k l2_rv32_512k legacy_rv64 legacy_rv32
 
-.PHONY: all build-all smoke clean $(VARIANTS)
+.PHONY: all build-all smoke combined clean $(VARIANTS)
 
 all: build-all
 
 build-all: $(VARIANTS)
 
+w4_l2_rv64_128:
+	@mkdir -p $(OUT_DIR)/$@
+	$(VERILATOR) $(VL_COMMON) -I$(REPO_ROOT)/rtl/configs/default-w4-l2 \
+		-DRAPT_RV64 -GL2_LEN=10 -GL2_N_WAYS=8 -GPADDR_BITS=32 \
+		$(call fuzz_cflags,64,10,2,8,32) -CFLAGS -DL2_FUZZ_DATA_W=128 \
+		--Mdir $(OUT_DIR)/$@ -o l2_fuzz $(RTL_SRCS) $(CPP_SRC)
+
 w4_l2_rv64_4g:
 	@mkdir -p $(OUT_DIR)/$@
 	$(VERILATOR) $(VL_COMMON) -I$(REPO_ROOT)/rtl/configs/default-w4-l2 \
-		-DRAPT_RV64 -DRAPT_PADDR_BITS=34 -DRAPT_PMEM_MB=4096 \
+		-DRAPT_RV64 -DRAPT_MEM_DATA_W=64 -DRAPT_PADDR_BITS=34 -DRAPT_PMEM_MB=4096 \
 		-GL2_LEN=9 -GL2_LINE_LEN=3 -GL2_N_WAYS=8 -GPADDR_BITS=34 \
 		$(call fuzz_cflags,64,9,3,8,34) \
 		--Mdir $(OUT_DIR)/$@ -o l2_fuzz $(RTL_SRCS) $(CPP_SRC)
@@ -81,7 +89,7 @@ l2_rv32_512k:
 legacy_rv64:
 	@mkdir -p $(OUT_DIR)/$@
 	$(VERILATOR) $(VL_COMMON) -I$(REPO_ROOT)/rtl/configs/default \
-		-DRAPT_RV64 \
+		-DRAPT_RV64 -DRAPT_MEM_DATA_W=64 \
 		-GL2_LEN=5 -GL2_LINE_LEN=3 -GL2_N_WAYS=4 -GPADDR_BITS=32 \
 		$(call fuzz_cflags,64,5,3,4,32) \
 		--Mdir $(OUT_DIR)/$@ -o l2_fuzz $(RTL_SRCS) $(CPP_SRC)
@@ -92,6 +100,10 @@ legacy_rv32:
 		-GL2_LEN=5 -GL2_LINE_LEN=3 -GL2_N_WAYS=4 -GPADDR_BITS=32 \
 		$(call fuzz_cflags,32,5,3,4,32) \
 		--Mdir $(OUT_DIR)/$@ -o l2_fuzz $(RTL_SRCS) $(CPP_SRC)
+
+# Require eight live refills, prefetch allocation, scalar gathers and full Puts.
+combined: w4_l2_rv64_128
+	$(OUT_DIR)/$</l2_fuzz --seed=107 --profile=7 --cycles=1000000
 
 smoke: w4_l2_rv64_4g
 	@for p in 0 1 2 3 4 5 6; do \

@@ -4,6 +4,8 @@ module tb_vpu_csr #(
     parameter int ELEN = 64
 );
   logic clock = 0, reset = 1, vector_enabled = 0;
+  logic retire_cfg_valid = 0;
+  logic [$clog2(VLEN)+9:0] retire_cfg = 0;
   logic cfg_valid = 0, cfg_avl_max = 0, cfg_keep_vl = 0, cfg_illegal;
   logic [XLEN-1:0] cfg_vtype = 0, cfg_avl = 0, cfg_result;
   logic csr_valid = 0, csr_write = 0, csr_illegal;
@@ -20,8 +22,6 @@ module tb_vpu_csr #(
       .VLEN(VLEN),
       .ELEN(ELEN)
   ) dut (
-      .retire_cfg_valid(1'b0),
-      .retire_cfg('0),
       .*
   );
 
@@ -145,6 +145,28 @@ module tb_vpu_csr #(
     tick();
     exec_valid = 0;
     read_csr(12'h009, 1);
+
+    // Completion of a fast fixed operation can share a vset retirement
+    // or a fault-only-first update without claiming either control port.
+    write_csr(12'h00f, 4, 0);
+    retire_cfg = {1'b0, 8'hc0, ($clog2(VLEN) + 1)'(3)};
+    retire_cfg_valid = 1;
+    exec_saturated = 1;
+    tick();
+    exec_saturated = 0;
+    retire_cfg_valid = 0;
+    read_csr(12'h00f, 5);
+    read_csr(12'hc20, 3);
+    write_csr(12'h009, 0, 0);
+    exec_fof = 1;
+    exec_valid = 1;
+    exec_saturated = 1;
+    tick();
+    exec_saturated = 0;
+    exec_valid = 0;
+    exec_fof = 0;
+    read_csr(12'h00f, 5);
+    read_csr(12'hc20, 2);
 
     // Every unsupported address must reject reads and writes. Reads of
     // supported CSRs also reject when VS=Off.

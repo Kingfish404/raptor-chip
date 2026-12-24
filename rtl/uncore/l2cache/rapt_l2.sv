@@ -27,12 +27,15 @@
 /* verilator lint_off UNUSEDSIGNAL */
 module rapt_l2 #(
     parameter int XLEN = `RAPT_XLEN,
+    parameter int DataW = `RAPT_MEM_DATA_W,
     parameter int ID_W = 4,
     parameter int L2_LEN = `RAPT_L2_LEN,
-    parameter int L2_LINE_LEN = `RAPT_L2_LINE_LEN,
+    // Configured in architectural words, indexed here in memory beats.
+    parameter int L2_LINE_LEN = `RAPT_L2_LINE_LEN - $clog2(DataW / XLEN),
     parameter int L2_N_WAYS = `RAPT_L2_N_WAYS,
     parameter int PADDR_BITS = `RAPT_PADDR_BITS,
-    parameter bit Inclusive = 1'b1
+    parameter bit Inclusive = 1'b1,
+    parameter int BoomNormalMshrs = `RAPT_L2_NORMAL_MSHRS
 ) (
     /* verilator lint_off UNUSEDSIGNAL */
     input rapt_pkg::sram_ctrl_t sram_ctrl_i,
@@ -50,9 +53,9 @@ module rapt_l2 #(
     output logic probe_release_ready_o,
     input logic release_valid_i,
     input logic [XLEN-1:0] release_addr_i,
-    input logic [XLEN-1:0] release_data_i,
+    input logic [DataW-1:0] release_data_i,
     input logic release_has_data_i,
-    input logic release_mask_i,
+    input logic [DataW/XLEN-1:0] release_mask_i,
     input logic release_last_i,
     output logic release_ready_o,
     output logic release_ack_o,
@@ -86,12 +89,12 @@ module rapt_l2 #(
   localparam bit BulkSetClear = L2_N_WAYS * (NSets + 1) <= 4000;
   localparam int WayBits = (L2_N_WAYS <= 1) ? 1 : $clog2(L2_N_WAYS);
   localparam bit BoomBankedStore = L2_N_WAYS == 8 && (L2_LEN == 9 || L2_LEN == 10)
-                                && (LineSize * XLEN == 512) && (XLEN == 32 || XLEN == 64);
+                                && (LineSize * DataW == 512) && (XLEN == 32 || XLEN == 64);
   localparam bit WaysPowerOfTwo = (L2_N_WAYS & (L2_N_WAYS - 1)) == 0;
   if (L2_N_WAYS < 1 || L2_N_WAYS > 1024 || !WaysPowerOfTwo) begin : g_invalid_ways
     $error("L2 ways must be a power of two between 1 and 1024");
   end
-  localparam int WordBytes = XLEN / 8;
+  localparam int WordBytes = DataW / 8;
   localparam int OffsetBits = L2_LINE_LEN + $clog2(WordBytes);
   localparam int ReadWrapBits = $clog2(16 * WordBytes);
   localparam int IndexBits = L2_LEN;
@@ -115,34 +118,37 @@ module rapt_l2 #(
   localparam int IndexMsb = OffsetBits + IndexBits - 1;
   localparam int TagLsb = OffsetBits + IndexBits;
   localparam int ForwardLogAddrBits = TagLsb + TagBits;
-  localparam int BoomNormalMshrs = (40 + LineSize - 1) / LineSize > 3
-                                   ? (40 + LineSize - 1) / LineSize : 3;
+  // Normal slot IDs occupy three bits in the controller buses. The
+  // scheduler also addresses the dedicated BC and C contexts.
+  if (BoomBankedStore && (BoomNormalMshrs < 3 || BoomNormalMshrs > 8)) begin : g_invalid_mshrs
+    $error("L2 requires 3 to 8 normal MSHRs");
+  end
   localparam int BoomMshrs = BoomNormalMshrs + 2;
   localparam int SecondaryPayloadBits = XLEN + ID_W + 18;
   localparam int WbufDepth = BoomBankedStore ? `RAPT_L2_WBUF_DEPTH : 2;
   localparam int WbufPtrW = $clog2(WbufDepth);
   localparam int WbufCntW = $clog2(WbufDepth + 1);
   localparam int SArBusW = XLEN + ID_W + 19;
-  localparam int SAwwBusW = 2 * XLEN + WordBytes + ID_W + 20;
+  localparam int SAwwBusW = XLEN + DataW + WordBytes + ID_W + 20;
   localparam int DirResBusW = WayBits + TagBits + 6;
-  localparam int DirLkpBusW = WayBits + TagBits + 6;
+  localparam int DirLkpBusW = WayBits + TagBits + 5;
   localparam int DirWrBusW = L2_LEN + WayBits + TagBits + 6;
   localparam int RReqBusW = XLEN + ID_W + ReadWrapBits + 2 * L2_LINE_LEN + 24;
-  localparam int RsRBusW = XLEN + ID_W + 5;
+  localparam int RsRBusW = DataW + ID_W + 5;
   localparam int InstallBusW = 2 * L2_LEN + TagBits + WayBits + 4;
   localparam int VictimBusW = WayBits + TagBits + L2_LINE_LEN + 2;
   localparam int MArBusW = XLEN + ID_W + 18;
-  localparam int MsRetireBusW = 2 * XLEN + ID_W + ReadWrapBits + 19;
-  localparam int MsSourceBusW = XLEN + ID_W + L2_LEN + WayBits + L2_LINE_LEN + 15;
+  localparam int MsRetireBusW = XLEN + DataW + ID_W + ReadWrapBits + 19;
+  localparam int MsSourceBusW = DataW + ID_W + L2_LEN + WayBits + L2_LINE_LEN + 15;
   localparam int MsMetaBusW = XLEN + ID_W + L2_LEN + 2 * WayBits + TagBits + 5;
-  localparam int MWrBusW = 2 * XLEN + WordBytes + ID_W + 20;
-  localparam int DrainBusW = 2 * XLEN + WordBytes + ID_W + WayBits + TagBits + 9;
+  localparam int MWrBusW = XLEN + DataW + WordBytes + ID_W + 20;
+  localparam int DrainBusW = XLEN + DataW + WordBytes + ID_W + WayBits + TagBits + 9;
   localparam int BurstBusW = 2 * XLEN + ID_W + WayBits + TagBits + L2_LINE_LEN + 20;
-  localparam int FwdBusW = ForwardLogAddrBits + 3 * WayBits + XLEN + WordBytes + 24;
+  localparam int FwdBusW = ForwardLogAddrBits + 3 * WayBits + DataW + WordBytes + 24;
   localparam int BankPortBusW = 3 * L2_LEN + 3 * WayBits + 3 * L2_LINE_LEN + 5;
   localparam int MsCtrlBusW = 44;
   localparam int WStatBusW = XLEN + WayBits + ID_W + 17;
-  localparam int RelBusW = 2 * XLEN + L2_LINE_LEN + WayBits + 19;
+  localparam int RelBusW = XLEN + DataW + L2_LINE_LEN + WayBits + 19;
   localparam int CboBusW = 2 * L2_LEN + WayBits + L2_LINE_LEN + 50;
 
   typedef enum logic [2:0] {
@@ -263,7 +269,7 @@ module rapt_l2 #(
   assign forward_replay_state = forward_replay_state_t'(forward_replay_state_raw);
 
   // Directory, SRAM, and bank wires.
-  logic [XLEN-1:0] line_data_r[L2_N_WAYS][LineSize];
+  logic [DataW-1:0] line_data_r[L2_N_WAYS][LineSize];
   logic [15:0] victim_lfsr;
   logic [L2_N_WAYS*22-1:0] dir_scan_entries;
   logic dir_ready, dir_read_ready, dir_result_valid, dir_result_hit, dir_result_dirty;
@@ -284,7 +290,7 @@ module rapt_l2 #(
   logic w_cache_word_write, bank_priority_word_valid, burst_put_word_valid;
   logic store_merge_word_valid, bank_write_word_valid, stream_put_conflict, stream_hit;
   logic evict_next_read, legacy_w_hit, legacy_error_hit;
-  logic [XLEN-1:0] boom_bank_sourcec_word;
+  logic [DataW-1:0] boom_bank_sourcec_word;
   logic [IndexBits-1:0] bank_sinkd_set, bank_priority_set, bank_write_set;
   logic [WayBits-1:0] bank_sinkd_way, bank_priority_way, bank_write_way;
   logic [WayBits-1:0] legacy_w_hit_way, legacy_error_way;
@@ -302,7 +308,8 @@ module rapt_l2 #(
   logic release_pending, release_head_valid, release_head_complete, release_head_has_data;
   logic release_dir_dirty_q, release_nested_q, release_nested_candidate, release_nested_retry;
   logic release_lookup_fire, release_word_request, release_word_fire, release_dir_write_fire;
-  logic [XLEN-1:0] release_head_addr, release_head_data;
+  logic [XLEN-1:0] release_head_addr;
+  logic [DataW-1:0] release_head_data;
   logic [L2_LINE_LEN-1:0] release_word;
   logic [WayBits-1:0] release_way_q;
   logic [1:0] release_dir_state_q;
@@ -314,8 +321,9 @@ module rapt_l2 #(
   logic hit_capture_addr_valid, hit_capture_len_valid, r_idle_ar_take, rs_rvalid, rs_rlast;
   logic ms_response_secondary, cache_install, install_streamed, cache_install_dirty, wipe_done;
   logic pf_issue, ms_arready;
-  logic [XLEN-1:0] r_addr, r_next_addr, r_store_merge_data, hit_capture_addr, rs_rdata, pf_addr_q;
-  logic [XLEN-1:0] r_line_buf[LineSize];
+  logic [XLEN-1:0] r_addr, r_next_addr, hit_capture_addr, pf_addr_q;
+  logic [DataW-1:0] r_store_merge_data, rs_rdata;
+  logic [DataW-1:0] r_line_buf[LineSize];
   logic [ID_W-1:0] r_id, rs_rid, m_arid;
   logic [7:0] r_len, hit_capture_len;
   logic [2:0] r_size;
@@ -341,9 +349,10 @@ module rapt_l2 #(
   logic [2:0] ms_free_slot, ms_early_slot, ms_late_response_slot, ms_response_slot;
   logic [2:0] ms_complete_slot, ms_collector_slot, ms_replay_slot, ms_source_chunk;
   logic [3*BoomMshrs-1:0] ms_secondary_queue_valid;
-  logic [BoomMshrs-1:0] ms_secondary_schedule_onehot, ms_slot_valid, ms_slot_done;
-  logic [1:0] ms_slot_resp[BoomMshrs];
-  logic [LineSize-1:0] ms_beat_valid[BoomMshrs];
+  logic [BoomMshrs-1:0] ms_secondary_schedule_onehot;
+  logic [BoomNormalMshrs-1:0] ms_slot_valid, ms_slot_done;
+  logic [1:0] ms_slot_resp[BoomNormalMshrs];
+  logic [LineSize-1:0] ms_beat_valid[BoomNormalMshrs];
   logic [BoomNormalMshrs-1:0] ms_installed, ms_early_sent, ms_prefetch;
   logic [BoomNormalMshrs-1:0] ms_primary_secondary, ms_late_response_pending;
   logic [IndexBits-1:0] ms_set[BoomNormalMshrs];
@@ -355,7 +364,8 @@ module rapt_l2 #(
   logic [1:0] ms_replay_meta_state, ms_arburst, ms_retire_burst, ms_retire_resp;
   logic [WayBits-1:0] ms_replay_way, ms_complete_way, ms_source_way, ms_sinkd_way;
   logic [IndexBits-1:0] ms_complete_set, ms_source_set, ms_sinkd_set;
-  logic [XLEN-1:0] ms_complete_line_addr, ms_source_data, ms_araddr, ms_retire_data, ms_retire_addr;
+  logic [XLEN-1:0] ms_complete_line_addr, ms_araddr, ms_retire_addr;
+  logic [DataW-1:0] ms_source_data, ms_retire_data;
   logic [ID_W-1:0] ms_complete_id, ms_source_id, ms_arid, ms_retire_id;
   logic [7:0] ms_source_len, ms_arlen, ms_retire_len;
   logic [2:0] ms_arsize, ms_retire_size;
@@ -366,6 +376,7 @@ module rapt_l2 #(
   // Write/burst/forward controller wires.
   logic m_wr_awvalid, m_wr_wvalid, m_wr_wlast, drain_local_miss_ready, drain_lookup_dirty;
   logic drain_lookup_clients, w_hit_update, w_slot_lookup_clients, w_lookup_now, wbuf_w_pending;
+  logic replay_aw, drain_group, drain_owned_hit;
   logic wbuf_busy_any, wbuf_nonlocal_any, forward_b_pending_any, ar_write_conflict;
   logic local_writes_only, any_write_in_flight, boom_queued_miss_or_unknown;
   logic forward_scalar_pending, aw_during_hit, dir_aw_read_fire, dir_burst_alloc_read_fire;
@@ -377,9 +388,11 @@ module rapt_l2 #(
   logic write_response_error, dir_error_pending, dir_error_lookup_request, dir_error_inv;
   logic forward_scalar_probe_request, forward_scalar_write_request, forward_scalar_commit;
   logic forward_scalar_release_preempt;
-  logic [XLEN-1:0] m_wr_awaddr, m_wr_wdata, drain_addr, drain_wdata, put_pop_data, w_snoop_addr;
-  logic [XLEN-1:0] burst_start, burst_addr, forward_log_data;
-  logic [XLEN-1:0] burst_line_buf[LineSize];
+  logic [XLEN-1:0] m_wr_awaddr, drain_addr, w_snoop_addr;
+  logic [DataW-1:0] m_wr_wdata, drain_wdata, put_pop_data;
+  logic [XLEN-1:0] burst_start, burst_addr;
+  logic [DataW-1:0] forward_log_data;
+  logic [DataW-1:0] burst_line_buf[LineSize];
   logic [WordBytes-1:0] m_wr_wstrb, drain_wstrb, put_pop_mask, forward_log_mask;
   logic [WordBytes-1:0] burst_mask_buf[LineSize];
   logic [ID_W-1:0] m_wr_awid, drain_id, w_slot_id, burst_id;
@@ -427,6 +440,7 @@ module rapt_l2 #(
   logic [BankPortBusW-1:0] bank_port_bus;
   logic [MsCtrlBusW-1:0] ms_ctrl_bus;
   logic [WStatBusW-1:0] w_stat_bus;
+  logic [DataW/XLEN-1:0] release_head_mask;
   logic [RelBusW-1:0] rel_bus;
   logic [CboBusW-1:0] cbo_bus;
 
@@ -461,8 +475,24 @@ module rapt_l2 #(
   assign {cache_install, install_streamed, cache_install_dirty, install_idx, install_tag,
           install_way, wipe_set, wipe_done} = install_bus;
   assign {victim_way_q, victim_tag_q, victim_dirty_q, victim_clients_q, evict_word} = victim_bus;
-  assign {axi_m.arvalid, axi_m.araddr, axi_m.arid, axi_m.arlen, axi_m.arsize, axi_m.arburst,
+  logic [ID_W-1:0] outer_arid, outer_rid;
+  assign {axi_m.arvalid, axi_m.araddr, outer_arid, axi_m.arlen, axi_m.arsize, axi_m.arburst,
           axi_m.arcache} = axi_m_ar_bus;
+  if (BoomBankedStore && BoomNormalMshrs == 8) begin : g_refill_id
+    // ID 7 belongs to the debug SBA. Use ID 8 on the wire for slot 7,
+    // including a blocking miss that borrows its index. Direct reads and
+    // store fills can use their own ID 8 only with the MSHRs drained.
+    localparam logic [ID_W-1:0] SbaId = ID_W'(7);
+    localparam logic [ID_W-1:0] RefillId = ID_W'(8);
+    assign axi_m.arid = outer_arid == SbaId ? RefillId : outer_arid;
+    assign outer_rid = axi_m.rid == RefillId && (ms_slot_valid[7] || m_arid == SbaId)
+        ? SbaId : axi_m.rid;
+    `RAPT_SVA_IMPLY(clock, reset, L2_REFILL_ID_EXCLUSIVE, axi_m.arvalid && outer_arid == RefillId,
+                    !ms_slot_valid[7])
+  end else begin : g_direct_id
+    assign axi_m.arid = outer_arid;
+    assign outer_rid = axi_m.rid;
+  end
   assign {ms_retire_data, ms_retire_resp, ms_retire_addr, ms_retire_id, ms_retire_len,
           ms_retire_size, ms_retire_wrap_mask, ms_retire_burst, ms_retire_cache} = ms_retire_bus;
   assign {ms_source_active, ms_source_response_send, ms_source_data, ms_source_id, ms_source_len,
@@ -561,54 +591,60 @@ module rapt_l2 #(
       assign legacy_sram_stale = 1'b0;
       logic unused_source_c_result_valid;
       logic [511:0] read_line_data, install_line_data;
-      logic [63:0] priority_data, store_data, sink_d_data, source_c_data;
-      logic [7:0] priority_mask, store_mask, sink_d_mask;
+      localparam int ChunkW = DataW < 64 ? 64 : DataW;
+      logic [ChunkW-1:0] priority_data, store_data, sink_d_data, source_c_data;
+      logic [ChunkW/8-1:0] priority_mask, store_mask, sink_d_mask;
       wire bank_read = (rs == R_HIT && r_hit_q && !r_prefetch_q
                         || rs == R_INSTALL_READ || rs == R_STORE_MERGE_READ
                         || rs == R_BURST_HIT_READ
                         || (rs == R_BURST_HIT_MERGE && r_fill_cnt != L2_LINE_LEN'(LineSize - 1))
                         || cbo_state == C_READ || ms_source_read_request || stream_hit);
-      if (XLEN == 64) begin : g_sourcec_64
+      if (DataW >= 64) begin : g_sourcec_native
         assign boom_bank_sourcec_word = source_c_data;
       end else begin : g_sourcec_32
         assign boom_bank_sourcec_word = evict_word[0] ? source_c_data[63:32] : source_c_data[31:0];
       end
-      for (genvar chunk = 0; chunk < 8; chunk++) begin : g_install_chunk
-        if (XLEN == 64) begin : g_64bit_beat
-          assign install_line_data[chunk*64+:64] = r_burst_fill && burst_all_full
-              ? burst_line_buf[chunk] : r_line_buf[chunk];
-        end else begin : g_32bit_beat
-          assign install_line_data[chunk*64+:64] = r_burst_fill && burst_all_full
-              ? {burst_line_buf[chunk*2+1], burst_line_buf[chunk*2]}
-              : {r_line_buf[chunk*2+1], r_line_buf[chunk*2]};
-        end
+      for (genvar beat = 0; beat < LineSize; beat++) begin : g_install_beat
+        assign install_line_data[beat*DataW+:DataW] = r_burst_fill && burst_all_full
+            ? burst_line_buf[beat] : r_line_buf[beat];
       end
-      wire [XLEN-1:0] burst_put_word = burst_all_full
+      // A partial scalar group overlays only enabled bytes on the completed
+      // refill (or on the owner data just returned by a probe).
+      wire [DataW-1:0] burst_put_word = burst_all_full || r_store_fill
           ? burst_line_buf[r_fill_cnt] : r_line_buf[r_fill_cnt];
-      wire [XLEN-1:0] store_word = store_merge_word_valid ? r_store_merge_data
+      wire [DataW-1:0] store_word = store_merge_word_valid ? r_store_merge_data
           : burst_put_word_valid ? burst_put_word
           : forward_replay_request ? forward_log_data
           : forward_scalar_write_request ? drain_wdata
           : burst_direct_hit ? put_pop_data : axi_s.wdata;
-      wire [WordBytes-1:0] store_strobe = store_merge_word_valid || burst_put_word_valid ? '1
+      wire [WordBytes-1:0] store_strobe = store_merge_word_valid ? '1
+          : burst_put_word_valid ? (r_store_fill ? burst_mask_buf[r_fill_cnt] : '1)
           : forward_replay_request ? forward_log_mask
           : forward_scalar_write_request ? drain_wstrb
           : burst_direct_hit ? put_pop_mask : axi_s.wstrb;
-      if (XLEN == 64) begin : g_64bit_store
-        assign priority_data = release_word_fire ? release_head_data : probe_release_data_i;
-        assign priority_mask = 8'hff;
+      if (DataW >= 64) begin : g_native_store
+        // Voluntary Release carries one dirty bit per architectural word.
+        // Probe responses (also consumed by DMA) remain individual words.
+        assign priority_data = release_word_fire ? release_head_data
+            : {(DataW/XLEN){probe_release_data_i}};
+        for (genvar lane = 0; lane < DataW / XLEN; lane++) begin : g_mask
+          assign priority_mask[lane*8+:8] = {8{release_word_fire ? release_head_mask[lane]
+              : (int'(probe_release_addr_i[3]) % (DataW/XLEN) == lane)}};
+        end
         assign store_data = store_word, store_mask = store_strobe;
-        assign sink_d_data = axi_m.rdata, sink_d_mask = 8'hff;
+        assign sink_d_data = axi_m.rdata, sink_d_mask = '1;
       end else begin : g_32bit_store
         assign priority_data = release_word_fire ? {2{release_head_data}}
                                                  : {2{probe_release_data_i}};
-        assign priority_mask = bank_priority_word[0] ? 8'hf0 : 8'h0f;
+        wire [3:0] word_mask = {4{!release_word_fire || release_head_mask[0]}};
+        assign priority_mask = bank_priority_word[0] ? {word_mask, 4'b0} : {4'b0, word_mask};
         assign store_data = {2{store_word}};
         assign store_mask = bank_write_word[0] ? {store_strobe, 4'b0} : {4'b0, store_strobe};
         assign sink_d_data = {2{axi_m.rdata}};
         assign sink_d_mask = bank_sinkd_word[0] ? 8'hf0 : 8'h0f;
       end
       rapt_l2_data_array #(
+          .ChunkW(ChunkW),
           .SetBits(IndexBits)
       ) u_data_array (
           .sram_ctrl_i,
@@ -631,21 +667,21 @@ module rapt_l2 #(
                           : rs == R_EVICT_READ ? int'(evict_word)
                           : rs == R_BURST_HIT_MERGE ? int'(r_fill_cnt) + 1
                           : rs == R_BURST_HIT_READ ? int'(r_fill_cnt)
-                          : stream_hit ? int'(r_word) + 1 : int'(r_word)) / (64 / XLEN))),
+                          : stream_hit ? int'(r_word) + 1 : int'(r_word)) / (DataW == 32 ? 2 : 1))),
           .read_result_valid(boom_bank_read_result_valid),
           .read_line_data,
           .source_c_read_valid(rs == R_EVICT_READ || evict_next_read),
           .source_c_read_ready(boom_bank_sourcec_ready),
           .source_c_read_set(r_idx_q),
           .source_c_read_way(victim_way_q),
-          .source_c_read_chunk(3'(int'(evict_read_word) / (64 / XLEN))),
+          .source_c_read_chunk(3'(int'(evict_read_word) / (DataW == 32 ? 2 : 1))),
           .source_c_result_valid(unused_source_c_result_valid),
           .source_c_read_data(source_c_data),
           .sink_d_write_valid(bank_sinkd_valid),
           .sink_d_write_ready(boom_bank_sinkd_ready),
           .sink_d_write_set(bank_sinkd_set),
           .sink_d_write_way(bank_sinkd_way),
-          .sink_d_write_chunk(3'(int'(bank_sinkd_word) / (64 / XLEN))),
+          .sink_d_write_chunk(3'(int'(bank_sinkd_word) / (DataW == 32 ? 2 : 1))),
           .sink_d_write_data(sink_d_data),
           .sink_d_write_mask(sink_d_mask),
           .write_line_valid(cache_install && !install_streamed),
@@ -656,29 +692,20 @@ module rapt_l2 #(
           .priority_write_valid(bank_priority_word_valid),
           .priority_write_set(bank_priority_set),
           .priority_write_way(bank_priority_way),
-          .priority_write_chunk(3'(int'(bank_priority_word) / (64 / XLEN))),
+          .priority_write_chunk(3'(int'(bank_priority_word) / (DataW == 32 ? 2 : 1))),
           .priority_write_data(priority_data),
           .priority_write_mask(priority_mask),
           .write_word_valid(bank_write_word_valid),
           .write_word_ready(bank_write_word_ready),
           .write_word_set(bank_write_set),
           .write_word_way(bank_write_way),
-          .write_word_chunk(3'(int'(bank_write_word) / (64 / XLEN))),
+          .write_word_chunk(3'(int'(bank_write_word) / (DataW == 32 ? 2 : 1))),
           .write_word_data(store_data),
           .write_word_mask(store_mask)
       );
       for (genvar way = 0; way < L2_N_WAYS; way++) begin : g_read_way
         for (genvar word = 0; word < LineSize; word++) begin : g_read_word
-          localparam int Chunk = word / (64 / XLEN);
-          if (XLEN == 64) begin : g_64bit_beat
-            assign line_data_r[way][word] = read_line_data[Chunk*64+:64];
-          end else begin : g_32bit_beat
-            if (word % 2 == 0) begin : g_low_half
-              assign line_data_r[way][word] = read_line_data[Chunk*64+:32];
-            end else begin : g_high_half
-              assign line_data_r[way][word] = read_line_data[Chunk*64+32+:32];
-            end
-          end
+          assign line_data_r[way][word] = read_line_data[word*DataW+:DataW];
         end
       end
     end else begin : g_legacy_banked_store
@@ -713,21 +740,25 @@ module rapt_l2 #(
           wire bank_store_wen = w_hit_update && (&axi_s.wstrb) && (w_hit_way == WayBits'(gw))
                               && (w_word_now == L2_LINE_LEN'(gi));
           wire bank_wen = (cache_install && install_way == WayBits'(gw)) || bank_store_wen;
-          rapt_sram_1rw #(
-              .ADDR_WIDTH(L2_LEN),
-              .DATA_WIDTH(XLEN),
-              .INST_ID(200 + gw * LineSize + gi),
-              .USE_BWE(0)
-          ) u_data_sram (
-              .sram_ctrl_i,
-              .clock,
-              .en(1'b1),
-              .wen(bank_wen),
-              .addr(bank_wen ? (cache_install ? install_idx : w_idx_q) : data_sram_raddr),
-              .rdata(line_data_r[gw][gi]),
-              .wdata(cache_install ? r_line_buf[gi] : axi_s.wdata),
-              .bwe({WordBytes{1'b1}})
-          );
+          // Keep 32/64-bit macro shapes, including 256x64 for the default L2.
+          wire [DataW-1:0] bank_data = cache_install ? r_line_buf[gi] : axi_s.wdata;
+          for (genvar lane = 0; lane < DataW / XLEN; lane++) begin : g_lane
+            rapt_sram_1rw #(
+                .ADDR_WIDTH(L2_LEN),
+                .DATA_WIDTH(XLEN),
+                .INST_ID(200 + (gw * LineSize + gi) * (DataW/XLEN) + lane),
+                .USE_BWE(0)
+            ) u_data_sram (
+                .sram_ctrl_i,
+                .clock,
+                .en(1'b1),
+                .wen(bank_wen),
+                .addr(bank_wen ? (cache_install ? install_idx : w_idx_q) : data_sram_raddr),
+                .rdata(line_data_r[gw][gi][lane*XLEN+:XLEN]),
+                .wdata(bank_data[lane*XLEN+:XLEN]),
+                .bwe('1)
+            );
+          end
         end
       end
     end
@@ -797,6 +828,7 @@ module rapt_l2 #(
 
   rapt_l2_cbo_ctrl #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .L2_LEN(L2_LEN),
       .L2_LINE_LEN(L2_LINE_LEN),
       .L2_N_WAYS(L2_N_WAYS),
@@ -845,11 +877,11 @@ module rapt_l2 #(
 
   rapt_l2_release_ctrl #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .L2_LINE_LEN(L2_LINE_LEN),
       .L2_N_WAYS(L2_N_WAYS),
       .BoomBankedStore(BoomBankedStore),
       .BoomNormalMshrs(BoomNormalMshrs),
-      .BoomMshrs(BoomMshrs),
       .TagBits(TagBits)
   ) u_release_ctrl (
       .clock,
@@ -875,16 +907,19 @@ module rapt_l2 #(
       .dir_write_gate_i(release_dir_write_gate),
       .release_ready_o,
       .release_ack_o,
+      .head_mask_o(release_head_mask),
       .rel_bus_o(rel_bus)
   );
 
   rapt_l2_mshr_engine #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .ID_W(ID_W),
       .L2_LEN(L2_LEN),
       .L2_LINE_LEN(L2_LINE_LEN),
       .L2_N_WAYS(L2_N_WAYS),
       .TagBits(TagBits),
+      .BoomNormalMshrs(BoomNormalMshrs),
       .BoomBankedStore(BoomBankedStore),
       .Inclusive(Inclusive)
   ) u_mshr_engine (
@@ -915,7 +950,7 @@ module rapt_l2 #(
       .l2_sram_wblock_i(l2_sram_wblock),
       .ms_arready_i(ms_arready),
       .m_rvalid_i(axi_m.rvalid),
-      .m_rid_i(axi_m.rid),
+      .m_rid_i(outer_rid),
       .m_rdata_i(axi_m.rdata),
       .m_rresp_i(axi_m.rresp),
       .m_rlast_i(axi_m.rlast),
@@ -961,6 +996,7 @@ module rapt_l2 #(
 
   rapt_l2_write_ctrl #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .ID_W(ID_W),
       .L2_LEN(L2_LEN),
       .L2_LINE_LEN(L2_LINE_LEN),
@@ -976,6 +1012,10 @@ module rapt_l2 #(
       .s_aww_bus_i(s_aww_bus),
       .s_bready_i(axi_s.bready),
       .s_araddr_i(axi_s.araddr),
+      .s_arvalid_i(axi_s.arvalid),
+      .replay_aw_o(replay_aw),
+      .drain_group_o(drain_group),
+      .drain_owned_hit_o(drain_owned_hit),
       .m_awvalid_i(axi_m.awvalid),
       .m_awready_i(axi_m.awready),
       .m_wvalid_i(axi_m.wvalid),
@@ -1035,11 +1075,13 @@ module rapt_l2 #(
 
   rapt_l2_read_ctrl #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .ID_W(ID_W),
       .L2_LEN(L2_LEN),
       .L2_LINE_LEN(L2_LINE_LEN),
       .L2_N_WAYS(L2_N_WAYS),
       .TagBits(TagBits),
+      .BoomNormalMshrs(BoomNormalMshrs),
       .BoomBankedStore(BoomBankedStore),
       .BulkSetClear(BulkSetClear),
       .Inclusive(Inclusive)
@@ -1055,7 +1097,7 @@ module rapt_l2 #(
       .m_arready_i(axi_m.arready),
       .m_rvalid_i(axi_m.rvalid),
       .m_rready_i(axi_m.rready),
-      .m_rid_i(axi_m.rid),
+      .m_rid_i(outer_rid),
       .m_rdata_i(axi_m.rdata),
       .m_rresp_i(axi_m.rresp),
       .m_rlast_i(axi_m.rlast),
@@ -1089,7 +1131,7 @@ module rapt_l2 #(
       .ms_secondary_reload_payload_i(ms_secondary_reload_payload),
       .ms_replay_payload_i(ms_replay_payload),
       .ms_source_bus_i(ms_source_bus),
-      .ms_slot_valid_i(ms_slot_valid[BoomNormalMshrs-1:0]),
+      .ms_slot_valid_i(ms_slot_valid),
       .ms_early_sent_i(ms_early_sent),
       .ms_prefetch_i(ms_prefetch),
       .ms_primary_secondary_i(ms_primary_secondary),
@@ -1101,6 +1143,8 @@ module rapt_l2 #(
       .ws_i(ws_raw),
       .any_write_in_flight_i(any_write_in_flight),
       .drain_bus_i(drain_bus),
+      .drain_group_i(drain_group),
+      .drain_owned_hit_i(drain_owned_hit),
       .burst_bus_i(burst_bus),
       .burst_direct_commit_i(burst_direct_commit),
       .burst_merge_data_i(burst_line_buf[r_fill_cnt]),
@@ -1141,6 +1185,7 @@ module rapt_l2 #(
 
   rapt_l2_dir_arb #(
       .XLEN(XLEN),
+      .DataW(DataW),
       .ID_W(ID_W),
       .L2_LEN(L2_LEN),
       .L2_LINE_LEN(L2_LINE_LEN),
@@ -1158,7 +1203,7 @@ module rapt_l2 #(
       .s_rready_i(axi_s.rready),
       .s_ar_bus_i(s_ar_bus),
       .ar_cache_lookup_i(ar_cache_lookup),
-      .s_awaddr_i(axi_s.awaddr),
+      .s_awaddr_i(replay_aw ? drain_addr : axi_s.awaddr),
       .s_wvalid_i(axi_s.wvalid),
       .s_wstrb_i(axi_s.wstrb),
       .r_req_bus_i(r_req_bus),
@@ -1167,7 +1212,7 @@ module rapt_l2 #(
       .victim_bus_i(victim_bus),
       .m_w_fire_i(axi_m.wvalid && axi_m.wready),
       .m_rvalid_i(axi_m.rvalid),
-      .m_rid_i(axi_m.rid),
+      .m_rid_i(outer_rid),
       .m_rresp_i(axi_m.rresp),
       .m_rlast_i(axi_m.rlast),
       .m_arid_i(m_arid),

@@ -569,7 +569,9 @@ module rapt_bpu #(
   logic [LoopCntBits-1:0] lp_arch_iter[LoopEntries];
 
   logic [LoopIdxBits-1:0] lp_rd_idx_q;
-  logic lp_rd_match_q;
+  logic lp_rd_valid_q;
+  logic [LoopEffTagBits-1:0] lp_rd_tag_q, lp_query_tag_q;
+  wire lp_rd_match = lp_rd_valid_q && lp_rd_tag_q == lp_query_tag_q;
   logic [1:0] lp_rd_conf_q;
   logic [LoopCntBits-1:0] lp_rd_trip_q;
   logic [LoopCntBits-1:0] lp_rd_arch_q;
@@ -605,7 +607,7 @@ module rapt_bpu #(
       ? LoopEffTagBits'({rpc[PcW-1], lp_wtag_low})
       : LoopEffTagBits'(lp_wtag_low);
   wire lp_is_backward = (!PcIsolation || (cpc[PcW-1] == rpc[PcW-1])) && (cpc < rpc);
-  wire lp_fetch_hit_primary = btb_rd_tag_match && (btb_rd_type == COND) && lp_rd_match_q;
+  wire lp_fetch_hit_primary = btb_rd_tag_match && (btb_rd_type == COND) && lp_rd_match;
 
   wire lp_full_flush = cmu_bcast.flush_pipe && !preserve_fetch;
   logic lp_fetch_pc_hi_q, lp_hist_pc_hi;
@@ -694,7 +696,7 @@ module rapt_bpu #(
   end
 
   // Require three matching trip counts before overriding the direction table.
-  wire lp_override = lp_rd_match_q && (lp_rd_conf_q == 2'd3) && (lp_rd_trip_q >= MinLoopTrip);
+  wire lp_override = lp_rd_match && (lp_rd_conf_q == 2'd3) && (lp_rd_trip_q >= MinLoopTrip);
   wire lp_pred_taken = (lp_cur_iter != lp_rd_trip_q);
   wire cond_taken = lp_override ? lp_pred_taken : dirp_taken;
 
@@ -889,7 +891,7 @@ module rapt_bpu #(
     if (reset || bpu_clear) begin
       lp_valid <= '0;
       lp_rd_idx_q <= '0;
-      lp_rd_match_q <= 1'b0;
+      lp_rd_valid_q <= 1'b0;
       lp_rd_conf_q <= '0;
       lp_rd_trip_q <= '0;
       lp_rd_arch_q <= '0;
@@ -906,10 +908,13 @@ module rapt_bpu #(
         decode_iter[a] <= '0;
       end
     end else begin
-      // Synchronous fetch lookup
+      // Capture both tags with the pre-training row. Compare on the output
+      // side of the synchronous lookup, off the predicted successor path.
       if (ifu_bpu.pc_update) begin
         lp_rd_idx_q <= lp_ridx;
-        lp_rd_match_q <= lp_valid[lp_ridx] && (lp_tag[lp_ridx] == lp_rtag);
+        lp_rd_valid_q <= lp_valid[lp_ridx];
+        lp_rd_tag_q <= lp_tag[lp_ridx];
+        lp_query_tag_q <= lp_rtag;
         lp_rd_conf_q <= lp_conf[lp_ridx];
         lp_rd_trip_q <= lp_trip[lp_ridx];
         lp_rd_arch_q <= lp_arch_iter[lp_ridx];

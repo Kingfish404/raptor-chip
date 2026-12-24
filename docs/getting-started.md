@@ -100,8 +100,8 @@ Svnapot, Sstc, counter overflow and pointer masking. Each case runs with AXI
 delay settings 0, 7 and 63 and seeds 1 and 42.
 
 For architectural compliance tests, `make -C verification riscof ISA=rv64`
-selects the `raptor-rva23s64` ACT4 suite by default. It uses Sail 0.16 and the
-upstream ACT4 dependencies.
+selects the `raptor-rva23s64` ACT4 suite by default. It uses Sail 0.17.1 and the
+upstream Python `riscv-udb` ACT4 dependencies.
 [RVA23S64 ACT4 setup](https://github.com/Kingfish404/raptor-chip/blob/master/verification/riscof/raptor-rva23s64/README.md)
 
 ## 4. Benchmarks

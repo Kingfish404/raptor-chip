@@ -66,8 +66,8 @@ module rapt_sample_sim_top (
     input logic ddr_rlast,
     input logic ddr_rvalid
 );
-  axi4_if host ();
-  axi4_if ddr ();
+  axi4_if #(.DataW(`RAPT_XLEN)) host ();
+  axi4_if #(.DataW(`RAPT_XLEN)) ddr ();
   assign host.awvalid = host_awvalid;
   assign host.awaddr = host_awaddr;
   assign host.awid = host_awid;

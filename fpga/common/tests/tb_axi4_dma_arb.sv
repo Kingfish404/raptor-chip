@@ -1,6 +1,9 @@
 // Run with the original arbiter and +legacy to measure the serialized baseline.
 package dma_arb_test;
   localparam int Requests = 144;
+  localparam int Xlen = `RAPT_XLEN;
+  localparam int Bytes = Xlen / 8;
+  localparam logic [2:0] Size = 3'($clog2(Bytes));
   typedef struct packed {
     int seq;
     bit owner;
@@ -20,8 +23,8 @@ package dma_arb_test;
     return 1 + seq % 3;
   endfunction
 
-  function automatic logic [63:0] payload(input int seq, input bit owner, input int beat_idx);
-    return {16'hd41a, 15'(seq), owner, 32'(beat_idx)};
+  function automatic logic [Xlen-1:0] payload(input int seq, input bit owner, input int beat_idx);
+    return Xlen'({16'hd41a, 32'(seq), owner, 15'(beat_idx)});
   endfunction
 endpackage
 
@@ -43,22 +46,22 @@ module dma_arb_master #(
 
   assign bus.arvalid = reads < Requests;
   assign bus.arid = upstream_id(reads, Owner);
-  assign bus.araddr = {26'b0, reads, Owner, 5'b0};
+  assign bus.araddr = Xlen'({reads, Owner, 5'b0});
   assign bus.arlen = 8'(beats(reads) - 1);
-  assign bus.arsize = 3;
+  assign bus.arsize = Size;
   assign bus.arburst = 1;
   assign bus.arcache = 4'(reads);
   assign bus.awvalid = writes < Requests;
   assign bus.awid = upstream_id(writes, Owner);
-  assign bus.awaddr = {26'b0, writes, Owner, 5'b0};
+  assign bus.awaddr = Xlen'({writes, Owner, 5'b0});
   assign bus.awlen = 8'(beats(writes) - 1);
-  assign bus.awsize = 3;
+  assign bus.awsize = Size;
   assign bus.awburst = 1;
   assign bus.awcache = 4'(writes);
   // CPU waits for AW acceptance. DMA can present data before AW acceptance.
   assign bus.wvalid = wseq < Requests && (Owner || writes > wseq);
   assign bus.wdata = payload(wseq, Owner, wbeat);
-  assign bus.wstrb = 8'hff >> wbeat;
+  assign bus.wstrb = Bytes'('1) >> wbeat;
   assign bus.wlast = wbeat + 1 == beats(wseq);
 
   always @(negedge clk) begin
@@ -110,9 +113,9 @@ module tb_axi4_dma_arb;
   import dma_arb_test::*;
   bit clk, reset = 1;
   always #5 clk = !clk;
-  axi4_if cpu ();
-  axi4_if dma ();
-  axi4_if ddr ();
+  axi4_if #(.DataW(`RAPT_XLEN)) cpu ();
+  axi4_if #(.DataW(`RAPT_XLEN)) dma ();
+  axi4_if #(.DataW(`RAPT_XLEN)) ddr ();
   rapt_axi4_dma_arb dut (
       .clk,
       .reset,
@@ -163,7 +166,7 @@ module tb_axi4_dma_arb;
     if (txn.id != expected_id || len + 1 != beats(
             txn.seq
         ) || cache_attr != 4'(txn.seq) || (write_ch ? ddr.awburst : ddr.arburst) != 1 ||
-            (write_ch ? ddr.awsize : ddr.arsize) != 3 || addr % 32 != 0 ||
+            (write_ch ? ddr.awsize : ddr.arsize) != Size || addr % 32 != 0 ||
             txn.seq != (write_ch ? awseq[txn.owner] : arseq[txn.owner]))
       $fatal(1, "corrupt address channel: write=%b seq=%d id=%d", write_ch, txn.seq, txn.id);
     return txn;
@@ -211,10 +214,12 @@ module tb_axi4_dma_arb;
   // In a separate transaction, a CPU which waits for AWREADY before WVALID
   // talks to a target which waits for WLAST before AWREADY. A contender
   // appears on both address channels while the downstream offers are stalled.
-  axi4_if first ();
-  axi4_if second ();
-  axi4_if target ();
-  rapt_axi4_dma_arb early (
+  axi4_if #(.DataW(`RAPT_XLEN)) first ();
+  axi4_if #(.DataW(`RAPT_XLEN)) second ();
+  axi4_if #(.DataW(`RAPT_XLEN)) target ();
+  rapt_axi4_dma_arb #(
+      .IdBit(2)
+  ) early (
       .clk,
       .reset,
       .m0(first),
@@ -227,6 +232,8 @@ module tb_axi4_dma_arb;
       @(negedge clk);
       second.arvalid = 1;
       second.awvalid = 1;
+      second.arid = 4'h9;
+      second.awid = 4'h1;
       second.awaddr = 'h200;
       second.araddr = 'h100;
       @(posedge clk);
@@ -234,7 +241,9 @@ module tb_axi4_dma_arb;
       @(negedge clk);
       second.awvalid = 0;
       first.arvalid = 1;
+      first.arid = 4'h3;
       first.awvalid = 1;
+      first.awid = 4'h7;
       second.wvalid = 1;
       second.wlast = 1;
       second.wdata = 'hdead;
@@ -249,6 +258,41 @@ module tb_axi4_dma_arb;
       @(posedge clk);
       if (!target.awvalid || target.awaddr != 'h200 || !target.arvalid || target.araddr != 'h100)
         $fatal(1, "address payload changed during stall");
+      if (target.arid != 4'hd || target.awid != 4'h5) $fatal(1, "leaf ID mapping");
+      if (!first.awready || first.arready) $fatal(1, "contender grant during release");
+      @(negedge clk);
+      first.awvalid = 0;
+      first.wvalid = 1;
+      first.wlast = 1;
+      second.arvalid = 0;
+      second.rready = 1;
+      second.bready = 1;
+      target.rid = 4'hd;
+      target.rlast = 1;
+      target.rvalid = 1;
+      target.bid = 4'h5;
+      target.bvalid = 1;
+      @(posedge clk);
+      if (!target.rready || !target.bready || !second.rvalid || second.rid != 4'h9 ||
+          !second.bvalid || second.bid != 4'h1 || first.rvalid || first.bvalid)
+        $fatal(1, "leaf response routing");
+      if (!first.arready || !first.wready || !target.awvalid ||
+          target.arid != 4'h3 || target.awid != 4'h7)
+        $fatal(1, "contender address or data lost");
+      @(negedge clk);
+      first.arvalid = 0;
+      first.wvalid = 0;
+      first.rready = 1;
+      first.bready = 1;
+      target.rid = 4'h3;
+      target.bid = 4'h7;
+      @(posedge clk);
+      if (!target.rready || !target.bready || !first.rvalid || first.rid != 4'h3 ||
+          !first.bvalid || first.bid != 4'h7 || second.rvalid || second.bvalid)
+        $fatal(1, "contender response routing");
+      @(negedge clk);
+      target.rvalid = 0;
+      target.bvalid = 0;
       early_done = 1;
     end
   end
@@ -297,7 +341,7 @@ module tb_axi4_dma_arb;
                 txn.seq, txn.owner, txn.beat_idx
             ) || ddr.wlast != (txn.beat_idx + 1 == beats(
                 txn.seq
-            )) || ddr.wstrb != (8'hff >> txn.beat_idx))
+            )) || ddr.wstrb != (Bytes'('1) >> txn.beat_idx))
           $fatal(1, "write data/owner mismatch seq=%d beat=%d", txn.seq, txn.beat_idx);
         if (ddr.wlast) begin
           data_bursts_done++;

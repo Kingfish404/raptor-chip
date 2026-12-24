@@ -134,14 +134,79 @@ OPERATIONS = (
 )
 
 
+def unordered_reference(reference, vector_api, case, raw):
+    """Use NEMU vfadd for the Raptor tree. NEMU vfredusum itself is a left fold."""
+    insn = case['instruction']
+    vl = case['nemu_vl']
+    if case['nemu_trap'] or not vl or (insn >> 26) != 1 or ((insn >> 12) & 7) != 1:
+        return False
+
+    width = 1 << case['sew']
+    src = ((insn >> 20) & 31) * 16
+    seed = ((insn >> 15) & 31) * 16
+    dest = ((insn >> 7) & 31) * 16
+    # Pad masked and tail elements with the additive identity. Cloning the seed
+    # for an empty mask must preserve its NaN payload and raise no exceptions.
+    zero = bytes(width - 1) + bytes([0 if case['rounding'] == 2 else 128])
+    level = [zero] * (1 << (vl - 1).bit_length())
+    active = False
+    for i in range(vl):
+        if (insn & (1 << 25)) or (raw[i // 8] & (1 << (i % 8))):
+            level[i] = raw[src + i * width:src + (i + 1) * width]
+            active = True
+
+    # The original instruction has already supplied legality, trap, CSRs and
+    # all undisturbed bytes. The next case initializes vtype, VRF and fcsr.
+    state = reference.state
+    state.gpr[2] = 1
+    state.gpr[3] = case['sew'] << 3
+    reference.run([0x803170d7])
+    reference.run([(0x001 << 20) | (1 << 12) | 0x73])  # csrw fflags, zero
+    scratch = VectorState()
+
+    def add(a, b):
+        scratch.reg[8][:width] = a
+        scratch.reg[16][:width] = b
+        if vector_api.set_state(0, ctypes.byref(scratch)):
+            raise RuntimeError('cannot seed tree node')
+        pc = reference.run([instruction(0, 1, 8, 16, 1, 24)])
+        if state.pc[0] != pc + 4 or vector_api.get_state(0, ctypes.byref(scratch)):
+            raise RuntimeError('NEMU vfadd failed at tree node')
+        return bytes(scratch.reg[24][:width])
+
+    value = raw[seed:seed + width]
+    if active:
+        while len(level) > 1:
+            level = [add(a, b) for a, b in zip(level[::2], level[1::2])]
+        value = add(value, level[0])
+    reference.run([(0x001 << 20) | (2 << 12) | (3 << 7) | 0x73])
+    flags = state.gpr[3] & 31
+    original = case['nemu_state']
+    changed = original[dest:dest + width] != value or flags != case['nemu_fflags']
+    case['nemu_state'] = original[:dest] + value + original[dest + width:]
+    case['nemu_fflags'] = flags
+    return changed
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--reference', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--xlen', type=int, choices=(32, 64), required=True)
+    parser.add_argument('--config', default='default', help='RTL preset for the FP datapath')
     args = parser.parse_args()
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
+
+    # This harness fixes VLEN=128, ELEN=64 and two 64-bit banks. Only the
+    # wide preset uses a tree. Keep the original NEMU sum for compact FP.
+    includes = ['-I' + str(ROOT / 'rtl/include'), '-I' + str(ROOT / 'rtl/configs' / args.config)]
+    defines = subprocess.check_output(
+        ['verilator', '-E', '--dump-defines', *includes, str(ROOT / 'rtl/include/rapt.svh')],
+        text=True).splitlines()
+    wide = '`define RAPT_VPU_FP_WIDE 1' in defines
+    if not wide and '`define RAPT_VPU_FP_WIDE 0' not in defines:
+        raise RuntimeError('cannot determine the selected VPU reduction datapath')
 
     library = ctypes.CDLL(str(args.reference.resolve()))
     isa_query = library.nemu_difftest_isa_query
@@ -335,6 +400,7 @@ def main():
                               rounding=rounding, scalar=0xffffffff3f800000,
                               instruction=instruction(0x13, 1, 8, source1, 1, 24)))
 
+    association_differences = 0
     fp_address = 0x80003000
     for case in cases:
         state.gpr[2] = case['avl']
@@ -378,6 +444,8 @@ def main():
             case[f'nemu_{field}'] = state.gpr[3]
         reference.run([(0x003 << 20) | (2 << 12) | (3 << 7) | 0x73])
         case['nemu_fflags'] = state.gpr[3] & 0x1f
+        if wide:
+            association_differences += unordered_reference(reference, vector_api, case, raw)
 
     vectors = args.output / 'vectors.txt'
     vectors.write_text(''.join(
@@ -389,7 +457,8 @@ def main():
     build_dir = build_root / f'top-{args.xlen}-128-64-64-2-opt1'
     build_command = ['make', '-C', str(ROOT / 'verification/vpu'), 'top-build',
                      f'XLEN={args.xlen}', 'VLEN=128', 'ELEN=64', 'BANK_BITS=64',
-                     'BANKS=2', f'BUILD_DIR={build_root}', 'JOBS=2']
+                     'BANKS=2', f'BUILD_DIR={build_root}', 'JOBS=2',
+                     'VPU_INCLUDES=' + ' '.join(includes)]
     with (args.output / 'build.log').open('w') as log:
         subprocess.run(build_command, stdout=log, stderr=subprocess.STDOUT, check=True)
     source_manifest = json.loads((build_dir / 'sources.json').read_text())
@@ -439,7 +508,8 @@ def main():
                                  rtl_fp_value=rtl_fp_value,
                                  nemu_fflags=case['nemu_fflags'], rtl_fflags=rtl_fflags,
                                  nemu_vstart=case['nemu_vstart'], rtl_vstart=rtl_vstart))
-    report = dict(xlen=args.xlen, cases=len(cases), failures=failures,
+    report = dict(xlen=args.xlen, config=args.config, wide=wide, cases=len(cases), failures=failures,
+                  association_differences=association_differences,
                   reference_sha256=hashlib.sha256(args.reference.read_bytes()).hexdigest(),
                   rtl_sha256=rtl_sha256,
                   checker_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())

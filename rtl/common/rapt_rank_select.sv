@@ -34,8 +34,38 @@ module rapt_rank_select #(
     assign before_count[2*n] = before_count[n];
     assign before_count[2*n+1] = capped_add(before_count[n], count[2*n]);
   end
+  // For one or two slots, dispatch can check capacity in parallel with
+  // index selection. enough[n][k] means subtree n has at least k+1 entries.
+  // Wider selectors share the binary count tree to limit fanout.
+  if (NumSelect <= 2) begin : g_fast_capacity
+    logic [NumSelect-1:0] enough[2*Leaves];
+    assign enough[0] = '0;
+    for (genvar e = 0; e < Leaves; e++) begin : g_leaf
+      if (e < Entries) begin : g_available
+        assign enough[Leaves+e] = NumSelect'(available[e]);
+      end else begin : g_pad
+        assign enough[Leaves+e] = '0;
+      end
+    end
+    for (genvar n = 1; n < Leaves; n++) begin : g_node
+      for (genvar k = 0; k < NumSelect; k++) begin : g_threshold
+        logic [k+1:0] split;
+        assign split[0] = enough[2*n][k];
+        assign split[k+1] = enough[2*n+1][k];
+        for (genvar i = 1; i <= k; i++) begin : g_both
+          assign split[i] = enough[2*n][i-1] && enough[2*n+1][k-i];
+        end
+        assign enough[n][k] = |split;
+      end
+    end
+    for (genvar s = 0; s < NumSelect; s++) begin : g_found
+      assign found[s] = enough[1][s];
+    end
+  end
   for (genvar s = 0; s < NumSelect; s++) begin : g_rank
-    assign found[s] = count[1] > CountBits'(s);
+    if (NumSelect > 2) begin : g_capacity
+      assign found[s] = count[1] > CountBits'(s);
+    end
     always_comb begin
       index[s] = '0;
       for (int e = 0; e < Entries; e++)

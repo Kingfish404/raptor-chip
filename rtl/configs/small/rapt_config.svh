@@ -7,6 +7,10 @@
 //
 //
 
+`ifndef RAPT_VPU_FP_WIDE
+`define RAPT_VPU_FP_WIDE 0
+`endif
+
 // ---------- Architecture (arch) ----------
 `ifdef RAPT_RV64
 `define RAPT_XLEN 64
@@ -44,7 +48,7 @@
 // Small config: bimodal (lowest area).
 `define RAPT_BPU_DIRP_BIMODAL
 
-// OoO window — halve all queue depths to relieve CLS / clock-routing pressure.
+// OoO window - halve all queue depths to relieve CLS / clock-routing pressure.
 `define RAPT_RIQ_SIZE 2
 `define RAPT_IIQ_SIZE 2
 `ifndef RAPT_ROB_SIZE

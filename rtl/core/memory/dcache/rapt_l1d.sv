@@ -45,9 +45,9 @@ module rapt_l1d #(
     input logic probe_release_ready_i,
     output logic release_valid_o,
     output logic [XLEN-1:0] release_addr_o,
-    output logic [XLEN-1:0] release_data_o,
+    output logic [`RAPT_MEM_DATA_W-1:0] release_data_o,
     output logic release_has_data_o,
-    output logic release_mask_o,
+    output logic [`RAPT_MEM_DATA_W/XLEN-1:0] release_mask_o,
     output logic release_last_o,
     input logic release_ready_i,
     input logic release_ack_i,
@@ -77,12 +77,17 @@ module rapt_l1d #(
     input logic l2tlb_ready_i,
     input rapt_pkg::l2tlb_rsp_t l2tlb_rsp_i
 );
+  localparam int DataW = `RAPT_MEM_DATA_W;
+  localparam int BeatWords = DataW / XLEN;
   localparam unsigned L1dOffsetBits = $clog2(XLEN / 8);
   localparam unsigned L1dTagW = PADDR_BITS - L1D_LEN - L1D_LINE_LEN - L1dOffsetBits;
   localparam unsigned L1dLineOffset = L1D_LINE_LEN + L1dOffsetBits;
   localparam unsigned L1dWayW = L1D_N_WAYS > 1 ? $clog2(L1D_N_WAYS) : 1;
   localparam int DataChunks = L1D_LINE_SIZE * XLEN / 64;
-  localparam int DataBanks = ((L1D_N_WAYS + DataChunks - 1) / DataChunks) * DataChunks;
+  localparam bit PairPort = `RAPT_VLSU_MEM_BITS == 128 && XLEN == 64 && DataChunks >= 2;
+  localparam int WayStride = PairPort ? 2 : 1;
+  localparam int WaysPerGroup = DataChunks / WayStride;
+  localparam int DataBanks = ((L1D_N_WAYS + WaysPerGroup - 1) / WaysPerGroup) * DataChunks;
   localparam int DownstreamLineOffset = L2Cache ? L2LineOffset : L1dLineOffset;
   localparam int GuardOffset = DownstreamLineOffset > L1dLineOffset
       ? DownstreamLineOffset : L1dLineOffset;
@@ -158,6 +163,8 @@ module rapt_l1d #(
   assign req_if.ralu_b = lsu_l1d.ralu_b;
   assign req_if.waddr = lsu_l1d.waddr;
   assign req_if.wdata = lsu_l1d.wdata;
+  assign req_if.wpair = PairPort && lsu_l1d.wpair;
+  assign req_if.wdata_hi = lsu_l1d.wdata_hi;
   assign req_if.wpbmt = lsu_l1d.wpbmt;
   assign req_if.walu = lsu_l1d.walu;
   assign req_if.exu_mmu_en = exu_l1d.mmu_en;
@@ -212,7 +219,9 @@ module rapt_l1d #(
   // forward port references as implicit scalar nets.
   logic [XLEN-1:0] l1d_addr;
   logic tag_hit;
-  logic [L1D_N_WAYS-1:0] load_way_hit;
+  logic [L1D_N_WAYS-1:0] load_way_hit, load_pair_hit;
+  logic store_pair_hit, pair_hit;
+  assign lsu_l1d.rpair_hit = PairPort && lsu_l1d.rpair && pair_hit;
 
   // Top-level state and probe aliases for simulation/formal/PMU observers.
   l1d_state_t l1d_state  /* verilator public_flat_rd */;
@@ -315,7 +324,8 @@ module rapt_l1d #(
   logic [L1D_N_WAYS-1:0] probe_dirty_way, tag_probe_way_hit, tag_probe_line_hit;
   logic [L1D_LINE_SIZE-1:0] wb_dirty, wb_valid_words, mshr_fill_mask, mshr_fill_dirty;
   logic [L1D_LINE_SIZE*XLEN-1:0] wb_line_data, mshr_fill_data;
-  logic [XLEN-1:0] wb_addr, wb_data, mshr_req_addr, mshr_data, mshr_fill_addr;
+  logic [DataW-1:0] wb_data;
+  logic [XLEN-1:0] wb_addr, mshr_req_addr, mshr_data, mshr_fill_addr;
 
   logic mshr_busy, mshr_wake, mshr_ready, mshr_error, mshr_wait, mshr_lookup, mshr_eligible;
   logic mshr_complete, mshr_release, mshr_buffered, mshr_store_yield, mshr_req_valid;
@@ -376,6 +386,7 @@ module rapt_l1d #(
 
   if (`RAPT_L1D_MSHRS > 0) begin : g_mshr
     rapt_l1d_mshr #(
+        .DataW(DataW),
         .Xlen(XLEN),
         .Entries(`RAPT_L1D_MSHRS),
         .StallFillOnLineInvalidate(1'b1),
@@ -511,7 +522,7 @@ module rapt_l1d #(
   assign waddr_offset = lsu_l1d.waddr[L1D_LINE_LEN+L1dOffsetBits-1:L1dOffsetBits];
   assign probe_release_valid_o = wb_if.wb_probe_mode && wb_valid;
   assign probe_release_addr_o = wb_addr;
-  assign probe_release_data_o = wb_data;
+  assign probe_release_data_o = wb_data[XLEN-1:0];
   assign l1d_bus.iptw_data = ld_if.l1d_data;
 
   // Shared SRAM read steering & data array (u_data).
@@ -536,6 +547,7 @@ module rapt_l1d #(
   always_ff @(posedge clock) sram_read_authorized_r <= sram_raddr == sram_expected_idx;
 
   rapt_l1d_data #(
+      .WayStride(WayStride),
       .Xlen(XLEN),
       .SetBits(L1D_LEN),
       .WordBits(L1D_LINE_LEN),
@@ -556,7 +568,7 @@ module rapt_l1d #(
       .write_way(st_if.l1d_way),
       .write_data(st_if.l1d_data_u),
       .write_strobe(l1d_strobe_u),
-      .write_line(st_if.line_update),
+      .write_line(st_if.line_update || st_if.beat_update),
       .write_mask(st_if.line_update_mask),
       .write_line_data(st_if.line_update_data),
       .read_index(sram_read_idx_r),
@@ -569,6 +581,7 @@ module rapt_l1d #(
 
   // Writeback buffer queue (writeback).
   rapt_l1d_writeback #(
+      .DataW(DataW),
       .Xlen(XLEN),
       .Entries(2),
       .Pipelined(!L2Inclusive),
@@ -578,6 +591,7 @@ module rapt_l1d #(
       .reset,
       .capture_valid(WriteBack && wb_state == WB_CAPTURE && wb_line_valid
           && !wb_if.wb_release_mode),
+      .capture_probe(wb_if.wb_probe_mode),
       .capture_ready(wb_capture_ready),
       .capture_addr(XLEN'({wb_tag, wb_set, {L1dLineOffset{1'b0}}})),
       .capture_dirty(wb_dirty),
@@ -588,6 +602,7 @@ module rapt_l1d #(
       .write_valid(wb_valid),
       .write_addr(wb_addr),
       .write_data(wb_data),
+      .write_line(l1d_bus.wline),
       .write_accept(wb_if.wb_probe_mode ? probe_release_ready_i : l1d_bus.waccept),
       .write_ready(wb_if.wb_probe_mode ? probe_release_ready_i : l1d_bus.wready),
       .write_error(!wb_if.wb_probe_mode && l1d_bus.werr),
@@ -715,7 +730,7 @@ module rapt_l1d #(
       .bus_araddr(ptw_araddr),
       .bus_arready(pm_if.ptw_read_accepted),
       .bus_rvalid(dptw_return || l1d_bus.ptw_rvalid),
-      .bus_rdata(dptw_return ? pm_if.dptw_word : l1d_bus.rdata),
+      .bus_rdata(dptw_return ? pm_if.dptw_word : l1d_bus.rdata[XLEN-1:0]),
       .done(ptw_done),
       .fault(ptw_fault),
       .access_fault(ptw_access_fault),
@@ -795,6 +810,8 @@ module rapt_l1d #(
       .load_replace(st_if.d_replace_bit[addr_idx]),
       .store_replace(st_if.d_replace_bit[tag_store_idx]),
       .load_way_hit,
+      .load_pair_hit,
+      .store_pair_hit,
       .hit_w,
       .store_hit_way,
       .store_fill_way,
@@ -805,6 +822,7 @@ module rapt_l1d #(
       .l1d_update,
       .l1d_valid_u,
       .line_update(st_if.line_update),
+      .beat_update(st_if.beat_update),
       .line_mask(st_if.line_update_mask),
       .line_dirty_mask(st_if.line_update_dirty),
       .l1d_inv_all_ways,
@@ -856,7 +874,7 @@ module rapt_l1d #(
       ? !L2Cache
       : ptw_arvalid ? !pm_if.ptw_alloc_safe : !refill_safe;
   wire burst_read = mshr_select || (!ptw_arvalid && line_read_request);
-  assign l1d_bus.arlen = burst_read ? 8'(L1D_LINE_SIZE - 1) : 8'd0;
+  assign l1d_bus.arlen = burst_read ? 8'(L1D_LINE_SIZE / BeatWords - 1) : 8'd0;
   `RAPT_SVA_IMPLY(clock, reset, L1D_FLUSH_BLOCKS_NEW_READ, cmu_bcast.flush_pipe, !l1d_bus.arvalid)
 
 `ifdef RAPT_H_EXTENSION
@@ -940,6 +958,7 @@ module rapt_l1d #(
       .L1dLineOffset(L1dLineOffset),
       .DataChunks(DataChunks),
       .DataBanks(DataBanks),
+      .WayStride(WayStride),
       .WriteBack(WriteBack),
       .L2Inclusive(L2Inclusive)
   ) u_hum_b (
@@ -1228,6 +1247,8 @@ module rapt_l1d #(
       .store_mshr_match,
       .store_mshr_free,
       .store_mshr_pending,
+      .store_pair_hit,
+      .pair_retry(lsu_l1d.wpair_retry),
       .s_wready(lsu_l1d.wready),
       .s_werr(lsu_l1d.werr),
       .bus_awvalid(l1d_bus.awvalid),
@@ -1253,6 +1274,7 @@ module rapt_l1d #(
       .L1dLineOffset(L1dLineOffset),
       .DataChunks(DataChunks),
       .DataBanks(DataBanks),
+      .WayStride(WayStride),
       .LineRefill(LineRefill)
   ) u_load_fsm (
       .clock,
@@ -1307,6 +1329,9 @@ module rapt_l1d #(
       .legacy_arvalid,
       .legacy_rready,
       .bus_ar_ptw(l1d_bus.ar_ptw),
+      .load_pair_hit,
+      .pair_hit,
+      .pair_data_hi(lsu_l1d.rdata_hi),
       .s_rdata(lsu_l1d.rdata),
       .s_difftest_skip(lsu_l1d.difftest_skip),
       .s_trap(lsu_l1d.trap),

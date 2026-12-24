@@ -25,6 +25,21 @@ build.configure(FPGA / "mlk-cu08-ku15p")
 
 
 class NativeToolsTests(unittest.TestCase):
+    def test_board_density_and_vector_widths(self):
+        features = ("RAPT_VLSU_128", "RAPT_VPU_FP_WIDE", "RAPT_VPU_SEG_TRANSPOSE",
+                    "RAPT_VPU_ROW_GATHER", "RAPT_VPU_VIQ_ENTRIES", "RAPT_VPU_CHAINING",
+                    "RAPT_MEM_DATA_W")
+        for preset in ("default", "default-w4", "default-w4-l2"):
+            with self.subTest(preset=preset):
+                header = build.REPO / "rtl/configs" / preset / "rapt_config.svh"
+                macros = build.parse_rapt_config(header, True)
+                wide = preset != "default"
+                expected = (1, 1, 1, 1, 4, 1, 128) if wide else (0, 0, 0, 0, 1, 0, 64)
+                self.assertEqual(tuple(int(macros[key]) for key in features), expected)
+                self.assertTrue(build.high_density(64, preset, "xcku5p-ffvb676-2-i"))
+                self.assertEqual(build.high_density(64, preset, "xcku15p-ffva1156-2-e"), wide)
+                self.assertFalse(build.high_density(32, preset, "xcku5p-ffvb676-2-i"))
+
     def test_vector_preset_and_explicit_override_match_hardware(self):
         for xlen in (32, 64):
             for preset in ("small", "default", "default-w8", "large"):
@@ -143,6 +158,57 @@ class NativeToolsTests(unittest.TestCase):
                 for device in devices:
                     node = tree.split(device + " {", 1)[1].split("};", 1)[0]
                     self.assertIn("dma-coherent;", node)
+
+    def test_optional_local_dma_devices(self):
+        build.configure(FPGA / "rk-xcku5p-f")
+        self.addCleanup(build.configure, FPGA / "mlk-cu08-ku15p")
+        devices = (
+            ("blitter", "raptor,2d-blitter-v1", "1000b000", 15),
+            ("virtio_blk", "virtio,mmio", "1000c000", 16),
+        )
+        for xlen in (32, 64):
+            command = [sys.executable, build.__file__, "info", "--board", build.BOARD,
+                       "--xlen", str(xlen)]
+            default = json.loads(subprocess.check_output(command))
+            invalid = subprocess.run(command + ["--virtio-blk", "1", "--memory", "bram"],
+                                     capture_output=True, text=True)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("--memory ddr", invalid.stderr)
+            for blitter, blk in ((0, 0), (1, 0), (0, 1), (1, 1)):
+                with self.subTest(xlen=xlen, blitter=blitter, blk=blk):
+                    options = ["--blitter", str(blitter), "--virtio-blk", str(blk)]
+                    info = json.loads(subprocess.check_output(command + options))
+                    if not (blitter or blk):
+                        self.assertEqual(default, info)
+                    cfg = info["configuration"]
+                    self.assertEqual(cfg.get("blitter", 0), blitter)
+                    self.assertEqual(cfg.get("virtio_blk", 0), blk)
+                    self.assertFalse(cfg.get("ethernet"))
+                    args = types.SimpleNamespace(**cfg)
+                    tree = build.render_board_dts(args, 1 << 30, build.PROFILE,
+                                                  build.region_map(), build.coherent_dma(args))
+                    self.assertNotIn("virtio_mmio@10002000", tree)
+                    self.assertEqual("virtio_blk_backing@90000000" in tree, bool(blk))
+                    if blk:
+                        self.assertEqual(cfg["memory"], "ddr")
+                        self.assertIn("reg = <0 0x90000000 0 0x1000000>;", tree)
+                        with self.assertRaisesRegex(ValueError, "0x90000000"):
+                            build.render_board_dts(args, 1 << 28, build.PROFILE,
+                                                   build.region_map(), build.coherent_dma(args))
+                    for name, compatible, addr, irq in devices:
+                        key = f"{name}@{addr} {{"
+                        self.assertEqual(tree.count(key), cfg.get(name, 0))
+                        if cfg.get(name):
+                            node = tree.split(key)[1].split("};")[0]
+                            self.assertIn(f'compatible = "{compatible}";', node)
+                            self.assertIn(f"reg = <0 0x{addr} 0 0x1000>;", node)
+                            self.assertIn("interrupt-parent = <&plic>;", node)
+                            self.assertIn(f"interrupts = <{irq}>;", node)
+                            self.assertIn("dma-coherent;", node)
+                    result = subprocess.run(["dtc", "-I", "dts", "-O", "dtb"], input=tree.encode(),
+                                            capture_output=True, check=True)
+                    self.assertEqual(result.stderr, b"")
+                    self.assertEqual(result.stdout[:4], bytes.fromhex("d00dfeed"))
 
     def test_vector_configuration_and_device_tree_agree(self):
         build.configure(FPGA / "mlk-cu08-ku15p")
@@ -455,6 +521,87 @@ class NativeToolsTests(unittest.TestCase):
         artifacts["sources/rapt_cu08_ddr.sv"] = "changed again"
         self.assertNotEqual(build.hardware_inputs(manifest), original)
 
+
+
+@unittest.skipUnless(shutil.which("tclsh"), "tclsh is required")
+class NativePlacementTests(unittest.TestCase):
+    def place(self, slack, dense=0, part="xcku15p-ffva1156-2-e"):
+        # Stop at the first route. Exercise the actual build script up to
+        # that point, including the setup margins on either side of placement.
+        config = r'''
+set out [pwd]
+set jobs 1
+set top top
+set part $::env(PART)
+set with_ethernet 0
+set with_cm005_bridge 0
+set with_ddr 0
+set with_sampling 0
+set high_density $::env(DENSE)
+set sys_setup_margin_ns 0.5
+foreach cmd {set_param set_msg_config create_project current_project current_fileset
+             read_verilog read_xdc update_compile_order get_runs launch_runs wait_on_run open_run
+             write_checkpoint report_utilization report_timing_summary get_nets opt_design} {
+    proc $cmd {args} {}
+}
+proc set_property {key value args} {
+    if {$key eq "STEPS.SYNTH_DESIGN.ARGS.DIRECTIVE"} {puts "SYNTH $value"}
+}
+proc get_property {key obj} {
+    if {$key eq "PROGRESS"} {return 100%}
+    if {$key eq "SLACK" && $obj eq "worst"} {return $::env(WNS)}
+    error "Unexpected property $key"
+}
+proc get_clocks {args} {return sys}
+proc get_timing_paths {args} {
+    if {$args ne "-quiet -delay_type max -max_paths 1"} {error "Expected worst setup path"}
+    if {$::env(WNS) ne "missing"} {return worst}
+}
+proc set_clock_uncertainty {args} {puts "STEP margin [lindex $args end]"}
+proc place_design {args} {puts "STEP place $args"}
+proc phys_opt_design {args} {puts "STEP phys $args"}
+proc route_design {args} {puts "STEP route $args"; exit 0}
+'''
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "config.tcl"
+            path.write_text(config)
+            return subprocess.run(
+                ["tclsh", FPGA / "common/scripts/fpga_build.tcl", path, "build"],
+                cwd=temp, env={**os.environ, "WNS": slack, "DENSE": str(dense), "PART": part},
+                capture_output=True, text=True)
+
+    def test_ku5p_area_directive(self):
+        for part in ("xcku5p-ffvb676-2-i", "xcku15p-ffva1156-2-e"):
+            for dense in (0, 1):
+                with self.subTest(part=part, dense=dense):
+                    result = self.place("-0.32", dense, part)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual("SYNTH AreaOptimized_high" in result.stdout,
+                                     bool(dense and part.startswith("xcku5p-")))
+                    self.assertIn("STEP place -directive Explore", result.stdout)
+                    if dense:
+                        self.assertIn("STEP phys -directive Explore", result.stdout)
+                        self.assertNotIn("AggressiveExplore", result.stdout)
+
+    def test_post_place_effort(self):
+        for dense in (0, 1):
+            for slack, directive in (("0.20", None), ("0.19", "Explore"), ("-0.15", "Explore"),
+                                     ("-0.16", "Explore" if dense else "AggressiveExplore")):
+                with self.subTest(slack=slack, dense=dense):
+                    result = self.place(slack, dense)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    expected = ["STEP margin 0.5", "STEP place -directive Explore"]
+                    if directive:
+                        expected.append(f"STEP phys -directive {directive}")
+                    expected += ["STEP margin 0.2", "STEP route -directive Explore"]
+                    self.assertEqual(re.findall(r"^STEP .*$", result.stdout, re.M), expected)
+
+    def test_missing_or_invalid_setup_slack_stops_before_route(self):
+        for slack in ("missing", "", "N/A", "Inf", "NaN"):
+            with self.subTest(slack=slack):
+                result = self.place(slack)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("STEP route", result.stdout)
 
 
 @unittest.skipUnless(shutil.which("tclsh"), "tclsh is required")

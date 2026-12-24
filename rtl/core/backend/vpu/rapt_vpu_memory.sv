@@ -11,6 +11,8 @@ module rapt_vpu_memory #(
     parameter int XLEN = 64,
     parameter int VLEN = 128,
     parameter int ELEN = 64,
+    parameter int MemBits = 64,
+    parameter int SizeBits = MemBits == 128 ? 3 : 2,
     parameter bit MisalignedMemory = 0,
     parameter bit SegTranspose = 1,
     parameter int TagBits = 10,
@@ -38,22 +40,26 @@ module rapt_vpu_memory #(
     output logic [XLEN-1:0] done_vl,
     output logic [$clog2(VLEN)-1:0] done_vstart,
     output logic vr_valid,
+    output logic vr_read_valid,
     input logic vr_ready,
     output logic vr_write,
     output logic [AddrBits-1:0] vr_addr,
-    output logic [1:0] vr_size,
-    output logic [63:0] vr_wdata,
+    output logic [SizeBits-1:0] vr_size,
+    output logic [MemBits-1:0] vr_wdata,
     output logic [7:0] vr_byte_enable,
+    output logic vr_wr_last,
+    output logic [31:0] store_row_done,
     input logic vr_rsp_valid,
     output logic vr_rsp_ready,
-    input logic [63:0] vr_rdata,
+    input logic [MemBits-1:0] vr_rdata,
     output logic mem_valid,
     input logic mem_ready,
     output logic mem_write,
     output logic mem_probe,
+    output logic mem_pair_more,
     output logic [XLEN-1:0] mem_addr,
-    output logic [1:0] mem_size,
-    output logic [63:0] mem_wdata,
+    output logic [SizeBits-1:0] mem_size,
+    output logic [MemBits-1:0] mem_wdata,
     output logic [TagBits-1:0] mem_tag,
     output logic [IndexBits-1:0] mem_index,
     output logic [2:0] mem_field,
@@ -63,7 +69,8 @@ module rapt_vpu_memory #(
     input logic [IndexBits-1:0] mem_rsp_index,
     input logic [2:0] mem_rsp_field,
     input logic mem_rsp_probe,
-    input logic [63:0] mem_rdata,
+    input logic [MemBits-1:0] mem_rdata,
+    input logic mem_retry,
     input logic mem_fault,
     input logic mem_non_idempotent,
     input logic [XLEN-1:0] mem_cause,
@@ -129,7 +136,13 @@ module rapt_vpu_memory #(
   logic [5:0] seg_off_q;
   logic [1:0] beat_size;
   logic [MaxBeatSize:1] beat_fits;
-  logic [63:0] data_q, staged_word_q;
+  logic [MemBits-1:0] data_q;
+  logic [63:0] staged_word_q;
+  logic pair_allow_q, pair_retry_q;
+  localparam bit PairPort = MemBits == 128 && XLEN == 64 && VLEN == 128 && ELEN == 64;
+  if (MemBits != 64 && !PairPort) begin : g_bad_mem_width
+    initial $fatal(1, "Unsupported VLSU memory width");
+  end
   logic prefetch_pending_q, spill_pending_q, load_write_pending_q;
   logic load, indexed, strided, whole, mask_transfer, fof;
   logic valid_width, legal, overlap;
@@ -143,7 +156,7 @@ module rapt_vpu_memory #(
   logic [IndexBits-1:0] next_index;
   logic last_field, field_complete, skip_element;
   logic accepted_response;
-  wire [5:0] mask_bit_idx = {3'b0, index_q[2:0]};
+  wire [$clog2(MemBits)-1:0] mask_bit_idx = $clog2(MemBits)'(index_q[2:0]);
 
   assign cmd_ready = !reset && state == IDLE && !prefetch_pending_q;
   // LOAD_RSP consumes a registered VRF write acknowledgment. The final
@@ -210,6 +223,9 @@ module rapt_vpu_memory #(
         if (indexed) begin
           legal &= (8 << width_size) <= XLEN && index_emul >= -3 && index_emul <= 3
               && (source_begin & (index_group - 1)) == 0 && source_end <= 32;
+          // A store cannot read one register as both data and indices at
+          // different EEWs. Reject before issuing any probe or VRF access.
+          if (!load && overlap && data_size != width_size) legal = 1'b0;
           if (load && overlap) begin
             // Indexed segments prohibit any index/destination overlap.
             // Single-field loads follow the general EEW overlap constraints.
@@ -281,7 +297,11 @@ module rapt_vpu_memory #(
     end
   end
   assign wide = |beat_fits;
-  wire coalesced_op = wide || splice_load || unalign_store_active;
+  // Pair two complete aligned words only when memory and VRF phases agree.
+  // Leave all unaligned splice, restart, masked and fault-first paths intact.
+  wire unit_pair = pair_allow_q && !pair_retry_q && segment_base[3:0] == 0
+      && (|rem_bytes_full[IndexBits+2:4]);
+  wire coalesced_op = wide || unit_pair || splice_load || unalign_store_active;
   wire [2:0] vrf_byte_off = 3'(index_q[2:0] << data_size_q) + store_sub_q;
   wire [3:0] beat_bytes = 4'b0001 << beat_size;
   wire [2:0] splice_cur_off = segment_base[2:0];
@@ -296,7 +316,7 @@ module rapt_vpu_memory #(
   logic staged_word_valid_q;
   wire splice_prime_only = splice_load && !staged_word_valid_q && !splice_fits_cur_word;
   wire splice_drain = splice_load && staged_word_valid_q && splice_fits_cur_word;
-  wire [3:0] beat_elements = (4'b0001 << beat_size) >> data_size_q;
+  wire [4:0] beat_elements = (unit_pair ? 5'd16 : {1'b0, beat_bytes}) >> data_size_q;
   wire [4:0] next_sub_sum = {2'b0, store_sub_q} + {1'b0, beat_bytes};
   wire [3:0] store_elem_adv = 4'(next_sub_sum >> data_size_q);
   wire [2:0] next_store_sub = unalign_store_active
@@ -307,6 +327,7 @@ module rapt_vpu_memory #(
   assign last_field = 4'(field_q) + 4'd1 == fields_q;
   assign address_increment = state == STRIDE_RESTART ? base_q
       : splice_load ? XLEN'(splice_step_bytes)
+      : unit_pair ? XLEN'(16)
       : (wide || unalign_store_active) ? (XLEN'(1) << beat_size) : stride_q;
   wire [XLEN-1:0] next_segment_base = segment_base + address_increment;
   // Each successful unit-stride beat advances by a multiple of EEW.
@@ -314,7 +335,6 @@ module rapt_vpu_memory #(
   wire stream = insn_q[25] && !indexed && !strided && fields_q == 1;
   localparam int SegBeatBytes = 1 << MaxBeatSize;
   localparam int SegBeatBits  = int'(MaxBeatSize);
-  localparam int SegWordBits  = $clog2(32 / SegBeatBytes);
   wire in_seg_load = (state == SEG_LOAD_REQ || state == SEG_LOAD_RSP || state == SEG_LOAD_VRF);
   wire in_seg_store = (state == SEG_STORE_VRF || state == SEG_STORE_REQ || state == SEG_STORE_RSP);
   wire in_seg_state = in_seg_load || in_seg_store;
@@ -347,13 +367,14 @@ module rapt_vpu_memory #(
   wire [SegBeatBits-1:0] seg_phase = segment_base[SegBeatBits-1:0];
   wire [5:0] seg_load_span_m1 = 6'(seg_phase) + seg_chunk_bytes - 6'd1;
   wire [3:0] seg_load_beats_m1 = 4'(seg_load_span_m1 >> SegBeatBits);
-  wire [3:0] seg_load_words_m1 = 4'((seg_chunk_bytes - 6'd1) >> SegBeatBits);
-  wire seg_load_last_beat = (seg_beat_q == seg_load_beats_m1);
-  wire seg_load_prime_only = (|seg_phase) && (seg_beat_q == 4'd0);
-  wire seg_load_write_tail = (|seg_phase) && seg_load_last_beat
-      && (seg_load_beats_m1 == seg_load_words_m1);
-  wire [SegWordBits-1:0] seg_load_wr_word = (|seg_phase)
-      ? SegWordBits'(seg_beat_q - 4'd1) : seg_beat_q[SegWordBits-1:0];
+  // The existing transpose buffer holds up to two aligned 16B pairs.
+  // Its cursors stay in 8B words/bytes so a declined pair can be retried
+  // without discarding already transposed words or repeating earlier stores.
+  wire seg_pair_ok = PairPort && !pair_retry_q && fields_q != 3 && segment_base[3:0] == 0;
+  wire seg_load_pair = seg_pair_ok && !seg_beat_q[0]
+      && ({seg_beat_q[1:0], 3'b000} + 6'd16 <= seg_chunk_bytes);
+  wire [3:0] seg_load_step = seg_load_pair ? 4'd2 : 4'd1;
+  wire seg_load_last_beat = (seg_beat_q + seg_load_step > seg_load_beats_m1);
   wire [XLEN-1:0] seg_load_addr = {segment_base[XLEN-1:SegBeatBits], {SegBeatBits{1'b0}}}
       + (XLEN'(seg_beat_q) << SegBeatBits);
 
@@ -366,16 +387,26 @@ module rapt_vpu_memory #(
     if (seg_st_addr[1:0] == 2'd0 && seg_st_rem >= 6'd4) seg_st_size = 2'd2;
     if (MaxBeatSize == 2'd3 && seg_st_addr[2:0] == 3'd0 && seg_st_rem >= 6'd8) seg_st_size = 2'd3;
   end
-  wire [5:0] seg_st_bytes = 6'd1 << seg_st_size;
+  wire seg_store_pair = seg_pair_ok && seg_off_q[3:0] == 0 && seg_st_rem >= 6'd16;
+  wire [5:0] seg_st_bytes = seg_store_pair ? 6'd16 : 6'd1 << seg_st_size;
   wire [5:0] seg_st_next_off = seg_off_q + seg_st_bytes;
   wire seg_st_last = (seg_st_next_off == seg_chunk_bytes);
 
-  logic [63:0] seg_vrf_wdata, seg_mem_wdata;
-  wire seg_load_capture = (state == SEG_LOAD_REQ || state == SEG_LOAD_RSP)
-      && accepted_response && !mem_probe && !mem_fault && !mem_non_idempotent;
-  wire seg_vrf_capture = (state == SEG_STORE_VRF) && vr_rsp_valid && vr_rsp_ready;
+  logic [63:0] seg_vrf_wdata;
+  logic [MemBits-1:0] seg_mem_wdata;
   if (SegTranspose) begin : g_seg_transpose
+    localparam int SegWordBits = $clog2(32 / SegBeatBytes);
+    wire [3:0] seg_load_words_m1 = 4'((seg_chunk_bytes - 6'd1) >> SegBeatBits);
+    wire seg_load_prime_only = (|seg_phase) && (seg_beat_q == 4'd0);
+    wire seg_load_write_tail = (|seg_phase) && seg_load_last_beat
+        && (seg_load_beats_m1 == seg_load_words_m1);
+    wire [SegWordBits-1:0] seg_load_wr_word = (|seg_phase)
+        ? SegWordBits'(seg_beat_q - 4'd1) : seg_beat_q[SegWordBits-1:0];
+    wire seg_load_capture = (state == SEG_LOAD_REQ || state == SEG_LOAD_RSP)
+        && accepted_response && !mem_probe && !mem_fault && !mem_non_idempotent;
+    wire seg_vrf_capture = (state == SEG_STORE_VRF) && vr_rsp_valid && vr_rsp_ready;
     rapt_vpu_seg_transpose #(
+        .MemBits(MemBits),
         .BeatBytes(SegBeatBytes)
     ) u_seg_transpose (
         .clock(clock),
@@ -383,6 +414,7 @@ module rapt_vpu_memory #(
         .nf_m2(fields_q[1:0] - 2'd2),
         .eew(data_size_q),
         .mem_load_en(seg_load_capture),
+        .mem_pair(seg_load_pair),
         .mem_prime_only(seg_load_prime_only),
         .mem_write_tail(seg_load_write_tail),
         .mem_wr_word(seg_load_wr_word),
@@ -390,14 +422,14 @@ module rapt_vpu_memory #(
         .mem_rdata(mem_rdata),
         .vrf_load_en(seg_vrf_capture),
         .vrf_field(field_q[1:0]),
-        .vrf_rdata(vr_rdata),
+        .vrf_rdata(vr_rdata[63:0]),
         .vrf_wdata(seg_vrf_wdata),
         .store_byte_off(seg_off_q[4:0]),
         .mem_wdata(seg_mem_wdata)
     );
   end else begin : g_no_seg_transpose
     assign seg_vrf_wdata = 64'd0;
-    assign seg_mem_wdata = 64'd0;
+    assign seg_mem_wdata = '0;
   end
 
   wire [XLEN-1:0] splice_word_addr = {segment_base[XLEN-1:3], 3'b000};
@@ -415,8 +447,14 @@ module rapt_vpu_memory #(
       : (state == SEG_STORE_VRF) ? 1'b1
       : (state == SEG_STORE_REQ || state == SEG_STORE_RSP) ? 1'b0
       : (probe_q || (coalesced_op && !wide_page_checked));
-  assign mem_size = in_seg_load ? MaxBeatSize
-      : in_seg_store ? seg_st_size : beat_size;
+  wire pair_request = in_seg_load ? seg_load_pair : in_seg_store ? seg_store_pair : unit_pair;
+  // Promise one more complete, contiguous data pair after a successful
+  // load. Never look past a page, tail, segment chunk, probe or restart.
+  assign mem_pair_more = load && !mem_probe && pair_request && !(&mem_addr[11:4])
+      && (in_seg_load ? (seg_chunk_bytes == 32 && seg_beat_q == 0)
+                      : (|rem_bytes_full[IndexBits+2:5]));
+  wire [1:0] single_size = in_seg_load ? MaxBeatSize : in_seg_store ? seg_st_size : beat_size;
+  assign mem_size = pair_request ? SizeBits'(4) : SizeBits'(single_size);
   // Forward a returned VRF word to the request port. If the bridge stalls,
   // data_q owns the identical descriptor from the next cycle onward.
   wire [2:0] next_vrf_byte_off = 3'(next_index[2:0] << data_size_q) + next_store_sub;
@@ -426,9 +464,10 @@ module rapt_vpu_memory #(
   wire need_store_low = split_word && !staged_word_valid_q;
   wire store_forward = state == STORE_RSP && vr_rsp_valid && !need_store_low;
   logic [63:0] repacked_data;
+  wire [MemBits-1:0] store_payload = unit_pair ? vr_rdata : MemBits'(repacked_data);
   assign mem_wdata = (state == SEG_STORE_REQ || state == SEG_STORE_RSP) ? seg_mem_wdata
-      : (state == SEG_STORE_VRF) ? 64'd0
-      : (store_forward ? repacked_data : data_q);
+      : (state == SEG_STORE_VRF) ? '0
+      : (store_forward ? store_payload : data_q);
   assign mem_tag = tag_q;
   assign mem_index = index_q;
   assign mem_field = in_seg_mem ? 3'd0 : field_q;
@@ -440,13 +479,17 @@ module rapt_vpu_memory #(
   // Permit a zero-cycle response on the accepted request edge. A mismatched
   // response is drained but never advances element or segment progress.
   assign mem_rsp_ready = !reset;
-  assign accepted_response = mem_rsp_valid && mem_rsp_ready
+  wire response_matches = mem_rsp_valid && mem_rsp_ready
       && (state == RESPONSE || state == SEG_LOAD_RSP || state == SEG_STORE_RSP
           || (state == SEG_STORE_VRF && seg_probe_inflight_q)
           || (mem_valid && mem_ready))
       && mem_rsp_tag == tag_q && mem_rsp_index == index_q
       && mem_rsp_field == mem_field && mem_rsp_probe == mem_probe;
-  assign response_dropped = mem_rsp_valid && mem_rsp_ready && !accepted_response;
+  // Probes do not access the paired data port. A retry indication on
+  // their response must never turn a pending store probe into a data beat.
+  wire retry_pair = PairPort && response_matches && pair_request && !mem_probe && mem_retry;
+  assign accepted_response = response_matches && !retry_pair;
+  assign response_dropped = mem_rsp_valid && mem_rsp_ready && !response_matches;
 
   wire load_forward = !in_seg_state && (state == RESPONSE || state == REQUEST)
       && accepted_response && load
@@ -455,6 +498,8 @@ module rapt_vpu_memory #(
       && !spill_pending_q && last_field && next_index != limit_q;
   wire [IndexBits-1:0] next_remaining = limit_q - next_index;
   wire [IndexBits+2:0] next_rem_bytes_full = {3'b0, next_remaining} << data_size_q;
+  wire next_pair = pair_allow_q && next_segment_base[3:0] == 0
+      && (|next_rem_bytes_full[IndexBits+2:4]);
   wire [3:0] next_splice_rem_cap = (|next_rem_bytes_full[IndexBits+2:3])
       ? 4'd8 : {1'b0, next_rem_bytes_full[2:0]};
   wire [3:0] next_splice_vrf_space = 4'd8 - {1'b0, next_vrf_byte_off};
@@ -467,7 +512,7 @@ module rapt_vpu_memory #(
   wire [MaxBeatSize-1:0] max_beat_mask = {MaxBeatSize{1'b1}} >> data_size_q;
   wire prefetch_split = store_repack && MaxBeatSize == 3
       && (state == STORE_RSP ? next_vrf_byte_off != 3'd0 : staged_word_valid_q);
-  wire [4:0] prefetch_last = 5'(beat_elements) + 5'(max_beat_mask);
+  wire [4:0] prefetch_last = beat_elements + 5'(max_beat_mask);
   wire next_vrf_aligned = (next_index[MaxBeatSize-1:0] & max_beat_mask) == '0;
   wire next_beat_unprobed_max = (!unalign_store_allow_q && data_size_q == MaxBeatSize)
       || (unalign_store_active && wide_checked_q
@@ -479,9 +524,11 @@ module rapt_vpu_memory #(
           && next_segment_base[MaxBeatSize-1:0] == '0
           && (prefetch_split || (!byte_repack && next_vrf_aligned))
           && remaining > IndexBits'(prefetch_last));
-  wire store_zero_cycle_advance = !in_seg_state && (store_forward || state == REQUEST)
-      && accepted_response && !load && !mem_probe && !mem_fault;
-  wire store_prefetch_req = !in_seg_state && (state == RESPONSE || store_zero_cycle_advance)
+  // Read the next store operand as soon as the current payload is owned.
+  // The element port can hold it through both request and response stalls.
+  // Only a matching successful response advances the architectural cursor.
+  wire store_prefetch_req = !in_seg_state
+      && (state == RESPONSE || state == REQUEST || store_forward)
       && !mem_probe && stream && !load && last_field && next_index != limit_q
       && next_beat_unprobed_max && !prefetch_pending_q;
   wire store_prefetch_fire = store_prefetch_req && vr_ready;
@@ -515,7 +562,8 @@ module rapt_vpu_memory #(
 
   // Two-beat splice shifter for unaligned unit-stride loads. Produces an
   // already-aligned 64-bit VRF word using the registered base phase base_q[2:0].
-  wire [63:0] splice_hi = (state == RESPONSE || state == REQUEST) ? mem_rdata : data_q;
+  wire [63:0] splice_hi = (state == RESPONSE || state == REQUEST)
+      ? mem_rdata[63:0] : data_q[63:0];
   wire [63:0] splice_lo = staged_word_valid_q ? staged_word_q : splice_hi;
   wire splice_use_hi = splice_cur_off >= vrf_byte_off;
   wire [55:0] splice_src_hi = splice_use_hi ? splice_hi[55:0] : splice_lo[55:0];
@@ -525,52 +573,91 @@ module rapt_vpu_memory #(
   wire [95:0] splice_sh2 = base_q[1] ? splice_sh1[111:16] : splice_sh1[95:0];
   wire [63:0] splice_vrf_wdata = base_q[2] ? splice_sh2[95:32] : splice_sh2[63:0];
 
-  /* verilator lint_off UNUSEDSIGNAL */
-  wire [IndexBits+1:0] seg_elem_byte_off = {2'b00, index_q} << data_size_q;
-  /* verilator lint_on UNUSEDSIGNAL */
-  wire [2:0] seg_row_off = seg_elem_byte_off[6:4];
-  wire seg_vrf_hi = seg_elem_byte_off[3];
   wire seg_store_vr_valid = (state == SEG_STORE_VRF) && !seg_vrf_req_done_q && !seg_probe_fail_q;
+  // Transpose walks store fields with its own cursor. Share the field
+  // stride and register base adder with ordinary and prefetched accesses.
+  wire [2:0] vr_field = state == SEG_STORE_VRF ? {1'b0, seg_vrf_req_f_q} : field_q;
   always_comb begin
-    vr_valid = !reset && !prefetch_pending_q && (state == MASK_REQ || state == INDEX_REQ
-        || state == STORE_REQ || state == LOAD_REQ || state == LOAD_SPILL
-        || state == SEG_LOAD_VRF || seg_store_vr_valid
-        || spill_pending_q || load_forward || store_prefetch_req);
+    // The read arbiter must not wait for a forwarded load to decide whether
+    // a store operand can issue. Decode reads independently of write data.
+    vr_read_valid = !reset && !prefetch_pending_q && !spill_pending_q
+        && (state == MASK_REQ || state == INDEX_REQ || state == STORE_REQ
+            || seg_store_vr_valid || store_prefetch_req);
+    vr_valid = vr_read_valid || (!reset && !prefetch_pending_q
+        && (state == LOAD_REQ || state == LOAD_SPILL || state == SEG_LOAD_VRF
+            || spill_pending_q || load_forward));
     vr_write = state == LOAD_REQ || state == LOAD_SPILL || state == SEG_LOAD_VRF
-        || spill_pending_q || load_forward;
-    vr_size = (state == SEG_LOAD_VRF || state == SEG_STORE_VRF) ? 2'd3
-        : store_prefetch_req ? MaxBeatSize : mem_size;
-    vr_addr = AddrBits'((int'(insn_q[11:7]) + (int'(field_q) << group_q)) * VlenBytes
+        || spill_pending_q || (load && (state == REQUEST || state == RESPONSE));
+    vr_size = (state == SEG_LOAD_VRF || state == SEG_STORE_VRF) ? SizeBits'(3)
+        : store_prefetch_req ? (next_pair ? SizeBits'(4) : SizeBits'(MaxBeatSize)) : mem_size;
+    vr_addr = AddrBits'((int'(insn_q[11:7]) + (int'(vr_field) << group_q)) * VlenBytes
         + ((store_prefetch_req ? int'(next_index) : int'(index_q)) << data_size_q)
         + (store_prefetch_req ? int'(next_store_sub) : int'(store_sub_q)));
     // Qualify a bypass after rotation. Response identity never selects store data.
-    vr_wdata = (state == SEG_LOAD_VRF) ? seg_vrf_wdata
-        : spill_pending_q ? staged_word_q
+    vr_wdata = (state == SEG_LOAD_VRF) ? MemBits'(seg_vrf_wdata)
+        : spill_pending_q ? MemBits'(staged_word_q)
+        : unit_pair ? (load_forward ? mem_rdata : data_q)
         : (state != RESPONSE && state != REQUEST) || load_forward
-            ? (splice_load ? splice_vrf_wdata : repacked_data) : '0;
-    if (state == SEG_LOAD_VRF) begin
-      vr_addr = AddrBits'((int'(insn_q[11:7]) + (int'(field_q) << group_q) + int'(seg_row_off))
-          * VlenBytes + (seg_vrf_hi ? 8 : 0));
-    end else if (state == SEG_STORE_VRF) begin
-      vr_addr = AddrBits'((int'(insn_q[11:7]) + (int'(seg_vrf_req_f_q) << group_q)
-          + int'(seg_row_off)) * VlenBytes + (seg_vrf_hi ? 8 : 0));
+            ? MemBits'(splice_load ? splice_vrf_wdata : repacked_data) : '0;
+    if (state == SEG_LOAD_VRF || state == SEG_STORE_VRF) begin
+      // Transpose always starts on a VRF doubleword boundary.
+      vr_addr[2:0] = '0;
     end else if (store_repack || splice_load || spill_pending_q) begin
-      vr_size = 2'd3;
+      vr_size = SizeBits'(3);
       vr_addr[2:0] = '0;
       if (state == LOAD_SPILL || store_prefetch_req || (!load && split_word && staged_word_valid_q))
         vr_addr = vr_addr + AddrBits'(8);
     end
     if (state == MASK_REQ) begin
-      vr_size = 2'd0;
+      vr_size = '0;
       vr_addr = AddrBits'(index_q >> 3);
     end else if (state == INDEX_REQ) begin
-      vr_size = index_size_q;
+      vr_size = SizeBits'(index_size_q);
       vr_addr = AddrBits'(int'(insn_q[24:20]) * VlenBytes + (int'(index_q) << index_size_q));
     end
-    vr_rsp_ready = (prefetch_pending_q && state != RESPONSE) || state == MASK_RSP
-        || state == INDEX_RSP || state == STORE_RSP || state == LOAD_RSP || state == LOAD_SPILL
+    vr_rsp_ready = (prefetch_pending_q && state != REQUEST && state != RESPONSE)
+        || state == MASK_RSP || state == INDEX_RSP || state == STORE_RSP
+        || state == LOAD_RSP || state == LOAD_SPILL
         || state == SEG_LOAD_VRF || state == SEG_STORE_VRF
         || load_write_pending_q;
+  end
+
+  // vr_size is the container size for repacked loads. Only an enabled
+  // last byte (or the true tail of this field) closes a register. A pending
+  // spill belongs to the previous descriptor, never to the current tail.
+  localparam int RegByteBits = $clog2(VlenBytes);
+  wire [RegByteBits:0] vr_end = {1'b0, vr_addr[RegByteBits-1:0]}
+      + ((RegByteBits + 1)'(1) << vr_size);
+  wire load_row_end = vr_end == (RegByteBits + 1)'(VlenBytes) && vr_byte_enable[7];
+  wire load_tail = state == SEG_LOAD_VRF ? seg_next_index == limit_q
+      : !spill_pending_q && next_index == limit_q && (!split_word || state == LOAD_SPILL);
+  assign vr_wr_last = vr_write && !indexed && (load_row_end || load_tail);
+
+  // A prefetched store word or a transposed chunk may be reread on a
+  // failed probe or wide-beat replay. Release only on matching data success.
+  // Compare the logical element cursors, since one unaligned beat can span
+  // two VRF registers. Field f lives at vd + (f << group_q) + row.
+  function automatic logic [3:0] data_row(input logic [IndexBits-1:0] elem);
+    return 4'((int'(elem) << data_size_q) >> RegByteBits);
+  endfunction
+  wire [IndexBits-1:0] store_next = in_seg_store ? seg_next_index : next_index;
+  wire store_row_end = data_row(index_q) != data_row(store_next) || store_next == limit_q;
+  wire store_accepted = !load && !indexed && insn_q[25] && accepted_response
+      && !mem_probe && !mem_fault && (!in_seg_store || seg_st_last);
+  wire [4:0] store_row_base = insn_q[11:7] + 5'(data_row(index_q));
+  logic [7:0] store_fields;
+  always_comb begin
+    store_fields = 8'd0;
+    if (in_seg_store) begin
+      // The entire chunk becomes irrevocable together, including partial tails.
+      for (int f = 0; f < 4; f++) begin
+        if (4'(f) < fields_q) store_fields |= 8'd1 << (f << group_q);
+      end
+    end else begin
+      store_fields = 8'd1 << (int'(field_q) << group_q);
+    end
+    store_row_done = store_accepted && store_row_end
+        ? ({24'd0, store_fields} << store_row_base) : 32'd0;
   end
 
   logic fault_event, trim_fault;
@@ -606,7 +693,8 @@ module rapt_vpu_memory #(
   wire [12:0] chk_page_end = {1'b0, base_q[11:0]} + {7'd0, chk_chunk_bytes};
   wire seg_fast_eligible = SegTranspose && (VLEN == 128) && !indexed && !strided && !whole
       && !mask_transfer && !fof && insn_q[25]
-      && (fields >= 2) && (fields <= 4) && (data_size <= 2'd2)
+      && (fields >= 2) && (fields <= 4)
+      && (data_size <= 2'd2 || (PairPort && fields != 3 && base_q[3:0] == 0))
       && (index_q == '0) && (index_q < effective_vl)
       && (MisalignedMemory || ((base_q[2:0] & check_elem_mask) == 3'd0))
       && (chk_page_end <= 13'd4096);
@@ -659,7 +747,9 @@ module rapt_vpu_memory #(
       seg_probe_fail_q <= 1'b0;
       seg_beat_q <= 4'd0;
       seg_off_q <= 6'd0;
-      data_q <= 64'd0;
+      data_q <= '0;
+      pair_allow_q <= 1'b0;
+      pair_retry_q <= 1'b0;
       staged_word_q <= 64'd0;
       staged_word_valid_q <= 1'b0;
       prefetch_pending_q <= 1'b0;
@@ -673,6 +763,7 @@ module rapt_vpu_memory #(
       done_vl <= '0;
       done_vstart <= '0;
     end else begin
+      if (accepted_response) pair_retry_q <= 1'b0;
       case (state)
         IDLE:
         if (cmd_valid && cmd_ready) begin
@@ -708,6 +799,9 @@ module rapt_vpu_memory #(
             index_size_q <= width_size;
             field_q <= '0;
             probe_q <= fields > 1;
+            pair_allow_q <= PairPort && !indexed && !strided && !mask_transfer && !fof
+                && fields == 1 && insn_q[25] && base_q[3:0] == 0 && index_q == 0;
+            pair_retry_q <= 1'b0;
             coalesce_allow_q <= !indexed && !strided && !mask_transfer && fields == 1
                 && insn_q[25] && data_size < MaxBeatSize;
             splice_allow_q <= MisalignedMemory && MaxBeatSize == 2'd3
@@ -765,7 +859,7 @@ module rapt_vpu_memory #(
         STORE_RSP:
         if (vr_rsp_valid && vr_rsp_ready) begin
           if (store_repack) begin
-            staged_word_q <= vr_rdata;
+            staged_word_q <= vr_rdata[63:0];
             staged_word_valid_q <= need_store_low
                 || (next_vrf_byte_off != 3'd0
                     && (!unalign_store_active || store_burst_rem > {1'b0, beat_bytes}));
@@ -774,7 +868,7 @@ module rapt_vpu_memory #(
           end
           if (need_store_low) state <= STORE_REQ;
           else begin
-            data_q <= repacked_data;
+            data_q <= store_payload;
             state <= mem_ready ? RESPONSE : REQUEST;
           end
         end
@@ -798,13 +892,13 @@ module rapt_vpu_memory #(
                 seg_probe_done_q <= 1'b1;
                 seg_beat_q <= 4'd0;
               end else begin
-                seg_beat_q <= seg_beat_q + 4'd1;
+                seg_beat_q <= seg_beat_q + seg_load_step;
               end
             end else if (seg_load_last_beat) begin
               field_q <= 3'd0;
               state <= SEG_LOAD_VRF;
             end else begin
-              seg_beat_q <= seg_beat_q + 4'd1;
+              seg_beat_q <= seg_beat_q + seg_load_step;
             end
           end else begin
             state <= SEG_LOAD_RSP;
@@ -823,14 +917,14 @@ module rapt_vpu_memory #(
               seg_probe_done_q <= 1'b1;
               seg_beat_q <= 4'd0;
             end else begin
-              seg_beat_q <= seg_beat_q + 4'd1;
+              seg_beat_q <= seg_beat_q + seg_load_step;
             end
             state <= SEG_LOAD_REQ;
           end else if (seg_load_last_beat) begin
             field_q <= 3'd0;
             state <= SEG_LOAD_VRF;
           end else begin
-            seg_beat_q <= seg_beat_q + 4'd1;
+            seg_beat_q <= seg_beat_q + seg_load_step;
             state <= SEG_LOAD_REQ;
           end
         end
@@ -969,7 +1063,7 @@ module rapt_vpu_memory #(
           end else field_q <= field_q + 3'd1;
           state <= PREPARE;
         end else if (splice_prime_only) begin
-          staged_word_q <= mem_rdata;
+          staged_word_q <= mem_rdata[63:0];
           staged_word_valid_q <= 1'b1;
           state <= REQUEST;
         end else if (load) begin
@@ -981,7 +1075,7 @@ module rapt_vpu_memory #(
       // Streaming loads may overlap VRF writeback with the next request. Stores
       // advance only on their matching non-faulting data response.
       if (!in_seg_state && (skip_element || (field_complete && last_field))) begin
-        // Wide transfers advance at most eight bytes. A change in address bit
+        // Wide transfers advance at most sixteen bytes. A change in address bit
         // 12 crosses a translation/PBMT page, including address wraparound.
         // Raptor device regions are page aligned. Every data request still
         // undergoes its own permission, PMP and span checks.
@@ -1014,11 +1108,18 @@ module rapt_vpu_memory #(
         field_q <= field_q + 3'd1;
         state <= PREPARE;
       end
-      if (!in_seg_state && accepted_response && coalesced_op
+      if (retry_pair) begin
+        // No part of this pair committed. Keep the cursor, translation
+        // probe progress and any older VRF write acknowledgment intact.
+        pair_retry_q <= 1'b1;
+        if (in_seg_state) state <= load ? SEG_LOAD_REQ : SEG_STORE_REQ;
+        else state <= load ? REQUEST : STORE_REQ;
+      end else if (!in_seg_state && accepted_response && coalesced_op
           && (mem_fault || (mem_probe && mem_non_idempotent))) begin
         // No data was committed. Replay this exact prefix at EEW, including a
         // fresh VRF read for stores, to determine vstart, tval or a FOF trim.
         coalesce_allow_q <= 1'b0;
+        pair_allow_q <= 1'b0;
         splice_allow_q <= 1'b0;
         unalign_store_allow_q <= 1'b0;
         wide_checked_q <= 1'b0;
@@ -1038,6 +1139,10 @@ module rapt_vpu_memory #(
       end
     end
   end
+  `RAPT_SVA_IMPLY(clock, reset, VPU_MEMORY_PAIR_ALIGNED, mem_valid && pair_request,
+                  mem_addr[3:0] == 0 && !indexed && !strided && !fof && insn_q[25])
+  `RAPT_SVA(clock, reset, VPU_MEMORY_READ_PORT, vr_read_valid == (vr_valid && !vr_write))
+  `RAPT_SVA_IMPLY(clock, reset, VPU_MEMORY_PAIR_RETRY, retry_pair, !mem_probe && !mem_fault)
   `RAPT_SVA_NEXT(
       clock, reset, VPU_MEMORY_REQUEST_HOLD, mem_valid && !mem_ready, mem_valid && $stable
       ({mem_write, mem_probe, mem_addr, mem_size, mem_wdata, mem_tag, mem_index, mem_field}))
@@ -1051,7 +1156,7 @@ module rapt_vpu_memory #(
 `endif
   // A single accepted memory descriptor is owned through its response.
   `RAPT_SVA_NEXT(clock, reset, VPU_MEMORY_DESCRIPTOR_OWNED,
-                 ((mem_valid && mem_ready) || state == RESPONSE) && !accepted_response,
+                 ((mem_valid && mem_ready) || state == RESPONSE) && !response_matches,
                  $stable(sva_memory_descriptor))
   `RAPT_SVA_NEXT(clock, reset, VPU_MEMORY_DONE_HOLD, done_valid && !done_ready,
                  done_valid && $stable

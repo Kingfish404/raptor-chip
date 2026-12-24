@@ -11,9 +11,26 @@ module tb_virtio_mmio_net;
   logic clk = 0, reset = 1;
   always #5 clk = ~clk;
 
-  axi4_if #(.XLEN(X)) cpu ();
-  axi4_if #(.XLEN(X)) dma ();
-  axi4_if #(.XLEN(X)) ddr ();
+  axi4_if #(
+      .XLEN(X),
+      .DataW(X)
+  ) dma_blitter ();
+  axi4_if #(
+      .XLEN(X),
+      .DataW(X)
+  ) dma_vblk ();
+  axi4_if #(
+      .XLEN(X),
+      .DataW(X)
+  ) cpu ();
+  axi4_if #(
+      .XLEN(X),
+      .DataW(X)
+  ) dma ();
+  axi4_if #(
+      .XLEN(X),
+      .DataW(X)
+  ) ddr ();
 
   logic vnet_req_valid, vnet_req_write, vnet_resp_valid, vnet_resp_err, vnet_irq;
   logic [11:0] vnet_req_addr;
@@ -80,6 +97,10 @@ module tb_virtio_mmio_net;
       .uart_tx(),
       .uart_irq(),
       .rtc_irq(),
+      .blitter_irq_o(),
+      .vblk_irq_o(),
+      .dma_blitter,
+      .dma_vblk,
       .sw_reset_req_o(),
       .sw_poweroff_o(),
       .peripheral_rd(),
@@ -242,7 +263,7 @@ module tb_virtio_mmio_net;
     rx_tlast = 1'b0;
   endtask
 
-  task automatic negotiate(input bit access_platform, input logic [31:0] net_features = 32'h10028);
+  task automatic negotiate(input bit access_platform, input logic [31:0] net_features);
     logic [63:0] v;
     axi_write(VnetBase + X'('h070), 3'd2, 64'd1);
     axi_write(VnetBase + X'('h070), 3'd2, 64'd3);
@@ -339,7 +360,7 @@ module tb_virtio_mmio_net;
     @(negedge clk);
     link_up = 1;
     axi_write(VnetBase + X'('h070), 3'd2, 64'd0);
-    negotiate(0);
+    negotiate(0, 32'h10028);
 
     // 2. Configure RX (queue 0) and TX (queue 1) Split Virtqueues in RAM
     rx_desc  = RamStart + X'('h1000);
@@ -456,7 +477,7 @@ module tb_virtio_mmio_net;
     axi_read(rx_used + X'(2), 3'd1, v);
     if (v[15:0] != 1) $fatal(1, "reset completed an old RX chain");
 
-    negotiate(1);
+    negotiate(1, 32'h10028);
     // Both queues start at index zero in fresh rings on the Linux handoff.
     rx_avail += X'('h100);
     tx_avail += X'('h100);
@@ -522,7 +543,7 @@ module tb_virtio_mmio_net;
 
     // Verify multi-frame RX ring buffering (4 back-to-back frames) and multi-cache-line
     // 160-byte unaligned RX/TX burst transfers after re-negotiating.
-    negotiate(1);
+    negotiate(1, 32'h10028);
     rx_avail += X'('h100);
     tx_avail += X'('h100);
     rx_used += X'('h100);
@@ -537,12 +558,12 @@ module tb_virtio_mmio_net;
     end
     axi_write(rx_avail + X'(2), 3'd1, 64'd4);
     // Inject 4 back-to-back 160B frames immediately without waiting for DMA between frames
-    for (int f = 0; f < 4; f++) receive_frame(160, 8'(8'h10 + f * 8'h20));
+    for (int f = 0; f < 4; f++) receive_frame(160, 16 + f * 32);
     do axi_read(rx_used + X'(2), 3'd1, v); while (v[15:0] != 16'd4);
     for (int f = 0; f < 4; f++) begin
       for (int i = 0; i < 160; i++) begin
         axi_read(rx_buf + X'(f * 'h100 + 12 + i), 3'd0, v);
-        if (v[7:0] != 8'(8'h10 + f * 8'h20 + i))
+        if (v[7:0] != 8'(16 + f * 32 + i))
           $fatal(1, "multi-frame RX f=%0d byte=%0d got=%h", f, i, v[7:0]);
       end
     end

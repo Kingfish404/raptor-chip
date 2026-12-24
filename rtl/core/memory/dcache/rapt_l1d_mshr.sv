@@ -7,6 +7,7 @@
 // copy of those bytes, so nothing but its own installation can retire it.
 module rapt_l1d_mshr #(
     parameter int Xlen = `RAPT_XLEN,
+    parameter int DataW = Xlen,
     parameter int Entries = 2,
     // A consumer that already excludes line invalidation from its fill
     // acceptance can keep the invalidating address out of payload selection.
@@ -57,7 +58,7 @@ module rapt_l1d_mshr #(
     wb_retired,
     input logic rsp_valid,
     input logic [2:0] rsp_id,
-    input logic [Xlen-1:0] rsp_data,
+    input logic [DataW-1:0] rsp_data,
     input logic rsp_error,
     rsp_last,
     // A store offered at store_addr kills installed copies of its line. On
@@ -98,12 +99,15 @@ module rapt_l1d_mshr #(
   logic [Entries-1:0] store_dirty;
   logic [Xlen/8-1:0] store_mask[Entries][Words];
   logic [Xlen/8-1:0] data_write[Entries][Words];
-  logic [Xlen-1:0] data_in;
+  localparam int BeatWords = DataW / Xlen;
+  localparam int BeatBits  = $clog2(Words / BeatWords);
+  logic [DataW-1:0] data_in;
   logic [WordBits-1:0] store_word;
   logic [Words-1:0] entry_dirty[Entries];
   assign store_word = store_addr[OffsetBits-1:$clog2(Xlen/8)];
   logic [IdBits-1:0] fill_id;
-  logic [WordBits-1:0] beat[Entries];
+  logic [BeatBits-1:0] beat[Entries];
+  wire [WordBits-1:0] first_word = WordBits'(beat[IdBits'(rsp_id)]) * WordBits'(BeatWords);
   logic lookup_match, free_found, send_found;
   logic [2:0] match_id, free_id;
   logic [2:0] replace_q;
@@ -276,18 +280,19 @@ module rapt_l1d_mshr #(
     // Wake for a demanded beat, capacity becoming available, or invalidation.
     // Undemanded intermediate beats do not cause global replay storms.
     wake = invalidate || invalidate_line || (|kill_ext) || (fill_valid && fill_ready)
-        || (rsp_valid && (rsp_last || waiting[IdBits'(rsp_id)][beat[IdBits'(rsp_id)]]))
+        || (rsp_valid && (rsp_last || |waiting[IdBits'(rsp_id)][first_word+:BeatWords]))
         || ((lookup_ready || (lookup_valid && cache_hit && match_found))
             && !consumed[IdBits'(match_id)]);
   end
   // Refill beats and stores never coincide, so one shared input bus feeds
   // every entry and only the byte enables differ.
-  assign data_in = StoreMerge && store_fire ? store_data : rsp_data;
+  assign data_in = StoreMerge && store_fire ? {BeatWords{store_data}} : rsp_data;
   always_comb begin
     for (int i = 0; i < Entries; i++) begin
       for (int w = 0; w < Words; w++) begin
         data_write[i][w] = '0;
-        if (rsp_valid && int'(rsp_id) == i && valid[i] && sent[i] && beat[i] == WordBits'(w))
+        if (rsp_valid && int'(rsp_id) == i && valid[i] && sent[i]
+            && beat[i] == BeatBits'(w / BeatWords))
           data_write[i][w] = ~store_mask[i][w];
         if (store_fire && store_word == WordBits'(w)
             && (store_hit[i] || (store_alloc && free_id == 3'(i))))
@@ -300,7 +305,7 @@ module rapt_l1d_mshr #(
       for (int i = 0; i < Entries; i++) begin
         for (int w = 0; w < Words; w++) begin
           for (int b = 0; b < Xlen / 8; b++)
-          if (data_write[i][w][b]) data[i][w][b*8+:8] <= data_in[b*8+:8];
+          if (data_write[i][w][b]) data[i][w][b*8+:8] <= data_in[(w%BeatWords)*Xlen+b*8+:8];
         end
       end
     end
@@ -361,9 +366,9 @@ module rapt_l1d_mshr #(
       if (allocate || pf_allocate || (store_fire && store_alloc)) wb_wait[IdBits'(free_id)] <= 0;
       if (req_valid && req_ready) sent[IdBits'(req_id)] <= 1;
       if (rsp_valid && int'(rsp_id) < Entries && valid[IdBits'(rsp_id)] && sent[IdBits'(rsp_id)]) begin
-        received[IdBits'(rsp_id)][beat[IdBits'(rsp_id)]] <= 1;
-        waiting[IdBits'(rsp_id)][beat[IdBits'(rsp_id)]] <= 0;
-        errors[IdBits'(rsp_id)][beat[IdBits'(rsp_id)]] <= rsp_error;
+        received[IdBits'(rsp_id)][first_word+:BeatWords] <= '1;
+        waiting[IdBits'(rsp_id)][first_word+:BeatWords] <= '0;
+        errors[IdBits'(rsp_id)][first_word+:BeatWords] <= {BeatWords{rsp_error}};
         beat[IdBits'(rsp_id)] <= beat[IdBits'(rsp_id)] + 1'b1;
         if (rsp_last) begin
           done[IdBits'(rsp_id)] <= !killed[IdBits'(rsp_id)] && !kill_now[IdBits'(rsp_id)];

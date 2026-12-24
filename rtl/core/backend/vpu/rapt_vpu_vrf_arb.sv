@@ -1,14 +1,14 @@
 `include "rapt_sva.svh"
 
 // Dual-pipeline (VALU + VLSU) 1R1W VRF bank arbiter.
-// Mediates simultaneous 128-bit VALU and 64-bit VLSU access onto rapt_vpu_vrf's
+// Mediates simultaneous 128-bit VALU and variable-width VLSU access onto rapt_vpu_vrf's
 // independent 1R1W banks:
 // - Independent read and write ports allow simultaneous read + write on
 //   different rows (e.g., VLSU load writing row k while VALU reads row k-1).
 // - A 1-entry per-bank write skid absorbs simultaneous VALU+VLSU write
 //   conflicts without stalling lockstep VALU pipelines, and protects against
 //   reading an uncommitted skid row.
-// - Atomic 2-bank VALU reads fire both banks together or neither.
+// - Atomic row reads and VLSU row writes fire both banks together or neither.
 // - Never issues a same-bank same-row read+write collision.
 module rapt_vpu_vrf_arb #(
     parameter int VLEN = 128,
@@ -101,9 +101,10 @@ module rapt_vpu_vrf_arb #(
     logic [Banks-1:0][BankBits/8-1:0] skid_be_q;
     logic [Banks-1:0] drain_skid;
     logic [Banks-1:0] valu_wr_sel;
-    logic [Banks-1:0] vlsu_wr_fire;
+    logic [Banks-1:0] vlsu_wr_fire, skid_ready;
+    wire vlsu_wr_atomic = (Banks > 1) && (&vlsu_wr_valid);
 
-    // Keep write ready independent of vlsu_wr_valid (zero combinational loop).
+    // A full row reserves both skid slots on the same edge.
     // Give VALU first shot when a fresh VLSU beat arrives; if that blocks a
     // buffered VLSU beat, skid_aged_q guarantees the buffered beat drains next.
     // Never let VALU bypass a buffered older VLSU write to the same row (WAW).
@@ -118,11 +119,12 @@ module rapt_vpu_vrf_arb #(
       assign valu_wr_ready[b] = vrf_wr_ready[b] && !skid_blocks_valu;
       assign valu_wr_sel[b] = valu_wr_valid[b] && valu_wr_ready[b];
       assign drain_skid[b] = skid_valid_q[b] && !valu_wr_sel[b];
-      assign vlsu_wr_ready[b] = !skid_valid_q[b] || (drain_skid[b] && vrf_wr_ready[b]);
+      assign skid_ready[b] = !skid_valid_q[b] || (drain_skid[b] && vrf_wr_ready[b]);
+      assign vlsu_wr_ready[b] = vlsu_wr_atomic ? &skid_ready : skid_ready[b];
       assign vlsu_wr_fire[b] = vlsu_wr_valid[b] && vlsu_wr_ready[b];
 
       // 2:1 write mux (VALU vs registered VLSU skid): preserves VRF SRAM setup.
-      assign vrf_wr_valid[b] = valu_wr_sel[b] || drain_skid[b];
+      assign vrf_wr_valid[b] = valu_wr_sel[b] || skid_valid_q[b];
       assign vrf_wr_row[b] = valu_wr_sel[b] ? valu_wr_row[b] : skid_row_q[b];
       assign vrf_wr_wdata[b] = valu_wr_sel[b] ? valu_wr_wdata[b] : skid_wdata_q[b];
       assign vrf_wr_be[b] = valu_wr_sel[b] ? valu_wr_be[b] : skid_be_q[b];
@@ -131,22 +133,22 @@ module rapt_vpu_vrf_arb #(
         if (reset) begin
           skid_valid_q[b] <= 1'b0;
           skid_aged_q[b] <= 1'b0;
-          skid_row_q[b] <= '0;
-          skid_wdata_q[b] <= '0;
-          skid_be_q[b] <= '0;
         end else begin
           if (vlsu_wr_fire[b]) begin
             skid_valid_q[b] <= 1'b1;
             skid_aged_q[b] <= 1'b0;
-            skid_row_q[b] <= vlsu_wr_row[b];
-            skid_wdata_q[b] <= vlsu_wr_wdata[b];
-            skid_be_q[b] <= vlsu_wr_be[b];
           end else if (drain_skid[b] && vrf_wr_ready[b]) begin
             skid_valid_q[b] <= 1'b0;
             skid_aged_q[b] <= 1'b0;
           end else if (skid_valid_q[b] && !drain_skid[b]) begin
             skid_aged_q[b] <= 1'b1;
           end
+        end
+        // Only valid slots own data. No reset or clear mux on the payload.
+        if (vlsu_wr_fire[b]) begin
+          skid_row_q[b] <= vlsu_wr_row[b];
+          skid_wdata_q[b] <= vlsu_wr_wdata[b];
+          skid_be_q[b] <= vlsu_wr_be[b];
         end
       end
     end
@@ -175,10 +177,11 @@ module rapt_vpu_vrf_arb #(
       assign vlsu_sram_rsp_stall[b] = vlsu_rsp_valid[b] && !vlsu_rsp_ready[b];
       // Drain VALU SRAM responses immediately into valu_buf_rdata_q on stall.
       assign vrf_rsp_ready[b] = rd_owner_q[b] ? vlsu_rsp_ready[b] : !valu_buf_valid_q[b];
-      assign sram_rsp_free[b] = !reset && (!vrf_rsp_valid[b] || vrf_rsp_ready[b]);
-      assign valu_rw_hazard[b] = (vrf_wr_valid[b] && vrf_wr_row[b] == valu_rd_row[b])
+      assign sram_rsp_free[b] = !vrf_rsp_valid[b] || vrf_rsp_ready[b];
+      // Compare both writers in parallel, before selecting the SRAM payload.
+      assign valu_rw_hazard[b] = (valu_wr_sel[b] && valu_wr_row[b] == valu_rd_row[b])
           || (skid_valid_q[b] && skid_row_q[b] == valu_rd_row[b]);
-      assign vlsu_rw_hazard[b] = (vrf_wr_valid[b] && vrf_wr_row[b] == vlsu_rd_row[b])
+      assign vlsu_rw_hazard[b] = (valu_wr_sel[b] && valu_wr_row[b] == vlsu_rd_row[b])
           || (skid_valid_q[b] && skid_row_q[b] == vlsu_rd_row[b]);
     end
 
@@ -202,24 +205,30 @@ module rapt_vpu_vrf_arb #(
       always_ff @(posedge clock) begin
         if (reset) begin
           valu_buf_valid_q[b] <= 1'b0;
-          valu_buf_rdata_q[b] <= '0;
         end else if (valu_buf_valid_q[b]) begin
           if (valu_rsp_consume[b]) valu_buf_valid_q[b] <= 1'b0;
         end else if (valu_sram_rsp[b] && !valu_rsp_consume[b]) begin
           valu_buf_valid_q[b] <= 1'b1;
-          valu_buf_rdata_q[b] <= vrf_rsp_rdata[b];
         end
+        if (valu_sram_rsp[b] && !valu_rsp_consume[b]) valu_buf_rdata_q[b] <= vrf_rsp_rdata[b];
       end
 
       `RAPT_SVA(clock, reset, VPU_ARB_NO_VALU_BUF_OVERFLOW,
                 !(valu_buf_valid_q[b] && valu_sram_rsp[b]))
     end
 
+    wire vlsu_rd_atomic = (Banks > 1) && (&vlsu_rd_valid);
+    wire vlsu_atomic_go = vlsu_rd_atomic && (&vlsu_bank_ok)
+        && (!valu_want_rd || vlsu_wins_conflict);
     wire valu_atomic_go = valu_rd_atomic && (&valu_bank_ok) && !vlsu_wins_conflict;
 
     for (genvar b = 0; b < Banks; b++) begin : g_read_arb
       always_comb begin
-        if (valu_rd_atomic) begin
+        if (vlsu_rd_atomic) begin
+          vlsu_rd_grant[b] = vlsu_atomic_go;
+          valu_rd_grant[b] = valu_rd_atomic ? valu_atomic_go
+              : !vlsu_atomic_go && valu_rd_valid[b] && valu_bank_ok[b];
+        end else if (valu_rd_atomic) begin
           valu_rd_grant[b] = valu_atomic_go;
           vlsu_rd_grant[b] = !valu_atomic_go && vlsu_rd_valid[b] && vlsu_bank_ok[b];
         end else begin

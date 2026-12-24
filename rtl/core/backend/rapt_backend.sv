@@ -199,6 +199,8 @@ module rapt_backend #(
   logic [2:0] vector_viq_count;
   /* verilator lint_on UNUSEDSIGNAL */
   logic vector_post_commit_busy, vector_auth_head_valid, vector_auth_is_memory;
+  logic vector_fixed_pending  /* verilator public_flat_rd */;
+  logic vector_irq_wait;
   logic [VectorTagBits-1:0] vector_auth_head_tag;
   logic [4:0] vector_auth_frs1;
   logic [31:0] vector_vreg_wr_busy;
@@ -210,10 +212,11 @@ module rapt_backend #(
   logic vector_head_valid, vector_head_safe;
 
   localparam int VectorIndexBits = $clog2(rapt_pkg::VectorLength) + 1;
-  logic vector_mem_ready, vector_mem_write, vector_mem_probe;
+  logic vector_mem_ready, vector_mem_write, vector_mem_probe, vector_mem_pair_more;
   logic [XLEN-1:0] vector_mem_addr;
-  logic [1:0] vector_mem_size;
-  logic [63:0] vector_mem_wdata, vector_mem_rdata;
+  localparam int VectorMemBits = `RAPT_VLSU_MEM_BITS;
+  logic [$clog2(VectorMemBits/16)-1:0] vector_mem_size;
+  logic [VectorMemBits-1:0] vector_mem_wdata, vector_mem_rdata;
   logic [VectorTagBits-1:0] vector_mem_tag, vector_mem_rsp_tag;
   logic [VectorIndexBits-1:0] vector_mem_index, vector_mem_rsp_index;
   /* verilator lint_off UNUSEDSIGNAL */
@@ -222,7 +225,7 @@ module rapt_backend #(
   /* verilator lint_on UNUSEDSIGNAL */
   logic [2:0] vector_mem_field, vector_mem_rsp_field;
   logic vector_mem_rsp_valid, vector_mem_rsp_ready, vector_mem_rsp_probe;
-  logic vector_mem_fault, vector_mem_nonidempotent, vector_mem_response_dropped;
+  logic vector_mem_retry, vector_mem_fault, vector_mem_nonidempotent, vector_mem_response_dropped;
   logic [XLEN-1:0] vector_mem_cause, vector_mem_tval;
   logic vector_drain_request;
 
@@ -352,7 +355,10 @@ module rapt_backend #(
       end
     end
   end
-  wire vector_issue_rewound = recovery.fast_rewind
+  // Cancel the speculative suffix on the same registered redirect that
+  // cancels its ALQ producers. Waiting for checkpoint restoration would put
+  // live branch resolution on the VIQ grant and FP preview cancel paths.
+  wire vector_issue_rewound = recovery.redirect_valid
       && `RAPT_ROB_YOUNGER(vector_issue.dest, recovery.owner, recovery.head);
   wire vector_cmd_valid = vector_issue.valid && !vector_issue_rewound;
   // Only capacity participates in ALQ selection. Reset and flush already
@@ -380,7 +386,7 @@ module rapt_backend #(
   assign vector_drain_request = vector_auth_head_valid && vector_auth_is_memory
       && vector_head_valid && (vector_auth_head_tag == vector_auth_tag)
       && !cmu_bcast.flush_pipe;
-  assign vector_head_safe = !cmu_bcast.flush_pipe
+  assign vector_head_safe = !cmu_bcast.flush_pipe && !vector_irq_wait
       && (!vector_auth_is_memory || (vector_drain_request && vector_mem_quiescent));
   assign vector_frs1 = vector_auth_frs1;
   assign vector_command_metadata = {vector_issue.uop.pc, vector_issue.prd, vector_issue.uop.rd};
@@ -462,7 +468,7 @@ module rapt_backend #(
       .kill_valid(1'b0),
       .kill_tag('0),
       .flush_spec_valid(cmu_bcast.flush_pipe),
-      .rewind_valid(recovery.fast_rewind),
+      .rewind_valid(recovery.redirect_valid),
       .rewind_owner(recovery.owner),
       .rewind_head(recovery.head),
       .auth_head_valid(vector_auth_head_valid),
@@ -473,6 +479,7 @@ module rapt_backend #(
       .kill_blocked(vector_kill_blocked),
       .busy(vector_busy),
       .post_commit_busy(vector_post_commit_busy),
+      .fixed_pending(vector_fixed_pending),
       .vreg_wr_busy(vector_vreg_wr_busy),
       .viq_count(vector_viq_count),
       .rsp_valid(vector_response_valid),
@@ -492,6 +499,7 @@ module rapt_backend #(
       .mem_ready(vector_mem_ready),
       .mem_write(vector_mem_write),
       .mem_probe(vector_mem_probe),
+      .mem_pair_more(vector_mem_pair_more),
       .mem_addr(vector_mem_addr),
       .mem_size(vector_mem_size),
       .mem_wdata(vector_mem_wdata),
@@ -505,6 +513,7 @@ module rapt_backend #(
       .mem_rsp_field(vector_mem_rsp_field),
       .mem_rsp_probe(vector_mem_rsp_probe),
       .mem_rdata(vector_mem_rdata),
+      .mem_retry(vector_mem_retry),
       .mem_fault(vector_mem_fault),
       .mem_non_idempotent(vector_mem_nonidempotent),
       .mem_cause(vector_mem_cause),
@@ -561,7 +570,7 @@ module rapt_backend #(
   logic [VectorIndexBits-1:0] vector_mem_rsp_index;
   logic [2:0] vector_mem_rsp_field;
   logic [63:0] vector_mem_rdata;
-  logic vector_mem_fault, vector_mem_nonidempotent;
+  logic vector_mem_retry, vector_mem_fault, vector_mem_nonidempotent;
   logic [XLEN-1:0] vector_mem_cause, vector_mem_tval;
   /* verilator lint_on UNUSEDSIGNAL */
   wire vector_drain_request = 1'b0, vector_response_valid = 1'b0, direct_writeback = 1'b0;
@@ -574,6 +583,7 @@ module rapt_backend #(
   wire [63:0] vector_mem_wdata = '0;
   wire [VectorTagBits-1:0] vector_mem_tag = '0;
   wire [VectorIndexBits-1:0] vector_mem_index = '0;
+  wire vector_mem_pair_more = 1'b0;
   wire [2:0] vector_mem_field = '0;
   wire vector_mem_rsp_ready = 1'b1;
 `endif
@@ -613,6 +623,7 @@ module rapt_backend #(
       .vector_mem_valid(vector_mem_valid),
       .vector_mem_write(vector_mem_write),
       .vector_mem_probe(vector_mem_probe),
+      .vector_mem_pair_more(vector_mem_pair_more),
       .vector_mem_addr(vector_mem_addr),
       .vector_mem_size(vector_mem_size),
       .vector_mem_wdata(vector_mem_wdata),
@@ -643,6 +654,7 @@ module rapt_backend #(
       .vector_mem_rsp_field(vector_mem_rsp_field),
       .vector_mem_rsp_probe(vector_mem_rsp_probe),
       .vector_mem_rdata(vector_mem_rdata),
+      .vector_mem_retry(vector_mem_retry),
       .vector_mem_fault(vector_mem_fault),
       .vector_mem_nonidempotent(vector_mem_nonidempotent),
       .vector_mem_cause(vector_mem_cause),
@@ -825,8 +837,20 @@ module rapt_backend #(
 
   logic drain_completion;
   if (RegisteredDrainCompletion) begin : g_registered_drain
-    // The integrated memory drain already registers the complete ordering point.
-    assign drain_completion = writeback_done && !vector_post_commit_busy;
+    // Sample the vector fence in parallel with the memory drain. Include a
+    // grant on this edge so a newly irrevocable owner cannot slip behind an
+    // idle sample. Keep the live fixed-point fence at retirement for vxsat.
+`ifdef RAPT_V_EXTENSION
+    logic vector_drained_q;
+    always_ff @(posedge clock) begin
+      vector_drained_q <= !reset && !vector_post_commit_busy && !vector_authorize_ready;
+    end
+    assign drain_completion = writeback_done && vector_drained_q;
+    `RAPT_SVA_IMPLY(clock, reset, VECTOR_DRAIN_OWNERSHIP, drain_completion,
+                    !vector_post_commit_busy)
+`else
+    assign drain_completion = writeback_done;
+`endif
   end else begin : g_live_drain
     // Standalone clients may provide live cache status. Capture that status and
     // SQ quiescence together, and discard it when its serialized owner leaves.
@@ -901,6 +925,8 @@ module rapt_backend #(
       .SteerCandidates(SteerCandidates)
   ) rou (
 `ifdef RAPT_V_EXTENSION
+      .vector_fixed_pending,
+      .vector_irq_wait,
       .fp_scalar_rs1_addr(vector_frs1),
       .fp_scalar_rs1_data(vector_fp_scalar),
 `endif

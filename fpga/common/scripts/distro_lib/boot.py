@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.parse
 
-from board_dtb import STORAGE_BUSES, rewrite_io_dtb
+from board_dtb import STORAGE_BUSES, initrd_address, rewrite_io_dtb
 from ebbr_firmware import inject_rng_seed
 
 ALLOWED_BLOCK_ROOTS = (
@@ -136,6 +136,11 @@ def check(args):
         "bundle belongs to another board",
     )
     board_cfg = record.get("board_configuration") or record.get("native_configuration", {})
+    if board_cfg.get("virtio_blk") and "initrd.img" in record["files"]:
+        distro.require(
+            record.get("initrd_address") == hex(initrd_address(board_cfg)),
+            "rebuild the bundle to place the initrd above the local VirtIO disk",
+        )
     net = distro.network_profile(board_cfg)
     distro.require(record["network"] == net, "bundle Ethernet profile changed")
     if board_cfg.get("virtio_net") or board_cfg.get("qemu_bridge"):
@@ -184,7 +189,7 @@ def check(args):
             "initrd.img" in record["files"] and (directory / "initrd.img").is_file(),
             "squashfs bundle is missing initrd.img",
         )
-        phram_node = f"/phram@{distro.INITRD_ADDRESS + distro.PHRAM_OFFSET:x}"
+        phram_node = f"/phram@{initrd_address(board_cfg) + distro.PHRAM_OFFSET:x}"
         distro.require(
             get(phram_node, "compatible") == "phram",
             "squashfs bundle DTB lacks phram rootfs node",
@@ -452,12 +457,12 @@ def boot(args):
                 args.port, directory / "fw_payload.bin", dtb, Path(temporary),
                 args.server, args.boot_ip, args.tftp_port,
                 wait_ready=args.wait_ready, console=args.console,
-                network=net, initrd=initrd,
+                network=net, initrd=initrd, initrd_start=initrd_address(board_cfg),
             )
             return
         rom = [sys.executable, distro.REPO / "fpga/common/scripts/upload.py", "--port", args.port]
         wait_ready = ["--wait-ready"] if args.wait_ready else []
-        initrd_image = ["--image", f"{distro.INITRD_ADDRESS:#x}:{initrd}"] if initrd else []
+        initrd_image = ["--image", f"{initrd_address(board_cfg):#x}:{initrd}"] if initrd else []
         if args.upload_baud != 115200:
             import fast_upload
 
