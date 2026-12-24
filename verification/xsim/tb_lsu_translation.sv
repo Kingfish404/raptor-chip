@@ -351,6 +351,59 @@ rapt_lsu #(
     cases++;
   endtask
 
+  // Doubleword stores put 8-n bytes in one page and n in the next. PMP entry 0
+  // ends `last` bytes into the second page and no entry allows what follows.
+  task automatic store_page_pmp;
+    localparam int Grain = 1 << `RAPT_PMP_GRANULARITY_LOG2;
+    pmp_update.cfg_r = 3;
+    pmp_update.mode_off = ~`RAPT_PMP_NUM'(3);
+    pmp_update.mode_tor = 1;
+    pmp_update.mode_napot = 2;
+    for (int last = 0; last <= 8; last += 4) begin
+      pmp_update.addr_we = 1;
+      pmp_update.cfg_we = 3;
+      pmp_update.addr_idx = 0;
+      pmp_update.raw_addr = $bits(pmp_update.raw_addr)'((PA + XLEN'(4096 + last)) >> 2);
+      tick(1);
+      pmp_update.addr_idx = 1;
+      pmp_update.raw_addr = $bits(pmp_update.raw_addr)'((RootPage << 10) | 'h1ff);
+      pmp_update.napot_mask = $bits(pmp_update.napot_mask)'('h3ff);
+      tick(1);
+      pmp_update.addr_we = 0;
+      pmp_update.cfg_we = 0;
+      // The second round finds both pages in the TLB.
+      for (int round = 0; round < 2; round++)
+      for (int n = 1; n < 8; n++) begin
+        dispatch[0] = '0;
+        dispatch[0].uop.execute.memory.store = 1;
+        dispatch[0].uop.execute.int_op.alu = `RAPT_SD_WSTRB;
+        dispatch[0].uop.execute.fp.valid = XLEN == 32;
+        dispatch[0].uop.execute.fp.op = `RAPT_FP_OP_FSD;
+        dispatch[0].op1 = VA + XLEN'(4096 - 8 + n);
+        disp_ioq.accept[0] = 1;
+        tick(1);
+        disp_ioq.accept[0] = 0;
+        for (int c = 0; c < 200 && !exu_ioq_bcast.valid; c++) tick(1);
+        check(exu_ioq_bcast.valid && exu_ioq_bcast.trap == (n > last / Grain * Grain), $sformatf(
+              "store with %0d bytes in the second page, PMP allows %0d: valid=%0d trap=%0d cause=%0d",
+              n,
+              last / Grain * Grain,
+              exu_ioq_bcast.valid,
+              exu_ioq_bcast.trap,
+              exu_ioq_bcast.cause
+              ));
+        if (exu_ioq_bcast.trap)
+          check(exu_ioq_bcast.cause == 7 && exu_ioq_bcast.tval == VA + 4096,
+                "fault in the second page lost its cause or address");
+        cmu_bcast.flush_pipe = 1;
+        tick(1);
+        cmu_bcast.flush_pipe = 0;
+        tick(2);
+        cases++;
+      end
+    end
+  endtask
+
   initial begin
     init_cmu_bcast_defaults();
     init_csr_bcast_defaults(`RAPT_PRIV_M, '0, 1'b1);
@@ -406,6 +459,11 @@ rapt_lsu #(
     csr_bcast.dmmu_en = 1;
     csr_bcast.satp_ppn = $bits(csr_bcast.satp_ppn)'(RootPage);
     csr_bcast.menvcfg_pbmte = 0;
+    if ($test$plusargs("STORE_PAGE_PMP")) begin
+      store_page_pmp();
+      $display("PASS: page-crossing store PMP bytes XLEN=%0d cases=%0d", XLEN, cases);
+      $finish;
+    end
     for (int b = 0; b < 64; b++) memory_bytes[b] = 0;
     memory_bytes[0] = 7;
     for (int b = 0; b < 16; b++) memory_bytes[16+b] = 8'((b + 1) * 17);

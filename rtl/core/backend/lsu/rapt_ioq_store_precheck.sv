@@ -288,7 +288,11 @@ module rapt_ioq_store_precheck #(
 
   assign exu_l1d_vaddr = ioq_mmu_second[ioq_head]
       ? {head_store_hi_page_q, 12'b0} : head_store_vaddr;
-  assign exu_l1d_walu = head_store_walu;
+  // The L1D takes the size of its PMP check from this strobe. PMP grains hold at
+  // least four bytes, so a word is exact for up to four bytes in the second page
+  // and the doubleword for more.
+  assign exu_l1d_walu = ioq_mmu_second[ioq_head] && head_store_hi_bytes <= 4
+      ? `RAPT_SW_WSTRB : head_store_walu;
   assign exu_l1d_misaligned = |(head_store_vaddr & XLEN'(head_store_size - 1'b1));
   assign exu_l1d_cmo_mgmt = head_is_cbo_mgmt;
   assign exu_l1d_valid = head_store_addr_valid_q && ioq_wen[ioq_head]
