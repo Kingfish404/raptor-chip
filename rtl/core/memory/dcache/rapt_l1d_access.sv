@@ -72,6 +72,12 @@ module rapt_l1d_access #(
       default:        store_size_m1 = 4'd3;
     endcase
   end
+  // The bytes behind the page end belong to the request for the second page,
+  // which has its own translation. Check only the bytes in this page.
+  logic [12:0] store_end;
+  logic [3:0] store_page_size_m1;
+  assign store_end = {1'b0, store_addr[11:0]} + 13'(store_size_m1);
+  assign store_page_size_m1 = store_end[12] ? 4'(13'd4095 - {1'b0, store_addr[11:0]}) : store_size_m1;
   logic pmp_store_fault_mmu_w;
   logic pmp_store_fault_mmu_r;
   assign pmp_store_fault_mmu = cmo_mgmt
@@ -163,7 +169,7 @@ module rapt_l1d_access #(
   assign check_addr[WalkCheck] = ptw_addr;
   assign check_size_m1[LoadCheck] = ShareLoadWalk && ptw_check_active
       ? 4'(XLEN / 8 - 1) : load_size_m1;
-  assign check_size_m1[StoreCheck] = store_size_m1;
+  assign check_size_m1[StoreCheck] = store_page_size_m1;
   assign check_size_m1[WalkCheck] = 4'(XLEN / 8 - 1);
   assign check_priv[LoadCheck] = ShareLoadWalk && ptw_check_active
       ? ptw_context.eff_priv : load_context.eff_priv;
