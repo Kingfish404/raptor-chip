@@ -437,8 +437,11 @@ module rapt_coherence_hub #(
   end
 
   logic [NHARTS-1:0] cbo_elig;
+  // A queued CBO also starts while a hart holds the atomic lock: the owner's
+  // read of that block waits for it (rd_cbo_hazard), so deferring it would
+  // deadlock. It only sends probes, the owner's update stays atomic.
   assign cbo_elig = (!DirectHart && wr_state_q == WR_IDLE && !l2_probe_busy
-      && !dma_block_harts && !amo_owner_valid_q && !amo_next_valid)
+      && !dma_block_harts && !amo_next_valid)
       ? (cbo_pending & ~cbo_rd_lock_hazard) : '0;
 
   always_comb begin

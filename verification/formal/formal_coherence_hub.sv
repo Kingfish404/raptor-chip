@@ -417,8 +417,8 @@ module formal_coherence_hub #(
       assert ((wr_rsp_valid_o & (wr_rsp_valid_o - NHARTS'(1))) == '0);
 
       // 2. Atomic lock exclusivity: only the lock owner may accept or issue writes
-      if (dut.amo_owner_valid_q && (dut.wr_state_q != 3'd0)) begin
-        assert (!dut.wr_is_cbo_q);
+      //    (a CBO writes nothing and may run under the lock)
+      if (dut.amo_owner_valid_q && (dut.wr_state_q != 3'd0) && !dut.wr_is_cbo_q) begin
         assert (dut.amo_owner_q == dut.wr_hart_q);
       end
       for (int h = 0; h < NHARTS; h++) begin
