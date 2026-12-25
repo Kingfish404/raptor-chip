@@ -225,6 +225,9 @@ module rapt_coherence_hub #(
   logic                  amo_owner_valid_q;
   logic [   HartW-1:0]   amo_owner_q;
   logic [   HartW-1:0]   amo_rr_q;
+  // Writes of other harts that wait when the lock is given back go before the
+  // next lock: a loop of atomics must not starve them.
+  logic [  NHARTS-1:0]   wr_turn_q;
 
   logic amo_next_valid;
   always_comb begin
@@ -241,7 +244,7 @@ module rapt_coherence_hub #(
     amo_next_valid = 1'b0;
     amo_next_hart  = '0;
     if (!dma_hold_o && !mmio_read_live && !mmio_write_live && !device_request
-        && !(dma_waiting && dma_turn_q)
+        && !(dma_waiting && dma_turn_q) && (wr_turn_q & wr_req_valid_i) == '0
         && !amo_owner_valid_q && wr_state_q == WR_IDLE) begin
       for (int i = 0; i < NHARTS; i++) begin
         automatic int idx = (int'(amo_rr_q) + i) % NHARTS;
@@ -807,6 +810,7 @@ module rapt_coherence_hub #(
       amo_owner_valid_q <= 1'b0;
       amo_owner_q       <= '0;
       amo_rr_q          <= '0;
+      wr_turn_q         <= '0;
       rd_fifo_id        <= '0;
       rd_fifo_head      <= '0;
       rd_fifo_tail      <= '0;
@@ -844,11 +848,13 @@ module rapt_coherence_hub #(
         if (!atomic_lock_req_i[amo_owner_q]) begin
           amo_owner_valid_q <= 1'b0;
           amo_rr_q <= (int'(amo_owner_q) == NHARTS - 1) ? '0 : amo_owner_q + HartW'(1);
+          wr_turn_q <= wr_req_valid_i & ~(NHARTS'(1) << amo_owner_q);
         end
       end else if (amo_next_valid) begin
         amo_owner_valid_q <= 1'b1;
         amo_owner_q       <= amo_next_hart;
       end
+      if (wr_state_q == WR_IDLE && wr_pick_valid) wr_turn_q[wr_pick_hart] <= 1'b0;
 
       // Read arbiter lock / round-robin advance
       if (rd_grant_valid) begin
