@@ -26,7 +26,7 @@ if '--dump-defines' in args:
     xlen = 64 if '-DRAPT_RV64' in args else 32
     print(f'`define RAPT_XLEN {xlen}')
     print('`define RAPT_PADDR_BITS 32')
-    print(f'`define RAPT_PMPADDR_BITS {30 if xlen == 64 else 32}')
+    print('`define RAPT_PMPADDR_BITS 30')
     print('`define RAPT_VLEN 128')
     print('`define RAPT_VRF_BANK_BITS 64')
     print('`define RAPT_VRF_BANKS 2')

@@ -21,9 +21,9 @@ def main():
             (work / "generated").mkdir()
             (work / "generated/autoconf.h").write_text(
                 "#define CONFIG_ISA_riscv 1\n" +
-                f"#define CONFIG_RV_PMP_GRANULARITY_LOG2 {args.granularity_log2}\n" +
-                ("#define CONFIG_ISA64 1\n#define CONFIG_RV64 1\n"
-                 "#define CONFIG_RV_PMPADDR_BITS 30\n" if xlen == 64 else ""))
+                f"#define CONFIG_RV_PMP_GRANULARITY_LOG2 {args.granularity_log2}\n"
+                "#define CONFIG_RV_PMPADDR_BITS 30\n" +
+                ("#define CONFIG_ISA64 1\n#define CONFIG_RV64 1\n" if xlen == 64 else ""))
             command = ["cc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
                        "-Wno-unused-parameter", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                        "-D__GUEST_ISA__=riscv", "-I" + str(work),

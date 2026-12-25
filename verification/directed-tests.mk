@@ -489,7 +489,7 @@ $(eval $(call DIRECTED_TEST,l2-pbmt-rv64,l2_pbmt_rv64,tb_l2_pbmt,,-d RAPT_RV64 -
 $(eval $(call DIRECTED_TEST,l1i-access-sizes-rv32 l1i-access-sizes-rv64,$$(subst \
   -,_,$$@),tb_l1i_access_sizes,,$$(if $$(findstring rv64,$$@),-d RAPT_RV64)))
 $(eval $(call DIRECTED_TEST,pmp-endpoint-rv64,pmp_endpoint_rv64,tb_pmp_endpoint,,-d RAPT_RV64))
-$(eval $(call DIRECTED_TEST,csr-pmp-address-rv64,csr_pmp_address_rv64,tb_csr_pmp_address,,-d RAPT_RV64))
+$(eval $(call XLEN_TEST,csr-pmp-address,tb_csr_pmp_address))
 $(eval $(call DIRECTED_TEST,ptw-kill-drain-rv64,ptw_kill_drain_rv64,tb_ptw_kill_drain,,-d RAPT_RV64 \
   -d RAPT_ASSERT_EN))
 $(eval $(call DIRECTED_TEST,idu-m-encodings-rv32 idu-m-encodings-rv64,$$(subst \

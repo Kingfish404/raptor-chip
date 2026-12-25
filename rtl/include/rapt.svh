@@ -413,11 +413,7 @@
 // Implemented pmpaddr width follows the platform PA width (pmpaddr stores
 // address bits [PADDR_BITS-1:2]). Unimplemented high CSR bits read as zero.
 `ifndef RAPT_PMPADDR_BITS
-`ifdef RAPT_RV64
 `define RAPT_PMPADDR_BITS (`RAPT_PADDR_BITS - 2)
-`else
-`define RAPT_PMPADDR_BITS 32
-`endif
 `endif
 
 // Implemented PC width. RV64 PCs, fetch targets and their predictions are held
