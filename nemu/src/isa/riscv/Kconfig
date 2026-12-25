@@ -15,16 +15,18 @@ config RV_ASID_BITS
     bits read as zero; MODE and PPN retain their existing WARL behavior.
 
 config RV_PMPADDR_BITS
-  int "Implemented RV64 pmpaddr bits"
-  depends on RV64
-  range 1 54
-  default 54
+  int "Implemented pmpaddr bits"
+  range 1 54 if RV64
+  range 1 32
+  default 54 if RV64
+  default 32
   help
     pmpaddr holds physical-address bits [N+1:2]. The architectural maximum
-    for RV64 is 54 (56-bit physical addresses). Set to 30 for the Raptor
-    reference model, whose RTL implements 32 physical-address bits
-    (RAPT_PADDR_BITS). Configurable Raptor references use 30..36
-    for PA 32..38. Unimplemented high bits read as zero.
+    is 54 for RV64 (56-bit physical addresses) and 32 for RV32 (34-bit
+    physical addresses). Set to 30 for the Raptor reference model, whose
+    RTL implements 32 physical-address bits (RAPT_PADDR_BITS). Configurable
+    RV64 Raptor references use 30..36 for PA 32..38. Unimplemented high
+    bits read as zero.
 
 config RV_PC_BITS
   int "Implemented RV64 PC bits"
