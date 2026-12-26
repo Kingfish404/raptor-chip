@@ -467,7 +467,9 @@ module rapt_decode_slot #(
       || (decoded.uop.execute.memory.atomic && inst_idu[14:12] == `RAPT_F3_AMO_W_);
   // Pure non-trapping integer ops whose architectural result is unconditionally
   // zero (rd != x0). Rename maps these directly to hardwired-zero p0 without
-  // consuming a free physical register or an integer issue slot.
+  // consuming a free physical register or an integer issue slot. Only x0 may be
+  // a source: xor rd, a1, a1 is zero too, but it carries a syntactic dependency
+  // on a1 that orders memory accesses (RVWMO ppo rules 9 to 13).
   wire [6:0] z_opc = inst_idu[6:0];
   wire [2:0] z_f3 = inst_idu[14:12];
   wire [6:0] z_f7 = inst_idu[31:25];
@@ -475,21 +477,17 @@ module rapt_decode_slot #(
   wire [4:0] z_rs2 = inst_idu[24:20];
   wire z_imm12_zero = inst_idu[31:20] == 12'd0;
   wire z_lui = z_opc == `RAPT_OP_LUI___ && inst_idu[31:12] == 20'd0;
-  wire z_op_imm = z_opc == `RAPT_OP_I_TYPE_ && z_imm12_zero && (
-      (z_f3 == 3'b111)
-      || (z_rs1 == 5'd0 && (z_f3 == 3'b000 || z_f3 == 3'b100 || z_f3 == 3'b110)));
+  wire z_op_imm = z_opc == `RAPT_OP_I_TYPE_ && z_rs1 == 5'd0 && z_imm12_zero
+      && (z_f3 == 3'b000 || z_f3 == 3'b100 || z_f3 == 3'b110 || z_f3 == 3'b111);
   wire z_op_imm32 = z_opc == `RAPT_OP_IW_TYPE && z_f3 == 3'b000
       && z_rs1 == 5'd0 && z_imm12_zero;
-  wire z_op_reg = z_opc == `RAPT_OP_R_TYPE_ && (
-      (z_f7 == 7'b0000000 && (
-          (z_f3 == 3'b000 && z_rs1 == 5'd0 && z_rs2 == 5'd0)
-          || (z_f3 == 3'b100 && z_rs1 == z_rs2)
-          || (z_f3 == 3'b110 && z_rs1 == 5'd0 && z_rs2 == 5'd0)
-          || (z_f3 == 3'b111 && (z_rs1 == 5'd0 || z_rs2 == 5'd0))))
-      || (z_f7 == 7'b0100000 && z_f3 == 3'b000 && z_rs1 == z_rs2));
-  wire z_op_reg32 = z_opc == `RAPT_OP_RW_TYPE && z_f3 == 3'b000 && (
-      (z_f7 == 7'b0000000 && z_rs1 == 5'd0 && z_rs2 == 5'd0)
-      || (z_f7 == 7'b0100000 && z_rs1 == z_rs2));
+  wire z_op_reg = z_opc == `RAPT_OP_R_TYPE_ && z_rs1 == 5'd0 && z_rs2 == 5'd0 && (
+      (z_f7 == 7'b0000000
+          && (z_f3 == 3'b000 || z_f3 == 3'b100 || z_f3 == 3'b110 || z_f3 == 3'b111))
+      || (z_f7 == 7'b0100000 && z_f3 == 3'b000));
+  wire z_op_reg32 = z_opc == `RAPT_OP_RW_TYPE && z_f3 == 3'b000
+      && z_rs1 == 5'd0 && z_rs2 == 5'd0
+      && (z_f7 == 7'b0000000 || z_f7 == 7'b0100000);
   assign decoded.uop.execute.int_op.zero_idiom = !ifu_trap && !decode_trap
       && decoded.uop.rd != '0 && (z_lui || z_op_imm || z_op_imm32 || z_op_reg || z_op_reg32);
   assign decoded.uop.execute.int_op.alu = fp_load_h ? (`RAPT_ALU_LH__)

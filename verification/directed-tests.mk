@@ -169,6 +169,7 @@ $(eval $(call XLEN_TEST,l1i-reset-dominance,tb_l1i_reset_dominance,,-d RAPT_ASSE
 $(eval $(call XLEN_TEST,l1i-response-error,tb_l1i_response_error,,-d RAPT_ASSERT_EN,$$(L1I_ERROR_PLUSARGS)))
 $(eval $(call XLEN_TEST,l1i-mapping-epoch,tb_l1i_mapping_epoch,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,idu-hints,tb_idu_hints))
+$(eval $(call XLEN_TEST,idu-zero-idioms,tb_idu_zero_idioms))
 $(eval $(call XLEN_TEST,sq-context,tb_sq_context,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,sq-branch-context,tb_sq_branch_context,,-d RAPT_ASSERT_EN -d RAPT_LSU_TB_CMU))
 $(eval $(call XLEN_TEST,sq-atomic-context,tb_sq_atomic_context,,-d RAPT_ASSERT_EN -d RAPT_LSU_TB_CMU))
