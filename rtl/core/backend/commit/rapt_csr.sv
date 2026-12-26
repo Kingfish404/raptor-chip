@@ -845,6 +845,9 @@ module rapt_csr #(
       if (hpm3_overflow_pulse) begin
         csr_state[MIP____][`RAPT_CSR_MIE_LCOFIE] <= 1'b1;
       end
+      if (rou_csr.debug_resume && rou_csr.resume_prv != `RAPT_PRIV_M) begin
+        csr_state[MSTATUS][`RAPT_CSR_MSTATUS_MPRV] <= 1'b0;
+      end
       if (rou_csr.valid || rou_csr.debug_access) begin
         if (rou_csr.valid && rou_csr.fp_flags_valid) begin
           csr_state[FCSR][4:0] <= csr[FCSR][4:0] | rou_csr.fp_flags;
