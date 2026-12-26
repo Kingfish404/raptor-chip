@@ -14,7 +14,8 @@
 //   5. Shared tag port aliasing: a bus store miss completing during
 //      wb_probe_mode must not read wb_set's tag and trigger a false hit_w
 //   6. Probes that hit every refill of a line must make a younger load read
-//      again, but must not starve the oldest load
+//      again, but must not starve the oldest load. Without the miss table, the
+//      younger load must give its request back each time
 module tb_l1d_dma_coherence #(
     parameter bit L2Inclusive = 1'b0
 );
@@ -500,9 +501,16 @@ module tb_l1d_dma_coherence #(
     end
   endtask
 
+  int load_retries;
+  always_ff @(posedge clock) begin
+    if (reset) load_retries <= 0;
+    else if (lsu_l1d.rvalid && lsu_l1d.rretry) load_retries <= load_retries + 1;
+  end
+
   // Another hart changes the line during each of the first refills, so each of
   // them gets a probe. The oldest load may take the data in flight, a younger
-  // load must not. The table of misses is used with miss_table.
+  // load must not. The table of misses is used with miss_table. This test repeats
+  // the request itself when a load gives it back.
   task automatic test_probed_refills(input bit oldest, input bit miss_table);
     localparam int Probes = 6;
     logic [XLEN-1:0] expected;
@@ -563,6 +571,8 @@ module tb_l1d_dma_coherence #(
       hold_rd_rsp = 1'b0;
       if (!done) $fatal(1, "probed load does not complete");
       if (oldest && refills > 2) $fatal(1, "probes starve the oldest load: %0d refills", refills);
+      if (load_retries != (oldest || miss_table ? 0 : Probes))
+        $fatal(1, "load gives its request back %0d times", load_retries);
       wait_idle(80);
       $display("PASS: RV%0d %0s load with probed refills (miss table %0d): %0d refills", XLEN,
                oldest ? "oldest" : "younger", miss_table, refills);

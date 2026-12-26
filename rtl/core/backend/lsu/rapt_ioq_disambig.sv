@@ -30,6 +30,7 @@ module rapt_ioq_disambig #(
     input logic [XLEN-1:0] ioq_eff_addr[IOQ_SIZE],
     input logic [IOQ_SIZE-1:0] ioq_addr_ready,
     input logic [IOQ_SIZE-1:0] ioq_complete,
+    input logic [IOQ_SIZE-1:0] ioq_needs_ordered,
     input logic [IOQ_SIZE-1:0] ioq_cancel_mask,
     input logic [IOQ_SIZE-1:0] alloc_valid_mask,
     input logic [IOQ_SIZE-1:0] ioq_mdp_wait,
@@ -154,15 +155,18 @@ module rapt_ioq_disambig #(
         && |(older_slots[e] & resolved_stores & ioq_overlap[e]);
     assign ioq_older_memory_blk_comb[e] = (|(older_slots[e] & barriers))
         || (ioq_valid[e] && |(older_slots[e] & stores & ioq_overlap[e]));
+    // A load that gave its request back reads later. Younger loads of the same
+    // bytes must wait for it, as they could return an older value otherwise.
+    wire older_retry_overlap = |(older_slots[e] & ioq_needs_ordered & ioq_overlap[e]);
     if (SpecLoadBypass) begin : g_spec_blk
-      assign ioq_issue_memory_blk[e] = (|(older_slots[e] & hard_barriers))
+      assign ioq_issue_memory_blk[e] = (|(older_slots[e] & hard_barriers)) || older_retry_overlap
           || older_resolved_overlap
           || (ioq_older_unresolved_store[e] && ioq_mdp_wait[e]);
       assign spec_overlap_hit[e] = ioq_valid[e] && ioq_spec_issued[e] && older_resolved_overlap;
       assign spec_kill_live[e] = ioq_spec_poison[e] || spec_overlap_hit[e];
       assign spec_replay_done[e] = ioq_valid[e] && ioq_complete[e] && spec_kill_live[e];
     end else begin : g_nospec_blk
-      assign ioq_issue_memory_blk[e] = ioq_older_memory_blk_comb[e];
+      assign ioq_issue_memory_blk[e] = ioq_older_memory_blk_comb[e] || older_retry_overlap;
       assign spec_overlap_hit[e] = 1'b0;
       assign spec_kill_live[e] = 1'b0;
       assign spec_replay_done[e] = 1'b0;

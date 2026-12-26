@@ -965,7 +965,9 @@ module rapt_lsu_ioq #(
   always_ff @(posedge clock) begin
     ioq_full_r <= (&ioq_valid);
 
-    if (!load_req_valid_q || exu_lsu.rready || exu_lsu.rretry || exu_lsu.rmiss) begin
+    // A retry blocks younger loads from the next cycle on, so it takes no request.
+    if (exu_lsu.rretry) load_req_valid_q <= 1'b0;
+    else if (!load_req_valid_q || exu_lsu.rready || exu_lsu.rmiss) begin
       load_req_valid_q <= dispatch_load_found || load_req_sel_valid;
       // The SQ generates later beats while this request is held.
       load_req_pmm_q <= pma_mode;
