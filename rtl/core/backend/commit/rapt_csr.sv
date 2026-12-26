@@ -506,7 +506,7 @@ module rapt_csr #(
       `RAPT_CSR_MIP____: exu_csr.rdata = mip_eff;
       `RAPT_CSR_MCYCLE_, `RAPT_CSR_CYCLE__: exu_csr.rdata = csr[MCYCLE_];
       `RAPT_CSR_MCYCLEH, `RAPT_CSR_CYCLEH_: exu_csr.rdata = XLEN == 32 ? csr[MCYCLEH] : '0;
-      `RAPT_CSR_TIME___: exu_csr.rdata = (HypEn64 && virt_q)
+      `RAPT_CSR_TIME___: exu_csr.rdata = (HypEn64 && virt_q && !rou_csr.debug_access)
           ? XLEN'(mtime_i + 64'(htimedelta_q)) : XLEN'(mtime_i);
       `RAPT_CSR_TIMEH__: exu_csr.rdata = XLEN == 32 ? XLEN'(mtime_i[63:32]) : '0;
       `RAPT_CSR_MINSTRET, `RAPT_CSR_INSTRET_: exu_csr.rdata = csr[MINSTRET];
