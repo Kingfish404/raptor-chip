@@ -128,6 +128,7 @@ module rapt_dm #(
   wire control_write = dmi_req && dmi_wr && dmi_addr == AddrDmcontrol;
   wire [3:0] next_sel = NHARTS == 1 ? '0 : 4'(HartIdxW'(dmi_wdata[19:16]));
   localparam int PcBits = `RAPT_PC_BITS_OF(XLEN);
+  localparam bit HypEn64 = rapt_pkg::HypervisorEnable && (XLEN == 64);
 
   logic [31:0] hart_dcsr[NHARTS];
   logic [XLEN-1:1] hart_dpc[NHARTS];
@@ -279,6 +280,7 @@ module rapt_dm #(
       end else begin
         if (reg_write && cmd_is_dcsr) begin
           hart_dcsr[h][15:9] <= data_q[0][15:9] & 7'b1011111;
+          hart_dcsr[h][5] <= HypEn64 && data_q[0][5];
           hart_dcsr[h][2] <= data_q[0][2];
           hart_dcsr[h][1:0] <= data_q[0][1:0] == 2'd2 ? 2'd3 : data_q[0][1:0];
         end
@@ -287,6 +289,7 @@ module rapt_dm #(
         if (dmactive_q && entering) begin
           hart_dcsr[h][8:6] <= reset_halt_vec_q[h] && !haltreq_vec_q[h]
               ? 3'd5 : debug.cause[h*3+:3];
+          hart_dcsr[h][5] <= HypEn64 && debug.virt[h];
           hart_dcsr[h][1:0] <= debug.prv[h*2+:2];
         end
         if (reg_write && cmd_is_dscr0) dscratch0[h] <= abstract_wdata;
@@ -301,6 +304,7 @@ module rapt_dm #(
     assign debug.resume_valid[h] = dmactive_q && !hart_unavailable_i && resume_pending_vec_q[h];
     assign debug.resume_pc[h*PcBits+:PcBits] = PcBits'({hart_dpc[h], 1'b0});
     assign debug.resume_prv[h*2+:2] = hart_dcsr[h][1:0];
+    assign debug.resume_virt[h] = hart_dcsr[h][5];
     `RAPT_SVA_NEXT(clock, reset || !dmactive_q || hart_unavailable_i, DM_RESUME_STABLE,
                    debug.resume_valid[h] && !debug.resume_ack[h], debug.resume_valid[h] && $stable(
                    debug.resume_pc[h*PcBits+:PcBits]))

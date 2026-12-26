@@ -85,6 +85,7 @@ module rapt_rou_commit_out #(
     input logic debug_resume_flush,
     input logic [PcW-1:0] debug_resume_pc,
     input logic [1:0] debug_resume_prv,
+    input logic debug_resume_virt,
     input logic debug_stopcount,
     input logic debug_drain_req,
     input logic debug_csr_sel,
@@ -346,6 +347,7 @@ module rapt_rou_commit_out #(
   assign rou_csr.debug_enable = debug_enable;
   assign rou_csr.debug_resume = debug_resume_flush;
   assign rou_csr.resume_prv = debug_resume_prv;
+  assign rou_csr.resume_virt = debug_resume_virt;
   assign rou_csr.stopcount = debug_stopcount;
   wire commit_csr_write = !recieved_trap && !commit_trap && commit_uop[0].execute.sys.valid
       && h0_csr_wen;

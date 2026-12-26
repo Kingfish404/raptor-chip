@@ -4,6 +4,7 @@
 
 module tb_dm_sba;
   localparam int Xlen = `RAPT_XLEN;
+  localparam bit HypEn64 = rapt_pkg::HypervisorEnable && (Xlen == 64);
   logic clock = 0;
   always #5 clock = ~clock;
   logic reset = 1;
@@ -18,10 +19,12 @@ module tb_dm_sba;
   rapt_debug_if debug ();
   logic ack_allow = 1;
   logic [2:0] halt_cause = 3'd3;
+  logic halt_virt = 0;
   logic [Xlen-1:0] halt_pc = Xlen'(32'h2000_0000);
   assign debug.resume_ack = debug.resume_valid && ack_allow;
   assign debug.cause = halt_cause;
   assign debug.prv = 2'd3;
+  assign debug.virt = halt_virt;
   assign debug.fpr_rdata = '0;
   assign debug.csr_supported = 1'b0;
   assign debug.csr_rdata = '0;
@@ -288,7 +291,8 @@ module tb_dm_sba;
     write_dmi(7'h04, 32'hffff_ffff);
     write_dmi(7'h17, 32'h0023_07b0);
     write_dmi(7'h17, 32'h0022_07b0);
-    check_reg(7'h04, 32'h4000_bf47);
+    // dcsr.v is writable only with the hypervisor extension.
+    check_reg(7'h04, HypEn64 ? 32'h4000_bf67 : 32'h4000_bf47);
     write_dmi(7'h04, 32'h8000_0103);
     write_dmi(7'h17, 32'h0023_07b1);
     write_dmi(7'h10, 32'h4000_0001);
@@ -327,8 +331,13 @@ module tb_dm_sba;
     if (!haltreq) $fatal(1, "dmcontrol read cleared the halt request");
     halt_pc = Xlen'(32'h8000_0200);
     halt_cause = 3;
+    halt_virt = 1;
     halted = 1;
     repeat (2) @(negedge clock);
+    // A halt loads dcsr.v and the next resume hands it back to the hart.
+    write_dmi(7'h17, 32'h0022_07b0);
+    check_reg(7'h04, HypEn64 ? 32'h4000_bee7 : 32'h4000_bec7);
+    if (debug.resume_virt != HypEn64) $fatal(1, "resume lost dcsr.v");
     write_dmi(7'h17, 32'h0022_07b1);
     check_reg(7'h04, 32'h8000_0200);
     if (Xlen == 64) begin

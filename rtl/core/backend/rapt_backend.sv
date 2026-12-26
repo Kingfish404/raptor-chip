@@ -892,6 +892,7 @@ module rapt_backend #(
   assign rou_debug.resume_valid = debug.resume_valid;
   assign rou_debug.resume_pc = debug.resume_pc;
   assign rou_debug.resume_prv = debug.resume_prv;
+  assign rou_debug.resume_virt = debug.resume_virt;
   assign rou_debug.csr_sel = debug.csr_sel;
   assign rou_debug.csr_we = debug.csr_we;
   assign rou_debug.fpr_sel = debug.fpr_sel;
@@ -901,6 +902,7 @@ module rapt_backend #(
   assign debug.resume_ack = rou_debug.resume_ack;
   assign debug.cause = rou_debug.cause;
   assign debug.prv = rou_debug.prv;
+  assign debug.virt = rou_debug.virt;
   assign debug.fetch_block = rou_debug.fetch_block;
   assign debug.fpr_rdata = rou_debug.fpr_rdata;
 

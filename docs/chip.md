@@ -258,8 +258,8 @@ executed. WFI already completes without waiting in this implementation.
 `dcsr.ebreakm/ebreaks/ebreaku` select debugger entry for EBREAK and C.EBREAK in the
 corresponding privilege: cause 1, DPC at EBREAK, no breakpoint exception and no
 architectural retirement. With the bit clear, the normal breakpoint exception
-applies. `dcsr.prv` reports the privilege at each halt and is read-only; privilege
-changes use normal architectural trap/return instructions. Halt requests capture
+applies. `dcsr.prv` and `dcsr.v` report the privilege and virtualization mode at each
+halt. A resume applies the values that the debugger leaves there. Halt requests capture
 cause 3; reset-halt requests capture cause 5 when no explicit haltreq is asserted.
 There are no execute-address triggers, program buffer, or Debug Mode instruction
 execution. `openocd-step` and `gdb-step` exercise the production chip path.

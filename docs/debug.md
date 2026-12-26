@@ -75,8 +75,9 @@ board. Connect GDB to the resulting RISC-V target as above.
 Select one of the cluster's 1 to 16 harts with `dmcontrol.hartsel`.
 Each hart retains its own DPC, DCSR,
 scratch registers and reset-halt request. A resume applies the selected hart's
-DPC and privilege. DCSR supports step, stepie, stopcount, stoptime and the M/S/U
-ebreak enables. The shared timer freezes when every hart requests a time stop.
+DPC, privilege and virtualization mode. DCSR supports step, stepie, stopcount,
+stoptime and the M/S/U ebreak enables. The shared timer freezes when every hart
+requests a time stop.
 Halt causes 1 through 5 identify ebreak, trigger, halt request, single step and
 reset-halt, respectively. A trigger or enabled ebreak leaves DPC at the
 instruction. A normal single step leaves DPC at its successor.
