@@ -356,6 +356,48 @@ module tb_l1d_store_coherence #(
     fail("concurrent partial store/load timed out");
   endtask
 
+  // Load byte 0 and store byte 1 of a word that is refilled alone. The bus
+  // answers the store from cycle respond_at on.
+  task automatic word_refill_store(input int load_at, input int store_at, input int respond_at);
+    bit load_ack, store_ack;
+    bit load_done = 0, store_done = 0;
+    @(negedge clock);
+    reset = 1;
+    init_l1d_inputs();
+    tick(5);
+    reset = 0;
+    tick(2);
+    @(negedge clock);
+    for (int n = 0; n < 128 && !(load_done && store_done); n++) begin
+      if (n == load_at) begin
+        lsu_l1d.raddr = XLEN'(TestAddr);
+        lsu_l1d.ralu = `RAPT_ALU_LBU_;
+        lsu_l1d.rvalid = 1;
+      end
+      if (n == store_at) begin
+        lsu_l1d.waddr = XLEN'(TestAddr + 1);
+        lsu_l1d.walu = `RAPT_SB_WSTRB;
+        lsu_l1d.wdata = 'h5a;
+        lsu_l1d.wvalid = 1;
+      end
+      bus_write_enable = n >= respond_at;
+      #1;
+      load_ack = lsu_l1d.rvalid && lsu_l1d.rready;
+      store_ack = lsu_l1d.wvalid && lsu_l1d.wready;
+      if (load_ack) check(!lsu_l1d.trap && lsu_l1d.rdata[7:0] == 8'h44, "wrong byte 0");
+      @(posedge clock);
+      @(negedge clock);
+      if (load_ack) lsu_l1d.rvalid = 0;
+      if (store_ack) lsu_l1d.wvalid = 0;
+      load_done |= load_ack;
+      store_done |= store_ack;
+    end
+    check(load_done && store_done, "word refill or store timed out");
+    bus_write_enable = 1;
+    tick(4);
+    read_word(TestAddr, 32'h1122_5a44);
+  endtask
+
   // Cold-cache scenarios use explicit block maintenance. Translation fences
   // intentionally retain data now, including dirty ownership during stress.
   task automatic invalidate_backed_lines;
@@ -764,6 +806,18 @@ module tb_l1d_store_coherence #(
       writeback_drain = 1'b0;
       check(mem_word[0][LineWords-1][7:0] == 8'h6f, "store did not reach backing memory");
       $display("PASS: final refill beat followed by byte store XLEN=%0d", XLEN);
+      $finish;
+    end
+
+    // A refilled word must contain every store that the bus has answered.
+    if ($test$plusargs("MIN_WORD_STORE")) begin
+      check(!LineRefill, "word refill/store race requires word refills");
+      for (int gap = -8; gap < 8; gap++) begin
+        for (int respond_at = 0; respond_at < 16; respond_at++) begin
+          word_refill_store(gap < 0 ? -gap : 0, gap < 0 ? 0 : gap, respond_at);
+        end
+      end
+      $display("PASS: word refill against byte store XLEN=%0d WB=%0d", XLEN, WriteBack);
       $finish;
     end
 

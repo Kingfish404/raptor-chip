@@ -284,6 +284,11 @@ $(eval $(call DIRECTED_TEST,l1d-writeback-line-rv32 l1d-writeback-line-rv64,$$(s
 # Final refill tag installation must precede a nonposted store response.
 $(eval $(call DIRECTED_TEST,l1d-refill-store-rv32 l1d-refill-store-rv64,$$(subst \
   -,_,$$@),tb_l1d_store_coherence,,$$(if $$(findstring rv64,$$@),-d RAPT_RV64),+MIN_REFILL_STORE +BUS_DELAY_MAX=0))
+# A word refill and a bus store to the same word must not overlap.
+$(eval $(call XLEN_TEST,l1d-word-store,tb_l1d_store_coherence,,\
+  -d RAPT_ASSERT_EN -GWriteBack=1,+MIN_WORD_STORE +BUS_DELAY_MAX=0))
+$(eval $(call XLEN_TEST,l1d-word-store-wt,tb_l1d_store_coherence,,\
+  -d RAPT_ASSERT_EN,+MIN_WORD_STORE +BUS_DELAY_MAX=0))
 $(eval $(call DIRECTED_TEST,l1d-merge-stress-rv32 \
   l1d-merge-stress-rv64,$$(subst -,_,$$@),tb_l1d_store_coherence,,-d RAPT_ASSERT_EN \
   $$(if $$(findstring rv64,$$@),-d RAPT_RV64),+STORE_MERGE_STRESS \
