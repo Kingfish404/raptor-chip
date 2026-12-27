@@ -87,18 +87,18 @@ module rapt_axi_flash #(
   endfunction
 
   // Reject the whole burst before any serial frame or RAM write. FIXED/INCR
-  // reads permit AXI unaligned first beats; writes and MMIO stay aligned.
+  // bursts permit AXI unaligned first beats, which the core also uses for
+  // misaligned stores; MMIO stays aligned.
   // Subsequent INCR beats start at the next transfer-size boundary.
   function automatic logic valid_burst(input logic [XLEN-1:0] a, input logic [2:0] size,
-                                       input logic [7:0] len, input logic [1:0] burst,
-                                       input logic writing);
+                                       input logic [7:0] len, input logic [1:0] burst);
     logic [XLEN:0] last;
     logic [XLEN:0] span;
     span = (XLEN + 1)'(1) << size;
     if (burst == 1) span = span * ((XLEN + 1)'(len) + 1'b1);
     last = {1'b0, (a & ~((XLEN'(1) << size) - 1'b1))} + span - 1'b1;
     if (size > 3'(LaneBits) || burst > 1) return 1'b0;
-    if ((writing || region(a) == REGS) && (a & ((XLEN'(1) << size) - 1'b1)) != 0) return 1'b0;
+    if (region(a) == REGS && (a & ((XLEN'(1) << size) - 1'b1)) != 0) return 1'b0;
     if (last[XLEN] || last[XLEN-1:12] != a[XLEN-1:12]) return 1'b0;
     if (region(a) != region(last[XLEN-1:0])) return 1'b0;
     if (region(a) == REGS && (size != 2 || len != 0)) return 1'b0;
@@ -219,7 +219,7 @@ module rapt_axi_flash #(
             region_q <= region(axi.awaddr);
             if (region(axi.awaddr) == HOLE) resp_q <= Decerr;
             else if (!valid_burst(
-                    axi.awaddr, axi.awsize, axi.awlen, axi.awburst, 1'b1
+                    axi.awaddr, axi.awsize, axi.awlen, axi.awburst
                 ) || region(
                     axi.awaddr
                 ) == FLASH)
@@ -235,8 +235,7 @@ module rapt_axi_flash #(
             burst_q <= axi.arburst;
             region_q <= region(axi.araddr);
             if (region(axi.araddr) == HOLE) resp_q <= Decerr;
-            else if (!valid_burst(axi.araddr, axi.arsize, axi.arlen, axi.arburst, 1'b0))
-              resp_q <= Slverr;
+            else if (!valid_burst(axi.araddr, axi.arsize, axi.arlen, axi.arburst)) resp_q <= Slverr;
             state_q <= READ_BEAT;
           end
         end

@@ -186,10 +186,10 @@ Error codes are 1 timeout, 2 identity, 3 device state/protection/suspend, 4 WEL,
 returns SLVERR and latches recovery-required. Subsequent AXI Flash reads return zero
 with SLVERR, preserving burst ID/count/last. Failed writes are never replayed.
 Normal AXI stores to either Flash window always fail; RAM writes retain normal
-byte-strobe semantics. FIXED/INCR read bursts and aligned RAM write bursts are
+byte-strobe semantics. FIXED/INCR read bursts and RAM write bursts are
 supported up to AXI's 256 beats, within one aperture and one 4 KiB page. WRAP,
-reserved burst encodings, oversized transfers and unaligned writes/MMIO are rejected.
-An unaligned first read returns only the address-to-size-boundary lanes; subsequent
+reserved burst encodings, oversized transfers and unaligned MMIO are rejected.
+An unaligned first beat transfers only the address-to-size-boundary lanes; subsequent
 INCR beats start at the next aligned transfer-size boundary. Errors
 still drain the specified write-beat count or return every requested read beat.
 AXI protocol-violating masters must still supply the AWLEN-specified W beats.
