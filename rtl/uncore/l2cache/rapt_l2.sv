@@ -803,16 +803,40 @@ module rapt_l2 #(
   assign axi_s.rvalid = rs_rvalid, axi_s.rdata = rs_rdata, axi_s.rlast = rs_rlast;
   assign axi_s.rresp = rs_rresp, axi_s.rid = rs_rid;
 
-  assign axi_m.awvalid = cbo_state == C_AW || rs == R_EVICT_AW || m_wr_awvalid;
-  assign axi_m.awaddr = cbo_state == C_AW
+  // AXI masters must not wait for AWREADY before they assert WVALID because some
+  // slaves accept an address only together with its data. All writers of this
+  // port send their data after their address handshake. Therefore, a register
+  // takes over addresses that the slave does not accept at once.
+  typedef struct packed {
+    logic [XLEN-1:0] addr;
+    logic [ID_W-1:0] id;
+    logic [7:0] len;
+    logic [2:0] size;
+    logic [1:0] burst;
+    logic [3:0] cache;
+  } aw_t;
+  aw_t aw_next, aw_held_q;
+  logic aw_held_valid_q;
+  wire aw_next_valid = cbo_state == C_AW || rs == R_EVICT_AW || m_wr_awvalid;
+  wire aw_next_ready = !aw_held_valid_q;
+  wire aw_next_fire = aw_next_valid && aw_next_ready;
+  assign aw_next.addr = cbo_state == C_AW
       ? XLEN'({cbo_entry.tag, cbo_active_set, {OffsetBits{1'b0}}})
       : rs == R_EVICT_AW ? XLEN'({victim_tag_q, r_idx_q, {OffsetBits{1'b0}}}) : m_wr_awaddr;
-  assign axi_m.awid = cbo_state == C_AW ? '0 : rs == R_EVICT_AW ? r_id : m_wr_awid;
-  assign axi_m.awlen = (cbo_state == C_AW || rs == R_EVICT_AW) ? 8'(LineSize - 1) : m_wr_awlen;
-  assign axi_m.awsize = (cbo_state == C_AW || rs == R_EVICT_AW) ? 3'($clog2(WordBytes))
+  assign aw_next.id = cbo_state == C_AW ? '0 : rs == R_EVICT_AW ? r_id : m_wr_awid;
+  assign aw_next.len = (cbo_state == C_AW || rs == R_EVICT_AW) ? 8'(LineSize - 1) : m_wr_awlen;
+  assign aw_next.size = (cbo_state == C_AW || rs == R_EVICT_AW) ? 3'($clog2(WordBytes))
                                                                 : m_wr_awsize;
-  assign axi_m.awburst = (cbo_state == C_AW || rs == R_EVICT_AW) ? 2'b01 : m_wr_awburst;
-  assign axi_m.awcache = cbo_state == C_AW ? 4'hf : rs == R_EVICT_AW ? r_cache : m_wr_awcache;
+  assign aw_next.burst = (cbo_state == C_AW || rs == R_EVICT_AW) ? 2'b01 : m_wr_awburst;
+  assign aw_next.cache = cbo_state == C_AW ? 4'hf : rs == R_EVICT_AW ? r_cache : m_wr_awcache;
+  assign axi_m.awvalid = aw_held_valid_q || aw_next_valid;
+  assign {axi_m.awaddr, axi_m.awid, axi_m.awlen, axi_m.awsize, axi_m.awburst, axi_m.awcache}
+      = aw_held_valid_q ? aw_held_q : aw_next;
+  always_ff @(posedge clock) begin
+    if (reset) aw_held_valid_q <= 1'b0;
+    else aw_held_valid_q <= axi_m.awvalid && !axi_m.awready;
+    if (aw_next_fire) aw_held_q <= aw_next;
+  end
   assign axi_m.wvalid = cbo_state == C_W || rs == R_EVICT_W || m_wr_wvalid;
   assign axi_m.wdata = cbo_state == C_W ? line_data_r[cbo_way][cbo_word]
       : rs == R_EVICT_W ? (BoomBankedStore ? boom_bank_sourcec_word
@@ -851,7 +875,7 @@ module rapt_l2 #(
       .probe_release_fire_i(probe_release_fire),
       .dir_write_state_i(dir_write_state),
       .l2_sram_wblock_i(l2_sram_wblock),
-      .m_aw_fire_i(axi_m.awvalid && axi_m.awready),
+      .m_aw_fire_i(aw_next_fire),
       .m_w_fire_i(axi_m.wvalid && axi_m.wready),
       .m_b_fire_i(axi_m.bvalid && axi_m.bready),
       .m_bresp_i(axi_m.bresp),
@@ -1016,8 +1040,8 @@ module rapt_l2 #(
       .replay_aw_o(replay_aw),
       .drain_group_o(drain_group),
       .drain_owned_hit_o(drain_owned_hit),
-      .m_awvalid_i(axi_m.awvalid),
-      .m_awready_i(axi_m.awready),
+      .m_awvalid_i(aw_next_valid),
+      .m_awready_i(aw_next_ready),
       .m_wvalid_i(axi_m.wvalid),
       .m_wready_i(axi_m.wready),
       .m_bvalid_i(axi_m.bvalid),
@@ -1101,7 +1125,7 @@ module rapt_l2 #(
       .m_rdata_i(axi_m.rdata),
       .m_rresp_i(axi_m.rresp),
       .m_rlast_i(axi_m.rlast),
-      .m_aw_fire_i(axi_m.awvalid && axi_m.awready),
+      .m_aw_fire_i(aw_next_fire),
       .m_w_fire_i(axi_m.wvalid && axi_m.wready),
       .m_b_fire_i(axi_m.bvalid && axi_m.bready),
       .m_bresp_i(axi_m.bresp),

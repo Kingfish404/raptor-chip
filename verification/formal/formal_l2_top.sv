@@ -235,7 +235,9 @@ module formal_l2_top #(
   logic [2:0] m_rd_size[NumOuterIds];
   logic [1:0] m_rd_burst[NumOuterIds];
 
-  logic m_wr_active;
+  // The slave may accept data before their address. The write is active from
+  // its first accepted beat or address until both are complete.
+  logic m_wr_active, m_wr_aw_done, m_wr_w_done;
   logic [XLEN-1:0] m_wr_addr;
   logic [7:0] m_wr_rem, m_wr_len;
   logic [2:0] m_wr_size;
@@ -262,6 +264,8 @@ module formal_l2_top #(
   wire m_r_fire = axi_m.rvalid && axi_m.rready;
   wire m_aw_fire = axi_m.awvalid && axi_m.awready;
   wire m_w_fire = axi_m.wvalid && axi_m.wready;
+  wire m_wr_aw_done_next = m_aw_fire || (m_wr_active && m_wr_aw_done);
+  wire m_wr_w_done_next = (m_w_fire && axi_m.wlast) || (m_wr_active && m_wr_w_done);
   wire m_b_fire = axi_m.bvalid && axi_m.bready;
 
   wire [XLEN-1:0] watched_word_base = {watched_addr[XLEN-1:ByteOffBits], {ByteOffBits{1'b0}}};
@@ -464,7 +468,7 @@ module formal_l2_top #(
         m_w_last_stable : assert (axi_m.wlast == m_wlast_q);
       end
       if (m_w_fire) begin
-        m_w_has_aw : assert (m_wr_active || m_aw_fire);
+        m_w_has_aw : assert (m_wr_active ? !m_wr_w_done : axi_m.awvalid);
         if (m_wr_active)
           m_wlast_exact :
           assert (axi_m.wlast == (m_wr_rem == 8'd0));
@@ -652,9 +656,11 @@ module formal_l2_top #(
       end
 
       // Outer AW / W / B tracking + backing_word update.
-      if (m_aw_fire) begin
-        if (!(m_w_fire && axi_m.wlast)) begin
-          m_wr_active <= 1'b1;
+      if (m_aw_fire || m_w_fire) begin
+        m_wr_active <= !(m_wr_aw_done_next && m_wr_w_done_next);
+        m_wr_aw_done <= m_wr_aw_done_next;
+        m_wr_w_done <= m_wr_w_done_next;
+        if (!m_wr_active) begin
           m_wr_addr <= m_w_fire
               ? next_beat_addr(axi_m.awaddr, axi_m.awsize, axi_m.awburst, axi_m.awlen)
               : axi_m.awaddr;
@@ -663,18 +669,13 @@ module formal_l2_top #(
           m_wr_size <= axi_m.awsize;
           m_wr_burst <= axi_m.awburst;
           m_wr_id <= axi_m.awid;
-        end else begin
-          m_b_due <= 1'b1;
-          m_b_due_id <= axi_m.awid;
-        end
-      end else if (m_w_fire) begin
-        if (axi_m.wlast) begin
-          m_wr_active <= 1'b0;
-          m_b_due <= 1'b1;
-          m_b_due_id <= m_wr_id;
-        end else begin
+        end else if (m_w_fire) begin
           m_wr_rem <= m_wr_rem - 8'd1;
           m_wr_addr <= next_beat_addr(m_wr_addr, m_wr_size, m_wr_burst, m_wr_len);
+        end
+        if (m_wr_aw_done_next && m_wr_w_done_next) begin
+          m_b_due <= 1'b1;
+          m_b_due_id <= m_wr_active ? m_wr_id : axi_m.awid;
         end
       end
       if (m_w_fire) begin
@@ -694,6 +695,7 @@ module formal_l2_top #(
       cov_mshr_multi : cover (dut.ms_slot_valid[0] && dut.ms_slot_valid[1]);
       cov_probe_fire : cover (probe_valid_o && probe_ready_i);
       cov_evict_stalled_w : cover (m_w_stall_q && axi_m.wvalid && axi_m.wready);
+      cov_w_before_aw : cover (m_w_fire && axi_m.awvalid && !axi_m.awready);
       cov_bypass_ar : cover (dut.rs == 5'd16 && m_ar_fire);
     end
   end

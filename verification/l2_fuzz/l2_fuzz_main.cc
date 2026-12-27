@@ -133,6 +133,15 @@ struct OuterWriteTx {
   bool inject_err;
 };
 
+struct EarlyBeat {
+  Beat data;
+  uint16_t strb;
+  bool last;
+};
+
+// Order in which the outer slave accepts the address and the data of a write.
+enum WriteOrder { kAddrFirst, kAddrWithData, kDataFirst, kAnyOrder, kWriteOrders };
+
 struct L1DLine {
   bool present = false;
   bool dirty = false;
@@ -269,6 +278,8 @@ int main(int argc, char** argv) {
       num_sets_hot = 2; num_tags_hot = 14; m_wready_pct = 50; break;
     case 7: // Interleave four physical streams with windows of conflicting writes.
       ooo_r_pct = 90; r_min_lat = 28; r_max_lat = 80; break;
+    case 8: // Outer slave accepts write addresses and data in any legal order
+      num_sets_hot = 2; num_tags_hot = 14; break;
     default: break;
   }
 
@@ -322,6 +333,8 @@ int main(int argc, char** argv) {
   // In-flight outer state.
   std::vector<OuterReadTx> m_rd_q;
   std::deque<OuterWriteTx> m_aw_q;
+  std::deque<EarlyBeat> m_early_w;  // accepted before their address
+  int write_order = kAnyOrder;
   bool m_r_holding = false;
   size_t m_r_hold_idx = 0;
   Beat m_r_hold_data = 0;
@@ -382,6 +395,18 @@ int main(int argc, char** argv) {
     dut->m_arready = rand_pct(m_arready_pct) ? 1 : 0;
     dut->m_awready = rand_pct(m_awready_pct) ? 1 : 0;
     dut->m_wready = rand_pct(m_wready_pct) ? 1 : 0;
+    if (profile == 8) {
+      const bool addr_open = !m_aw_q.empty() && !m_aw_q.back().w_done;
+      const bool data_done = !m_early_w.empty() && m_early_w.back().last;
+      if (!addr_open && m_early_w.empty() && !sh_m_aw.valid && !sh_m_w.valid)
+        write_order = int(rng() % kWriteOrders);
+      bool aw_ok = true, w_ok = !data_done;
+      if (write_order == kAddrFirst) w_ok = addr_open;
+      if (write_order == kAddrWithData) { aw_ok = !addr_open && sh_m_w.valid; w_ok = addr_open; }
+      if (write_order == kDataFirst) aw_ok = data_done;
+      dut->m_awready = dut->m_awready && aw_ok;
+      dut->m_wready = dut->m_wready && w_ok;
+    }
 
     if (!m_r_holding && !m_rd_q.empty()) {
       std::vector<size_t> eligible;
@@ -629,6 +654,9 @@ int main(int argc, char** argv) {
             if (woff + blen >= kLineWords) woff = 0;
             wreq.addr = line + uint64_t(woff) * kWordBytes;
             wreq.len = blen; wreq.cache = 0xf; wreq.bufferable = true;
+          }
+          if (profile == 8 && wreq.len != 0 && rand_pct(50)) {
+            wreq.cache = 0xe; wreq.bufferable = false;  // forwarded burst
           }
         }
         uint64_t ba = wreq.addr;
@@ -972,6 +1000,18 @@ int main(int argc, char** argv) {
       m_r_holding = false;
       last_progress_cyc = cyc;
     }
+    auto accept_beat = [&](OuterWriteTx& tx, const EarlyBeat& beat) {
+      if (beat.last != (tx.rem == 0))
+        fail_abort(dut, cyc, seed, profile, "AXI_M WLAST beat count mismatch");
+      write_word(backing_mem, tx.cur_addr, beat.data, beat.strb);
+      if (beat.last) {
+        tx.w_done = true;
+        tx.b_ready_cycle = cyc + uint64_t(b_min_lat + (rng() % (b_max_lat - b_min_lat + 1)));
+      } else {
+        tx.rem--;
+        tx.cur_addr = next_axi_addr(tx.cur_addr, tx.size, tx.burst, tx.len);
+      }
+    };
     if (m_aw_fire) {
       OuterWriteTx tx = {};
       tx.addr = m_awaddr_cap;
@@ -982,10 +1022,13 @@ int main(int argc, char** argv) {
       tx.size = m_awsize_cap;
       tx.burst = m_awburst_cap;
       tx.w_done = false;
-      // Async CBO dirty writebacks (cbo_state == C_AW == 5) intentionally park
+      // Async CBO dirty writebacks (cbo_state from C_AW == 5 to C_B == 8) park
       // in C_ERROR if DRAM fails; inject B errors on all other outer writes.
-      tx.inject_err = (err_pct > 0) && (dbg_cbo_cap != 5) && rand_pct(err_pct);
+      const bool cbo_write = dbg_cbo_cap >= 5 && dbg_cbo_cap <= 8;
+      tx.inject_err = (err_pct > 0) && !cbo_write && rand_pct(err_pct);
       m_aw_q.push_back(tx);
+      for (; !m_early_w.empty() && !m_aw_q.back().w_done; m_early_w.pop_front())
+        accept_beat(m_aw_q.back(), m_early_w.front());
       last_progress_cyc = cyc;
     }
     if (m_w_fire) {
@@ -994,18 +1037,10 @@ int main(int argc, char** argv) {
       for (auto& tx : m_aw_q) {
         if (!tx.w_done) { target = &tx; break; }
       }
-      if (!target) fail_abort(dut, cyc, seed, profile, "AXI_M W beat without matching AW");
-      if (m_wlast_cap != (target->rem == 0))
-        fail_abort(dut, cyc, seed, profile, "AXI_M WLAST beat count mismatch");
-      write_word(backing_mem, target->cur_addr, m_wdata_cap, m_wstrb_cap);
-      if (m_wlast_cap) {
-        target->w_done = true;
-        target->b_ready_cycle = cyc + uint64_t(b_min_lat + (rng() % (b_max_lat - b_min_lat + 1)));
-      } else {
-        target->rem--;
-        target->cur_addr = next_axi_addr(target->cur_addr, target->size,
-                                         target->burst, target->len);
-      }
+      const EarlyBeat beat = {m_wdata_cap, m_wstrb_cap, m_wlast_cap};
+      if (target) accept_beat(*target, beat);
+      else if (sh_m_aw.valid) m_early_w.push_back(beat);  // the address is still stalled
+      else fail_abort(dut, cyc, seed, profile, "AXI_M W beat without matching AW");
       last_progress_cyc = cyc;
     }
     if (m_b_fire) {
