@@ -139,6 +139,7 @@ module rapt_axi_master #(
   logic write_w_pending /* verilator public_flat_rd */;
   logic [WriteCountW-1:0] write_outstanding;
   logic write_stage_done, write_stage_free;
+  logic write_next_continuation;
   logic write_request_fire;
   logic write_response_fire;
   logic [AddrLsbW-1:0] write_addr_offset;
@@ -192,7 +193,9 @@ module rapt_axi_master #(
 
   assign axi.awvalid = write_aw_pending;
   assign axi.awid = write_stage.id;
-  assign axi.awaddr = write_stage.addr;
+  // Beats of one line share every AW field except the line offset, so AW stays
+  // stable while the stage moves on to the next beat.
+  assign axi.awaddr = write_stage.line ? {write_stage.addr[XLEN-1:6], 6'b0} : write_stage.addr;
   assign axi.awsize = write_stage.size;
   assign axi.awcache = write_stage.cache;
   assign axi.awlen = (write_stage.zero || write_stage.line) ? 8'(ZeroBeats - 1) : 8'h00;
@@ -214,7 +217,11 @@ module rapt_axi_master #(
       && (MAX_WRITE_OUTSTANDING > 1 || (!write_aw_pending && !write_w_pending));
   assign write_response_fire = mem.wr_rsp_valid && mem.wr_rsp_ready;
 
-  assign write_stage_done = (!write_aw_pending || axi.awready)
+  // A continuation beat needs no address. It may enter the stage while the
+  // address of its line is pending: WVALID must not wait for AWREADY.
+  assign write_next_continuation = write_skid_valid
+      ? write_skid.line && (|write_skid.addr[5:AddrLsbW]) : continuation;
+  assign write_stage_done = (!write_aw_pending || axi.awready || write_next_continuation)
       && (!write_w_pending || (axi.wready && (axi.wlast || write_stage.line)));
   assign write_stage_free = !write_aw_pending && !write_w_pending;
 
@@ -245,13 +252,13 @@ module rapt_axi_master #(
       if (write_stage_free || write_stage_done) begin
         if (write_skid_valid) begin
           write_stage <= write_skid;
-          write_aw_pending <= !write_skid.line || !(|write_skid.addr[5:AddrLsbW]);
+          if (!write_next_continuation) write_aw_pending <= 1'b1;
           write_w_pending <= 1'b1;
           write_beat <= '0;
           write_skid_valid <= 1'b0;
         end else if (write_request_fire) begin
           write_stage <= write_accept;
-          write_aw_pending <= !continuation;
+          if (!write_next_continuation) write_aw_pending <= 1'b1;
           write_w_pending <= 1'b1;
           write_beat <= '0;
         end
@@ -276,6 +283,9 @@ module rapt_axi_master #(
                   axi.bid == write_stage.id)
   `RAPT_SVA_IMPLY(clock, reset, AXI_WRITE_SKID_BEHIND_STAGE, write_skid_valid,
                   write_aw_pending || write_w_pending)
+  `RAPT_SVA_NEXT(clock, reset, AXI_WRITE_ADDRESS_STABLE, axi.awvalid && !axi.awready,
+                 axi.awvalid && $stable
+                 ({axi.awid, axi.awaddr, axi.awsize, axi.awcache, axi.awlen, axi.awburst}))
   `RAPT_SVA_IMPLY(clock, reset, AXI_WRITE_REQUEST_FITS_WORD, write_request_fire && !mem.wr_req_zero,
                   write_last_lane < (AddrLsbW + 1)'(DataW / 8) && mem.wr_req_size <= 3'(AddrLsbW))
   `RAPT_SVA_IMPLY(clock, reset, AXI_READ_LANES_WITHIN_SIZE,
