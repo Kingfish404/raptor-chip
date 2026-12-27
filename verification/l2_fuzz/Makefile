@@ -106,7 +106,7 @@ combined: w4_l2_rv64_128
 	$(OUT_DIR)/$</l2_fuzz --seed=107 --profile=7 --cycles=1000000
 
 smoke: w4_l2_rv64_4g
-	@for p in 0 1 2 3 4 5 6; do \
+	@for p in 0 1 2 3 4 5 6 8; do \
 		$(OUT_DIR)/w4_l2_rv64_4g/l2_fuzz --seed=$$((100 + p)) --profile=$$p --cycles=200000 || exit 1; \
 	done
 
