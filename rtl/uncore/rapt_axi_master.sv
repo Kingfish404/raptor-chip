@@ -26,12 +26,33 @@ module rapt_axi_master #(
   logic read_capacity;
   logic read_request_fire;
   logic read_response_fire;
+  logic [AddrLsbW-1:0] read_addr_offset;
+  logic [AddrLsbW:0] read_last_lane;
+  logic [2:0] read_cover_size;
+
+  // The rule of the writes below: an unaligned beat ends at the next
+  // *size-aligned* boundary. For example, LH at byte offset 5 needs lanes 5..6,
+  // but ARSIZE=1 only requests lane 5. Widen a single beat until it covers the
+  // last byte, keeping its address. Aligned reads (including MMIO, where an
+  // unaligned load faults) retain their requested size.
+  assign read_addr_offset = mem.rd_req_addr[AddrLsbW-1:0];
+  assign read_last_lane = {1'b0, read_addr_offset}
+      + (((AddrLsbW + 1)'(1) << mem.rd_req_size) - 1'b1);
+  always_comb begin
+    read_cover_size = mem.rd_req_size;
+    for (int level = 0; level < AddrLsbW; level++) begin
+      if (mem.rd_req_len == '0
+          && (read_last_lane >> level) != ({1'b0, read_addr_offset} >> level)
+          && read_cover_size < 3'(level + 1))
+        read_cover_size = 3'(level + 1);
+    end
+  end
 
   assign read_capacity = read_outstanding < ReadCountW'(MAX_READ_OUTSTANDING);
   assign axi.arvalid = mem.rd_req_valid && read_capacity;
   assign axi.arid = mem.rd_req_id;
   assign axi.araddr = mem.rd_req_addr;
-  assign axi.arsize = mem.rd_req_size;
+  assign axi.arsize = read_cover_size;
   assign axi.arlen = mem.rd_req_len;
   assign axi.arburst = mem.rd_req_burst;
   // The bus carries the PMA result with the skid payload. Standalone users
@@ -257,6 +278,12 @@ module rapt_axi_master #(
                   write_aw_pending || write_w_pending)
   `RAPT_SVA_IMPLY(clock, reset, AXI_WRITE_REQUEST_FITS_WORD, write_request_fire && !mem.wr_req_zero,
                   write_last_lane < (AddrLsbW + 1)'(DataW / 8) && mem.wr_req_size <= 3'(AddrLsbW))
+  `RAPT_SVA_IMPLY(clock, reset, AXI_READ_LANES_WITHIN_SIZE,
+                  mem.rd_req_valid && mem.rd_req_len == '0,
+                  (read_last_lane >> axi.arsize) == ({1'b0, read_addr_offset} >> axi.arsize))
+  `RAPT_SVA_IMPLY(clock, reset, AXI_DEVICE_READ_KEEPS_SIZE,
+                  mem.rd_req_valid && read_cache_attr == 4'b0000,
+                  axi.arsize == mem.rd_req_size)
   for (genvar lane = 0; lane < DataW / 8; lane++) begin : g_write_lane_check
     `RAPT_SVA_IMPLY(clock, reset, AXI_WRITE_STROBE_WITHIN_SIZE,
                     axi.wvalid && write_stage.strb[lane],
