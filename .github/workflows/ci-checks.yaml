@@ -68,7 +68,11 @@ jobs:
           python3 verification/scripts/test_riscof_classic_sail.py
           python3 verification/scripts/test_run_act4.py
       - name: QEMU I/O and DMA bridge tests
-        run: python3 -m unittest discover -s tools/qemu_io_bridge -p "test_*.py"
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends device-tree-compiler
+          python3 -m unittest discover -s tools/qemu_io_bridge -p "test_*.py"
       - name: RTL preset macro and gsim DSE config parity
         run: |
           python3 verification/scripts/config_macro_check.py

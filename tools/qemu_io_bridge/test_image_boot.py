@@ -463,8 +463,8 @@ class ImageBootTest(unittest.TestCase):
         self.assertEqual(b"".join(echo)[::16], (cmd + "\r").encode())
 
     @unittest.skipUnless(
-        shutil.which("dtc") and shutil.which("fdtget"),
-        "dtc/fdtget not installed",
+        all(shutil.which(tool) for tool in ("dtc", "fdtget", "fdtput")),
+        "device tree tools required",
     )
     def test_runtime_dtb_moves_old_rtc_off_seed_disk(self):
         from os_image_boot import prepare_runtime_dtb
@@ -655,6 +655,10 @@ class ImageBootTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             udp_bridge_command(*args, blk1=Path("data.raw"), cidata=seed)
 
+    @unittest.skipUnless(
+        all(shutil.which(tool) for tool in ("dtc", "fdtget", "fdtput")),
+        "device tree tools required",
+    )
     def test_copy_local_dma_nodes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
