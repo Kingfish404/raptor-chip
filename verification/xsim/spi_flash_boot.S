@@ -78,6 +78,22 @@ run_from_ram:
   fence rw,rw
   lw t1, 0(sp)
   bne t0, t1, fail
+  // Misaligned stores inside one bus word or across two must reach the RAM.
+  sh t0, 1(sp)
+  fence rw,rw
+  lw t1, 0(sp)
+  li t2, 0x139bdfdf
+  bne t1, t2, fail
+  sw zero, 0(sp)
+  sw zero, 4(sp)
+  sw t0, 1(sp)
+  fence rw,rw
+  lw t1, 0(sp)
+  li t2, 0x579bdf00
+  bne t1, t2, fail
+  lw t1, 4(sp)
+  li t2, 0x13
+  bne t1, t2, fail
   la t2, initialized_data
   lw t1, 0(t2)
   bne t0, t1, fail

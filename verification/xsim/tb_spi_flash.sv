@@ -170,6 +170,41 @@ module tb_spi_flash #(
     value = 32'(words[0] >> (8 * int'(addr % Bytes)));
   endtask
 
+  // The first beat owns the lanes from AWADDR to its size boundary, later INCR
+  // beats own whole transfers. All other bytes keep their values.
+  task automatic unaligned_ram_write(input int size, input int offset, input int len);
+    logic [XLEN-1:0] words[$], result[$], word;
+    logic [Bytes-1:0] strobes[$], strobe;
+    logic [7:0] expected[64];
+    for (int w = 0; w < 64 / Bytes; w++) begin
+      for (int i = 0; i < Bytes; i++) begin
+        expected[w*Bytes+i] = 8'(w * Bytes + i);
+        word[8*i+:8] = expected[w*Bytes+i];
+      end
+      words.push_back(word);
+      strobes.push_back('1);
+    end
+    write_bus(XLEN'(32'h0f000300), $clog2(Bytes), 64 / Bytes - 1, 1, words, strobes, 0, 0);
+    words.delete();
+    strobes.delete();
+    for (int b = 0; b <= len; b++) begin
+      word = '0;
+      strobe = '0;
+      for (int a = (b == 0 ? offset : b << size); a < ((b + 1) << size); a++) begin
+        expected[a] = 8'(8'h80 + a);
+        word[8*(a%Bytes)+:8] = expected[a];
+        strobe[a%Bytes] = 1'b1;
+      end
+      words.push_back(word);
+      strobes.push_back(strobe);
+    end
+    write_bus(XLEN'(32'h0f000300 + offset), size, len, 1, words, strobes, 0, 0);
+    read_bus(XLEN'(32'h0f000300), $clog2(Bytes), 64 / Bytes - 1, 1, 0, result);
+    for (int a = 0; a < 64; a++)
+      if (8'(result[a/Bytes] >> (8 * (a % Bytes))) != expected[a])
+        $fatal(1, "Unaligned write size/offset/len/byte=%0d/%0d/%0d/%0d", size, offset, len, a);
+  endtask
+
   task automatic recover;
     reg_write(Base + 32'h20, 32'h52460003, 0);
   endtask
@@ -348,6 +383,24 @@ module tb_spi_flash #(
         end
       end
     end
+    // The core sends misaligned stores inside one bus word in the same form.
+    for (int size = 1; size <= $clog2(Bytes); size++)
+    for (int offset = 1; offset < (1 << size); offset++) begin
+      unaligned_ram_write(size, offset, 0);
+      unaligned_ram_write(size, offset, 3);
+    end
+    // Lanes below AWADDR, page crossings, registers and Flash stay refused.
+    write_bus(XLEN'(32'h0f000301), $clog2(Bytes), 0, 1, wr, st, 2, 0);
+    read_bus(XLEN'(32'h0f000300), 0, 0, 1, 0, rd);
+    if (rd[0] != 0) $fatal(1, "Refused write changed SRAM");
+    st[0] = Bytes'(1) << (Bytes - 3);
+    st[1] = '0;
+    write_bus(XLEN'(32'h0f000ffd), 2, 1, 1, wr, st, 2, 0);
+    write_bus(XLEN'(Base + 5), 2, 0, 1, wr, st, 2, 0);
+    if (sram_ctrl != 16'h1234) $fatal(1, "Unaligned register write");
+    write_bus(XLEN'(32'h30000001), 1, 0, 1, wr, st, 2, 0);
+    st[0] = '1;
+    st[1] = '1;
     read_bus(XLEN'(Base + 17), 2, 0, 1, 2, rd);
     read_bus(XLEN'(32'h30000000), $clog2(Bytes) + 1, 0, 1, 2, rd);
     read_bus(XLEN'(32'h30000000), 2, 0, 2, 2, rd);
