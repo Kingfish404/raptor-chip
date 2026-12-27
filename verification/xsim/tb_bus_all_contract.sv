@@ -1506,6 +1506,58 @@ module tb_axi_write_lanes;
     if (!ok) $fatal(1, "%s (case %0d)", why, cases);
   endtask
 
+  // Slaves may take the W beats of a line before its address, or only part of
+  // them. AW must hold the line address in the meantime.
+  task automatic line_case(input int beats_before_aw);
+    localparam int Beats = 64 / Bytes;
+    int sent, w_seen;
+    bit aw_seen;
+    sent = 0;
+    w_seen = 0;
+    aw_seen = 0;
+    check(mem.wr_req_ready, "previous write not drained");
+    mem.wr_req_line = 1;
+    mem.wr_req_zero = 0;
+    mem.wr_req_id = 3;
+    mem.wr_req_size = 3'(MaxSize);
+    mem.wr_req_strb = '1;
+    for (int cycle = 0; !aw_seen || w_seen < Beats; cycle++) begin
+      check(cycle < 200, "line AW/W stalled indefinitely");
+      @(negedge clock);
+      mem.wr_req_valid = sent < Beats && cycle % 5 != 3;
+      mem.wr_req_addr = XLEN'('h80000040 + sent * Bytes);
+      mem.wr_req_data = XLEN'('h5a0000 + sent);
+      axi.awready = w_seen >= beats_before_aw;
+      axi.wready = cycle % 3 != 0 && (aw_seen || w_seen < beats_before_aw);
+      #1;
+      if (axi.awvalid) begin
+        check(!aw_seen, "duplicated line AW");
+        check(axi.awaddr == XLEN'('h80000040) && axi.awsize == 3'(MaxSize) && axi.awid == 3
+              && axi.awlen == 8'(Beats - 1) && axi.awburst == 1, "line AW changed");
+      end
+      if (axi.wvalid)
+        check(axi.wdata == XLEN'('h5a0000 + w_seen) && axi.wstrb == '1
+              && axi.wlast == (w_seen == Beats - 1), "line W beat changed");
+      if (mem.wr_req_valid && mem.wr_req_ready) sent++;
+      if (axi.awvalid && axi.awready) aw_seen = 1;
+      if (axi.wvalid && axi.wready) w_seen++;
+      tick();
+    end
+    mem.wr_req_valid = 0;
+    mem.wr_req_line = 0;
+    axi.awready = 0;
+    axi.wready = 0;
+    axi.bid = 3;
+    axi.bresp = 0;
+    axi.bvalid = 1;
+    #1;
+    check(mem.wr_rsp_valid && mem.wr_rsp_id == 3 && !mem.wr_rsp_error, "line B lost");
+    tick();
+    axi.bvalid = 0;
+    check(mem.wr_req_ready, "line B did not release write capacity");
+    cases++;
+  endtask
+
   task automatic write_case(input int offset, input int mask, input int size, input int ordering,
                             input bit zero_line = 0);
     logic [XLEN-1:0] address, data, expected_data;
@@ -1624,6 +1676,7 @@ module tb_axi_write_lanes;
     repeat (3) tick();
     reset = 0;
     tick();
+    for (int beats = 0; beats <= 64 / Bytes; beats++) line_case(beats);
     for (int offset = 0; offset < Bytes; offset++)
     for (int mask = 1; mask < (1 << (Bytes - offset)); mask++)
     for (int ordering = 0; ordering < 3; ordering++)
