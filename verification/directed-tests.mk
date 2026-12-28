@@ -329,6 +329,10 @@ $(eval $(call DIRECTED_TEST,pmp-permissions-rv32 pmp-permissions-rv64,$$(subst \
   -,_,$$@),tb_pmp_permissions,,$$(if $$(findstring rv64,$$@),-d RAPT_RV64)))
 $(eval $(call DIRECTED_TEST,l1d-pmp-shared-rv32 l1d-pmp-shared-rv64,$$(subst -,_,$$@),tb_l1d_pmp_shared,,$$(if \
   $$(findstring rv64,$$@),-d RAPT_RV64)))
+$(eval $(call DIRECTED_TEST,l1d-store-page-pmp-rv64,l1d_store_page_pmp_rv64,tb_l1d_store_page_pmp,,-d RAPT_RV64 \
+  -d RAPT_ASSERT_EN))
+$(eval $(call XLEN_TEST,lsu-store-page-pmp,tb_translated_atomics,,-d RAPT_ASSERT_EN \
+  -d RAPT_PMP_GRANULARITY_LOG2=2,+STORE_PAGE_PMP))
 $(eval $(call DIRECTED_TEST,lsu-lr-sq-forward,lsu_lr_sq_forward,tb_lsu_lr_sq_forward,,-d RAPT_ASSERT_EN))
 $(eval $(call DIRECTED_TEST,lsu-cbo-zero,lsu_cbo_zero,tb_lsu_cbo_zero,,-d RAPT_RV64 -d RAPT_ASSERT_EN))
 $(eval $(call DIRECTED_TEST,lsu-sq-random,lsu_sq_random,tb_lsu_sq_random,,-d \
