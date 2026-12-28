@@ -67,7 +67,7 @@ class SimulatorBuildFlagsTest(unittest.TestCase):
                 "#!/bin/sh\n"
                 "case \" $* \" in\n"
                 "  *\" --dump-defines \"*)\n"
-                "    xlen=32; pmp=32\n"
+                "    xlen=32; pmp=30\n"
                 "    case \" $* \" in *\" -DRAPT_RV64 \"*) xlen=64; pmp=30;; esac\n"
                 "    printf '`define RAPT_XLEN %s\\n`define RAPT_PADDR_BITS 32\\n' \"$xlen\"\n"
                 "    printf '`define RAPT_PMPADDR_BITS %s\\n' \"$pmp\"\n"
@@ -343,8 +343,7 @@ class PaddrConfigTest(unittest.TestCase):
                     result = self.widths(*flags, config=config)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     pa = 38 if config == "default-pa38" and xlen == 64 else 32
-                    pmp = pa - 2 if xlen == 64 else 32
-                    self.assertEqual(result.stdout.strip(), f"{pa} {pmp}")
+                    self.assertEqual(result.stdout.strip(), f"{pa} {pa - 2}")
 
     def test_every_supported_width(self):
         for pa in range(32, 39):
@@ -369,6 +368,7 @@ class PaddrConfigTest(unittest.TestCase):
         for flags in (("-DRAPT_RV64", "-DRAPT_PADDR_BITS=31"),
                       ("-DRAPT_RV64", "-DRAPT_PADDR_BITS=39"),
                       ("-DRAPT_PADDR_BITS=38",),
+                      ("-DRAPT_PMPADDR_BITS=32",),
                       ("-DRAPT_RV64", "-DRAPT_PADDR_BITS=38", "-DRAPT_PMPADDR_BITS=30")):
             with self.subTest(flags=flags):
                 result = self.widths(*flags)
@@ -378,7 +378,7 @@ class PaddrConfigTest(unittest.TestCase):
     def test_rv32_stays_32(self):
         result = self.widths()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "32 32")
+        self.assertEqual(result.stdout.strip(), "32 30")
 
     def test_sim_rejects_mismatched_reference(self):
         result = subprocess.run(["make", "-C", str(ROOT / "sim"), "-n", "nemu-reference",

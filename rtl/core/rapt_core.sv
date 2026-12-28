@@ -108,8 +108,8 @@ module rapt_core #(
     // Also reject when the caller permits nonfatal Verilator warnings.
     RAPT_PADDR_BITS_OUT_OF_RANGE_RV64_32_TO_38_RV32_32 invalid_pa_configuration ();
   end
-  if (XLEN == 64 && `RAPT_PMPADDR_BITS != `RAPT_PADDR_BITS - 2) begin : g_invalid_pmp_width
-    $error("RAPT_PMPADDR_BITS must equal RAPT_PADDR_BITS - 2 on RV64");
+  if (`RAPT_PMPADDR_BITS != `RAPT_PADDR_BITS - 2) begin : g_invalid_pmp_width
+    $error("RAPT_PMPADDR_BITS must equal RAPT_PADDR_BITS - 2");
     RAPT_PMPADDR_BITS_MUST_EQUAL_PADDR_BITS_MINUS_2 invalid_pmp_configuration ();
   end
 

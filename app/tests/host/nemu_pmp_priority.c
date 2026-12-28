@@ -56,20 +56,14 @@ int main(void) {
     address[3] = start >> 2;
     address[4] = mode == 1 ? (start + length) >> 2 : mode == 2 ? start >> 2 :
                  (start >> 2) | (length / 8 - 1);
-    paddr_t implemented_start = start;
-#ifdef CONFIG_RV64
-    implemented_start &= ((paddr_t)1 << (CONFIG_RV_PMPADDR_BITS + 2)) - 1;
-#endif
+    paddr_t implemented_start =
+        start & (((paddr_t)1 << (CONFIG_RV_PMPADDR_BITS + 2)) - 1);
     regions[4] = (struct region){implemented_start, implemented_start + length,
                                 permissions[perm], true, locked};
     if (background) {
       unsigned i = background == 1 ? 7 : 0;
       cfg[i] = 0x9f; address[i] = ~(word_t)0;
-      #ifdef CONFIG_RV64
       const unsigned coverage_bits = CONFIG_RV_PMPADDR_BITS + 3;
-#else
-      const unsigned coverage_bits = 34;
-#endif
       regions[i] = (struct region){0, (paddr_t)1 << coverage_bits, 7, true, true};
     }
     pmp_restore_checkpoint(cfg, address);

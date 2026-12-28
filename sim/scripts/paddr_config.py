@@ -133,7 +133,7 @@ def main():
     if (xlen == 64 and not 32 <= pa <= 38) or (xlen == 32 and pa != 32):
         raise ValueError("RAPT_PADDR_BITS: RV64 requires 32..38; RV32 requires 32; "
                          "PMA is 32-bit with a Bare alias and PC40 requires PA <= 39")
-    if xlen == 64 and pmp != pa - 2:
+    if pmp != pa - 2:
         raise ValueError("RAPT_PMPADDR_BITS must equal RAPT_PADDR_BITS - 2")
     if args.features or args.isa:
         names = set(re.findall(r"^`define (\w+)", result.stdout, re.M))
