@@ -235,6 +235,8 @@ interface l2_client_if #(
   logic              writeback_pending;
   logic              cbo_inval;
   logic [XLEN-1:6]   cbo_block;
+  // The hub cannot take a CBO from this hart now: hold the next one.
+  logic              cbo_stall;
   // Cluster atomic serialization handshake (multi-hart AMO / SC).
   logic              atomic_lock_req;
   logic              atomic_lock_stall;
@@ -260,7 +262,7 @@ interface l2_client_if #(
       output release_last,
       input release_ready, release_ack,
       output writeback_pending, cbo_inval, cbo_block, atomic_lock_req,
-      input atomic_lock_stall
+      input atomic_lock_stall, cbo_stall
   );
 
   modport manager(
@@ -284,7 +286,7 @@ interface l2_client_if #(
       input release_last,
       output release_ready, release_ack,
       input writeback_pending, cbo_inval, cbo_block, atomic_lock_req,
-      output atomic_lock_stall
+      output atomic_lock_stall, cbo_stall
   );
 endinterface
 

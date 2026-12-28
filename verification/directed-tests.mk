@@ -85,7 +85,7 @@ $(eval $(call XLEN_TEST,l1d-store-pbmt,tb_l1d_store_pbmt,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,c1-head-flags,tb_rou_dual_commit,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,clint-strobe,tb_clint_strobe))
 $(eval $(call XLEN_TEST,clint-multihart,tb_clint_multihart))
-$(eval $(call XLEN_TEST,coherence-hub,tb_coherence_hub))
+$(eval $(call XLEN_TEST,coherence-hub,tb_coherence_hub,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,dm-multihart,tb_dm_multihart))
 SMP2_BUILD_FLAGS := --build-jobs 8 -fno-dfg-break-cycles -d RAPT_NO_VPU
 SMP4_BUILD_FLAGS := --build-jobs 16 --output-groups 16 -fno-dfg-break-cycles -d RAPT_NO_VPU

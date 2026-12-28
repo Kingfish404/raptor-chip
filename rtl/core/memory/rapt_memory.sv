@@ -80,8 +80,10 @@ module rapt_memory #(
       .request_i(writeback_drain_i),
       .stores_empty_i(stores_empty_i),
       .memory_idle_i(lsu_l1d.idle && l1d_bus.idle),
-      .writeback_idle_i((!TargetedCoherence || writeback_clean_i) ? writeback_idle_o
-          : writeback_cbo_i ? cache_cbo_done : 1'b1),
+      // A CBO retires only if the hub can queue it. Otherwise it would be lost.
+      .writeback_idle_i(((!TargetedCoherence || writeback_clean_i) ? writeback_idle_o
+          : writeback_cbo_i ? cache_cbo_done : 1'b1)
+          && !(writeback_cbo_i && l2_client.cbo_stall)),
       .drain_o(cache_writeback_drain),
       .done_o(writeback_done_o)
   );

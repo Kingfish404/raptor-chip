@@ -102,6 +102,7 @@ module rapt_coherence_hub #(
     // Per-hart CBO.INVAL notifications
     input  logic [NHARTS-1:0] cbo_inval_i,
     input  logic [  XLEN-1:6] cbo_block_i        [NHARTS],
+    output logic [NHARTS-1:0] cbo_stall_o,
 
     // Per-hart cluster atomic lock handshake
     input  logic [NHARTS-1:0] atomic_lock_req_i,
@@ -220,6 +221,14 @@ module rapt_coherence_hub #(
     assign cbo_pending[h]   = (cbo_fifo_cnt[h] != '0);
     assign cbo_fifo_full[h] = (cbo_fifo_cnt[h] == CboCntW'(CboFifoDepth));
   end
+  // Harts must hold their next CBO while their queue is full. They also hold it
+  // while a read waits behind earlier CBOs of its block or for the memory, which
+  // may take no read during CBOs. Harts that repeat CBOs could otherwise starve
+  // this read.
+  logic [NHARTS-1:0] rd_waits_q;
+  assign cbo_stall_o = DirectHart ? '0 : cbo_fifo_full | {NHARTS{|rd_waits_q}};
+  // A CBO that meets a full queue is lost
+  `RAPT_SVA(clock, reset, HUB_CBO_FINDS_ROOM, DirectHart || !(|(cbo_inval_i & cbo_fifo_full)))
 
   // Cluster atomic serialization lock
   logic                  amo_owner_valid_q;
@@ -433,12 +442,23 @@ module rapt_coherence_hub #(
       end else if (!amo_next_valid) begin
         wr_elig = wr_req_valid_i & ~wr_rd_lock_hazard;
       end
+      // A write waits for the queued CBOs of its own hart
+      wr_elig &= ~cbo_pending;
     end
   end
 
+  // Writes and queued CBOs take turns. Harts that repeat CBOs must not starve
+  // the writes of the others.
+  logic cbo_last_q;
+  logic [NHARTS-1:0] wr_first;
+  assign wr_first = cbo_last_q ? wr_elig : '0;
+
   logic [NHARTS-1:0] cbo_elig;
+  // A queued CBO also starts while a hart holds the atomic lock: the owner's
+  // read of that block waits for it (rd_cbo_hazard), so deferring it would
+  // deadlock. It only sends probes, the owner's update stays atomic.
   assign cbo_elig = (!DirectHart && wr_state_q == WR_IDLE && !l2_probe_busy
-      && !dma_block_harts && !amo_owner_valid_q && !amo_next_valid)
+      && !dma_block_harts && !amo_next_valid && wr_first == '0)
       ? (cbo_pending & ~cbo_rd_lock_hazard) : '0;
 
   always_comb begin
@@ -459,7 +479,7 @@ module rapt_coherence_hub #(
     if (!cbo_pick_valid) begin
       for (int i = 0; i < NHARTS; i++) begin
         automatic int idx = (int'(wr_rr_q) + i) % NHARTS;
-        if (!wr_pick_valid && wr_elig[idx]) begin
+        if (!wr_pick_valid && wr_elig[idx] && (wr_first == '0 || wr_first[idx])) begin
           wr_pick_valid = 1'b1;
           wr_pick_hart  = HartW'(idx);
         end
@@ -801,6 +821,8 @@ module rapt_coherence_hub #(
       probe_pending_q   <= '0;
       probe_sub_q       <= '0;
       cbo_rr_q          <= '0;
+      cbo_last_q        <= 1'b0;
+      rd_waits_q        <= '0;
       cbo_fifo_head     <= '0;
       cbo_fifo_tail     <= '0;
       cbo_fifo_cnt      <= '0;
@@ -818,6 +840,9 @@ module rapt_coherence_hub #(
         end
       end
     end else begin
+      rd_waits_q <= rd_req_valid_i & ~rd_req_ready_o
+          & (rd_cbo_hazard | rd_waits_q | (NHARTS'(rd_grant_valid) << rd_grant_hart));
+
       // Per-hart CBO.INVAL FIFO push/pop updates
       for (int h = 0; h < NHARTS; h++) begin
         automatic logic cbo_push = cbo_inval_i[h] && !cbo_fifo_full[h];
@@ -929,6 +954,7 @@ module rapt_coherence_hub #(
       unique case (wr_state_q)
         WR_IDLE: begin
           if (cbo_pick_valid) begin
+            cbo_last_q        <= 1'b1;
             wr_hart_q         <= cbo_pick_hart;
             wr_is_cbo_q       <= 1'b1;
             wr_is_cacheable_q <= 1'b1;
@@ -940,6 +966,7 @@ module rapt_coherence_hub #(
             probe_sub_q       <= '0;
             wr_state_q        <= (NHARTS > 1) ? WR_PROBE : WR_IDLE;
           end else if (wr_pick_valid) begin
+            cbo_last_q        <= 1'b0;
             wr_hart_q         <= wr_pick_hart;
             wr_is_cbo_q       <= 1'b0;
             wr_is_cacheable_q <= wr_pick_cacheable;

@@ -72,6 +72,7 @@ module rapt_l2_subsystem #(
   assign memory_link.wr_rsp_ready = client.wr_rsp_ready;
   assign client.dma_hold = 1'b0;
   assign client.atomic_lock_stall = 1'b0;
+  assign client.cbo_stall = 1'b0;
 
   localparam int WriteCredits = rapt_pkg::l2_write_credits(L2Link, XLEN);
 

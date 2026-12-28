@@ -85,6 +85,7 @@ module formal_coherence_hub #(
   logic [NHARTS-1:0] probe_window_o;
   logic [NHARTS-1:0] atomic_lock_grant_o;
   logic              l2_probe_ready_o;
+  logic [NHARTS-1:0] cbo_stall_o;
   logic              out_cbo_inval_o;
   logic [  XLEN-1:6] out_cbo_block_o;
   logic              out_rd_req_cacheable_o;
@@ -163,6 +164,7 @@ module formal_coherence_hub #(
       .probe_window_o(probe_window_o),
       .cbo_inval_i(cbo_inval_i),
       .cbo_block_i(cbo_block_i),
+      .cbo_stall_o(cbo_stall_o),
       .atomic_lock_req_i(atomic_lock_req_i),
       .atomic_lock_grant_o(atomic_lock_grant_o),
       .l2_probe_valid_i(l2_probe_valid_i),
@@ -219,6 +221,13 @@ module formal_coherence_hub #(
   logic [NHARTS-1:0][  XLEN-1:0] prev_rd_req_addr;
   logic [NHARTS-1:0]             prev_rd_req_cach;
 
+  // The hart has seen cbo_stall_o low since its last CBO. The hub may stall it
+  // again before the next CBO arrives.
+  logic [NHARTS-1:0]             cbo_go_q;
+  always_ff @(posedge clock) begin
+    cbo_go_q <= reset ? '0 : ~cbo_inval_i & (cbo_go_q | ~cbo_stall_o);
+  end
+
   // Well-formed AXI/mem_link environment assumptions
   always_comb begin
     if (!reset) begin
@@ -231,11 +240,9 @@ module formal_coherence_hub #(
       if (out_wr_rsp_valid_i) begin
         assume (ref_out_wr_inflight);
       end
-      // Do not overflow the per-hart CBO FIFO in formal environment
+      // A hart sends its next CBO after it has seen cbo_stall_o low
       for (int h = 0; h < NHARTS; h++) begin
-        if (ref_cbo_cnt[h] == CboCntW'(CboFifoDepth)) begin
-          assume (!cbo_inval_i[h]);
-        end
+        assume (!cbo_inval_i[h] || cbo_go_q[h]);
       end
       // Upstream read requests and L2 probes stay stable while stalled
       if (past_valid) begin
@@ -417,8 +424,8 @@ module formal_coherence_hub #(
       assert ((wr_rsp_valid_o & (wr_rsp_valid_o - NHARTS'(1))) == '0);
 
       // 2. Atomic lock exclusivity: only the lock owner may accept or issue writes
-      if (dut.amo_owner_valid_q && (dut.wr_state_q != 3'd0)) begin
-        assert (!dut.wr_is_cbo_q);
+      //    (a CBO writes nothing and may run under the lock)
+      if (dut.amo_owner_valid_q && (dut.wr_state_q != 3'd0) && !dut.wr_is_cbo_q) begin
         assert (dut.amo_owner_q == dut.wr_hart_q);
       end
       for (int h = 0; h < NHARTS; h++) begin
@@ -623,9 +630,15 @@ module formal_coherence_hub #(
 
       // 8. Same-hart pending write & CBO FIFO non-loss / read-hazard ordering
       for (int h = 0; h < NHARTS; h++) begin
+        // No CBO is lost: the queue has room for every CBO that a hart sends
+        assert (!(cbo_inval_i[h] && (ref_cbo_cnt[h] == CboCntW'(CboFifoDepth))));
         assert (dut.cbo_fifo_cnt[h] == ref_cbo_cnt[h]);
         assert (dut.cbo_fifo_cnt[h] <= CboCntW'(CboFifoDepth));
+        // No CBO meets a full queue
+        assert (!(cbo_go_q[h] && dut.cbo_fifo_full[h]));
         assert (dut.cbo_fifo_tail[h] == (dut.cbo_fifo_head[h] + dut.cbo_fifo_cnt[h][CboPtrW-1:0]));
+        // A write waits for the queued CBOs of its own hart
+        if (wr_req_valid_i[h] && wr_req_ready_o[h]) assert (ref_cbo_cnt[h] == '0);
         if (!prev_out_rd_valid && rd_req_ready_o[h]) begin
           if (wr_req_valid_i[h]) begin
             assert (rd_req_cacheable_i[h]);

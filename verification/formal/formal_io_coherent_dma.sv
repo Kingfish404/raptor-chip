@@ -185,6 +185,7 @@ module formal_io_coherent_dma #(
       .atomic_lock_grant_o(lock_grant),
       .cbo_inval_i('0),
       .cbo_block_i(blocks),
+      .cbo_stall_o(),
       .out_cbo_inval_o(),
       .out_cbo_block_o(),
       .out_mem(mem),

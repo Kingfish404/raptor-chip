@@ -595,6 +595,7 @@ module rapt #(
     assign l2_sub_client.cbo_block           = core_l2.cbo_block;
     assign l2_sub_client.atomic_lock_req     = core_l2.atomic_lock_req;
     assign core_l2.atomic_lock_stall         = l2_sub_client.atomic_lock_stall;
+    assign core_l2.cbo_stall                 = l2_sub_client.cbo_stall;
     assign cluster_commit_fire               = dm_commit_fire;
   end else begin : g_multi_hart
     logic [NHARTS-1:0] hart_rd_req_valid;
@@ -638,6 +639,7 @@ module rapt #(
 
     logic [NHARTS-1:0] hart_cbo_inval;
     logic [  XLEN-1:6] hart_cbo_block        [NHARTS];
+    logic [NHARTS-1:0] hart_cbo_stall;
 
     logic [NHARTS-1:0] hart_atomic_lock_req;
     logic [NHARTS-1:0] hart_atomic_lock_grant;
@@ -689,6 +691,7 @@ module rapt #(
     assign core_l2.release_ack         = NHARTS == 1 && l2_sub_client.release_ack;
     assign hart_cbo_inval[0]           = core_l2.cbo_inval;
     assign hart_cbo_block[0]           = core_l2.cbo_block;
+    assign core_l2.cbo_stall           = hart_cbo_stall[0];
     assign hart_atomic_lock_req[0]     = core_l2.atomic_lock_req;
     assign core_l2.atomic_lock_stall   = !hart_atomic_lock_grant[0];
 
@@ -770,6 +773,7 @@ module rapt #(
       assign hart_l2.release_ack         = 1'b0;
       assign hart_cbo_inval[h]           = hart_l2.cbo_inval;
       assign hart_cbo_block[h]           = hart_l2.cbo_block;
+      assign hart_l2.cbo_stall           = hart_cbo_stall[h];
       assign hart_atomic_lock_req[h]     = hart_l2.atomic_lock_req;
       assign hart_l2.atomic_lock_stall   = !hart_atomic_lock_grant[h];
 
@@ -869,6 +873,7 @@ module rapt #(
         .probe_window_o(hart_probe_window),
         .cbo_inval_i(hart_cbo_inval),
         .cbo_block_i(hart_cbo_block),
+        .cbo_stall_o(hart_cbo_stall),
         .atomic_lock_req_i(hart_atomic_lock_req),
         .atomic_lock_grant_o(hart_atomic_lock_grant),
         .l2_probe_valid_i(l2_sub_client.probe_valid),
