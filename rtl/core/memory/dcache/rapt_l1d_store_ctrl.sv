@@ -230,7 +230,9 @@ module rapt_l1d_store_ctrl #(
           || wb_i.local_cbo_line_clear || l1d_update || store_mshr_pending);
   assign lsu_bus_write_allowed = !WriteBack || lsu_bus_write_pending_q
       || (!coherent_request && !ptw_busy && !target_store_hold);
-  wire lsu_bus_write_response = WriteBack && lsu_bus_write_pending_q
+  // The bus delivers a response once. A device store leaves nothing to update
+  // here, so it completes even while a probe or maintenance holds the tags.
+  wire lsu_bus_write_response = (WriteBack || !cacheable_w) && lsu_bus_write_pending_q
       && req_i.bus_wready && wb_bus_idle;
   assign bus_store_hit_update = WriteBack && req_i.wvalid && lsu_bus_write_response
       && !store_error && cacheable_w && !req_i.wzero && hit_w;
