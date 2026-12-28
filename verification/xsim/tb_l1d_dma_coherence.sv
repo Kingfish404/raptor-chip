@@ -17,6 +17,7 @@
 //      again, but must not starve the oldest load. Without the miss table, the
 //      younger load must give its request back each time
 module tb_l1d_dma_coherence #(
+    parameter bit WriteBack   = 1'b1,
     parameter bit L2Inclusive = 1'b0
 );
   localparam int XLEN = `RAPT_XLEN;
@@ -63,7 +64,7 @@ module tb_l1d_dma_coherence #(
   logic release_ready = 1'b1, release_ack = 1'b0;
 
   rapt_l1d #(
-      .WriteBack(1'b1),
+      .WriteBack(WriteBack),
       .DebugPort(1'b1),
       .L2Cache(1'b1),
       .L2Inclusive(L2Inclusive),
@@ -149,6 +150,7 @@ module tb_l1d_dma_coherence #(
   logic [7:0] rd_rem_q = '0;
   int release_count = 0;
   int probe_rel_beats = 0;
+  int mmio_writes = 0;
 
   assign l1i_bus.arvalid = 1'b0;
   assign l1i_bus.araddr = '0;
@@ -180,6 +182,7 @@ module tb_l1d_dma_coherence #(
       release_ack <= 1'b0;
       release_count <= 0;
       probe_rel_beats <= 0;
+      mmio_writes <= 0;
     end else begin
       release_ack <= release_valid && release_ready && release_last;
       if (release_valid && release_ready && release_last) release_count <= release_count + 1;
@@ -208,6 +211,7 @@ module tb_l1d_dma_coherence #(
         wr_busy <= !mem.wr_req_line || &mem.wr_req_addr[5:$clog2(BeatBytes)];
         wr_addr_q <= mem.wr_req_addr;
         wr_id_q <= mem.wr_req_id;
+        if (mem.wr_req_addr == MmioAddr) mmio_writes <= mmio_writes + 1;
       end else if (mem.wr_rsp_valid && mem.wr_rsp_ready) begin
         wr_busy <= 1'b0;
       end
@@ -630,7 +634,57 @@ module tb_l1d_dma_coherence #(
     $display("PASS: merged refill, stalled %0d-beat writeback, single B", accepted);
   endtask
 
+  // The bus gives the response of a device store in one cycle. A probe in that
+  // cycle must not hide it, or the store is issued to the device a second time.
+  task automatic test_probe_keeps_device_store_response;
+    int c;
+    begin
+      step_reset();
+      hold_wr_rsp = 1'b1;
+      @(negedge clock);
+      lsu_l1d.wvalid = 1'b1;
+      lsu_l1d.waddr = MmioAddr;
+      lsu_l1d.wdata = XLEN'('h0000_005a);
+      lsu_l1d.walu = 8'h0f;
+      for (c = 0; c < 40; c++) begin
+        @(posedge clock);
+        if (wr_busy) break;
+      end
+      if (!wr_busy) $fatal(1, "device store did not reach the bus");
+
+      // Hold the probe from before the response until the store completes.
+      @(negedge clock);
+      dma_hold = 1'b1;
+      probe_valid = 1'b1;
+      probe_window = 1'b1;
+      probe_addr = BaseRam;
+      @(negedge clock);
+      hold_wr_rsp = 1'b0;
+      for (c = 0; c < 40; c++) begin
+        @(posedge clock);
+        if (lsu_l1d.wready) break;
+      end
+      if (mmio_writes != 1) $fatal(1, "device store issued %0d times", mmio_writes);
+      if (c >= 40) $fatal(1, "device store did not complete");
+      @(negedge clock);
+      lsu_l1d.wvalid = 1'b0;
+      dma_hold = 1'b0;
+      probe_valid = 1'b0;
+      probe_window = 1'b0;
+      wait_idle(80);
+      if (mmio_writes != 1) $fatal(1, "device store issued %0d times", mmio_writes);
+      $display("PASS: RV%0d device store takes its response during a probe (wb=%0d)", XLEN,
+               WriteBack);
+    end
+  endtask
+
   initial begin
+    test_probe_keeps_device_store_response();
+    if (!WriteBack) begin
+      // The other cases need dirty lines.
+      $display("PASS: tb_l1d_dma_coherence RV%0d WriteBack=0", XLEN);
+      $finish;
+    end
     if (!L2Inclusive) begin
       if (BeatWords > 1) test_line_beats();
       test_mmio_load_drains_store_mshr();

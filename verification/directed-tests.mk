@@ -199,6 +199,8 @@ $(eval $(call XLEN_TEST,l1d-dma-coherence,tb_l1d_dma_coherence,,\
     -d RAPT_ASSERT_EN -d RAPT_L1D_MSHRS=4 -GL2Inclusive=0))
 $(eval $(call XLEN_TEST,l1d-dma-coherence-inclusive,tb_l1d_dma_coherence,,\
     -d RAPT_ASSERT_EN -d RAPT_L1D_MSHRS=4 -GL2Inclusive=1))
+$(eval $(call XLEN_TEST,l1d-dma-coherence-wt,tb_l1d_dma_coherence,,\
+    -d RAPT_ASSERT_EN -d RAPT_L1D_MSHRS=4 -GWriteBack=0))
 $(eval $(call XLEN_TEST,cache-stream-inclusive,tb_cache_stream,,\
     -d RAPT_ASSERT_EN -d RAPT_L2_INCLUSIVE=1 -GWriteBack=1))
 $(eval $(call DIRECTED_PRESET,verilator-cache-stream-inclusive-rv32 \
