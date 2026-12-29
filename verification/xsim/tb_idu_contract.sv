@@ -523,6 +523,58 @@ module tb_idu_hints;
 endmodule
 
 
+// ---- merged IDU scenario: tb_idu_zero_idioms ----
+
+`include "rapt.svh"
+`include "rapt_if.svh"
+
+// Rename maps zero idioms to the zero register, so later instructions do not
+// wait for their sources. Dependencies through instructions such as
+// xor rd, a1, a1 order memory accesses (RVWMO), so only x0 may be a source.
+module tb_idu_zero_idioms;
+  localparam int X = `RAPT_XLEN;
+  localparam logic [6:0] Opcodes[4] = '{
+      `RAPT_OP_R_TYPE_,
+      `RAPT_OP_RW_TYPE,
+      `RAPT_OP_I_TYPE_,
+      `RAPT_OP_IW_TYPE
+  };
+  rapt_pkg::fetch_slot_t fetched;
+  rapt_pkg::decoded_slot_t decoded;
+  csr_bcast_if #(.XLEN(X)) csr_bcast ();
+  rapt_decode_slot #(.XLEN(X)) dut (.*);
+  int idiom_count = 0;
+  logic [4:0] rs1, rs2;
+  initial begin
+    fetched = '0;
+    fetched.pc = X'(32'h80000000);
+    fetched.pnpc = fetched.pc + 4;
+    csr_bcast.priv = `RAPT_PRIV_M;
+    for (int op = 0; op < 4; op++)
+    for (int f3 = 0; f3 < 8; f3++)
+    for (int alt = 0; alt < 2; alt++)
+    for (int regs = 0; regs < 1024; regs++) begin
+      {rs2, rs1} = 10'(regs);
+      fetched.inst = {1'b0, 1'(alt), 5'd0, rs2, rs1, 3'(f3), 5'd5, Opcodes[op]};
+      #1;
+      if (decoded.uop.execute.int_op.zero_idiom) begin
+        idiom_count++;
+        if (rs1 != 0 || (op < 2 && rs2 != 0))
+          $fatal(1, "zero idiom reads a register other than x0: inst=%h", fetched.inst);
+      end
+    end
+    for (int rd = 0; rd < 32; rd++) begin
+      fetched.inst = 32'h00000013 | (32'(rd) << 7);
+      #1;
+      if (decoded.uop.execute.int_op.zero_idiom != (rd != 0))
+        $fatal(1, "li x%0d, 0: zero idiom=%b", rd, decoded.uop.execute.int_op.zero_idiom);
+    end
+    $display("PASS: RV%0d zero idioms=%0d only read x0", X, idiom_count);
+    $finish;
+  end
+endmodule
+
+
 // ---- merged IDU scenario: tb_idu_illegal_stval ----
 
 `include "rapt.svh"
