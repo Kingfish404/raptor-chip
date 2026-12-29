@@ -948,7 +948,9 @@ module rapt_lsu_ioq #(
       .l1d_reservation_valid(exu_l1d.reservation_valid),
       .l1d_reservation_size_m1(exu_l1d.reservation_size_m1),
       .l1d_reservation_blocked(exu_l1d.reservation_blocked),
-      .l1d_atomic_lock_stall(exu_l1d.atomic_lock_stall),
+      // An SC waits while the lock still belongs to the previous atomic.
+      .l1d_atomic_lock_stall(exu_l1d.atomic_lock_stall
+          || (exu_l1d.atomic_lock_req && exu_lsu.sq_busy)),
       .reservation_clear(exu_l1d.reservation_clear),
       .*
   );

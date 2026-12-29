@@ -212,22 +212,29 @@ module rapt_ioq_forward_req #(
       ? slot_index(oldest_slot(pending_issue, head_segment)) : ioq_head;
 
   // === Atomic lock & readiness ===
-  logic atomic_sq_drain_q;
+  logic atomic_sq_drain_q, atomic_gap_q;
   wire head_is_atomic_non_lr = ioq_valid[ioq_head] && ioq_atom[ioq_head]
       && (ioq_alu[ioq_head] != `RAPT_ATO_LR__);
   wire head_needs_atomic_lock = head_is_atomic_non_lr && ioq_at_rob_head;
   wire head_is_amo_rw_early = head_is_atomic_non_lr
       && (ioq_alu[ioq_head] != `RAPT_ATO_SC__);
-  wire atomic_admit = !WithCoherentDma || !lsu_sq_busy;
+  // Each atomic asks for the lock anew and with an empty store queue. The first
+  // drain after its accept is then its own store. Neither younger stores nor the
+  // next atomic may extend the lock: other harts cannot write in the meantime.
+  wire atomic_admit = !lsu_sq_busy && !atomic_gap_q;
+  wire atomic_store_accept = wb_accept && sq_store_valid && sq_store_wen && head_is_atomic_non_lr;
+  wire atomic_store_done = atomic_sq_drain_q && (!lsu_sq_busy || lsu_sq_drain);
   assign exu_l1d_atomic_lock_req = (head_needs_atomic_lock && atomic_admit)
       || (atomic_sq_drain_q && lsu_sq_busy);
   always_ff @(posedge clock) begin
     if (reset) begin
       atomic_sq_drain_q <= 1'b0;
-    end else if (wb_accept && sq_store_valid && sq_store_wen && head_is_atomic_non_lr) begin
-      atomic_sq_drain_q <= 1'b1;
-    end else if (atomic_sq_drain_q && (!lsu_sq_busy || (WithCoherentDma && lsu_sq_drain))) begin
-      atomic_sq_drain_q <= 1'b0;
+      atomic_gap_q <= 1'b0;
+    end else begin
+      if (atomic_store_accept) atomic_sq_drain_q <= 1'b1;
+      else if (atomic_store_done) atomic_sq_drain_q <= 1'b0;
+      atomic_gap_q <= atomic_store_done
+          || (wb_accept && head_is_atomic_non_lr && !atomic_store_accept);
     end
   end
 
@@ -476,9 +483,6 @@ module rapt_ioq_forward_req #(
   end
   if (!SpecLoadBypass) begin : g_no_spec
     wire unused_mdp = &{1'b0, ioq_mdp_wait};
-  end
-  if (!WithCoherentDma) begin : g_no_dma
-    wire unused_dma = lsu_sq_drain;
   end
 `ifndef RAPT_SVA_ACTIVE
   wire unused_alloc_sva = ^alloc_valid_mask;
