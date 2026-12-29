@@ -1480,6 +1480,8 @@ module tb_l1i_response_error #(
   response_t pending[$], response;
   logic permit_response = 0, inject_error = 0;
   int pattern = 0;
+  bit line_end = 0;
+  localparam int LineBytes = 4 << `RAPT_L1I_LINE_LEN;
   logic [XLEN-1:0] error_address, error_va;
   int accepted = 0, returned = 0;
   localparam logic [31:0] GoodInst = 32'h00100513;
@@ -1505,7 +1507,8 @@ module tb_l1i_response_error #(
         if (pattern != 0) begin
           // At PC+2: either a 32-bit ADDI spanning words or a C.NOP wholly
           // inside the first word; the following-word error must distinguish them.
-          response.data=l1i_bus.araddr[2] ? XLEN'(32'h00010010)
+          // At a line end, the first word is the odd one.
+          response.data=(l1i_bus.araddr[2] ^ line_end) ? XLEN'(32'h00010010)
                                   : (pattern==2 ? XLEN'(32'h00010001) : XLEN'(32'h05130001));
           if (XLEN == 64 && l1i_bus.araddr[2]) response.data = response.data << 32;
         end else begin
@@ -1534,7 +1537,8 @@ module tb_l1i_response_error #(
   end
   task automatic scenario(input bit error_enabled, input bit speculative,
                           input int instruction_pattern = 0, input bit early = 0,
-                          input bit translated = 0, input int cancel_mode = 0);
+                          input bit translated = 0, input int cancel_mode = 0,
+                          input bit at_line_end = 0);
     bit saw_instruction, saw_trap, cancelled;
     int accepted_before;
     begin
@@ -1542,7 +1546,9 @@ module tb_l1i_response_error #(
       permit_response=0;
       inject_error=error_enabled;
       pattern=instruction_pattern;
+      line_end = at_line_end;
       error_address=XLEN'('h80000000)+(pattern!=0 ? XLEN'(4) : speculative ? XLEN'(16):XLEN'(0));
+      if (line_end) error_address = XLEN'('h80000000) + XLEN'(LineBytes);
       pending.delete();
       accepted=0;
       returned=0;
@@ -1563,6 +1569,7 @@ module tb_l1i_response_error #(
       end
       error_va=error_address-(translated ? XLEN'('h40000000) : XLEN'(0));
       ifu_l1i.pc=XLEN'(translated ? 'h40000000 : 'h80000000)+(pattern!=0 ? XLEN'(2):XLEN'(0));
+      if (line_end) ifu_l1i.pc = ifu_l1i.pc + XLEN'(LineBytes - 4);
       ifu_l1i.consumed=0;
       ifu_l1i.cancel=0;
       ifu_l1i.invalid=0;
@@ -1666,8 +1673,8 @@ module tb_l1i_response_error #(
         check(saw_instruction, "fetch did not recover after response errors stopped");
       end
       $display(
-          "PASS RESPONSE ERROR enabled=%0d speculative=%0d pattern=%0d early=%0d cancel=%0d translated=%0d XLEN=%0d",
-          error_enabled, speculative, pattern, early, cancel_mode, translated, XLEN);
+          "PASS RESPONSE ERROR enabled=%0d speculative=%0d pattern=%0d early=%0d cancel=%0d translated=%0d line_end=%0d XLEN=%0d",
+          error_enabled, speculative, pattern, early, cancel_mode, translated, line_end, XLEN);
     end
   endtask
   initial begin
@@ -1688,6 +1695,15 @@ module tb_l1i_response_error #(
     if (!$test$plusargs("SPECULATIVE"))
       for (int translated = 0; translated < 2; translated++)
       for (int mode = 1; mode <= 4; mode++) scenario(1, 0, 1, 0, 1'(translated), mode);
+    // Same at the end of a line: the next-line prefetch also requests the
+    // following word.
+    if (!$test$plusargs("SPECULATIVE"))
+      for (int translated = 0; translated < 2; translated++)
+      for (int early = 0; early < 2; early++) begin
+        scenario(0, 0, 1, 1'(early), 1'(translated), 0, 1);
+        scenario(1, 0, 1, 1'(early), 1'(translated), 0, 1);
+        scenario(1, 1, 2, 1'(early), 1'(translated), 0, 1);
+      end
     $display("PASS: L1I live response error XLEN=%0d", XLEN);
     $finish;
   end

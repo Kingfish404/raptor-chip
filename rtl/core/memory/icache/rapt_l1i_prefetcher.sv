@@ -326,8 +326,17 @@ module rapt_l1i_prefetcher #(
     assign way_pf_hit[w] = way_tag_match_next4[w] && valid_next4[w][pf_probe_word];
   end
 
+  // Failed words stay missing: FINA would restart their prefetch forever.
+  // Return to IDLE first, where an instruction that needs the word requests
+  // it on demand and reports the error.
+  logic refill_error_q;
+  always_ff @(posedge clock) begin
+    if (reset || in_idle) refill_error_q <= 1'b0;
+    else if (cache_return && bus_rerr) refill_error_q <= 1'b1;
+  end
+
   wire pf_page_allowed = !mmu_en || (tlb_hit && itlb_pbmt == 0 && (vs_bare_fetch || !pf_fetch_tlb));
-  assign l1i_pf_trigger = L1iPrefetchEnable && quad_end && !(|way_pf_hit)
+  assign l1i_pf_trigger = L1iPrefetchEnable && quad_end && !(|way_pf_hit) && !refill_error_q
       && l1i_pf_same_page && l1i_pf_page_pmp_uniform
       && rapt_pkg::addr_cacheable(
       pc_ifu_next4
