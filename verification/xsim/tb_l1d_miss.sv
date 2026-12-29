@@ -775,6 +775,7 @@ module tb_mshr_fill_selection #(
     .store_valid(1'b0), .store_fire(1'b0), .store_alloc(1'b0), \
     .store_addr('0), .store_data('0), .store_strobe('0), \
     .store_line_busy(), .store_match(), .store_free(), .store_pending(), .lookup_store_match(), \
+    .unread_line_lost(), \
     .prefetch_valid(1'b0), .prefetch_addr('0), .prefetch_version('0), \
     .prefetch_accept(), .fill_dirty(), .fill_store_lost(), .fill_owned()
 

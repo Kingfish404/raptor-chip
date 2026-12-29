@@ -111,7 +111,7 @@ module rapt_l1d_load_fsm #(
   logic [2:0] l1d_check_offset;
   logic [3:0] l1d_check_size_m1, l1d_orig_size_m1;
   rapt_pkg::mem_context_t load_context_q, ptw_context_q;
-  logic load_perm_denied_q, load_page_fault_q, load_killed;
+  logic load_perm_denied_q, load_page_fault_q, load_killed, load_lost_q;
   logic refill_safe, refill_line, demand_done, line_read_request, ld_refill_poison_q;
   logic [L1D_LINE_LEN-1:0] refill_word;
   logic [7:0] rstrb;
@@ -262,9 +262,14 @@ module rapt_l1d_load_fsm #(
   assign s_trap = (l1d_state == TRAP) && !rec_store && (rec_addr == req_i.raddr)
       && !load_killed && !cmu_bcast.flush_pipe;
   assign s_cause = cause;
-  assign s_rretry = (l1d_state == LD_A) && !load_perm_denied_q
-      && req_i.rvalid && (rec_addr == req_i.raddr) && !cacheable_r && !req_i.ordered
-      && !load_killed && !cmu_bcast.flush_pipe;
+  // A load that lost its line to a probe returns to the queue, which issues it
+  // again once it is the oldest. If it read again at once, it could keep older
+  // loads from the L1D for as long as the probes continue.
+  wire lost_load_retry = (l1d_state == LD_D) && load_lost_q && legacy_rvalid
+      && (!refill_line || req_i.bus_rlast);
+  assign s_rretry = req_i.rvalid && (rec_addr == req_i.raddr) && !cmu_bcast.flush_pipe
+      && (lost_load_retry || ((l1d_state == LD_A) && !load_perm_denied_q
+              && !cacheable_r && !req_i.ordered && !load_killed));
   assign s_rnonidempotent = rapt_pkg::addr_device(l1d_addr) || l1d_pbmt == 2'b10;
   assign s_rready = !load_killed && !cmu_bcast.flush_pipe
       && (((l1d_state == LD_A) && vector_probe && !load_perm_denied_q
@@ -289,6 +294,7 @@ module rapt_l1d_load_fsm #(
       reservation_size_m1 <= 4'd3;
       l1d_atomic_lock <= 1'b0;
       load_killed <= 1'b0;
+      load_lost_q <= 1'b0;
       refill_safe <= 1'b0;
       refill_line <= 1'b0;
       refill_word <= '0;
@@ -316,13 +322,19 @@ module rapt_l1d_load_fsm #(
         ptw_mode_q <= ptw_req_mode;
 `endif
       end
-      if (probe_valid_i && l1d_state == LD_D
-          && addr_idx == wb_i.probe_set && addr_tag == wb_i.probe_tag)
+      // A probe kills a load in flight, so that it cannot return older data
+      // than a load before it. The oldest load has no load before it. It keeps
+      // its data, as repeated probes could starve it otherwise.
+      if (probe_valid_i && l1d_state == LD_D && !req_i.ordered
+          && addr_idx == wb_i.probe_set && addr_tag == wb_i.probe_tag) begin
         load_killed <= 1'b1;
+        if (!load_killed) load_lost_q <= !demand_done && !s_rready;
+      end
       if (external_hits_reservation) reservation_valid <= 1'b0;
       unique case (l1d_state)
         IDLE: begin
           load_killed <= 1'b0;
+          load_lost_q <= 1'b0;
           load_perm_denied_q <= 1'b0;
           load_page_fault_q <= 1'b0;
           l1d_atomic_lock <= 1'b0;
@@ -545,7 +557,10 @@ module rapt_l1d_load_fsm #(
           end
         end
         LD_D: begin
-          if (cmu_bcast.flush_pipe) load_killed <= 1'b1;
+          if (cmu_bcast.flush_pipe) begin
+            load_killed <= 1'b1;
+            load_lost_q <= 1'b0;
+          end
           if (legacy_rvalid) begin
             if (demand_beat && !demand_done) begin
               demand_done <= !req_i.bus_rerr;

@@ -383,7 +383,7 @@ module rapt_ioq_forward_req #(
       wire store_res_alias = ioq_addr_ready[o] && byte_alias;
       wire store_blocks = store_cbo || store_unres_blk || store_res_alias;
       assign older_blocked[o] = ioq_valid[o] && older_slots[request_idx][o]
-          && (ioq_atom[o] || (ioq_wen[o] && store_blocks));
+          && (ioq_atom[o] || (ioq_wen[o] && store_blocks) || (ioq_needs_ordered[o] && byte_alias));
     end
 
     assign wake_next_req_valid = (|selected) && !(|older_blocked)

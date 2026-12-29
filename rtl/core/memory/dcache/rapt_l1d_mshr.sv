@@ -47,6 +47,8 @@ module rapt_l1d_mshr #(
     lookup_error,
     lookup_wait,
     lookup_buffered,
+    // invalidate_line takes a line away that no load has read yet.
+    output logic unread_line_lost,
     output logic [Xlen-1:0] lookup_data,
     output logic busy,
     wake,
@@ -126,15 +128,18 @@ module rapt_l1d_mshr #(
     store_match = 1'b0;
     store_pending = 1'b0;
     lookup_store_match = 1'b0;
+    unread_line_lost = 1'b0;
     for (int i = 0; i < Entries; i++) begin
-      automatic logic line_busy_hit;
+      automatic logic line_busy_hit, line_lost;
       line_busy_hit = valid[i] && !killed[i] && !installed[i]
           && tag[i] == store_addr[Xlen-1:OffsetBits];
+      line_lost = invalidate_line && !store_dirty[i]
+          && tag[i] == invalidate_addr[Xlen-1:OffsetBits];
       store_line_busy |= line_busy_hit;
       kill_store[i] = (StoreMerge ? installed[i] : !any_inflight) && store_valid
           && tag[i] == store_addr[Xlen-1:OffsetBits];
-      kill_line[i] = kill_store[i]
-          || (invalidate_line && tag[i] == invalidate_addr[Xlen-1:OffsetBits] && !store_dirty[i]);
+      kill_line[i] = kill_store[i] || line_lost;
+      unread_line_lost |= line_lost && valid[i] && !killed[i] && !consumed[i];
       store_hit[i] = StoreMerge && line_busy_hit;
       kill_ext_base[i] = invalidate_range
           && tag[i] >= invalidate_first_line && tag[i] <= invalidate_last_line

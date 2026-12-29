@@ -334,6 +334,7 @@ module rapt_l1d #(
   logic mshr_fill_owned, mshr_rsp_valid, mshr_pf_valid, mshr_pf_accept;
   logic store_mshr_line_busy, store_mshr_match, store_mshr_free, store_mshr_pending;
   logic load_mshr_store_match;
+  logic mshr_unread_lost, probe_took_miss_q;
   logic [2:0] mshr_req_id;
 
   logic pf_accept, pf_probe_addr_en, pf_probe_en, load_pf_valid, cross_candidate;
@@ -369,7 +370,13 @@ module rapt_l1d #(
   assign mshr_rsp_valid = l1d_bus.rvalid && l1d_bus.r_mshr;
   assign mshr_eligible = (`RAPT_L1D_MSHRS > 0) && LineRefill && refill_safe && !ld_if.vector_probe
       && !ld_if.load_perm_denied_q && lsu_l1d.replay_allowed && !l1d_atomic_lock
-      && !l1d_orig_misaligned;
+      && !l1d_orig_misaligned && !(probe_took_miss_q && lsu_l1d.ordered);
+  // A probe can take the line of a waiting miss away again and again. After the
+  // first time the oldest load reads for itself, as LD_D then keeps its data.
+  always_ff @(posedge clock) begin
+    if (reset || (lsu_l1d.ordered && lsu_l1d.rvalid && lsu_l1d.rready)) probe_took_miss_q <= 1'b0;
+    else if (probe_valid_i && mshr_unread_lost) probe_took_miss_q <= 1'b1;
+  end
   assign mshr_lookup = mshr_eligible && l1d_is_ld_a && !lsu_l1d.wvalid
       && !cmu_bcast.flush_pipe && !mshr_invalidate && !load_miss_wb_hold;
   assign mshr_complete = mshr_lookup && mshr_ready;
@@ -416,6 +423,7 @@ module rapt_l1d #(
         .lookup_ready(mshr_ready),
         .lookup_error(mshr_error),
         .lookup_buffered(mshr_buffered),
+        .unread_line_lost(mshr_unread_lost),
         .lookup_wait(mshr_wait),
         .lookup_data(mshr_data),
         .busy(mshr_busy),
@@ -473,7 +481,7 @@ module rapt_l1d #(
     assign {mshr_pf_accept, mshr_fill_store_lost, mshr_fill_owned, store_mshr_line_busy,
         store_mshr_match, store_mshr_free, store_mshr_pending, load_mshr_store_match,
         mshr_ready, mshr_buffered, mshr_error, mshr_wait, mshr_busy, mshr_wake,
-        mshr_req_valid, mshr_fill_valid} = '0;
+        mshr_req_valid, mshr_fill_valid, mshr_unread_lost} = '0;
     assign {mshr_fill_dirty, mshr_fill_mask, mshr_req_id} = '0;
     assign {mshr_data, mshr_req_addr, mshr_fill_addr} = '0;
     assign mshr_fill_data = '0;

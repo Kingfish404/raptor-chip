@@ -123,7 +123,7 @@ module rapt_lsu_store_set #(
       else if (mdp_viol_valid || expire) dependent_q[update_idx] <= mdp_viol_valid;
     end
 
-    wire a_stage_free = !load_req_valid_q || lsu_rready || lsu_rretry || lsu_rmiss;
+    wire a_stage_free = !lsu_rretry && (!load_req_valid_q || lsu_rready || lsu_rmiss);
     wire a_capture_res = a_stage_free && (|ioq_valid) && load_req_sel_valid
         && !head_is_atomic_ready;
     wire a_capture_spec = a_capture_res && ioq_older_unresolved_store[load_req_sel_idx];

@@ -3442,6 +3442,89 @@ module tb_mmio_load_retry;
   end
 endmodule
 
+// ---- tb_ioq_retry_order ----
+// A load that gives its request back reads again later. A younger load of the
+// same bytes must not read before it. A load of other bytes must not wait.
+`include "rapt.svh"
+`include "rapt_if.svh"
+module tb_ioq_retry_order;
+  localparam int XLEN = `RAPT_XLEN;
+  localparam logic [XLEN-1:0] Same = XLEN'('h80001000);
+  localparam logic [XLEN-1:0] Other = XLEN'('h80002040);
+  `include "tb_ioq_harness.svh"
+
+  // The second request port only looks up hits. It finds none here.
+  assign exu_lsu.rretry_b = exu_lsu.rvalid_b;
+
+  task automatic enqueue(input int owner, input logic [XLEN-1:0] addr, input bit late);
+    dispatch[0] = '0;
+    dispatch[0].uop.execute.memory.load = 1;
+    dispatch[0].uop.execute.int_op.alu = `RAPT_ALU_LW__;
+    dispatch[0].op1 = late ? '0 : addr;
+    dispatch[0].pr1 = late ? 9 : 0;
+    dispatch[0].prd = 10 + owner;
+    dispatch[0].uop.rd = 10 + owner;
+    dispatch[0].dest = rapt_pkg::rob_index_t'(owner);
+    disp.accept[0] = 1;
+    tick(1);
+    disp.accept[0] = 0;
+  endtask
+
+  task automatic await_request(input logic [XLEN-1:0] addr, input int entry, input string message);
+    for (int c = 0; c < 20 && !exu_lsu.rvalid; c++) tick(1);
+    check(exu_lsu.rvalid && exu_lsu.raddr == addr && int'(dut.load_req_idx_q) == entry, message);
+  endtask
+
+  task automatic complete(input logic [XLEN-1:0] data);
+    exu_lsu.rdata = data;
+    exu_lsu.rready = 1;
+    tick(1);
+    exu_lsu.rready = 0;
+  endtask
+
+  // The address of the younger load is known before the retry (wake_at < 0),
+  // or arrives wake_at cycles after the start of the retry.
+  task automatic scenario(input int wake_at);
+    reset = 1;
+    cmu_bcast.rob_head = 2;
+    tick(3);
+    reset = 0;
+    enqueue(3, Same, 0);
+    enqueue(4, Same, wake_at >= 0);
+    await_request(Same, 0, "first load did not issue");
+    tick(4);
+    for (int c = 0; c < 12; c++) begin
+      exu_lsu.rretry = c == 0;
+      exu_wb_mul.valid = c == wake_at;
+      exu_wb_mul.prd = 9;
+      exu_wb_mul.result = Same;
+      #1;
+      check(c == 0 || !exu_lsu.rvalid, "younger load of the same bytes overtook a retry");
+      tick(1);
+    end
+    enqueue(5, Other, 0);
+    await_request(Other, 2, "load of other bytes waits for a retry");
+    complete(7);
+    cmu_bcast.rob_head = 3;
+    await_request(Same, 0, "oldest load did not issue again");
+    check(exu_lsu.ordered, "retried load issued without its ordering permit");
+    complete(1);
+    cmu_bcast.rob_head = 4;
+    await_request(Same, 1, "younger load did not follow");
+    complete(2);
+    cmu_bcast.rob_head = 5;
+    for (int c = 0; c < 20 && dut.ioq_valid != 0; c++) tick(1);
+    check(dut.ioq_valid == 0, "loads did not complete");
+  endtask
+
+  initial begin
+    init_ioq_inputs(1'b0);
+    for (int wake_at = -1; wake_at < 4; wake_at++) scenario(wake_at);
+    $display("PASS: loads of the same bytes stay in order around a retry XLEN=%0d", XLEN);
+    $finish;
+  end
+endmodule
+
 // ---- tb_ioq_mshr_alias ----
 `include "tb_l1d_unused_release_ports.svh"
 

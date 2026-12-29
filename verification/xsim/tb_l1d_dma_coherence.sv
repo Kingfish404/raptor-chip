@@ -13,6 +13,9 @@
 //      or a pending local_store hit under continuous loads
 //   5. Shared tag port aliasing: a bus store miss completing during
 //      wb_probe_mode must not read wb_set's tag and trigger a false hit_w
+//   6. Probes that hit every refill of a line must make a younger load read
+//      again, but must not starve the oldest load. Without the miss table, the
+//      younger load must give its request back each time
 module tb_l1d_dma_coherence #(
     parameter bit L2Inclusive = 1'b0
 );
@@ -138,7 +141,8 @@ module tb_l1d_dma_coherence #(
 
   // Minimal controllable downstream memory & parked MMIO responder.
   logic hold_mmio_on_dma_busy = 1'b0;
-  logic hold_wr_rsp = 1'b0, stall_w = 1'b0;
+  logic hold_wr_rsp = 1'b0, stall_w = 1'b0, hold_rd_rsp = 1'b0;
+  logic [7:0] ram_version = '0, rd_version_q = '0;
   logic rd_busy = 1'b0, wr_busy = 1'b0;
   logic [XLEN-1:0] rd_addr_q = '0, wr_addr_q = '0;
   logic [3:0] rd_id_q = '0, wr_id_q = '0;
@@ -156,14 +160,14 @@ module tb_l1d_dma_coherence #(
   assign mem.rd_req_ready = !reset && !rd_busy;
   assign mem.wr_req_ready = !reset && !wr_busy && !stall_w;
   wire mmio_rsp_blocked = hold_mmio_on_dma_busy && (rd_addr_q == MmioAddr) && dma_busy;
-  assign mem.rd_rsp_valid = !reset && rd_busy && !mmio_rsp_blocked;
+  assign mem.rd_rsp_valid = !reset && rd_busy && !mmio_rsp_blocked && !hold_rd_rsp;
   assign mem.rd_rsp_last = rd_rem_q == 8'd0;
   assign mem.rd_rsp_id = rd_id_q;
   assign mem.rd_rsp_error = 1'b0;
   for (genvar lane = 0; lane < BeatWords; lane++) begin : g_read
     wire [XLEN-1:0] addr = (rd_addr_q & ~XLEN'(BeatBytes - 1)) + XLEN'(lane * Bytes);
     assign mem.rd_rsp_data[lane*XLEN+:XLEN] = addr == MmioAddr
-        ? XLEN'('h1357_2468) : (addr ^ XLEN'('h0000_55aa));
+        ? XLEN'('h1357_2468) : (addr ^ XLEN'('h0000_55aa) ^ XLEN'({rd_version_q, 16'b0}));
   end
   assign mem.wr_rsp_valid = !reset && wr_busy && !hold_wr_rsp;
   assign mem.wr_rsp_id = wr_id_q;
@@ -191,6 +195,7 @@ module tb_l1d_dma_coherence #(
         rd_addr_q <= mem.rd_req_addr;
         rd_id_q <= mem.rd_req_id;
         rd_rem_q <= mem.rd_req_len;
+        rd_version_q <= ram_version;
       end else if (mem.rd_rsp_valid && mem.rd_rsp_ready) begin
         if (rd_rem_q == 8'd0) rd_busy <= 1'b0;
         else begin
@@ -221,6 +226,8 @@ module tb_l1d_dma_coherence #(
       writeback_drain = 1'b0;
       hold_mmio_on_dma_busy = 1'b0;
       hold_wr_rsp = 1'b0;
+      hold_rd_rsp = 1'b0;
+      ram_version = '0;
       repeat (4) @(posedge clock);
       @(negedge clock);
       reset = 1'b0;
@@ -494,6 +501,84 @@ module tb_l1d_dma_coherence #(
     end
   endtask
 
+  int load_retries;
+  always_ff @(posedge clock) begin
+    if (reset) load_retries <= 0;
+    else if (lsu_l1d.rvalid && lsu_l1d.rretry) load_retries <= load_retries + 1;
+  end
+
+  // Another hart changes the line during each of the first refills, so each of
+  // them gets a probe. The oldest load may take the data in flight, a younger
+  // load must not. The table of misses is used with miss_table. This test repeats
+  // the request itself when a load gives it back.
+  task automatic test_probed_refills(input bit oldest, input bit miss_table);
+    localparam int Probes = 6;
+    logic [XLEN-1:0] expected;
+    int refills;
+    bit done;
+    begin
+      step_reset();
+      @(negedge clock);
+      lsu_l1d.rvalid = 1'b1;
+      lsu_l1d.raddr = BaseRam;
+      lsu_l1d.ralu = (XLEN == 64) ? `RAPT_ALU_LD__ : `RAPT_ALU_LW__;
+      lsu_l1d.ordered = oldest;
+      lsu_l1d.replay_allowed = miss_table;
+      hold_rd_rsp = 1'b1;
+      done = 1'b0;
+      for (refills = 0; !done && refills <= Probes; refills++) begin
+        for (int c = 0; !rd_busy; c++) begin
+          if (c == 80) $fatal(1, "probed load sends no refill");
+          @(negedge clock);
+        end
+        expected = BaseRam ^ XLEN'('h0000_55aa) ^ XLEN'({rd_version_q, 16'b0});
+        if (refills < Probes) begin
+          ram_version++;
+          probe_valid = 1'b1;
+          probe_addr = BaseRam;
+          for (int c = 0; !probe_ready; c++) begin
+            if (c == 80) $fatal(1, "probe during a refill not answered");
+            @(negedge clock);
+          end
+          probe_valid = 1'b0;
+        end
+        hold_rd_rsp = 1'b0;
+        while (rd_busy) begin
+          #1;
+          if (lsu_l1d.rready && !done) begin
+            done = 1'b1;
+            if (lsu_l1d.rdata != expected)
+              $fatal(1, "probed load got %h, not %h", lsu_l1d.rdata, expected);
+            if (!oldest && refills < Probes)
+              $fatal(1, "younger load kept data from before a probe");
+          end
+          @(posedge clock);
+          @(negedge clock);
+          if (done) lsu_l1d.rvalid = 1'b0;
+        end
+        hold_rd_rsp = 1'b1;
+      end
+      for (int c = 0; !done && c < 8; c++) begin
+        #1;
+        if (lsu_l1d.rready) begin
+          done = 1'b1;
+          if (lsu_l1d.rdata != expected) $fatal(1, "probed load got %h", lsu_l1d.rdata);
+        end
+        @(posedge clock);
+        @(negedge clock);
+        if (done) lsu_l1d.rvalid = 1'b0;
+      end
+      hold_rd_rsp = 1'b0;
+      if (!done) $fatal(1, "probed load does not complete");
+      if (oldest && refills > 2) $fatal(1, "probes starve the oldest load: %0d refills", refills);
+      if (load_retries != (oldest || miss_table ? 0 : Probes))
+        $fatal(1, "load gives its request back %0d times", load_retries);
+      wait_idle(80);
+      $display("PASS: RV%0d %0s load with probed refills (miss table %0d): %0d refills", XLEN,
+               oldest ? "oldest" : "younger", miss_table, refills);
+    end
+  endtask
+
   // A partial store to the high lane precedes the refill. Its low byte
   // must survive without changing any other byte in either lane.
   task automatic test_line_beats;
@@ -550,6 +635,7 @@ module tb_l1d_dma_coherence #(
       if (BeatWords > 1) test_line_beats();
       test_mmio_load_drains_store_mshr();
       test_probe_preserves_store_dirty_mshr();
+      for (int k = 0; k < 4; k++) test_probed_refills(k[0], k[1]);
     end else begin
       test_inclusive_dma_hold_fairness();
     end
