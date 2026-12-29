@@ -818,7 +818,7 @@ endmodule
 `include "rapt_if.svh"
 module tb_sq_write_error;
   localparam int XLEN = `RAPT_XLEN;
-  localparam int LsuTbSqSize = 4;
+  localparam int LsuTbSqSize = 8;
   localparam logic [XLEN-1:0] Base = 'h80001000, Next = 'h80002000;
   `include "tb_lsu_harness.svh"
 
@@ -921,6 +921,31 @@ module tb_sq_write_error;
     tick(3);
     check(dut.sq_all_empty, "coalesced pair lost a queue credit");
   endtask
+  // Commit one store to the same word per cycle, as an endless loop does.
+  task automatic covered_stream;
+    automatic bit written = 0;
+    reset = 1;
+    init_lsu_inputs(1, 0, 0);
+    tick(3);
+    reset = 0;
+    tick(1);
+    for (int owner = 0; owner < 6; owner++) allocate(owner, owner == 0 ? Base : Next, 0);
+    for (int owner = 0; owner < 5; owner++) commit_store(owner, owner == 0 ? Base : Next);
+    check(lsu_l1d.wvalid && lsu_l1d.waddr == Base, "store stream lost its first store");
+    lsu_l1d.wready = 1;
+    for (int owner = 6; owner < 6 + 2048 && !written; owner++) begin
+      rou_lsu.valid = 1;
+      rou_lsu.store = 1;
+      rou_lsu.dest = rapt_pkg::rob_index_t'(owner - 1);
+      rou_lsu.sq_vaddr = Next;
+      allocate(owner, Next, 0);
+      written = lsu_l1d.wvalid;
+      check(written || dut.skip_write_q, "store stream left the queue idle");
+    end
+    rou_lsu.valid = 0;
+    rou_lsu.store = 0;
+    check(written && lsu_l1d.waddr == Next, "endless stores to one word never reached L1D");
+  endtask
   task automatic merged_pair(input int first_offset, first_size, second_offset, second_size,
                              input bit write_error = 0);
     automatic logic [XLEN-1:0] first = Next + XLEN'(first_offset);
@@ -988,6 +1013,7 @@ module tb_sq_write_error;
     dual_mark_recovery(1);
     covered_pair(0, 0, 0, 0, 0);
     covered_pair(0, 0, 0, 0, 0, 1);
+    covered_stream();
     merged_pair(2, 1, 3, 1);
     merged_pair(3, 1, 2, 1);
     merged_pair(2, 1, 3, 1, 1);

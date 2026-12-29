@@ -1123,14 +1123,22 @@ module rapt_lsu_sq #(
   // A covered predecessor needs no write. For a combined offer both owners
   // stay forwardable through its response. On success the following entry
   // returns its credit without issuing again. On error it gets its own write.
-  wire skip_write = merged_ack || (pair_ready && covered);
+  // Other harts only see stores that are written. Skip at most 1024 in a row,
+  // or a loop of stores to one word would hide all of them. Each write probes
+  // the line and can restart a refill in another hart. A much lower limit
+  // could therefore starve loads there.
+  logic [10:0] covered_run;
+  wire skip_covered = pair_ready && covered && !covered_run[10];
+  wire skip_write = merged_ack || skip_covered;
   always_ff @(posedge clock) begin
     if (reset) begin
       skip_write_q <= 1'b0;
       merged_write_q <= 1'b0;
+      covered_run <= '0;
     end else if (!lsu_l1d.wvalid || lsu_l1d.wready) begin
       skip_write_q <= skip_write;
       merged_write_q <= merge_offer;
+      covered_run <= skip_covered ? covered_run + 1'b1 : '0;
     end
   end
 
