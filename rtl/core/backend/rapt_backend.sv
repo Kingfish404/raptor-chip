@@ -574,7 +574,7 @@ module rapt_backend #(
   logic [XLEN-1:0] vector_mem_cause, vector_mem_tval;
   /* verilator lint_on UNUSEDSIGNAL */
   wire vector_drain_request = 1'b0, vector_response_valid = 1'b0, direct_writeback = 1'b0;
-  wire vector_post_commit_busy = 1'b0;
+  wire vector_post_commit_busy = 1'b0, vector_irq_wait = 1'b0;
   wire accept_vector_result = 1'b0, vector_result_ready = 1'b0;
   wire rapt_pkg::completion_t direct_completion = '0, vector_completion = '0;
   wire vector_mem_valid = 1'b0, vector_mem_write = 1'b0, vector_mem_probe = 1'b0;
@@ -634,6 +634,7 @@ module rapt_backend #(
       .vector_response_valid(vector_response_valid),
       .hmem_issue(hmem_issue),
       .bridge_head_valid(bridge_head_valid),
+      .vector_irq_wait(vector_irq_wait),
       .head_tag({completion_owner.generation[rou_cmu.rob_head], rou_cmu.rob_head}),
       .sq_empty(rou_lsu.sq_empty),
       .writeback_done(writeback_done),
