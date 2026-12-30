@@ -716,7 +716,9 @@ module rapt_backend_vm_bridge #(
             vm_cause <= lsu_l1d.trap ? lsu_l1d.cause
                 : (lsu_l1d.rnonidempotent ? XLEN'(`RAPT_CAUSE_LOAD_ACC_FAULT)
                                           : XLEN'(`RAPT_CAUSE_LOAD_MISALIGNED));
-            vm_tval <= vm_piece_tval;
+            // Faults report the faulting page, misaligned exceptions the
+            // address of the access.
+            vm_tval <= lsu_l1d.trap || lsu_l1d.rnonidempotent ? vm_piece_tval : vm_addr;
 `ifdef RAPT_H_EXTENSION
             vm_gpaddr_q <= lsu_l1d.trap ? lsu_l1d.gpaddr : '0;
             vm_gptw_q <= lsu_l1d.trap ? lsu_l1d.gptw : 1'b0;
@@ -868,7 +870,8 @@ module rapt_backend_vm_bridge #(
           vm_fault <= 1'b1;
           vm_cause <= (vm_store_failed || vm_store_split_device)
               ? vm_store_cause : XLEN'(`RAPT_CAUSE_STORE_MISALIGNED);
-          vm_tval <= vm_hmem_q ? vm_piece_tval
+          vm_tval <= !(vm_store_failed || vm_store_split_device) ? vm_addr
+              : vm_hmem_q ? vm_piece_tval
               : (vm_access_addr + XLEN'(vm_context.mmu_en || !vm_bare_fault
                   ? 4'd0 : vm_bare_fault_offset));
 `ifdef RAPT_H_EXTENSION

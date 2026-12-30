@@ -648,7 +648,8 @@ static void hypervisor_memory_trap(Decode *s, word_t trap)
 
 static bool hypervisor_memory_piece(Decode *s, bool store, bool execute_access,
                                     int length, bool misaligned, int original_length,
-                                    word_t address, paddr_t *piece_address)
+                                    word_t original_address, word_t address,
+                                    paddr_t *piece_address)
 {
   g_vaddr = address;
   riscv_h_fault_gpa = address;
@@ -716,6 +717,8 @@ static bool hypervisor_memory_piece(Decode *s, bool store, bool execute_access,
   }
   if (misaligned && effective_pbmt == 1)
   {
+    /* Unlike faults, misaligned exceptions report the address of the access. */
+    g_vaddr = original_address;
     hypervisor_memory_trap(s, store ? MCA_STO_ADD_MIS : MCA_LOA_ADD_MIS);
     return false;
   }
@@ -745,12 +748,12 @@ static bool hypervisor_memory_access(Decode *s, bool store, bool execute_access,
   paddr_t first_address = 0;
   paddr_t second_address = 0;
   if (!hypervisor_memory_piece(s, store, execute_access, first_length, misaligned,
-                               length, address, &first_address)) return false;
+                               length, address, address, &first_address)) return false;
   if (second_length)
   {
     word_t second_vaddr = hypervisor_pointer_mask(address + first_length, execute_access);
     if (!hypervisor_memory_piece(s, store, execute_access, second_length, misaligned,
-                                 length, second_vaddr, &second_address)) return false;
+                                 length, address, second_vaddr, &second_address)) return false;
   }
   if (store)
   {

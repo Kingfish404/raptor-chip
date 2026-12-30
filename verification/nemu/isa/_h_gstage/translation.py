@@ -417,8 +417,22 @@ def run_translation_checks(ctx):
         check(f"pbmt-combine-vs{vs_type}-g{g_type}",
               [state.pc[0], state.mcause[0], state.mtval[0]],
               [0x80FF0000, cause, guest_virtual + 1])
-    state.gpr[1] = guest_virtual
+    # Faults report the second page, misaligned exceptions the access address.
     write_pte(vs_leaf_host, (guest >> 12) << 10 | 0xD7)
+    write_pte(leaf, (second >> 12) << 10 | 0xDF)
+    write_pte(leaf + 8, (third >> 12) << 10 | 0xDF)
+    state.gpr[1] = guest_virtual + 0xFFE
+    for pbmt, cause, offset in ((1, 4, 0xFFE), (2, 5, 0x1000)):
+        write_pte(vs_leaf_host + 8,
+                  (pbmt << 61) | ((guest + 0x1000) >> 12) << 10 | 0xD7)
+        for name, opcode, store in (("hlv", HLV_W, 0), ("hsv", HSV_W, 2)):
+            pc = execute(f"pbmt-{pbmt}-{name}-cross-page", opcode)
+            check(f"pbmt-{pbmt}-{name}-cross-page",
+                  [state.pc[0], state.mcause[0], state.mtval[0]],
+                  [0x80FF0000, cause + store, guest_virtual + offset])
+    write_pte(vs_leaf_host + 8, 0)
+    write_pte(leaf + 8, 0)
+    state.gpr[1] = guest_virtual
     write_pte(leaf, (0x02000000 >> 12) << 10 | 0xDF)
     pc = execute("two-stage-mmio-hlv", HLV_W)
     check("two-stage-mmio-hlv", [state.pc[0], state.gpr[3]], [pc + 4, 0])
