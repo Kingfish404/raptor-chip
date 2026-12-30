@@ -18,6 +18,8 @@ module tb_vm_bridge_pointer_mask;
   logic [rapt_pkg::ROBIndexBits+rapt_pkg::CoreConfig.rob_generation_bits-1:0] tag;
   logic [127:0] rdata;
   logic [XLEN-1:0] base, cause, tval;
+  rapt_pkg::issue_packet_t hmem_issue;
+  rapt_pkg::completion_t hmem_completion;
 
   rapt_backend_vm_bridge #(
       .MemBits(128)
@@ -43,16 +45,16 @@ module tb_vm_bridge_pointer_mask;
       .vector_mem_field('0),
       .vector_mem_rsp_ready(rsp_ready),
       .vector_response_valid(vec_resp),
-      .hmem_issue('0),
-      .bridge_head_valid(1'b0),
+      .hmem_issue,
+      .bridge_head_valid(1'b1),
       .head_tag('0),
       .sq_empty(1'b1),
       .writeback_done(1'b1),
-      .hmem_completion_accepted(1'b0),
+      .hmem_completion_accepted(1'b1),
       .hmem_issue_ready(),
       .hmem_drain_request(),
       .hmem_response_valid(),
-      .hmem_completion(),
+      .hmem_completion,
       .vm_active_o(),
       .vm_bridge_idle_o(),
       .vm_state_o(),
@@ -120,6 +122,54 @@ module tb_vm_bridge_pointer_mask;
     exu_l1d.trap = 0;
     lsu_l1d.trap = 0;
     tick(1);
+  endtask
+
+  // HLV.W and HSV.W end in a page with the given PBMT or a page fault. Faults
+  // report this page. NC pages raise misaligned exceptions, which report the
+  // address of the access.
+  task automatic hmem_second_page(input bit write, input logic [1:0] pbmt, input bit page_fault);
+    logic [5:0] expected;
+    init_csr_bcast_defaults(`RAPT_PRIV_S, '0, 1'b1);
+    csr_bcast.hgatp_en = 1;
+    store = write;
+    base = 64'h4000_1ffe;
+    exu_l1d.cause = `RAPT_CAUSE_STORE_GUEST_PAGE_FAULT;
+    lsu_l1d.cause = `RAPT_CAUSE_LOAD_GUEST_PAGE_FAULT;
+    expected = page_fault ? 6'(`RAPT_CAUSE_LOAD_GUEST_PAGE_FAULT)
+        : pbmt == 2 ? 6'(`RAPT_CAUSE_LOAD_ACC_FAULT) : 6'(`RAPT_CAUSE_LOAD_MISALIGNED);
+    if (write) expected += 2;
+    hmem_issue = '0;
+    hmem_issue.valid = 1;
+    hmem_issue.uop.imm = write ? 32'h6a00_4073 : 32'h6800_4073;
+    hmem_issue.op1 = base;
+    tick(1);
+    hmem_issue.valid = 0;
+    for (int b = 0; b <= 2; b++) begin
+      for (int wait_cycle = 0; wait_cycle < 8 && !piece_valid; wait_cycle++) tick(1);
+      check(piece_valid && piece_addr == base + XLEN'(b), "wrong HLV/HSV byte address");
+      check(!lsu_l1d.wvalid && !hmem_completion.valid, "HLV/HSV escaped preflight");
+      exu_l1d.pbmt = b == 2 ? pbmt : 0;
+      lsu_l1d.rpbmt = b == 2 ? pbmt : 0;
+      lsu_l1d.rnonidempotent = b == 2 && pbmt == 2;
+      exu_l1d.trap = write && b == 2 && page_fault;
+      lsu_l1d.trap = !write && b == 2 && page_fault;
+      exu_l1d.ready = write;
+      lsu_l1d.rready = !write;
+      tick(1);
+      exu_l1d.ready = 0;
+      lsu_l1d.rready = 0;
+    end
+    for (int wait_cycle = 0; wait_cycle < 4 && !hmem_completion.valid; wait_cycle++) tick(1);
+    check(hmem_completion.valid && hmem_completion.trap, "missing HLV/HSV exception");
+    check(hmem_completion.cause == expected, "wrong HLV/HSV cause");
+    check(hmem_completion.tval == (pbmt == 1 && !page_fault ? base : base + 2),
+          "wrong HLV/HSV tval");
+    exu_l1d.pbmt = 0;
+    lsu_l1d.rpbmt = 0;
+    lsu_l1d.rnonidempotent = 0;
+    exu_l1d.trap = 0;
+    lsu_l1d.trap = 0;
+    tick(2);
   endtask
 
   // Prime the page entry with an ordinary load. Hold the first pair at
@@ -312,6 +362,7 @@ module tb_vm_bridge_pointer_mask;
     exu_l1d.ready = 0;
     exu_l1d.trap = 0;
     exu_l1d.pbmt = 0;
+    hmem_issue = '0;
     valid = 0;
     vec_resp = 0;
     tag = '0;
@@ -326,9 +377,15 @@ module tb_vm_bridge_pointer_mask;
     split_fault(1, 0);
     split_fault(0, 1);
     split_fault(1, 1);
+    for (int write = 0; write < 2; write++) begin
+      hmem_second_page(write[0], 1, 0);
+      hmem_second_page(write[0], 2, 0);
+      hmem_second_page(write[0], 1, 1);
+    end
     pair_lookahead(1);
     pair_lookahead(0);
     pf_buf_coherence();
+    $display("PASS: HLV/HSV tval for misaligned exceptions and faults in the second page");
     $display("PASS: vm_pf_buf coherence across completion, scalar store, and ROB tags");
     $display("PASS: pair lookahead under backpressure and PMP invalidation");
     $display("PASS: VM bridge retains PMM through stalled Sv48 and G-only Sv48x4 splits");
