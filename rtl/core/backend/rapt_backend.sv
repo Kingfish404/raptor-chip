@@ -170,7 +170,7 @@ module rapt_backend #(
   logic vm_gptw_q;
   logic hmem_issue_ready;
   /* verilator lint_on UNUSEDSIGNAL */
-  logic vm_active, vm_bridge_idle, hmem_drain_request, hmem_response_valid;
+  logic vm_active, vm_posted, vm_bridge_idle, hmem_drain_request, hmem_response_valid;
   rapt_pkg::completion_t hmem_completion;
 `ifdef RAPT_H_EXTENSION
   rapt_pkg::issue_packet_t hmem_issue;
@@ -643,6 +643,7 @@ module rapt_backend #(
       .hmem_response_valid(hmem_response_valid),
       .hmem_completion(hmem_completion),
       .vm_active_o(vm_active),
+      .vm_posted_o(vm_posted),
       .vm_bridge_idle_o(vm_bridge_idle),
       .vm_state_o(vm_state),
       .vm_gpaddr_o(vm_gpaddr_q),
@@ -1222,7 +1223,8 @@ module rapt_backend #(
       .m_ext_irq_i(io_interrupt),
       .s_ext_irq_i(s_ext_irq_i),
 `ifdef RAPT_BACKEND_VM_BRIDGE
-      .store_error_i(!vm_active && lsu_l1d.wvalid && lsu_l1d.werr),
+      // Posted vector stores have already completed. Report their errors like scalar stores.
+      .store_error_i((!vm_active || vm_posted) && lsu_l1d.wvalid && lsu_l1d.werr),
 `else
       .store_error_i(lsu_l1d.wvalid && lsu_l1d.werr),
 `endif

@@ -46,6 +46,7 @@ module rapt_backend_vm_bridge #(
     output logic hmem_response_valid,
     output rapt_pkg::completion_t hmem_completion,
     output logic vm_active_o,
+    output logic vm_posted_o,
     output logic vm_bridge_idle_o,
     output logic [2:0] vm_state_o,
     output logic [XLEN-1:2] vm_gpaddr_o,
@@ -303,6 +304,7 @@ module rapt_backend_vm_bridge #(
       && (vm_load_return || vm_store_return);
 
   assign vm_active_o      = vm_active;
+  assign vm_posted_o      = vm_posted_q;
   assign vm_bridge_idle_o = vm_bridge_idle;
   assign vm_state_o       = vm_state;
 
