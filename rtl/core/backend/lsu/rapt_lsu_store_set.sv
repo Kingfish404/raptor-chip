@@ -3,8 +3,8 @@
 // Store-Set Lite Memory Dependence Predictor (MDP) & speculative-load tracker.
 //
 // When StoreSetEntries > 0, younger cacheable loads predicted independent may
-// issue to L1D past older unresolved plain stores. Early broadcast remains
-// gated until older stores resolve. Any resolved overlap invalidates the
+// issue to L1D past older unresolved plain stores and loads. Early broadcast
+// remains gated until they resolve. Any resolved overlap invalidates the
 // speculative load cleanly inside the IOQ (zero pipeline flush) and trains
 // the PC-indexed saturating dependence table with periodic decay.
 module rapt_lsu_store_set #(
@@ -24,7 +24,7 @@ module rapt_lsu_store_set #(
     input logic [IOQ_SIZE-1:0] spec_overlap_hit,
     input logic [IOQ_SIZE-1:0] spec_kill_live,
     input logic [IOQ_SIZE-1:0] spec_replay_done,
-    input logic [IOQ_SIZE-1:0] ioq_older_unresolved_store,
+    input logic [IOQ_SIZE-1:0] ioq_older_unresolved,
     input logic [IOQ_SIZE-1:0] alloc_valid_mask,
     input logic [IOQ_SIZE-1:0] ioq_retiring_mask,
     input logic [IOQ_SIZE-1:0] ioq_cancel_mask,
@@ -126,7 +126,7 @@ module rapt_lsu_store_set #(
     wire a_stage_free = !lsu_rretry && (!load_req_valid_q || lsu_rready || lsu_rmiss);
     wire a_capture_res = a_stage_free && (|ioq_valid) && load_req_sel_valid
         && !head_is_atomic_ready;
-    wire a_capture_spec = a_capture_res && ioq_older_unresolved_store[load_req_sel_idx];
+    wire a_capture_spec = a_capture_res && ioq_older_unresolved[load_req_sel_idx];
 
     for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_spec_state
       wire a_resp = lsu_rvalid && lsu_rready && active_idx == IOQLen'(e);
@@ -166,10 +166,10 @@ module rapt_lsu_store_set #(
               ioq_spec_issued[e] <= 1'b0;
               ioq_spec_poison[e] <= 1'b0;
             end else if (a_resp || b_resp) begin
-              if (!ioq_older_unresolved_store[e]) ioq_spec_issued[e] <= 1'b0;
+              if (!ioq_older_unresolved[e]) ioq_spec_issued[e] <= 1'b0;
             end else if (spec_overlap_hit[e]) begin
               ioq_spec_poison[e] <= 1'b1;
-            end else if (!ioq_spec_poison[e] && !ioq_older_unresolved_store[e]) begin
+            end else if (!ioq_spec_poison[e] && !ioq_older_unresolved[e]) begin
               ioq_spec_issued[e] <= 1'b0;
             end
           end
@@ -200,7 +200,7 @@ module rapt_lsu_store_set #(
       spec_overlap_hit,
       spec_kill_live,
       spec_replay_done,
-      ioq_older_unresolved_store,
+      ioq_older_unresolved,
       alloc_valid_mask,
       ioq_retiring_mask,
       ioq_cancel_mask,

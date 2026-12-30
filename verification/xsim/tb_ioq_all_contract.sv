@@ -1069,6 +1069,7 @@ module tb_ioq_pending_lock;
 
     // A translated B probe can retry on a DTLB miss. Release its owner
     // before A completes and require the second load to replace A exactly once.
+    // The page offsets differ as both pages may be the same physical one.
     reset = 1'b1;
     init_ioq_inputs(1'b1);
     sampled_load_bcast = 1'b0;
@@ -1079,11 +1080,11 @@ module tb_ioq_pending_lock;
     drive_load(32'hc000_1000, 5'd0, 6'd1);
     wait_for_addr(32'hc000_1000);
     check(exu_lsu.rcontext.mmu_en, "translated progress test requires an MMU request");
-    drive_load(32'hc000_2000, 5'd1, 6'd2, 32'd4);
+    drive_load(32'hc000_2040, 5'd1, 6'd2, 32'd4);
     repeat (8) begin
       expect_pending_addr(32'hc000_1000);
       if (exu_lsu.rvalid_b)
-        check(exu_lsu.rcontext_b.mmu_en && exu_lsu.raddr_b == 32'hc000_2000,
+        check(exu_lsu.rcontext_b.mmu_en && exu_lsu.raddr_b == 32'hc000_2040,
               "translated B probe lost its context or address");
       tick(1);
     end
@@ -1096,7 +1097,7 @@ module tb_ioq_pending_lock;
     complete_lsu_load(32'h1122_3344);
     expect_load_broadcast(32'h1122_3344, "first translated load");
     #1;
-    expect_pending_addr(32'hc000_2000);
+    expect_pending_addr(32'hc000_2040);
     complete_lsu_load(32'h5566_7788);
     expect_load_broadcast(32'h5566_7788, "second translated load");
     tick(2);
@@ -2469,8 +2470,8 @@ module tb_ioq_fp_ooo;
     tick(3);
     reset = 0;
     tick(1);
-    // Keep the older integer load incomplete, with either an unresolved base
-    // or an active A miss. The younger FP load must publish independently.
+    // Keep the older integer load incomplete, with either a late base or an
+    // active A miss. The younger FP load must publish before it completes.
     dispatch[0] = '0;
     dispatch[0].uop.execute.memory.load = 1;
     dispatch[0].uop.execute.int_op.alu = `RAPT_ALU_LW__;
@@ -2524,6 +2525,16 @@ module tb_ioq_fp_ooo;
     tick(4);
     if (cancel) check(completions == 0, "cancelled FP response escaped");
     else begin
+      if (!use_b) begin
+        // Without its base, the older load could still read the same bytes.
+        check(completions == 0, "FP load published before the older address was known");
+        exu_rou.valid = 1;
+        exu_rou.prd = 9;
+        exu_rou.result = XLEN'('h80002000);
+        tick(1);
+        exu_rou.valid = 0;
+        tick(8);
+      end
       if (completions != 1 || observed != expected)
         $display(
             "FP completion kind=%0d B=%0b head=%0b count=%0d got=%016h expected=%016h",
@@ -2543,14 +2554,7 @@ module tb_ioq_fp_ooo;
       check(dut.ioq_head == 0 && dut.ioq_valid[0], "FP completion removed older owner");
       // Complete the older load and make sure ordered removal of the already
       // published FP entry does not duplicate its completion.
-      if (!use_b) begin
-        exu_rou.valid = 1;
-        exu_rou.prd = 9;
-        exu_rou.result = XLEN'('h80002000);
-        tick(1);
-        exu_rou.valid = 0;
-        for (int timeout = 0; timeout < 30 && !exu_lsu.rvalid; timeout++) tick(1);
-      end
+      check(exu_lsu.rvalid && exu_lsu.raddr == XLEN'('h80002000), "missing older request");
       exu_lsu.rready = 1;
       #1;
       if (!dut.ioq_valid_found) begin
@@ -2627,7 +2631,8 @@ module tb_ioq_memory_dependence;
     tick(1);
   endtask
 
-  task automatic pair(input logic stall_addr, stall_data);
+  task automatic pair(input logic stall_addr, stall_data,
+                      input logic [5:0] load_alu = `RAPT_ALU_LW__);
     dispatch[0] = '0;
     dispatch[0].uop.execute.memory.store = 1;
     dispatch[0].uop.execute.int_op.alu = 6'(`RAPT_SW_WSTRB);
@@ -2640,7 +2645,7 @@ module tb_ioq_memory_dependence;
     tick(1);
     dispatch[0] = '0;
     dispatch[0].uop.execute.memory.load = 1;
-    dispatch[0].uop.execute.int_op.alu = 6'(`RAPT_ALU_LW__);
+    dispatch[0].uop.execute.int_op.alu = load_alu;
     dispatch[0].uop.pc = LoadPC;
     dispatch[0].uop.rd = 5;
     dispatch[0].prd = 11;
@@ -2794,9 +2799,10 @@ module tb_ioq_memory_dependence;
   task automatic check_spec_ports(input bit retry_a, flush);
     if (!dut.SpecLoadBypass) return;
     restart();
-    // Different virtual pages may name the same physical word.
+    // Different virtual pages may name the same physical word. The loads read
+    // its two halves as the second one would otherwise wait for the first one.
     csr_bcast.dmmu_en = 1;
-    pair(1, 0);
+    pair(1, 0, `RAPT_ALU_LHU_);
     await_lookup();
     dispatch[0].dest = 6;
     dispatch[0].prd = 12;
@@ -2804,9 +2810,9 @@ module tb_ioq_memory_dependence;
     disp.accept[0] = 1;
     tick(1);
     disp.accept[0] = 0;
-    wake(10, Addr);
+    wake(10, Addr + 2);
     for (int n = 0; n < 16 && !exu_lsu.rvalid_b; n++) tick(1);
-    check(exu_lsu.rvalid && exu_lsu.rvalid_b && exu_lsu.raddr_b == Addr,
+    check(exu_lsu.rvalid && exu_lsu.rvalid_b && exu_lsu.raddr_b == Addr + 2,
           "missing concurrent speculative requests");
     wake(8, Addr + XLEN'(4096));
     for (int n = 0; n < 16 && !exu_l1d.valid; n++) tick(1);
@@ -2887,7 +2893,123 @@ module tb_ioq_memory_dependence;
         "memory traffic after rewind");
   endtask
 
+  // check_load_order: results of the older and of the younger load.
+  localparam int OlderLoad = 7, YoungerLoad = 8;
+  int older_results, younger_results, answers;
+  logic [XLEN-1:0] older_result, younger_result;
+  always @(posedge clock) begin
+    if (reset) begin
+      older_results   <= 0;
+      younger_results <= 0;
+    end else if (exu_ioq_bcast.valid && exu_ioq_bcast.dest == OlderLoad) begin
+      older_results <= older_results + 1;
+      older_result  <= exu_ioq_bcast.result;
+    end else if (exu_ioq_bcast.valid && exu_ioq_bcast.dest == YoungerLoad) begin
+      younger_results <= younger_results + 1;
+      younger_result  <= exu_ioq_bcast.result;
+    end
+  end
+
+  task automatic enqueue(input logic [XLEN-1:0] addr, input logic [5:0] alu, input int dest,
+                         input int addr_tag = 0, input bit store = 0);
+    dispatch[0] = '0;
+    dispatch[0].uop.execute.memory.load = !store;
+    dispatch[0].uop.execute.memory.store = store;
+    dispatch[0].uop.execute.int_op.alu = alu;
+    dispatch[0].op1 = addr;
+    dispatch[0].pr1 = addr_tag;
+    dispatch[0].pr2 = store ? 9 : 0;
+    dispatch[0].dest = dest;
+    disp.accept[0] = 1;
+    tick(1);
+    disp.accept[0] = 0;
+  endtask
+
+  // Answers all requests except those from `held`. Another hart writes rising
+  // numbers to the loaded bytes, so a later answer holds a higher number.
+  task automatic serve(input int cycles, input bit hold = 0, input logic [XLEN-1:0] held = '0);
+    repeat (cycles) begin
+      answers++;
+      exu_lsu.rdata = XLEN'(answers);
+      exu_lsu.rdata_b = XLEN'(answers);
+      exu_lsu.rready = exu_lsu.rvalid && !(hold && exu_lsu.raddr == held);
+      exu_lsu.rready_b = exu_lsu.rvalid_b && !(hold && exu_lsu.raddr_b == held);
+      tick(1);
+      exu_lsu.rready = 0;
+      exu_lsu.rready_b = 0;
+    end
+  endtask
+
+  // What the older load waits for when the younger one can read.
+  typedef enum {
+    ADDRESS,
+    ADDRESS_AND_YOUNGER_READS,
+    ANSWER,
+    MISS,
+    OLDER_STORE
+  } wait_t;
+
+  // A load must not return an older value than a preceding load of the same
+  // bytes, whatever the preceding one waits for. It must not wait until that
+  // load leaves the queue either. The store without data keeps both there.
+  task automatic check_load_order(input wait_t older_waits, input bit late_address,
+                                  input logic [XLEN-1:0] older, younger,
+                                  input logic [5:0] older_alu, younger_alu);
+    restart();
+    csr_bcast.dmmu_en = older[12] != younger[12];
+    answers = 0;
+    enqueue(Addr + 64, 6'(`RAPT_SB_WSTRB), 3, older_waits == OLDER_STORE ? 8 : 0, 1);
+    enqueue(older, older_alu, OlderLoad,
+            older_waits inside {ADDRESS, ADDRESS_AND_YOUNGER_READS} ? 10 : 0);
+    enqueue(younger, younger_alu, YoungerLoad, late_address ? 11 : 0);
+    if (older_waits == MISS) begin
+      for (int n = 0; n < 16 && !exu_lsu.rvalid; n++) tick(1);
+      check(exu_lsu.rvalid && exu_lsu.raddr == older, "missing request of the older load");
+      exu_lsu.rmiss = 1;
+      tick(1);
+      exu_lsu.rmiss = 0;
+    end
+    // Behind a store without address, the older load reads early and again.
+    if (older_waits == OLDER_STORE) serve(8);
+    if (late_address) wake(11, younger);
+    if (older_waits == ADDRESS_AND_YOUNGER_READS) tick(8);
+    else serve(8, 1, older);
+    case (older_waits)
+      ADDRESS, ADDRESS_AND_YOUNGER_READS: wake(10, older);
+      MISS: begin
+        exu_lsu.miss_wake = 1;
+        tick(1);
+        exu_lsu.miss_wake = 0;
+      end
+      OLDER_STORE: begin
+        wake(8, older);
+        wake(9, 'h55);
+      end
+      default: ;
+    endcase
+    serve(16, 1, older);
+    serve(16);
+    check(older_results == 1 && younger_results == 1, "lost or repeated result of a load");
+    check(younger_result >= older_result, "load returned an older value than the preceding load");
+    check(stores == (older_waits == OLDER_STORE ? 1 : 0), "wrong store handoff beside two loads");
+  endtask
+
   initial begin
+    automatic wait_t w = w.first();
+    do begin
+      for (int late = 0; late < 2; late++) begin
+        check_load_order(w, late, Addr, Addr + 2, `RAPT_ALU_LW__, `RAPT_ALU_LHU_);
+        // One load crosses a word boundary. The other one reads its last byte.
+        check_load_order(w, late, Addr + XLEN / 8 - 2, Addr + XLEN / 8 + 1, `RAPT_ALU_LW__,
+                         `RAPT_ALU_LBU_);
+        check_load_order(w, late, Addr + XLEN / 8 + 1, Addr + XLEN / 8 - 2, `RAPT_ALU_LBU_,
+                         `RAPT_ALU_LW__);
+        // Different virtual pages may name the same physical word.
+        if (w != OLDER_STORE)
+          check_load_order(w, late, Addr, Addr + 4096, `RAPT_ALU_LW__, `RAPT_ALU_LW__);
+      end
+      w = w.next();
+    end while (w != w.first());
     check_zero(0, 1);
     check_zero(60, 1);
     check_zero(4096, 1);
@@ -3194,13 +3316,14 @@ module tb_hum_request_stage;
     tick(1);
     csr_bcast.dmmu_en = 1;
     csr_bcast.priv = `RAPT_PRIV_S;
+    // The page offsets differ as these pages may be the same physical one.
     enqueue(0, XLEN'('h80001000));
     await_a(XLEN'('h80001000));
-    enqueue(1, XLEN'('h80002000), 9);
-    enqueue(2, XLEN'('h80003000));
+    enqueue(1, XLEN'('h80002020), 9);
+    enqueue(2, XLEN'('h80003040));
     check(!exu_lsu.rvalid_b, "B bypassed its request register");
     tick(1);
-    check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80003000),
+    check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80003040),
           "B did not capture the ready younger load");
 
     check(exu_lsu.rcontext_b.mmu_en && exu_lsu.rcontext_b.eff_priv == `RAPT_PRIV_S,
@@ -3211,12 +3334,12 @@ module tb_hum_request_stage;
     exu_rou='0;
     exu_rou.valid=1;
     exu_rou.prd=9;
-    exu_rou.result=XLEN'('h80002000);
+    exu_rou.result=XLEN'('h80002020);
     tick(1);
     exu_rou.valid = 0;
     repeat (5) begin
       tick(1);
-      check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80003000),
+      check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80003040),
             "B changed payload under backpressure");
     end
     exu_lsu.rready_b=1;
@@ -3231,10 +3354,10 @@ module tb_hum_request_stage;
     exu_lsu.rready_b = 0;
     check(dut.ioq_complete[2] && !dut.ioq_complete[1],
           "B completed the live selector instead of the captured owner");
-    check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80002000),
+    check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80002020),
           "B did not refill with the newly ready older load");
     tick(1);
-    check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80002000),
+    check(exu_lsu.rvalid_b && exu_lsu.raddr_b == XLEN'('h80002020),
           "B refill changed under backpressure");
 
     exu_lsu.rready=1;

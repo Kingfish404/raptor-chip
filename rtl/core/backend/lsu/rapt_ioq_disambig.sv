@@ -4,8 +4,8 @@
 //
 // Computes head-relative older-entry masks, byte-lane / word-span footprints,
 // conservative 16-bit address overlap via rapt_ioq_overlap, older-store /
-// acquire / CBO blockers, speculative-load overlap violation flags, and the
-// registered early-broadcast memory blocker.
+// older-load / acquire / CBO blockers, speculative-load overlap violation
+// flags, and the registered early-broadcast memory blocker.
 module rapt_ioq_disambig #(
     parameter int unsigned IOQ_SIZE       = 8,
     parameter int unsigned XLEN           = 64,
@@ -20,6 +20,7 @@ module rapt_ioq_disambig #(
     input logic [IOQLen-1:0] ioq_head,
     input logic head_mmu_en,
     input logic [IOQ_SIZE-1:0] ioq_valid,
+    input logic [IOQ_SIZE-1:0] ioq_ren,
     input logic [IOQ_SIZE-1:0] ioq_wen,
     input logic [IOQ_SIZE-1:0] ioq_atom,
     input logic [IOQ_SIZE-1:0] ioq_acquire,
@@ -30,7 +31,6 @@ module rapt_ioq_disambig #(
     input logic [XLEN-1:0] ioq_eff_addr[IOQ_SIZE],
     input logic [IOQ_SIZE-1:0] ioq_addr_ready,
     input logic [IOQ_SIZE-1:0] ioq_complete,
-    input logic [IOQ_SIZE-1:0] ioq_needs_ordered,
     input logic [IOQ_SIZE-1:0] ioq_cancel_mask,
     input logic [IOQ_SIZE-1:0] alloc_valid_mask,
     input logic [IOQ_SIZE-1:0] ioq_mdp_wait,
@@ -41,9 +41,10 @@ module rapt_ioq_disambig #(
     output logic [XLEN/8-1:0] byte_lanes[IOQ_SIZE],
     output logic [1:0] ioq_span_words[IOQ_SIZE],
     output logic [IOQ_SIZE-1:0] ioq_overlap[IOQ_SIZE],
+    output logic [IOQ_SIZE-1:0] ioq_open_load,
     output logic [IOQ_SIZE-1:0] ioq_older_memory_blk,
     output logic [IOQ_SIZE-1:0] ioq_issue_memory_blk,
-    output logic [IOQ_SIZE-1:0] ioq_older_unresolved_store,
+    output logic [IOQ_SIZE-1:0] ioq_older_unresolved,
     output logic [IOQ_SIZE-1:0] spec_overlap_hit,
     output logic [IOQ_SIZE-1:0] spec_kill_live,
     output logic [IOQ_SIZE-1:0] spec_replay_done,
@@ -132,41 +133,43 @@ module rapt_ioq_disambig #(
 
   // Sample disambiguation after a load has a stable prepared address.
   logic [IOQ_SIZE-1:0] ioq_older_memory_blk_comb;
-  slot_mask_t barriers, hard_barriers, unresolved_plain_stores, stores, resolved_stores;
+  slot_mask_t barriers, hard_barriers, unresolved_plain, stores, owners, resolved_owners;
+  // Other harts may write between two loads of the same bytes. The older one
+  // must therefore read first and orders younger loads like a store until its
+  // result is final. A speculative load may still have to read again.
+  assign ioq_open_load = ioq_valid & ioq_ren & (~ioq_complete | ioq_spec_issued);
+  assign owners = stores | ioq_open_load;
+  assign resolved_owners = owners & ioq_addr_ready;
   for (genvar e = 0; e < IOQ_SIZE; e++) begin : g_memory_block
     assign stores[e] = ioq_valid[e] && ioq_wen[e];
-    assign resolved_stores[e] = stores[e] && ioq_addr_ready[e];
-    // An acquire or an unknown store footprint blocks every younger load.
-    // Once a store has an address, compare its footprint: word range and
-    // byte lanes for ordinary stores, or the aligned 64-byte block for CBO.ZERO.
+    // An acquire or an unknown footprint blocks every younger load.
+    // Once an owner has an address, compare its footprint: word range and
+    // byte lanes, or the aligned 64-byte block for CBO.ZERO.
     wire cbo_zero_store = ioq_alu[e][4:0] == `RAPT_CBO_ZERO_WALU;
     wire cbo_mgmt_store = ioq_alu[e][4:0] == `RAPT_CBO_MGMT_WALU;
     wire cbo_store = cbo_zero_store || cbo_mgmt_store;
     wire unresolved = !ioq_addr_ready[e];
     assign barriers[e] = (ioq_valid[e] && ioq_atom[e] && ioq_acquire[e])
-        || (stores[e] && unresolved);
+        || (owners[e] && unresolved);
     assign hard_barriers[e] = (ioq_valid[e] && ioq_atom[e]
             && (ioq_acquire[e] || !ioq_addr_ready[e]))
         || (stores[e] && cbo_store);
-    assign unresolved_plain_stores[e] = stores[e] && !ioq_atom[e] && !cbo_store
-        && !ioq_addr_ready[e];
-    assign ioq_older_unresolved_store[e] = |(older_slots[e] & unresolved_plain_stores);
+    assign unresolved_plain[e] = owners[e] && !ioq_atom[e] && !(stores[e] && cbo_store)
+        && unresolved;
+    assign ioq_older_unresolved[e] = |(older_slots[e] & unresolved_plain);
     wire older_resolved_overlap = ioq_valid[e]
-        && |(older_slots[e] & resolved_stores & ioq_overlap[e]);
+        && |(older_slots[e] & resolved_owners & ioq_overlap[e]);
     assign ioq_older_memory_blk_comb[e] = (|(older_slots[e] & barriers))
-        || (ioq_valid[e] && |(older_slots[e] & stores & ioq_overlap[e]));
-    // A load that gave its request back reads later. Younger loads of the same
-    // bytes must wait for it, as they could return an older value otherwise.
-    wire older_retry_overlap = |(older_slots[e] & ioq_needs_ordered & ioq_overlap[e]);
+        || (ioq_valid[e] && |(older_slots[e] & owners & ioq_overlap[e]));
     if (SpecLoadBypass) begin : g_spec_blk
-      assign ioq_issue_memory_blk[e] = (|(older_slots[e] & hard_barriers)) || older_retry_overlap
+      assign ioq_issue_memory_blk[e] = (|(older_slots[e] & hard_barriers))
           || older_resolved_overlap
-          || (ioq_older_unresolved_store[e] && ioq_mdp_wait[e]);
+          || (ioq_older_unresolved[e] && ioq_mdp_wait[e]);
       assign spec_overlap_hit[e] = ioq_valid[e] && ioq_spec_issued[e] && older_resolved_overlap;
       assign spec_kill_live[e] = ioq_spec_poison[e] || spec_overlap_hit[e];
       assign spec_replay_done[e] = ioq_valid[e] && ioq_complete[e] && spec_kill_live[e];
     end else begin : g_nospec_blk
-      assign ioq_issue_memory_blk[e] = ioq_older_memory_blk_comb[e] || older_retry_overlap;
+      assign ioq_issue_memory_blk[e] = ioq_older_memory_blk_comb[e];
       assign spec_overlap_hit[e] = 1'b0;
       assign spec_kill_live[e] = 1'b0;
       assign spec_replay_done[e] = 1'b0;
@@ -175,14 +178,12 @@ module rapt_ioq_disambig #(
         hard_barriers[e],
         older_resolved_overlap,
         ioq_mdp_wait[e],
-        ioq_spec_issued[e],
-        ioq_spec_poison[e],
-        ioq_complete[e]
+        ioq_spec_poison[e]
       };
     end
   end
 
-  // A completed younger load waits for a sampled older-store blocker before
+  // A completed younger load waits for a sampled older-entry blocker before
   // early completion. Ordinary load request issue keeps the live check to
   // preserve throughput.
   if (1'b1) begin : g_overlap_stage
