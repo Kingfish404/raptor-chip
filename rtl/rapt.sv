@@ -447,6 +447,7 @@ module rapt #(
   assign hart0_debug.ebreak = debug.ebreak[0+:3];
   assign hart0_debug.resume_pc = debug.resume_pc[0+:PcBitsDebug];
   assign hart0_debug.resume_prv = debug.resume_prv[0+:2];
+  assign hart0_debug.resume_virt = debug.resume_virt[0];
   assign hart0_debug.csr_sel = debug.csr_sel && int'(debug.hartsel) == 0;
   assign hart0_debug.csr_we = debug.csr_we && int'(debug.hartsel) == 0;
   assign hart0_debug.fpr_sel = debug.fpr_sel && int'(debug.hartsel) == 0;
@@ -464,6 +465,7 @@ module rapt #(
   assign debug.resume_ack[0] = hart0_debug.resume_ack;
   assign debug.cause[0*3+:3] = hart0_debug.cause;
   assign debug.prv[0*2+:2] = hart0_debug.prv;
+  assign debug.virt[0] = hart0_debug.virt;
   assign hart_csr_supported[0] = hart0_debug.csr_supported;
   assign hart_csr_rdata[0] = hart0_debug.csr_rdata;
   assign hart_fpr_rdata[0] = hart0_debug.fpr_rdata;
@@ -712,6 +714,7 @@ module rapt #(
       assign hart_debug.ebreak = debug.ebreak[h*3+:3];
       assign hart_debug.resume_pc = debug.resume_pc[h*PcBitsDebug+:PcBitsDebug];
       assign hart_debug.resume_prv = debug.resume_prv[h*2+:2];
+      assign hart_debug.resume_virt = debug.resume_virt[h];
       assign hart_debug.csr_sel = debug.csr_sel && int'(debug.hartsel) == h;
       assign hart_debug.csr_we = debug.csr_we && int'(debug.hartsel) == h;
       assign hart_debug.fpr_sel = debug.fpr_sel && int'(debug.hartsel) == h;
@@ -729,6 +732,7 @@ module rapt #(
       assign debug.resume_ack[h] = hart_debug.resume_ack;
       assign debug.cause[h*3+:3] = hart_debug.cause;
       assign debug.prv[h*2+:2] = hart_debug.prv;
+      assign debug.virt[h] = hart_debug.virt;
       assign hart_csr_supported[h] = hart_debug.csr_supported;
       assign hart_csr_rdata[h] = hart_debug.csr_rdata;
       assign hart_fpr_rdata[h] = hart_debug.fpr_rdata;

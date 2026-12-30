@@ -223,6 +223,7 @@ module rapt_backend_syn_top #(
   assign debug.resume_valid = 1'b0;
   assign debug.resume_pc = '0;
   assign debug.resume_prv = '0;
+  assign debug.resume_virt = 1'b0;
   assign debug.stopcount = 1'b0;
   assign debug.csr_sel = 1'b0;
   assign debug.csr_we = 1'b0;

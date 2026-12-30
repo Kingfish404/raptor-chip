@@ -153,7 +153,7 @@ module rapt_csr_irq_trap #(
     virt_next = virt_q;
     if (rou_csr.debug_resume) begin
       priv_next = rou_csr.resume_prv;
-      virt_next = virt_q && rou_csr.resume_prv != `RAPT_PRIV_M;
+      virt_next = HypEn64 && rou_csr.resume_virt && rou_csr.resume_prv != `RAPT_PRIV_M;
     end else if (rou_csr.valid) begin
       if (trap_enter) begin
         priv_next = (trap_to_vs || trap_to_s) ? `RAPT_PRIV_S : `RAPT_PRIV_M;

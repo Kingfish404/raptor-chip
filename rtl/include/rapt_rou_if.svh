@@ -58,9 +58,10 @@ interface rou_csr_if #(
 
   logic debug_access, debug_enable, debug_resume, stopcount;
   logic [1:0] resume_prv;
+  logic resume_virt;
 
   modport in(
-      input debug_access, debug_enable, debug_resume, stopcount, resume_prv,
+      input debug_access, debug_enable, debug_resume, stopcount, resume_prv, resume_virt,
       input pc,
       input csr_wen, csr_wdata, csr_addr, fp_flags_valid, fp_flags, fp_dirty,
       input ecall, ebreak, mret, sret,
@@ -69,7 +70,7 @@ interface rou_csr_if #(
       input retire_count, fence_retired
   );
   modport out(
-      output debug_access, debug_enable, debug_resume, stopcount, resume_prv,
+      output debug_access, debug_enable, debug_resume, stopcount, resume_prv, resume_virt,
       output pc,
       output csr_wen, csr_wdata, csr_addr, fp_flags_valid, fp_flags, fp_dirty,
       output ecall, ebreak, mret, sret,

@@ -377,6 +377,7 @@ module rapt_rou #(
   assign debug_resume_flush = debug.enable && debug.resume_valid && halted_o && !debug_resume_q;
   assign debug.resume_ack = debug_resume_q;
   assign debug.prv = csr_bcast.priv;
+  assign debug.virt = csr_bcast.virt;
   assign debug.fetch_block = debug.enable && (debug_stop_q || debug_step_issued_q);
   assign debug.cause = debug_stop_q ? debug_cause_q : 3'd3;
   assign debug_ebreak_enabled = debug.enable && (csr_bcast.priv == `RAPT_PRIV_M
@@ -1180,6 +1181,7 @@ module rapt_rou #(
       .debug_step(debug.step),
       .debug_resume_pc(debug.resume_pc),
       .debug_resume_prv(debug.resume_prv),
+      .debug_resume_virt(debug.resume_virt),
       .debug_stopcount(debug.stopcount),
       .debug_csr_sel(debug.csr_sel),
       .debug_csr_we(debug.csr_we),

@@ -524,7 +524,7 @@ namespace
           "addressed GPR sweep completes without cmderr");
 
     // 4) Only implemented controls are writable; halt status stays read-only.
-    constexpr uint32_t kDcsrWritable = 0x0000be07;
+    const uint32_t kDcsrWritable = (misa & (1u << 7)) ? 0x0000be27 : 0x0000be07;
     dmi_write(kAddrCommand, mk_acc_reg(0x07B0, /*write=*/false));
     uint32_t dcsr_before = dmi_read(kAddrData0);
     dmi_write(kAddrData0, 0xffffffff);
