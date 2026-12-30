@@ -1493,6 +1493,9 @@ module tb_l1i_response_error #(
         // Real Sv32/Sv39 walk: VA 0x40000000 maps to PA 0x80000000.
         if (l1i_bus.araddr == XLEN'(XLEN == 64 ? 'h81000008 : 'h81000400))
           response.data = (XLEN'('h81001000) >> 2) | XLEN'(1);
+        // VA 0 points to a next-level table in a device region.
+        else if (l1i_bus.araddr == XLEN'('h81000000))
+          response.data = (XLEN'('h02000000) >> 2) | XLEN'(1);
         else if (XLEN == 64 && l1i_bus.araddr == XLEN'('h81001000))
           response.data = (XLEN'('h81002000) >> 2) | XLEN'(1);
         else begin
@@ -1670,8 +1673,35 @@ module tb_l1i_response_error #(
           error_enabled, speculative, pattern, early, cancel_mode, translated, XLEN);
     end
   endtask
+  // The core refuses a page-table read on the wrong path of a branch. Early recovery
+  // changes the PC without a pipeline flush, before or after the L1I reports the fault.
+  task automatic refused_walk(input bit early);
+    scenario(0, 0, 0, 0, 1);
+    ifu_l1i.pc = 0;
+    repeat (100) begin
+      tick(1);
+      if (early ? l1i_bus.ar_ptw : ifu_l1i.valid) break;
+    end
+    if (early) check(l1i_bus.ar_ptw, "page walk did not start");
+    else
+      check(ifu_l1i.valid && ifu_l1i.trap && ifu_l1i.cause == 1 && ifu_l1i.tval == 0,
+            "refused page-table read did not raise an access fault");
+    ifu_l1i.cancel = 1;
+    tick(1);
+    ifu_l1i.cancel = 0;
+    ifu_l1i.pc = 'h40000100;
+    repeat (100) begin
+      tick(1);
+      if (ifu_l1i.valid) break;
+    end
+    check(ifu_l1i.valid && !ifu_l1i.trap && ifu_l1i.inst_n0 == GoodInst,
+          "refused page-table read blocked the next fetch");
+    $display("PASS REFUSED WALK early=%0d XLEN=%0d", early, XLEN);
+  endtask
   initial begin
     scenario(0, 0);
+    refused_walk(0);
+    refused_walk(1);
     if ($test$plusargs("SPECULATIVE")) scenario(1, 1);
     else
       for (int translated = 0; translated < 2; translated++)
