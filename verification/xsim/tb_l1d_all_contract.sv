@@ -117,7 +117,8 @@ module tb_l1d_byte_rom;
       l1d_bus.rerr <= 1'b0;
     end else begin
       l1d_bus.rvalid <= bus_rd_pending;
-      l1d_bus.rdata <= rom_word(bus_rd_addr);
+      // An unaligned AXI beat returns only the lanes from ARADDR upwards.
+      l1d_bus.rdata <= rom_word(bus_rd_addr) & (32'hffff_ffff << (8 * bus_rd_addr[1:0]));
       l1d_bus.rlast <= 1'b1;
       l1d_bus.difftest_skip <= 1'b0;
       l1d_bus.rerr <= 1'b0;
@@ -148,6 +149,16 @@ module tb_l1d_byte_rom;
     tick(2);
 
     for (int i = 0; i < 30; i++) begin
+      read_byte_addr(32'h2000_336c + 32'(i));
+    end
+
+    cmu_bcast.fence_time = 1'b1;
+    tick(1);
+    cmu_bcast.fence_time = 1'b0;
+    tick(2);
+
+    // Last byte first: the miss still has to install the whole word.
+    for (int i = 29; i >= 0; i--) begin
       read_byte_addr(32'h2000_336c + 32'(i));
     end
 

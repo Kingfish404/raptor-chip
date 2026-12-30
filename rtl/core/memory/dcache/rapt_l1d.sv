@@ -872,8 +872,12 @@ module rapt_l1d #(
   assign l1d_bus.ar_mshr = mshr_select;
   assign l1d_bus.ar_mshr_id = mshr_req_id;
   assign mshr_req_ready = mshr_select && l1d_bus.rready;
+  // A cached load without line refill (ROM, Flash, SRAM) installs its whole word,
+  // but an unaligned AXI beat returns no lanes below ARADDR: start at the word.
+  // Uncached loads, including MMIO, keep the address and size of the access.
   assign l1d_bus.araddr = mshr_select ? mshr_req_addr
-      : ptw_arvalid ? ptw_araddr : line_read_request ? ld_if.refill_base : l1d_addr;
+      : ptw_arvalid ? ptw_araddr : line_read_request ? ld_if.refill_base
+      : cacheable_r ? {l1d_addr[XLEN-1:L1dOffsetBits], {L1dOffsetBits{1'b0}}} : l1d_addr;
   assign l1d_bus.rstrb = (mshr_select || cacheable_r || ptw_arvalid)
       ? 8'($unsigned({XLEN / 8{1'b1}})) : ld_if.rstrb;
   assign l1d_bus.ar_ptw = ptw_arvalid && !mshr_select;
@@ -884,6 +888,9 @@ module rapt_l1d #(
   wire burst_read = mshr_select || (!ptw_arvalid && line_read_request);
   assign l1d_bus.arlen = burst_read ? 8'(L1D_LINE_SIZE / BeatWords - 1) : 8'd0;
   `RAPT_SVA_IMPLY(clock, reset, L1D_FLUSH_BLOCKS_NEW_READ, cmu_bcast.flush_pipe, !l1d_bus.arvalid)
+  `RAPT_SVA_IMPLY(clock, reset, L1D_WORD_READ_ALIGNED,
+                  l1d_bus.arvalid && (&l1d_bus.rstrb[XLEN/8-1:0]),
+                  l1d_bus.araddr[L1dOffsetBits-1:0] == '0)
 
 `ifdef RAPT_H_EXTENSION
   assign lsu_l1d.rpbmt = ld_if.pbmt;

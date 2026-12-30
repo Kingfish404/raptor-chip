@@ -46,6 +46,9 @@ boot_fail:
   fence iorw,iorw
   ebreak
   j boot_fail
+.balign 8
+flash_data:
+  .word 0x13579bdf
 
 .section .ramtext,"ax"
 .balign 4
@@ -81,6 +84,16 @@ run_from_ram:
   la t2, zero_data
   lw t1, 0(t2)
   bnez t1, fail
+  // A byte read first must not leave holes in the cached word, in Flash or RAM.
+  li t0, 0xdf
+  la t2, flash_data
+  lbu t1, 3(t2)
+  lbu t1, 0(t2)
+  bne t0, t1, fail
+  la t2, byte_data
+  lbu t1, 3(t2)
+  lbu t1, 0(t2)
+  bne t0, t1, fail
   li t0, RAPT_FLASH_CTRL_BASE
   lw t1, RAPT_FLASH_JEDEC_ID(t0)
   li t2, RAPT_FLASH_EXPECTED_ID
@@ -126,6 +139,9 @@ run_from_ram:
 .section .data
 .balign 4
 initialized_data:
+  .word 0x13579bdf
+.balign 8
+byte_data:
   .word 0x13579bdf
 .section .bss
 .balign 4

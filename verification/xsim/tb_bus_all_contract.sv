@@ -1472,7 +1472,8 @@ endmodule
 
 // ---- tb_axi_write_lanes ----
 // Right-aligned internal store masks must become legal AXI byte lanes even
-// when an unaligned narrow store straddles its nominal size boundary.
+// when an unaligned narrow store straddles its nominal size boundary. An
+// unaligned load must request all its lanes by the same rule.
 module tb_axi_write_lanes;
   localparam int XLEN = `RAPT_XLEN;
   localparam int Bytes = XLEN / 8;
@@ -1591,6 +1592,27 @@ module tb_axi_write_lanes;
     cases++;
   endtask
 
+  task automatic read_case(input int offset, input int size);
+    int expected_size;
+    expected_size = size;
+    while (((offset / (1 << expected_size)) + 1) * (1 << expected_size) < offset + (1 << size))
+      expected_size++;
+    mem.rd_req_valid = 1;
+    mem.rd_req_addr = XLEN'('h80000040 + offset);
+    mem.rd_req_size = 3'(size);
+    mem.rd_req_pbmt = 1;
+    #1;
+    check(axi.arvalid && axi.araddr == mem.rd_req_addr && axi.arlen == 0, "AR request changed");
+    check(axi.arsize == 3'(expected_size), "ARSIZE does not minimally cover lanes");
+    tick();
+    mem.rd_req_valid = 0;
+    axi.rvalid = 1;
+    axi.rlast = 1;
+    tick();
+    axi.rvalid = 0;
+    cases++;
+  endtask
+
   initial begin
     mem.rd_req_valid=0;
     mem.rd_req_id=0;
@@ -1634,6 +1656,8 @@ module tb_axi_write_lanes;
       write_case(0, 1, MaxSize, ordering);
       write_case(3, 0, 0, ordering, 1);
     end
+    for (int size = 0; size <= MaxSize; size++)
+    for (int offset = 0; offset + (1 << size) <= Bytes; offset++) read_case(offset, size);
     $display("PASS: AXI write lanes XLEN=%0d cases=%0d", XLEN, cases);
     $finish;
   end
