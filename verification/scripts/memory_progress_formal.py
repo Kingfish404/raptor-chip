@@ -87,10 +87,10 @@ def main():
             subprocess.run(preprocess, cwd=root, stdout=stream, stderr=errors, check=True)
         if args.negative_control:
             text = pack.read_text()
-            old = '!line_read_request || !lsu_l1d.wvalid || local_store || !lsu_bus_write_allowed'
+            old = '!cacheable_r || !lsu_l1d.wvalid || local_store || !lsu_bus_write_allowed'
             if text.count(old) != 1:
                 raise RuntimeError('Cannot locate exactly one refill fix for negative control')
-            text = text.replace(old, '!line_read_request || !lsu_l1d.wvalid || local_store')
+            text = text.replace(old, '!cacheable_r || !lsu_l1d.wvalid || local_store')
             anchor = 'assume (kind < 3);'
             if text.count(anchor) != 1:
                 raise RuntimeError('Cannot locate negative-control schedule constraint')

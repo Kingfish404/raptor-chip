@@ -862,7 +862,7 @@ module rapt_l1d #(
           && !cmu_bcast.flush_pipe
           && !load_mshr_store_match
           && (cacheable_r || !store_mshr_pending)
-          && (!line_read_request || !lsu_l1d.wvalid || local_store || !lsu_bus_write_allowed
+          && (!cacheable_r || !lsu_l1d.wvalid || local_store || !lsu_bus_write_allowed
               || st_if.store_bus_waits_mshr));
   assign mshr_select = !legacy_arvalid && mshr_req_valid && !cmu_bcast.flush_pipe
       && !(WriteBack && (wb_miss_match || writeback_error))

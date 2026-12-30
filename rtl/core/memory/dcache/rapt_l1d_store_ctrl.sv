@@ -280,7 +280,7 @@ module rapt_l1d_store_ctrl #(
       : (!lsu_bus_write_pending_q && store_mshr_blocked);
   wire bus_store_new = !wb_i.wb_hold && !store_inv_defer && lsu_bus_write_allowed
       && !local_store && !bus_store_mshr_blocked && !store_line_installing
-      && !store_bus_waits_mshr && !(l1d_is_ld_d && ld_i.refill_line);
+      && !store_bus_waits_mshr && !(l1d_is_ld_d && cacheable_r);
   assign bus_store_offer = req_i.wvalid && !store_rsp_valid_q && wb_bus_idle
       && (lsu_bus_write_pending_q || bus_store_new);
   assign bus_awvalid = wb_bus_valid || bus_store_offer;
@@ -294,7 +294,7 @@ module rapt_l1d_store_ctrl #(
       || (!wb_valid && wb_is_idle && !req_i.bus_idle && req_i.bus_wready))
       && !local_store
       && !wb_busy && req_i.bus_wready && !bus_store_mshr_blocked && !wb_i.fence_clear_busy
-      && !(l1d_is_ld_d && ld_i.refill_line);
+      && !(l1d_is_ld_d && cacheable_r);
   assign store_accept = !store_rsp_valid_q
       && (local_store_ready || lsu_bus_write_response || bus_store_ready);
   assign store_error = store_accept && !local_store_ready && req_i.bus_werr;
@@ -491,7 +491,7 @@ module rapt_l1d_store_ctrl #(
   `RAPT_SVA_IMPLY(
       clock, reset, L1D_PIPELINED_HIT_WRITES_PREDECESSOR, resident_store_ack && l1d_update,
       resident_update_q && l1d_valid_u && update_dirty && !line_update && !data_write_blocked)
-  `RAPT_SVA_IMPLY(clock, reset, L1D_REFILL_STORE_EXCLUSION, l1d_is_ld_d && ld_i.refill_line,
+  `RAPT_SVA_IMPLY(clock, reset, L1D_REFILL_STORE_EXCLUSION, l1d_is_ld_d && cacheable_r,
                   !store_accept && (!bus_awvalid || (wb_valid && !wb_read_match)))
 `ifdef RAPT_SVA_ACTIVE
   logic sva_bus_store_hit;
