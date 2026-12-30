@@ -183,7 +183,8 @@ module rapt_bus #(
     end else begin
       // Register the PTW drain request: a direct valid -> drain -> memory-idle
       // -> IO-authorize -> valid path would form a combinational loop.
-      l1i_arvalid_q <= l1i_bus.arvalid && l1i_bus.ar_ptw;
+      // A store that has its turn holds back new requests, registered ones stay.
+      l1i_arvalid_q <= l1i_bus.arvalid && l1i_bus.ar_ptw && (l1i_arvalid_q || !l1d_bus.store_turn);
       if (l1i_bus.arvalid && l1i_bus.ar_ptw) coherent_addr <= l1i_bus.araddr;
       case ({
         l1i_push && l1i_bus.ar_ptw, coherent_read_done

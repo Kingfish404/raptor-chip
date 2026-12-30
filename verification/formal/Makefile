@@ -422,7 +422,7 @@ L1D_DMA_PROGRESS_SRCS := $(RAPTOR_HOME)/rtl/rapt_pkg.sv \
 build/l1d_dma_progress_rv64.sv: $(L1D_DMA_PROGRESS_SRCS) $(FORMAL_BUS_HEADERS)
 	@mkdir -p $(@D)
 	cd $(RAPTOR_HOME) && verilator -E -P -DSYNTHESIS -DRAPT_RV64 -DRAPT_L1D_MSHRS=2 \
-		-DRAPT_L1D_TARGETED_COHERENCE=1 $(L1D_SMP_PROBE_INC) \
+		-DRAPT_MEM_DATA_W=64 -DRAPT_L1D_TARGETED_COHERENCE=1 $(L1D_SMP_PROBE_INC) \
 		$(L1D_DMA_PROGRESS_SRCS) > $(CURDIR)/$@
 
 build/l1d_dma_progress_rv32.sv: $(L1D_DMA_PROGRESS_SRCS) $(FORMAL_BUS_HEADERS)
@@ -434,7 +434,8 @@ build/l1d_dma_progress_rv32.sv: $(L1D_DMA_PROGRESS_SRCS) $(FORMAL_BUS_HEADERS)
 L1D_DMA_PROGRESS_DEPS := check-tools build/l1d_dma_progress_rv64.sv build/l1d_dma_progress_rv32.sv
 formal_l1d_dma_progress: $(L1D_DMA_PROGRESS_DEPS) ## Prove L1D+bus DMA/MMIO progress and tag ownership
 	$(SBY_RUN) -f -j $(FORMAL_JOBS) l1d_dma_progress.sby \
-		bmc_rv64_inc0 bmc_rv32_inc0 bmc_rv64_inc1 bmc_rv32_inc1 cover_rv64_inc0 cover_rv64_inc1
+		bmc_rv64_inc0 bmc_rv32_inc0 bmc_rv64_inc1 bmc_rv32_inc1 cover_rv64_inc0 cover_rv64_inc1 \
+		bmc_rv64_walks0 bmc_rv32_walks0 bmc_rv64_walks1 bmc_rv32_walks1 cover_rv64_walks1
 
 formal_dtm: check-tools ## Prove single-clock JTAG TAP and DMI transport behavior
 	$(SBY_RUN) -f dtm.sby

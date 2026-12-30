@@ -399,6 +399,7 @@ module tb_bus_read_ownership;
 
     l1d_bus.iptw_hit = 0;
     l1d_bus.iptw_data = 0;
+    l1d_bus.store_turn = 0;
     l1i_bus.arvalid = 1'b0;
     l1i_bus.araddr = '0;
     l1i_bus.arburst = 1'b0;
@@ -972,6 +973,7 @@ module tb_bus_pbmt;
   logic rd_req_cacheable;
   assign l1d_bus.iptw_hit = 1'b0;
   assign l1d_bus.iptw_data = '0;
+  assign l1d_bus.store_turn = 1'b0;
 
   rapt_bus #(
       .XLEN(XLEN)
