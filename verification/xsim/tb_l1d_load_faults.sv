@@ -588,6 +588,14 @@ module tb_l1d_reservation_external;
     lsu_l1d.rvalid=0;
     lsu_l1d.atomic_lock=0;
   endtask
+  task automatic flush_cycle(input bit atomic_retired);
+    cmu_bcast.atomic_retired = atomic_retired;
+    cmu_bcast.flush_pipe = 1;
+    tick(1);
+    cmu_bcast.atomic_retired = 0;
+    cmu_bcast.flush_pipe = 0;
+    #1;
+  endtask
   initial begin
     for (int bytes = 4; bytes <= XLEN / 8; bytes += 4) begin
       // Established reservation: first/last byte overlaps; adjacent bytes do not.
@@ -670,6 +678,38 @@ module tb_l1d_reservation_external;
         #1;
         check(exu_l1d.reservation_valid == (overlap == 0), "hot LR event-install race");
         cases++;
+      end
+      // A flush takes back the reservation of an LR that has not retired. The
+      // flush of the retiring LR itself and all later ones keep it.
+      for (int hot = 0; hot < 2; hot++) begin
+        for (int retired = 0; retired < 2; retired++) begin
+          boot();
+          start_lr(PA, bytes);
+          finish_lr();
+          if (hot == 1) begin
+            flush_cycle(1);
+            tick(3);
+            lsu_l1d.raddr = PA;
+            lsu_l1d.ralu = bytes == 8 ? 5'd3 : 5'd2;
+            lsu_l1d.atomic_lock = 1;
+            lsu_l1d.rvalid = 1;
+            tick(1);
+            for (int n = 0; n < 20 && !dut.tag_hit; n++) tick(1);
+            lsu_l1d.rvalid = 0;
+            check(dut.tag_hit && !l1d_bus.arvalid, "second LR did not hit the filled cache");
+            tick(1);
+            lsu_l1d.atomic_lock = 0;
+          end
+          tick(2);
+          check(exu_l1d.reservation_valid, "LR did not reserve before the flush");
+          flush_cycle(retired == 1);
+          check(retired == 1 || !exu_l1d.reservation_valid, "squashed LR kept its reservation");
+          check(retired == 0 || exu_l1d.reservation_valid, "retiring LR lost its reservation");
+          tick(2);
+          flush_cycle(0);
+          check(exu_l1d.reservation_valid == (retired == 1), "later flush changed the reservation");
+          cases++;
+        end
       end
       // Isolated hot-TLB setup: the external writer reports PA, never VA.
       boot();

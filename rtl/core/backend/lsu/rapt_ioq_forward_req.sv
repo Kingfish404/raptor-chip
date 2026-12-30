@@ -231,7 +231,10 @@ module rapt_ioq_forward_req #(
     end
   end
 
+  // LR sets the reservation when it reads, so it waits until no older
+  // instruction can squash it.
   assign head_is_atomic_ready = ioq_valid[ioq_head] && ioq_atom[ioq_head]
+      && (head_is_atomic_non_lr || ioq_at_rob_head)
       && head_integer_ready
       && ioq_addr_ready[ioq_head]
       && !ioq_complete[ioq_head]

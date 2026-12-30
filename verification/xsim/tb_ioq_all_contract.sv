@@ -670,8 +670,13 @@ module tb_ioq_pbmt_order;
     cmu_bcast.rob_head = 4;
     wait_request('h40000100, 1);
     complete_read();
+    // An LR sets the reservation when it reads. It must not even probe before
+    // it is the oldest instruction.
     enqueue_load(5, 'h40000200, 1);
-    retry_uncached('h40000200);
+    repeat (12) begin
+      tick(1);
+      check(!exu_lsu.rvalid, "LR issued before the ROB head");
+    end
     cmu_bcast.rob_head = 5;
     wait_request('h40000200, 1);
     complete_read();
