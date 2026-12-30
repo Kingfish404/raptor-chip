@@ -247,6 +247,10 @@ $(eval $(call DIRECTED_PRESET,verilator-l2-write-coalesce-rv32 verilator-l2-writ
     verilator-l2-write-coalesce-inclusive-rv32 verilator-l2-write-coalesce-inclusive-rv64,default-w4-l2))
 $(eval $(call XLEN_TEST,l2-cbo-pending,tb_l2_cbo_pending,,-d RAPT_ASSERT_EN))
 $(eval $(call XLEN_TEST,l2-cbo-pending-512,tb_l2_cbo_pending,,-d RAPT_ASSERT_EN -GSetBits=9))
+# Pending CBOs against held L1D writebacks of the same or another block.
+$(eval $(call XLEN_TEST,l2-cbo-held-writeback,tb_l2_cbo_held_writeback,,-d RAPT_ASSERT_EN))
+$(eval $(call DIRECTED_PRESET,verilator-l2-cbo-held-writeback-rv32 \
+    verilator-l2-cbo-held-writeback-rv64,default-l2))
 $(eval $(call XLEN_TEST,l2-hit-stream,tb_l2_hit_stream,,-d RAPT_ASSERT_EN))
 $(eval $(call DIRECTED_TEST,l2-line-local-put-rv32 l2-line-local-put-rv64,$$(subst \
   -,_,$$@),tb_l2_line_local_put,,$$(if $$(findstring rv64,$$@),-d RAPT_RV64) -d RAPT_L2_EN))
