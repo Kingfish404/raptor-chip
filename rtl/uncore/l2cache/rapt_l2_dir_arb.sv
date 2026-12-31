@@ -33,7 +33,7 @@ module rapt_l2_dir_arb #(
     parameter int VictimBusW = WayBits + TagBits + L2_LINE_LEN + 2,
     parameter int MsMetaBusW = XLEN + ID_W + L2_LEN + 2 * WayBits + TagBits + 5,
     parameter int BurstBusW = 2 * XLEN + ID_W + WayBits + TagBits + L2_LINE_LEN + 20,
-    parameter int FwdBusW = ForwardLogAddrBits + 3 * WayBits + DataW + WordBytes + 24,
+    parameter int FwdBusW = ForwardLogAddrBits + 3 * WayBits + DataW + WordBytes + 25,
     parameter int BankPortBusW = 3 * L2_LEN + 3 * WayBits + 3 * L2_LINE_LEN + 5,
     parameter int MsCtrlBusW = 44,
     parameter int WStatBusW = XLEN + WayBits + ID_W + 17,
@@ -295,7 +295,7 @@ module rapt_l2_dir_arb #(
   logic forward_replay_commit_i, write_response_error_i, dir_error_pending_unused;
   logic dir_error_lookup_request_i, dir_error_inv_i, forward_scalar_probe_request_i;
   logic forward_scalar_write_request_i, forward_scalar_commit_i;
-  logic forward_scalar_release_preempt_unused;
+  logic forward_scalar_release_preempt_unused, forward_scalar_keep_client_i;
   logic [8:0] forward_log_count_unused;
   logic [ForwardLogAddrBits-1:0] forward_log_addr_i;
   logic [WayBits-1:0] forward_log_way_i, error_lookup_way_i, dir_error_way_i;
@@ -307,7 +307,7 @@ module rapt_l2_dir_arb #(
           error_lookup_way_i, write_response_error_i, dir_error_pending_unused,
           dir_error_lookup_request_i, dir_error_way_i, dir_error_inv_i,
           forward_scalar_probe_request_i, forward_scalar_write_request_i, forward_scalar_commit_i,
-          forward_scalar_release_preempt_unused} = fwd_bus_i;
+          forward_scalar_release_preempt_unused, forward_scalar_keep_client_i} = fwd_bus_i;
 
   // Local signals packed onto output buses.
   logic dir_lookup_hit_o, dir_lookup_dirty_o, dir_lookup_clients_o;
@@ -714,7 +714,7 @@ module rapt_l2_dir_arb #(
           || blocking_refill_invalidate || burst_direct_commit_o ? 1'b0
       : dir_client_mark_o ? 1'b1
       : forward_replay_commit_i ? 1'b0
-      : forward_scalar_commit_i ? 1'b0
+      : forward_scalar_commit_i ? forward_scalar_keep_client_i
       : w_hit_update_i && d_client_read_id(w_slot_id_i) ? 1'b1
       : w_lookup_now_i ? dir_result_clients_i : w_slot_lookup_clients_i;
   assign dir_clear_set_o = burst_active_i ? burst_addr_i[IndexMsb:IndexLsb]

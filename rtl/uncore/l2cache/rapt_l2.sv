@@ -144,7 +144,7 @@ module rapt_l2 #(
   localparam int MWrBusW = XLEN + DataW + WordBytes + ID_W + 20;
   localparam int DrainBusW = XLEN + DataW + WordBytes + ID_W + WayBits + TagBits + 9;
   localparam int BurstBusW = 2 * XLEN + ID_W + WayBits + TagBits + L2_LINE_LEN + 20;
-  localparam int FwdBusW = ForwardLogAddrBits + 3 * WayBits + DataW + WordBytes + 24;
+  localparam int FwdBusW = ForwardLogAddrBits + 3 * WayBits + DataW + WordBytes + 25;
   localparam int BankPortBusW = 3 * L2_LEN + 3 * WayBits + 3 * L2_LINE_LEN + 5;
   localparam int MsCtrlBusW = 44;
   localparam int WStatBusW = XLEN + WayBits + ID_W + 17;
@@ -387,7 +387,7 @@ module rapt_l2 #(
   logic forward_replay_probe_request, forward_replay_request, forward_replay_commit;
   logic write_response_error, dir_error_pending, dir_error_lookup_request, dir_error_inv;
   logic forward_scalar_probe_request, forward_scalar_write_request, forward_scalar_commit;
-  logic forward_scalar_release_preempt;
+  logic forward_scalar_release_preempt, forward_scalar_keep_client_unused;
   logic [XLEN-1:0] m_wr_awaddr, drain_addr, w_snoop_addr;
   logic [DataW-1:0] m_wr_wdata, drain_wdata, put_pop_data;
   logic [XLEN-1:0] burst_start, burst_addr;
@@ -516,7 +516,7 @@ module rapt_l2 #(
           forward_replay_request, forward_replay_commit, error_lookup_way_q, write_response_error,
           dir_error_pending, dir_error_lookup_request, dir_error_way, dir_error_inv,
           forward_scalar_probe_request, forward_scalar_write_request, forward_scalar_commit,
-          forward_scalar_release_preempt} = fwd_bus;
+          forward_scalar_release_preempt, forward_scalar_keep_client_unused} = fwd_bus;
   assign {bank_sinkd_valid, bank_sinkd_set, bank_sinkd_way, bank_sinkd_word,
           bank_priority_word_valid, bank_priority_set, bank_priority_way, bank_priority_word,
           burst_put_word_valid, store_merge_word_valid, bank_write_word_valid, bank_write_set,

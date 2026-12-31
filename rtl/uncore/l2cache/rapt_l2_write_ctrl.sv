@@ -30,7 +30,7 @@ module rapt_l2_write_ctrl #(
     parameter int MWrBusW = XLEN + DataW + WordBytes + ID_W + 20,
     parameter int DrainBusW = XLEN + DataW + WordBytes + ID_W + WayBits + TagBits + 9,
     parameter int BurstBusW = 2 * XLEN + ID_W + WayBits + TagBits + L2_LINE_LEN + 20,
-    parameter int FwdBusW = ForwardLogAddrBits + 3 * WayBits + DataW + WordBytes + 24,
+    parameter int FwdBusW = ForwardLogAddrBits + 3 * WayBits + DataW + WordBytes + 25,
     parameter int MsCtrlBusW = 44,
     parameter int RelBusW = XLEN + DataW + L2_LINE_LEN + WayBits + 19,
     parameter int WStatBusW = XLEN + WayBits + ID_W + 17
@@ -408,7 +408,7 @@ module rapt_l2_write_ctrl #(
   logic [WbufCntW-1:0] b_count;
   logic bq_full;
   logic [WbufDepth-1:0] forward_b_pending, forward_b_candidate, forward_b_after_head;
-  logic forward_b_match, forward_scalar_head;
+  logic forward_b_match, forward_scalar_head, forward_scalar_keep_client;
   logic [WbufPtrW-1:0] forward_b_slot;
 
   rapt_l2_forward_journal #(
@@ -436,6 +436,7 @@ module rapt_l2_write_ctrl #(
       .forward_b_slot_i(forward_b_slot),
       .b_wptr_i(b_wptr),
       .forward_scalar_head_i(forward_scalar_head),
+      .forward_scalar_own_i(Inclusive && wbuf[d_rptr].id == ID_W'(2)),
       .legacy_error_hit_i,
       .legacy_error_way_i,
       .burst_aw_forward_start_i(s_awvalid_i && s_awready_o && s_awlen_i != 8'd0
@@ -486,7 +487,8 @@ module rapt_l2_write_ctrl #(
       .forward_scalar_probe_request_o(forward_scalar_probe_request),
       .forward_scalar_write_request_o(forward_scalar_write_request),
       .forward_scalar_commit_o(forward_scalar_commit),
-      .forward_scalar_release_preempt_o(forward_scalar_release_preempt)
+      .forward_scalar_release_preempt_o(forward_scalar_release_preempt),
+      .forward_scalar_keep_client_o(forward_scalar_keep_client)
   );
 
   assign w_lookup_now = BoomBankedStore && dir_result_valid_i && dir_result_for_aw_i
@@ -1058,7 +1060,7 @@ module rapt_l2_write_ctrl #(
     forward_replay_request, forward_replay_commit, error_lookup_way, write_response_error,
     dir_error_pending, dir_error_lookup_request, dir_error_way, dir_error_inv,
     forward_scalar_probe_request, forward_scalar_write_request, forward_scalar_commit,
-    forward_scalar_release_preempt
+    forward_scalar_release_preempt, forward_scalar_keep_client
   };
   assign put_pop_data_o = put_pop_data;
   assign put_pop_mask_o = put_pop_mask;

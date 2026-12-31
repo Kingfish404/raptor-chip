@@ -1373,6 +1373,48 @@ module tb_l2_forwarded_client;
     axi_s.rready = 1'b1;
     tick(1);
     axi_s.rready = 1'b0;
+    // The D client answers probes of this line only after the B of its own
+    // write. The write must finish without a probe and keep the client bit.
+    send_l2_aw(BoundaryAddr, 4'h2, 4'he);
+    send_l2_w_full(NewWord + XLEN'(20));
+    check(
+        dut.u_write_ctrl.wbuf[dut.d_rptr].lookup_hit
+          && dut.u_write_ctrl.wbuf[dut.d_rptr].lookup_clients,
+        "own-write test did not reach the D-owned line");
+    accept_l2_downstream_write(outer_id, outer_addr, outer_data, outer_strb, outer_last);
+    check(outer_id == 4'h2 && outer_addr == BoundaryAddr && outer_data == NewWord + XLEN'(20),
+          "own forwarded write outer shape");
+    return_l2_downstream_b(4'h2, 2'b00);
+    for (int cycle = 0; cycle < 64 && !axi_s.bvalid; cycle++) tick(1);
+    check(axi_s.bvalid && axi_s.bid == 4'h2 && axi_s.bresp == 2'b00,
+          "own forwarded write lost its B");
+    axi_s.bready = 1'b1;
+    tick(1);
+    axi_s.bready = 1'b0;
+
+    // Writes with other IDs still probe the D client.
+    send_l2_aw(LineAddr, 4'h4, 4'he);
+    send_l2_w_full(NewWord + XLEN'(21));
+    accept_l2_downstream_write(outer_id, outer_addr, outer_data, outer_strb, outer_last);
+    axi_m.bid = 4'h4;
+    axi_m.bvalid = 1'b1;
+    for (int cycle = 0; cycle < 64 && !probe_valid; cycle++) tick(1);
+    check(probe_valid && probe_addr == LineAddr && !axi_s.bvalid,
+          "own forwarded write cleared the client bit");
+    probe_ready = 1'b1;
+    return_l2_downstream_b(4'h4, 2'b00);
+    for (int cycle = 0; cycle < 64 && !axi_s.bvalid; cycle++) tick(1);
+    check(axi_s.bvalid && axi_s.bid == 4'h4, "foreign write after an own write lost its B");
+    axi_s.bready = 1'b1;
+    tick(1);
+    axi_s.bready = 1'b0;
+    send_l2_ar(BoundaryAddr, 4'h1);
+    for (int cycle = 0; cycle < 64 && !axi_s.rvalid; cycle++) tick(1);
+    check(!axi_m.arvalid && axi_s.rvalid && axi_s.rdata == NewWord + XLEN'(20),
+          "own forwarded write did not update the resident line");
+    axi_s.rready = 1'b1;
+    tick(1);
+    axi_s.rready = 1'b0;
     $display("PASS: forwarded scalar and burst writes revoke D-client ownership XLEN=%0d", XLEN);
     $finish;
   end
