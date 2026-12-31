@@ -134,8 +134,10 @@ module formal_l2_rw_order (
     if (dut.ar_before_aw) begin
       assert (!dut.aw_bypassed_q && axi_s.awaddr[6+:`RAPT_L2_LEN] != axi_s.araddr[6+:`RAPT_L2_LEN]);
     end
+    // While a CBO waits, no request is accepted, also no announced L1D writeback.
+    if (dut.cbo_busy) assert (!axi_s.arready && !axi_s.awready);
     if (dut.cbo_candidate) begin
-      assert (!wb_pending && !dut.any_write_in_flight && dut.b_count == 0);
+      assert (!dut.any_write_in_flight && dut.b_count == 0);
       assert (!dut.ms_busy && !dut.rs_rvalid && !dut.cache_install);
     end
     if (dut.ms_late_response_issue) begin
@@ -144,7 +146,7 @@ module formal_l2_rw_order (
       assert (dut.hit_capture_len_valid && dut.hit_capture_len == dut.ms_retire_len);
       assert (!dut.ms_retire_valid && !dut.r_idle_ar_take);
     end
-    cover (dut.cbo_candidate);
+    cover (dut.cbo_candidate && wb_pending);
     cover (dut.ms_late_response_issue);
     cover (dut.ar_before_aw && axi_s.arvalid && axi_s.awvalid && axi_s.arready);
     cover (dut.aw_during_hit && axi_s.awvalid && axi_s.awready);

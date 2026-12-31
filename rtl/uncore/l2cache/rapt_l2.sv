@@ -847,8 +847,13 @@ module rapt_l2 #(
 
   // ---- Controller instantiations ----
   wire probe_release_fire = probe_release_valid_i && probe_release_ready_o;
+  // An inclusive CBO probes the L1D, so announced writebacks go first. Without
+  // inclusion, the L1D writes the block back before the CBO retires. Later
+  // writebacks belong to other blocks or hold younger stores. They wait for the
+  // CBO, since they may be held behind a read that the pending CBO refuses.
+  wire l1d_writeback_first = Inclusive && l1d_writeback_pending_i;
   wire cbo_idle_ready = rs == R_IDLE && !ms_busy && !rs_rvalid && !cache_install
-      && !release_pending && !l1d_writeback_pending_i && !any_write_in_flight && b_count == 0;
+      && !release_pending && !l1d_writeback_first && !any_write_in_flight && b_count == 0;
 
   rapt_l2_cbo_ctrl #(
       .XLEN(XLEN),
@@ -1074,7 +1079,7 @@ module rapt_l2 #(
       .rel_bus_i(rel_bus),
       .cbo_busy_i(cbo_busy),
       .cbo_state_i(cbo_state_raw),
-      .l1d_writeback_pending_i,
+      .l1d_writeback_pending_i(l1d_writeback_first),
       .probe_ready_i,
       .s_awready_o(axi_s.awready),
       .s_wready_o(axi_s.wready),
