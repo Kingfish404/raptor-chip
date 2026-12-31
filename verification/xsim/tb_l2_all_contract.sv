@@ -3722,6 +3722,26 @@ module tb_l2_response_error;
       tick(3);
       check(!axi_m.arvalid, "failed read was retried after the upstream error");
     end
+`ifdef RAPT_TEST_BOOM_L2
+    // An error behind the requested word follows the early answer. The line is
+    // read once more. If the error lasts, the slot must become free again.
+    axi_s.rready = 1;
+    send_l2_ar_len(XLEN'('h80000000), 4'h5, 0, 1);
+    fork
+      repeat (2) fill(LineBeats - 1, 2'b10);
+      begin
+        for (int i = 0; i < 80 && !axi_s.rvalid; i++) tick(1);
+        check(axi_s.rvalid && axi_s.rresp == 2'b00 && axi_s.rdata == XLEN'('h100),
+              "early restart data before a refill error");
+      end
+    join
+    for (int i = 0; i < 80 && !axi_s.awready; i++) begin
+      check(!axi_m.arvalid, "lasting refill error was retried forever");
+      tick(1);
+    end
+    check(axi_s.awready, "lasting refill error blocked later writes");
+    axi_s.rready = 0;
+`endif
     // A burst must return its complete remaining length even on an error.
     send_l2_ar_len(XLEN'('h80000000), 4'h5, 2, 1);
     fill(1, 2'b10);

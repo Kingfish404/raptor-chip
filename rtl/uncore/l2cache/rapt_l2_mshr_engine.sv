@@ -769,6 +769,9 @@ module rapt_l2_mshr_engine #(
         ms_early_response_pending_q <= 1'b0;
         if (rs_rresp_i == 2'b00) ms_early_good_accepted[int'(ms_early_response_slot_q)] <= 1'b1;
       end
+      // One repeat per granted word. A lasting error must not hold the slot.
+      if (ms_failed_early_retry && !release_nested_retry_i)
+        ms_early_good_accepted[int'(ms_failed_early_retry_slot)] <= 1'b0;
       if (ms_alloc_valid && ms_alloc_ready) begin
         ms_can_source_q[int'(ms_alloc_slot)] <= source_read_shape(
             r_addr_i, r_len_i, r_size_i, r_burst_i
