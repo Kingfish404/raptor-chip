@@ -5,6 +5,8 @@ import sys
 import unittest
 from unittest.mock import patch
 
+from migen.fhdl.tools import list_targets
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from arty_a7_t100 import RaptorArtySoC
 from raptor_board import Raptor
@@ -31,6 +33,9 @@ class ArtySoCTest(unittest.TestCase):
                     self.assertIn("-DRAPT_MTIME_FREQ_MHZ=20", flags)
                     self.assertEqual(soc.sys_clk_freq, 80_000_000)
                     self.assertIn("o_jtag_tdo", soc.cpu.cpu_params)
+                    # Undriven, it makes the CRC checker accept every frame.
+                    self.assertIn(soc.ethphy.source.last_be,
+                                  list_targets(soc.get_fragment().comb))
 
     def test_reject_invalid_clock_and_memory(self):
         for kwargs in (dict(sys_clk_freq=80_000_000), dict(litedram_size=0x40000000),

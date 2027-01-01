@@ -86,6 +86,9 @@ class RaptorArtySoC(SoCCore):
         if with_ethernet:
             clocks, pads = platform.request("eth_clocks"), platform.request("eth")
             self.ethphy = LiteEthPHYMII(clocks, pads)
+            # LiteEth's MII PHY leaves last_be at 0. The byte-domain CRC checker
+            # compares only where it is set (see CM005PHY).
+            self.comb += self.ethphy.source.last_be.eq(self.ethphy.source.last)
             self.mem_map["ethmac"] = 0x18000000
             self.add_ethernet(phy=self.ethphy, data_width=8, nrxslots=2, ntxslots=2,
                               with_timing_constraints=False)
