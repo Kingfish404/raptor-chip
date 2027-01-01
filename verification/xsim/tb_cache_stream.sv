@@ -458,6 +458,33 @@ module tb_cache_stream #(
     end
     $fatal(1, "load timed out addr=%h", addr);
   endtask
+  // Split loads may not be replayed. They wait for all earlier misses, so they
+  // must not keep queued prefetches from being sent when they replace a line.
+  task automatic split_loads_behind_prefetches;
+    logic [XLEN-1:0] addr;
+    phase = "split loads behind prefetches";
+    lsu_l1d.ralu = XLEN == 64 ? 5'b00011 : 5'b00010;
+    @(negedge clock);
+    lsu_l1d.rvalid = 1;
+    for (int offset = 0; offset < 2 * CapacityBytes; offset += LineBytes)
+    for (int split = 0; split < 2; split++) begin
+      // Sequential loads train the prefetcher. Split loads always miss.
+      addr = XLEN'('h80040000) + XLEN'(split * 'h40000 + offset);
+      lsu_l1d.raddr = addr;
+      lsu_l1d.replay_allowed = !split;
+      #1;
+      for (int n = 0; !lsu_l1d.rready; n++) begin
+        if (n == 10000) $fatal(1, "load timed out addr=%h split=%0d", addr, split);
+        @(negedge clock);
+        #1;
+      end
+      if (lsu_l1d.trap || lsu_l1d.rdata != ram[index_of(addr)])
+        $fatal(1, "load %h got=%h split=%0d", addr, lsu_l1d.rdata, split);
+      @(negedge clock);
+    end
+    lsu_l1d.rvalid = 0;
+    idle();
+  endtask
   task automatic evict_shared_line(input logic [XLEN-1:0] base, expected);
     localparam int SetStride = (1 << `RAPT_L2_LEN) * LineBytes;
     // The directory prefers a clean victim. Make every competing way dirty.
@@ -933,6 +960,12 @@ module tb_cache_stream #(
     end
     if ($test$plusargs("PTE_WORDS")) begin
       ptw_resident_levels();
+      $finish;
+    end
+    if ($test$plusargs("WT_SPLIT_LOADS")) begin
+      if (WriteBack || !dut.L2Release) $fatal(1, "requires write-through and an L2 with Release");
+      split_loads_behind_prefetches();
+      $display("PASS: RV%0d split loads behind prefetches", XLEN);
       $finish;
     end
     if ($test$plusargs("PREFETCH_PAGE")) begin
