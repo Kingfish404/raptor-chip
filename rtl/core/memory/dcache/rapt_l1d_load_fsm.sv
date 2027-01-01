@@ -211,6 +211,8 @@ module rapt_l1d_load_fsm #(
   logic [XLEN-1:0] reservation;
   logic [3:0] reservation_size_m1;
   logic lr_interfered;
+  // The LR that set the reservation has not retired yet.
+  logic lr_uncommitted_q;
   assign exu_reservation = reservation;
   assign exu_reservation_size_m1 = reservation_size_m1;
   function automatic logic external_overlap(input logic [XLEN-1:0] first,
@@ -292,6 +294,7 @@ module rapt_l1d_load_fsm #(
       reservation <= 'h0;
       reservation_valid <= 1'b0;
       reservation_size_m1 <= 4'd3;
+      lr_uncommitted_q <= 1'b0;
       l1d_atomic_lock <= 1'b0;
       load_killed <= 1'b0;
       load_lost_q <= 1'b0;
@@ -534,6 +537,7 @@ module rapt_l1d_load_fsm #(
               reservation <= l1d_addr;
               reservation_valid <= !lr_interfered && !external_hits_lr;
               reservation_size_m1 <= l1d_ralu[1:0] == 2'b11 ? 4'd7 : 4'd3;
+              lr_uncommitted_q <= 1'b1;
               l1d_addr <= '0;
               l1d_state <= IDLE;
             end else if (legacy_rready && !req_i.ptw_arvalid) begin
@@ -568,6 +572,7 @@ module rapt_l1d_load_fsm #(
                 reservation <= l1d_addr;
                 reservation_valid <= !lr_interfered && !external_hits_lr;
                 reservation_size_m1 <= l1d_ralu[1:0] == 2'b11 ? 4'd7 : 4'd3;
+                lr_uncommitted_q <= 1'b1;
               end
             end
             refill_word <= refill_word + L1D_LINE_LEN'(BeatWords);
@@ -592,6 +597,14 @@ module rapt_l1d_load_fsm #(
       endcase
 
       if (req_i.exu_reservation_clear || external_hits_lr) reservation_valid <= 1'b0;
+
+      // A flush that squashes the LR also takes its reservation back. Atomics
+      // flush the pipe when they retire: this flush keeps the reservation.
+      if (cmu_bcast.atomic_retired) lr_uncommitted_q <= 1'b0;
+      else if (cmu_bcast.flush_pipe) begin
+        if (lr_uncommitted_q) reservation_valid <= 1'b0;
+        lr_uncommitted_q <= 1'b0;
+      end
     end
   end
 
