@@ -697,16 +697,11 @@ module rapt_fpga_soc #(
               sw_rst_cnt_q <= RstCntW'(ResetQuiesceCycles);
             end
           end else if (!reset && wdt_req_rise) begin
+            // The bus still accepts requests in this cycle. Close it before
+            // testing bus_idle.
             rst_from_wdt_q <= 1'b1;
-            if (bus_idle) begin
-              sw_rst_q           <= SwRstWarmPulse;
-              sw_rst_cnt_q       <= RstCntW'(255);
-              last_reset_cause_q <= CauseWdtWarm;
-              if (wdt_warm_cnt_q != 8'hff) wdt_warm_cnt_q <= wdt_warm_cnt_q + 8'd1;
-            end else begin
-              sw_rst_q     <= SwRstQuiesce;
-              sw_rst_cnt_q <= RstCntW'(ResetQuiesceCycles);
-            end
+            sw_rst_q       <= SwRstQuiesce;
+            sw_rst_cnt_q   <= RstCntW'(ResetQuiesceCycles);
           end
         end
         SwRstQuiesce: begin
@@ -735,4 +730,11 @@ module rapt_fpga_soc #(
 
   assign warm_reset_req_o = (sw_rst_q == SwRstWarmPulse);
   assign wdt_reset_req_o  = (sw_rst_q == SwRstHardPulse);
+
+`ifdef RAPT_SVA_ACTIVE
+  // A warm reset does not reach the DDR controller, so no transfer may be open.
+  always_ff @(posedge clk) begin
+    if (!cold_reset_i && warm_reset_req_o) assert (bus_idle);
+  end
+`endif
 endmodule
