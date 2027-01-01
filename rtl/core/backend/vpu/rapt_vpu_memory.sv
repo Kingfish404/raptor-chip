@@ -763,7 +763,9 @@ module rapt_vpu_memory #(
       done_vl <= '0;
       done_vstart <= '0;
     end else begin
-      if (accepted_response) pair_retry_q <= 1'b0;
+      // A declined pair is replayed as single words. Keep the mark until the cursor
+      // moves because unit_pair also sets the shape and data of the VRF write.
+      if (in_seg_state && accepted_response) pair_retry_q <= 1'b0;
       case (state)
         IDLE:
         if (cmd_valid && cmd_ready) begin
@@ -1075,6 +1077,7 @@ module rapt_vpu_memory #(
       // Streaming loads may overlap VRF writeback with the next request. Stores
       // advance only on their matching non-faulting data response.
       if (!in_seg_state && (skip_element || (field_complete && last_field))) begin
+        pair_retry_q <= 1'b0;
         // Wide transfers advance at most sixteen bytes. A change in address bit
         // 12 crosses a translation/PBMT page, including address wraparound.
         // Raptor device regions are page aligned. Every data request still
