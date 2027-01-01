@@ -715,7 +715,8 @@ module rapt_l1i #(
       .sfence_all_asid(cmu_bcast.sfence_all_asid),
       .flush_pwc(itlb_flush),
       .req_valid(ptw_req),
-      .kill(ptw_cancel || (!slow_active && l1i_bus.ptw_rerr)),
+      // A refused page-table read gets no response, so the fault ends its walk.
+      .kill(ptw_cancel || l1i_state == TRAP || (!slow_active && l1i_bus.ptw_rerr)),
       .vaddr(fetch_pc),
       .satp_ppn(csr_bcast.satp_ppn),
       .sv48(csr_bcast.satp_sv48),
