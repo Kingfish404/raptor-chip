@@ -14,8 +14,14 @@
 //       transient probe_window_i pulses, with concurrent bus store and probe.
 //     - Proves ordinary_reserved_q never starves and bus_store_hit_update
 //       never reads a wb_set-aliased tag index.
+//   Walks=1:
+//     - Stores that hit, MMIO loads and instruction-side PTE reads arrive at any
+//       time under continuous DMA. As in the hub, a DMA access waits for the read in
+//       flight and sends a probe, and new reads wait for the next pause.
+//     - Proves that every store and every PTE read completes within a bound.
 module formal_l1d_dma_progress #(
-    parameter bit L2Inclusive = 1'b0
+    parameter bit L2Inclusive = 1'b0,
+    parameter bit Walks = 1'b0
 ) (
     input logic clock,
     input logic reset,
@@ -23,7 +29,10 @@ module formal_l1d_dma_progress #(
     input logic [1:0] store_start,
     input logic [2:0] load_start,
     input logic [2:0] probe_start,
-    input logic probe_en
+    input logic probe_en,
+    input logic next_store,
+    input logic next_load,
+    input logic next_walk
 );
   localparam int XLEN = `RAPT_XLEN;
   localparam int Bytes = XLEN / 8;
@@ -31,6 +40,7 @@ module formal_l1d_dma_progress #(
   localparam logic [XLEN-1:0] AddrLine0 = XLEN'('h8000_0100);
   localparam logic [XLEN-1:0] AddrLine1 = XLEN'('h8000_0100 + 2 * Bytes);
   localparam logic [XLEN-1:0] MmioAddr = XLEN'('h1000_2000);
+  localparam logic [XLEN-1:0] PteAddr = XLEN'('h8000_2000);
 
   logic past_valid = 1'b0;
   always @(posedge clock) past_valid <= 1'b1;
@@ -151,11 +161,22 @@ module formal_l1d_dma_progress #(
   logic [5:0] store_age, mmio_age, drain_age;
   logic [1:0] pw_pulse_cnt;
   logic saw_window_drain, saw_reserved_hold;
+  // Walks: the phases of a DMA access, the requests of the hart and their ages.
+  typedef enum logic [1:0] {
+    PAUSE,
+    DRAIN,
+    PROBE,
+    ACCESS
+  } dma_phase_t;
+  dma_phase_t dma;
+  wire dma_access = Walks && dma != PAUSE;
+  logic dma_second, store_valid, load_valid, walk_valid, walk_sent, walk_done;
+  logic [5:0] walk_age;
 
   // Adversarial 1-cycle !dma_hold_i gap every 4 cycles in inclusive mode,
   // plus a 2-cycle probe_window_i transient when ordinary_reserved_q rises.
-  wire inc_dma_hold = L2Inclusive && !reset && init_load_settled && store_done && !drain_done
-      && (cycle[1:0] != 2'b11);
+  wire inc_dma_hold = L2Inclusive && !Walks && !reset && init_load_settled && store_done
+      && !drain_done && (cycle[1:0] != 2'b11);
   wire inc_pw_transient = L2Inclusive && !reset && (pw_pulse_cnt != 2'd0);
 
   always_comb begin
@@ -168,14 +189,33 @@ module formal_l1d_dma_progress #(
     l1i_bus.rpbmt = 2'b00;
     l1i_bus.noallocate = 1'b0;
 
-    dma_hold = inc_dma_hold;
+    dma_hold = inc_dma_hold || dma_access;
     probe_valid = 1'b0;
     probe_addr = AddrLine0;
     probe_window = inc_pw_transient;
     probe_release_ready = 1'b1;
     writeback_drain = 1'b0;
 
-    if (!L2Inclusive) begin
+    if (Walks) begin
+      lsu_l1d.raddr = init_load_done ? MmioAddr : AddrLine0;
+      lsu_l1d.ralu = `RAPT_ALU_LW__;
+      lsu_l1d.rvalid = !reset && (!init_load_done || load_valid);
+      lsu_l1d.ordered = 1'b1;
+      lsu_l1d.replay_allowed = 1'b0;
+
+      lsu_l1d.waddr = AddrLine0;
+      lsu_l1d.wdata = XLEN'('h0000_beef);
+      lsu_l1d.walu = (XLEN == 64) ? 8'hff : 8'h0f;
+      lsu_l1d.wvalid = store_valid;
+
+      probe_valid = dma == PROBE;
+      probe_addr = AddrLine1;
+      probe_window = probe_valid;
+
+      l1i_bus.araddr = PteAddr;
+      l1i_bus.ar_ptw = 1'b1;
+      l1i_bus.arvalid = walk_valid;
+    end else if (!L2Inclusive) begin
       lsu_l1d.waddr = AddrLine0;
       lsu_l1d.wdata = XLEN'('h0000_cafe);
       lsu_l1d.walu = 8'h03;
@@ -213,7 +253,7 @@ module formal_l1d_dma_progress #(
   logic [3:0] read_id, write_id;
   logic [7:0] beats;
   logic read_is_mmio;
-  assign mem.rd_req_ready = !read_pending;
+  assign mem.rd_req_ready = !read_pending && !dma_access;
   assign mem.wr_req_ready = !write_pending;
   assign mem.rd_rsp_valid = read_valid && (!read_is_mmio || !dma_busy);
   assign mem.rd_rsp_id = read_id;
@@ -239,6 +279,14 @@ module formal_l1d_dma_progress #(
       pw_pulse_cnt <= '0;
       saw_window_drain <= 1'b0;
       saw_reserved_hold <= 1'b0;
+      dma <= PAUSE;
+      dma_second <= 1'b0;
+      store_valid <= 1'b0;
+      load_valid <= 1'b0;
+      walk_valid <= 1'b0;
+      walk_sent <= 1'b0;
+      walk_done <= 1'b0;
+      walk_age <= '0;
       release_ack_q <= 1'b0;
       read_pending <= 1'b0;
       write_pending <= 1'b0;
@@ -263,7 +311,33 @@ module formal_l1d_dma_progress #(
         pw_pulse_cnt <= pw_pulse_cnt - 2'd1;
       end
 
-      if (!L2Inclusive) begin
+      if (Walks) begin
+        if (lsu_l1d.rvalid && lsu_l1d.rready) init_load_done <= 1'b1;
+        if (init_load_settled) begin
+          // Pauses and accesses last one or two cycles.
+          dma_second <= !dma_second
+              && (dma == PAUSE ? store_start[0] : dma == ACCESS && store_start[1]);
+          case (dma)
+            PAUSE: if (dma_second == store_start[0]) dma <= DRAIN;
+            DRAIN: if (!read_pending) dma <= PROBE;
+            PROBE: if (probe_ready) dma <= ACCESS;
+            default: if (dma_second == store_start[1]) dma <= PAUSE;
+          endcase
+          store_valid <= (store_valid && !lsu_l1d.wready) || next_store;
+          load_valid <= load_valid ? !lsu_l1d.rready : next_load;
+          if (!walk_sent) walk_valid <= walk_valid ? !l1i_bus.rready : next_walk;
+          if (l1i_bus.rready) walk_sent <= 1'b1;
+          else if (l1i_bus.ptw_rvalid) walk_sent <= 1'b0;
+        end
+        store_age <= store_valid && !lsu_l1d.wready ? store_age + 6'd1 : '0;
+        walk_age <= (walk_valid || walk_sent) && !l1i_bus.ptw_rvalid ? walk_age + 6'd1 : '0;
+        if (lsu_l1d.wvalid && lsu_l1d.wready) store_done <= 1'b1;
+        if (l1i_bus.ptw_rvalid) walk_done <= 1'b1;
+
+        store_turn : assert (store_age < Deadline);
+        walk_turn : assert (walk_age < Deadline);
+        cover_store_and_walk : cover (store_done && walk_done);
+      end else if (!L2Inclusive) begin
         if (lsu_l1d.wvalid && lsu_l1d.wready) store_done <= 1'b1;
         if (lsu_l1d.rvalid && lsu_l1d.rready) mmio_done <= 1'b1;
         if (probe_valid && probe_ready) probe_done <= 1'b1;

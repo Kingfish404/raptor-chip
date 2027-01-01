@@ -239,7 +239,8 @@ and returns guest page-fault metadata. See the [VPU manual](./vpu.md).
   Fences and coherence wait for dirty resident data and queued writebacks.
   Instruction and data walkers trigger dirty
   publication when their PTE reads reach the bus. Earlier bus stores retain
-  their response ownership, and new stores wait while a walk is active. For
+  their response ownership, and new stores wait while a walk is active. A store
+  that waited for a DMA access goes before the next instruction-side PTE read. For
   non-coherent DMA, software publishes dirty lines before handing them to a device
   and invalidates device-written lines before the CPU reads them.
 - **I/O-coherent DMA.** The native I/O SoC enables the cluster's `WithCoherentDma` port

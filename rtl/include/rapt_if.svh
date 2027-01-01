@@ -196,6 +196,8 @@ interface l1d_bus_if #(
   // Resident instruction-walker word at the registered coherence address.
   logic iptw_hit;
   logic [XLEN-1:0] iptw_data;
+  // A store that DMA held back goes before the next instruction-side PTE read.
+  logic store_turn;
   logic idle;  // D-side reads and all writes have completed at mem_link.
   logic [XLEN-1:0] araddr;
   logic [7:0] rstrb;
@@ -248,7 +250,7 @@ interface l1d_bus_if #(
   logic [XLEN-1:0] posted_error_addr;
 
   modport master(
-      output iptw_hit, iptw_data, arvalid, ar_mshr, ar_mshr_id, araddr, arlen, noallocate, rstrb, rpbmt, ar_ptw,
+      output iptw_hit, iptw_data, store_turn, arvalid, ar_mshr, ar_mshr_id, araddr, arlen, noallocate, rstrb, rpbmt, ar_ptw,
       input rready,
       input idle, rdata, rvalid, r_mshr, r_mshr_id, ptw_rvalid, ptw_rerr, rlast, difftest_skip, rerr,
 
@@ -256,7 +258,7 @@ interface l1d_bus_if #(
       input wready, waccept, werr, posted_busy, posted_error, posted_error_addr
   );
   modport slave(
-      input iptw_hit, iptw_data, arvalid, ar_mshr, ar_mshr_id, araddr, arlen, noallocate, rstrb, rpbmt, ar_ptw,
+      input iptw_hit, iptw_data, store_turn, arvalid, ar_mshr, ar_mshr_id, araddr, arlen, noallocate, rstrb, rpbmt, ar_ptw,
       output rready,
       output idle, rdata, rvalid, r_mshr, r_mshr_id, ptw_rvalid, ptw_rerr, rlast, difftest_skip, rerr,
 

@@ -513,6 +513,14 @@ module rapt_l1d #(
       && !cmu_bcast.flush_pipe && !wb_if.fence_clear_busy && !lookup_hold && !local_store_ready;
   wire local_store_dma_wait = dma_hold_i && lsu_l1d.wvalid && !st_if.store_rsp_valid_q
       && local_store;
+  // DMA accesses and instruction-side PTE reads can alternate without a cycle
+  // for a local store. After a wait for DMA, the store goes before the next read.
+  logic store_turn_q;
+  always_ff @(posedge clock) begin
+    store_turn_q <= !reset && lsu_l1d.wvalid && !store_accept
+        && (store_turn_q || local_store_dma_wait);
+  end
+  assign l1d_bus.store_turn = store_turn_q;
   wire idle_can_admit = !cmu_bcast.flush_pipe && !wb_if.fence_clear_busy && !lookup_hold
       && !local_store_ready && !local_store_dma_wait && !(WriteBack && coherent_write)
       && (!lsu_l1d.atomic_lock || !exu_l1d.reservation_blocked);

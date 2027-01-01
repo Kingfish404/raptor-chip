@@ -10,7 +10,8 @@
 //   3. Non-inclusive MergeStores: write_precise bus store must wait for an
 //      uninstalled MSHR even when wb_capture_ready is low
 //   4. Inclusive L2: 1-cycle dma_hold_i gaps must not starve ordinary_reserved_q
-//      or a pending local_store hit under continuous loads
+//      or a pending local_store hit under continuous loads. With either kind of L2,
+//      they must not starve stores or instruction-side walks while both keep coming
 //   5. Shared tag port aliasing: a bus store miss completing during
 //      wb_probe_mode must not read wb_set's tag and trigger a false hit_w
 //   6. Probes that hit every refill of a line must make a younger load read
@@ -152,14 +153,16 @@ module tb_l1d_dma_coherence #(
   int probe_rel_beats = 0;
   int mmio_writes = 0;
 
-  assign l1i_bus.arvalid = 1'b0;
-  assign l1i_bus.araddr = '0;
-  assign l1i_bus.ar_ptw = 1'b0;
+  logic walk_valid = 1'b0, hold_rd_req = 1'b0;
+  logic [XLEN-1:0] walk_addr = '0;
+  assign l1i_bus.arvalid = walk_valid;
+  assign l1i_bus.araddr = walk_addr;
+  assign l1i_bus.ar_ptw = walk_valid;
   assign l1i_bus.arburst = 1'b0;
   assign l1i_bus.rpbmt = 2'b00;
   assign l1i_bus.noallocate = 1'b0;
 
-  assign mem.rd_req_ready = !reset && !rd_busy;
+  assign mem.rd_req_ready = !reset && !rd_busy && !hold_rd_req;
   assign mem.wr_req_ready = !reset && !wr_busy && !stall_w;
   wire mmio_rsp_blocked = hold_mmio_on_dma_busy && (rd_addr_q == MmioAddr) && dma_busy;
   assign mem.rd_rsp_valid = !reset && rd_busy && !mmio_rsp_blocked && !hold_rd_rsp;
@@ -443,6 +446,60 @@ module tb_l1d_dma_coherence #(
     end
   endtask
 
+  // The hub starts reads of the hart only between two DMA accesses. Instruction
+  // fetch always has the next page-table read waiting, the store queue always has
+  // the next store that hits. Neither may starve the other.
+  task automatic test_stores_and_walks_between_dma;
+    logic [XLEN-1:0] rdata;
+    int stores, walks, store_wait, walk_wait;
+    bit stored, taken, answered;
+    begin
+      step_reset();
+      do_load(BaseRam, 80, rdata);
+      wait_idle(80);
+      @(negedge clock);
+      stores = 0;
+      walks = 0;
+      store_wait = 0;
+      walk_wait = 0;
+      walk_valid = 1'b1;
+      walk_addr = BaseRam + 4 * StrideTag;
+      lsu_l1d.wvalid = 1'b1;
+      lsu_l1d.waddr = BaseRam;
+      lsu_l1d.walu = (XLEN == 64) ? 8'hff : 8'h0f;
+      for (int c = 0; stores < 16 || walks < 16; c++) begin
+        lsu_l1d.wdata = XLEN'(stores);
+        dma_hold = (c % 8) != 7;
+        hold_rd_req = dma_hold;
+        @(posedge clock);
+        stored = lsu_l1d.wready;
+        taken = l1i_bus.rready;
+        answered = l1i_bus.ptw_rvalid;
+        store_wait = stored ? 0 : store_wait + 1;
+        walk_wait = answered ? 0 : walk_wait + 1;
+        if (store_wait > 100) $fatal(1, "page walks starve store %0d", stores);
+        if (walk_wait > 100) $fatal(1, "stores starve page-table read %0d", walks);
+        @(negedge clock);
+        if (stored) stores++;
+        if (taken) walk_valid = 1'b0;
+        if (answered) begin
+          walks++;
+          walk_valid = 1'b1;
+          walk_addr += XLEN'(Bytes);
+        end
+      end
+      lsu_l1d.wvalid = 1'b0;
+      walk_valid = 1'b0;
+      dma_hold = 1'b0;
+      hold_rd_req = 1'b0;
+      wait_idle(80);
+      do_load(BaseRam, 80, rdata);
+      if (rdata != XLEN'(stores - 1)) $fatal(1, "last store lost: got %h", rdata);
+      $display("PASS: RV%0d %0d stores and %0d page-table reads between DMA accesses (inc=%0d)",
+               XLEN, stores, walks, L2Inclusive);
+    end
+  endtask
+
   // Bug #2 & #2b: under inclusive L2, 1-cycle dma_hold_i gaps must not starve
   // ordinary_reserved_q or a waiting local_store hit under continuous loads.
   task automatic test_inclusive_dma_hold_fairness;
@@ -694,6 +751,7 @@ module tb_l1d_dma_coherence #(
       test_inclusive_dma_hold_fairness();
     end
     test_probe_wb_does_not_alias_bus_store();
+    test_stores_and_walks_between_dma();
     $display("PASS: tb_l1d_dma_coherence RV%0d L2Inclusive=%0d", XLEN, L2Inclusive);
     $finish;
   end

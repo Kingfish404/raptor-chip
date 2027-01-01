@@ -5,11 +5,16 @@ bmc_rv64_inc1 bmc rv64 rv64_inc1
 bmc_rv32_inc1 bmc rv32 rv32_inc1
 cover_rv64_inc0 cover rv64 rv64_inc0
 cover_rv64_inc1 cover rv64 rv64_inc1
+bmc_rv64_walks0 bmc rv64 rv64_walks0
+bmc_rv32_walks0 bmc rv32 rv32_walks0
+bmc_rv64_walks1 bmc rv64 rv64_walks1
+bmc_rv32_walks1 bmc rv32 rv32_walks1
+cover_rv64_walks1 cover rv64 rv64_walks1
 
 [options]
 bmc:
 mode bmc
-depth 44
+depth 50
 --
 cover:
 mode cover
@@ -26,6 +31,10 @@ rv64_inc0: read_slang --single-unit --top formal_l1d_dma_progress -G L2Inclusive
 rv32_inc0: read_slang --single-unit --top formal_l1d_dma_progress -G L2Inclusive=0 l1d_dma_progress_rv32.sv
 rv64_inc1: read_slang --single-unit --top formal_l1d_dma_progress -G L2Inclusive=1 l1d_dma_progress_rv64.sv
 rv32_inc1: read_slang --single-unit --top formal_l1d_dma_progress -G L2Inclusive=1 l1d_dma_progress_rv32.sv
+rv64_walks0: read_slang --single-unit --top formal_l1d_dma_progress -G L2Inclusive=0 -G Walks=1 l1d_dma_progress_rv64.sv
+rv32_walks0: read_slang --single-unit --top formal_l1d_dma_progress -G L2Inclusive=0 -G Walks=1 l1d_dma_progress_rv32.sv
+rv64_walks1: read_slang --single-unit --top formal_l1d_dma_progress -G L2Inclusive=1 -G Walks=1 l1d_dma_progress_rv64.sv
+rv32_walks1: read_slang --single-unit --top formal_l1d_dma_progress -G L2Inclusive=1 -G Walks=1 l1d_dma_progress_rv32.sv
 prep -top formal_l1d_dma_progress
 opt -fast
 
