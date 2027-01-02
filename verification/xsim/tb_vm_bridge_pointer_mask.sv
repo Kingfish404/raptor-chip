@@ -14,7 +14,7 @@ module tb_vm_bridge_pointer_mask;
   lsu_l1d_if lsu_l1d (), scalar_l1d ();
   lsu_l1d_mmu_if exu_l1d (), scalar_mmu ();
   logic valid, store, ready, rsp_valid, fault, vec_resp;
-  logic pair, more, rsp_ready, retry;
+  logic pair, more, rsp_ready, retry, irq_wait;
   logic [rapt_pkg::ROBIndexBits+rapt_pkg::CoreConfig.rob_generation_bits-1:0] tag;
   logic [127:0] rdata;
   logic [XLEN-1:0] base, cause, tval;
@@ -44,6 +44,7 @@ module tb_vm_bridge_pointer_mask;
       .vector_mem_index('0),
       .vector_mem_field('0),
       .vector_mem_rsp_ready(rsp_ready),
+      .vector_irq_wait(irq_wait),
       .vector_response_valid(vec_resp),
       .hmem_issue,
       .bridge_head_valid(1'b1),
@@ -230,6 +231,46 @@ module tb_vm_bridge_pointer_mask;
     tick(1);
   endtask
 
+  // An interrupt that waits for older vector results flushes the ROB head, which
+  // runs again after the trap. It must not access memory before the flush.
+  task automatic interrupt_wait(input bit write);
+    init_csr_bcast_defaults(`RAPT_PRIV_S, '0, 1'b1);
+    csr_bcast.hgatp_en = 1;
+    store = write;
+    base = 64'h4000_1000;
+    scalar_l1d.ordered = 1;
+    irq_wait = 1;
+    #1;
+    check(!lsu_l1d.ordered, "device load may start while an interrupt waits");
+    hmem_issue = '0;
+    hmem_issue.valid = 1;
+    hmem_issue.uop.imm = write ? 32'h6a00_4073 : 32'h6800_4073;
+    hmem_issue.op1 = base;
+    tick(1);
+    hmem_issue.valid = 0;
+    repeat (8) begin
+      check(!piece_valid, "HLV/HSV started while an interrupt waits");
+      tick(1);
+    end
+    // Without the interrupt, the same accesses start.
+    irq_wait = 0;
+    #1;
+    check(lsu_l1d.ordered, "device load blocked although no interrupt waits");
+    for (int wait_cycle = 0; wait_cycle < 8 && !piece_valid; wait_cycle++) tick(1);
+    check(piece_valid && piece_addr == base, "HLV/HSV blocked although no interrupt waits");
+    exu_l1d.trap = write;
+    lsu_l1d.trap = !write;
+    exu_l1d.ready = write;
+    lsu_l1d.rready = !write;
+    tick(1);
+    exu_l1d.ready = 0;
+    lsu_l1d.rready = 0;
+    exu_l1d.trap = 0;
+    lsu_l1d.trap = 0;
+    scalar_l1d.ordered = 0;
+    tick(4);
+  endtask
+
 
   // Populate vm_pf_buf_valid_q via Port-B prefetch on addr + 8, then verify
   // stale data is never returned after vector completion, scalar store, or a
@@ -365,6 +406,8 @@ module tb_vm_bridge_pointer_mask;
     hmem_issue = '0;
     valid = 0;
     vec_resp = 0;
+    irq_wait = 0;
+    scalar_l1d.ordered = 0;
     tag = '0;
     pair = 0;
     more = 0;
@@ -384,11 +427,14 @@ module tb_vm_bridge_pointer_mask;
     end
     pair_lookahead(1);
     pair_lookahead(0);
+    interrupt_wait(0);
+    interrupt_wait(1);
     pf_buf_coherence();
     $display("PASS: HLV/HSV tval for misaligned exceptions and faults in the second page");
     $display("PASS: vm_pf_buf coherence across completion, scalar store, and ROB tags");
     $display("PASS: pair lookahead under backpressure and PMP invalidation");
     $display("PASS: VM bridge retains PMM through stalled Sv48 and G-only Sv48x4 splits");
+    $display("PASS: no device load, HLV or HSV starts while an interrupt waits");
     $finish;
   end
 endmodule

@@ -36,6 +36,7 @@ module rapt_backend_vm_bridge #(
     /* verilator lint_off UNUSEDSIGNAL */
     input rapt_pkg::issue_packet_t hmem_issue,
     input logic bridge_head_valid,
+    input logic vector_irq_wait,
     input logic [BridgeRobBits+BridgeGenerationBits-1:0] head_tag,
     input logic sq_empty,
     input logic writeback_done,
@@ -103,7 +104,7 @@ module rapt_backend_vm_bridge #(
       .flush_pipe(cmu_bcast.flush_pipe),
       .csr_bcast(csr_bcast),
       .hmem_issue(hmem_issue),
-      .bridge_head_valid(bridge_head_valid),
+      .bridge_head_valid(bridge_head_valid && !vector_irq_wait),
       .head_tag(head_tag),
       .sq_empty(sq_empty),
       .writeback_done(writeback_done),
@@ -916,7 +917,9 @@ module rapt_backend_vm_bridge #(
   assign lsu_l1d.rorig_size_m1 = vm_active ? (vm_pair_q ? 4'd15 : vm_size_m1)
       : scalar_l1d.rorig_size_m1;
   assign lsu_l1d.atomic_lock = vm_active ? 1'b0 : scalar_l1d.atomic_lock;
-  assign lsu_l1d.ordered = vm_active ? 1'b1 : scalar_l1d.ordered;
+  // An interrupt that waits for older vector results will flush the ROB head.
+  // Device loads and HLV/HSV of the head must not start in this gap.
+  assign lsu_l1d.ordered = vm_active ? 1'b1 : scalar_l1d.ordered && !vector_irq_wait;
   assign lsu_l1d.rpc_hash = vm_active ? 12'd0 : scalar_l1d.rpc_hash;
   assign lsu_l1d.replay_allowed = vm_active ? 1'b0 : scalar_l1d.replay_allowed;
 `ifdef RAPT_H_EXTENSION
