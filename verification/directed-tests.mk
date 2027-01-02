@@ -205,8 +205,11 @@ $(eval $(call XLEN_TEST,cache-stream-inclusive,tb_cache_stream,,\
     -d RAPT_ASSERT_EN -d RAPT_L2_INCLUSIVE=1 -GWriteBack=1))
 $(eval $(call DIRECTED_PRESET,verilator-cache-stream-inclusive-rv32 \
     verilator-cache-stream-inclusive-rv64 verilator-cache-stream-wb-l2-rv32 \
-    verilator-cache-stream-wb-l2-rv64,default-l2))
+    verilator-cache-stream-wb-l2-rv64 verilator-wt-split-loads-rv32 \
+    verilator-wt-split-loads-rv64,default-l2))
 $(eval $(call XLEN_TEST,wb-mshr-l2,tb_cache_stream,,-d RAPT_ASSERT_EN,+WB_MSHR_L2))
+$(eval $(call XLEN_TEST,wt-split-loads,tb_cache_stream,,\
+    -d RAPT_ASSERT_EN -d RAPT_L2_INCLUSIVE=1 -d RAPT_L1D_WRITEBACK=0,+WT_SPLIT_LOADS))
 $(eval $(call XLEN_TEST,mshr-ioq-translated,tb_mshr_ioq,,-d RAPT_ASSERT_EN -GMmu=1))
 # Exercise physical FP source-slot ownership and wake/reuse
 $(eval $(call XLEN_TEST,fp-registers-compact,tb_fp_registers,,-d RAPT_ASSERT_EN -d RAPT_TEST_COMPACT_FP))

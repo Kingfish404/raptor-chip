@@ -874,7 +874,7 @@ module rapt_l1d #(
               || st_if.store_bus_waits_mshr));
   assign mshr_select = !legacy_arvalid && mshr_req_valid && !cmu_bcast.flush_pipe
       && !(WriteBack && (wb_miss_match || writeback_error))
-      && !(L2Inclusive && (wb_if.wb_fill_victim || wb_if.load_victim_request
+      && !(WriteBack && L2Inclusive && (wb_if.wb_fill_victim || wb_if.load_victim_request
           || wb_if.wb_store_victim));
   assign l1d_bus.arvalid = legacy_arvalid || mshr_select;
   assign l1d_bus.ar_mshr = mshr_select;
