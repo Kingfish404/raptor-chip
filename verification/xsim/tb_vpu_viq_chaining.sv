@@ -754,6 +754,7 @@ module tb_vpu_viq_chaining;
     // Every full row takes exactly one data request. Decline all four
     // stores on a second pass, racing a younger write to the same registers.
     if (XLEN == 64) begin
+      automatic logic [127:0] loaded_row;
       for (int d = 0; d < 2; d++) begin
         if (pair_loads[d] != 4 || pair_stores[d] != 4) $fatal(1, "T5 wrong paired beat count");
       end
@@ -770,6 +771,20 @@ module tb_vpu_viq_chaining;
       end
       for (int r = 0; r < 4; r++) check_vreg(0, 8 + r, '0, "T5 younger write");
       $display("PASS T5b paired store retries preserve WAR ordering");
+
+      // Decline a load whose register write waits for an older division.
+      exec_single(0, TagBits'(66), enc_vsetvli(5'd1, 5'd1, 11'h010), XLEN'(4), '0);  // e32/m1
+      retry_pairs = 1;
+      seq_insns[0] = enc_opmvv(6'h20, 1'b1, 5'd4, 5'd12, 5'd8);  // vdivu.vv v8, v4, v12
+      seq_rs1s[0] = '0;
+      seq_insns[1] = enc_vle(3'b110, 1'b1, 5'd1, 5'd8);  // vle32.v v8, (256)
+      seq_rs1s[1] = XLEN'(256);
+      run_stream(0, 2, seq_insns, seq_rs1s, 67, cyc_c1, ov_c1);
+      retry_pairs = 0;
+      if (pair_retries[0] != 5) $fatal(1, "T5 missing load retry");
+      for (int i = 0; i < 16; i++) loaded_row[i*8+:8] = mem_arr[0][256+i];
+      check_vreg(0, 8, loaded_row, "T5 older write");
+      $display("PASS T5c paired load retries preserve WAW ordering");
     end
 
     // =========================================================================
