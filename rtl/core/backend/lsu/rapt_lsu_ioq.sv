@@ -146,7 +146,7 @@ module rapt_lsu_ioq #(
   logic [IOQ_SIZE-1:0] ioq_rob_committed_q, ioq_rob_committed_now, ioq_rob_committed;
   logic [IOQ_SIZE-1:0] ioq_younger, ioq_cancel_mask, alloc_valid_mask;
   logic [IOQ_SIZE-1:0] ioq_load_issue_vec  /* verilator public_flat_rd */;
-  logic [IOQ_SIZE-1:0] ioq_issue_memory_blk, ioq_older_unresolved_store;
+  logic [IOQ_SIZE-1:0] ioq_open_load, ioq_issue_memory_blk, ioq_older_unresolved;
   logic [IOQ_SIZE-1:0] ioq_mdp_wait, ioq_spec_issued, ioq_spec_poison;
   logic [IOQ_SIZE-1:0] spec_overlap_hit, spec_kill_live, spec_replay_done, early_bcast_memory_blk;
   logic [IOQ_SIZE-1:0] ioq_retiring_mask, ioq_early_bcasted, store_prechecked, utlb_accept;

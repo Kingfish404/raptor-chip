@@ -47,8 +47,9 @@ module rapt_ioq_forward_req #(
     input logic [IOQ_SIZE-1:0] ioq_rob_committed,
     input logic [IOQ_SIZE-1:0] alloc_valid_mask,
     input logic cancel_pending,
+    input logic [IOQ_SIZE-1:0] ioq_open_load,
     input logic [IOQ_SIZE-1:0] ioq_issue_memory_blk,
-    input logic [IOQ_SIZE-1:0] ioq_older_unresolved_store,
+    input logic [IOQ_SIZE-1:0] ioq_older_unresolved,
     input logic [IOQ_SIZE-1:0] ioq_mdp_wait,
     input logic [ROBLen-1:0] ioq_dest[IOQ_SIZE],
     input logic [5:0] ioq_alu[IOQ_SIZE],
@@ -379,14 +380,14 @@ module rapt_ioq_forward_req #(
     wire selected_mdp_wait = |(selected & ioq_mdp_wait);
     for (genvar o = 0; o < IOQ_SIZE; o++) begin : g_blocker
       wire byte_alias = forward_overlap[0][o] && |(forward_lanes & byte_lanes[o]);
-      wire store_cbo = ioq_alu[o][4:0] == `RAPT_CBO_MGMT_WALU
-          || ioq_alu[o][4:0] == `RAPT_CBO_ZERO_WALU;
-      wire store_unres_blk = !ioq_addr_ready[o]
+      wire store_cbo = ioq_wen[o] && (ioq_alu[o][4:0] == `RAPT_CBO_MGMT_WALU
+          || ioq_alu[o][4:0] == `RAPT_CBO_ZERO_WALU);
+      wire unres_blk = !ioq_addr_ready[o]
           && (!SpecLoadBypass || !wake_next_fold_valid || selected_mdp_wait);
-      wire store_res_alias = ioq_addr_ready[o] && byte_alias;
-      wire store_blocks = store_cbo || store_unres_blk || store_res_alias;
+      wire res_alias = ioq_addr_ready[o] && byte_alias;
+      wire owner_blocks = store_cbo || unres_blk || res_alias;
       assign older_blocked[o] = ioq_valid[o] && older_slots[request_idx][o]
-          && (ioq_atom[o] || (ioq_wen[o] && store_blocks) || (ioq_needs_ordered[o] && byte_alias));
+          && (ioq_atom[o] || ((ioq_wen[o] || ioq_open_load[o]) && owner_blocks));
     end
 
     assign wake_next_req_valid = (|selected) && !(|older_blocked)
@@ -429,7 +430,7 @@ module rapt_ioq_forward_req #(
   assign b_issue_idx = b_issue_found
       ? slot_index(oldest_slot(b_candidates, head_segment)) : ioq_head;
   assign b_capture_spec = (!b_req_valid_q || lsu_rready_b || lsu_rretry_b)
-      && a_req_holds && b_issue_found && ioq_older_unresolved_store[b_issue_idx];
+      && a_req_holds && b_issue_found && ioq_older_unresolved[b_issue_idx];
   assign b_capture_idx = b_issue_idx;
   always_ff @(posedge clock) begin
     if (!b_req_valid_q || lsu_rready_b || lsu_rretry_b) begin
@@ -470,7 +471,7 @@ module rapt_ioq_forward_req #(
   wire unused_hum = &{
     1'b0,
     ioq_guest_access,
-    ioq_older_unresolved_store,
+    ioq_older_unresolved,
     lsu_rvalid,
     lsu_rready,
     lsu_rretry,
