@@ -320,6 +320,8 @@ and returns guest page-fault metadata. See the [VPU manual](./vpu.md).
   Partial misses merge a refill. The L2 still probes a resident owner when
   required and completes any dirty victim writeback before replacement.
   Non-bufferable writes forward and update resident data only after a successful B.
+  Scalar writes of the L1D never probe the L1D itself because it answers probes
+  only after the B of its writeback.
 - **L2 limits:** The reserved scheduler and connected C Release paths do not implement general
   nested BC/C transitions or independently executing allocated Put lists. Only the L1D is a
   probe-capable client. CBO write-back failures retain dirty data and stall maintenance; there

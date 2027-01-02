@@ -33,6 +33,7 @@ module rapt_l2_forward_journal #(
     input  logic [WbufPtrW-1:0]           forward_b_slot_i,
     input  logic [WbufPtrW-1:0]           b_wptr_i,
     input  logic                          forward_scalar_head_i,
+    input  logic                          forward_scalar_own_i,
     input  logic                          legacy_error_hit_i,
     input  logic [WayBits-1:0]            legacy_error_way_i,
     input  logic                          burst_aw_forward_start_i,
@@ -82,6 +83,7 @@ module rapt_l2_forward_journal #(
     output logic                          forward_scalar_probe_request_o,
     output logic                          forward_scalar_write_request_o,
     output logic                          forward_scalar_commit_o,
+    output logic                          forward_scalar_keep_client_o,
     output logic                          forward_scalar_release_preempt_o
 );
   localparam int ForwardLogDepth = 256;
@@ -298,9 +300,13 @@ module rapt_l2_forward_journal #(
   // and any D-client release, preserving older dirty bytes on error.
   // Child FSMs decode active phases only. Idle is known directly from the
   // parent register when granting the bank to a forwarded write.
+  // The D client answers no probe while it waits for the B of its own write to
+  // this line. The directory keeps the client bit because the client keeps the
+  // line.
+  wire forward_scalar_probe_client = error_lookup_clients_q && !forward_scalar_own_i;
   assign forward_scalar_probe_request = forward_scalar_head_i && ws_is_b_i
       && m_bvalid_i && m_bresp_i == 2'b00
-      && error_lookup_state == E_WRITE && error_lookup_hit_q && error_lookup_clients_q
+      && error_lookup_state == E_WRITE && error_lookup_hit_q && forward_scalar_probe_client
       && !forward_scalar_probe_done && idle_grant_i;
 
   always_ff @(posedge clock) begin
@@ -313,7 +319,7 @@ module rapt_l2_forward_journal #(
   assign forward_scalar_write_request = forward_scalar_head_i && ws_is_b_i
       && m_bvalid_i && m_bresp_i == 2'b00
       && error_lookup_state == E_WRITE && error_lookup_hit_q
-      && (!error_lookup_clients_q || forward_scalar_probe_done)
+      && (!forward_scalar_probe_client || forward_scalar_probe_done)
       && idle_grant_i && !boom_bank_line_busy_i && dir_write_ready_i;
   assign forward_scalar_commit = forward_scalar_write_request && bank_write_word_ready_i;
 
@@ -345,6 +351,7 @@ module rapt_l2_forward_journal #(
   assign dir_error_hit_o = dir_error_hit;
   assign dir_error_way_o = dir_error_way;
   assign dir_error_inv_o = dir_error_inv;
+  assign forward_scalar_keep_client_o = forward_scalar_own_i && error_lookup_clients_q;
   assign forward_scalar_probe_request_o = forward_scalar_probe_request;
   assign forward_scalar_write_request_o = forward_scalar_write_request;
   assign forward_scalar_commit_o = forward_scalar_commit;
